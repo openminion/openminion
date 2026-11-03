@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Give the first-run missing-config error a next step: `run`, `doctor` and `tools`
+  now point at `openminion config init --provider <name>` or `--config <path>`
+  instead of printing a bare path. The hint is added only for the typed
+  `ConfigMissingError` the config owner raises for an absent resolved path, so an
+  unrelated runtime error keeps its own message. The original error text is
+  preserved, the displayed message gains the hint, and the stream and exit
+  statuses are unchanged (Refs #573).
+
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
