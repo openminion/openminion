@@ -1,5 +1,5 @@
 # path	qualname	loc	reason
-src/openminion/cli/commands/run.py	run_openminion	129	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
+src/openminion/cli/commands/run.py	run_openminion	118	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
 src/openminion/cli/interactive/terminal/shell/__init__.py	_run_agent_turn	102	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
 src/openminion/daemon.py	run_server	149	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/modules/brain/adapters/context/bridges/session.py	BridgeSessionClient._to_session_slice	154	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
@@ -40,7 +40,7 @@ src/openminion/modules/brain/retry.py	build_structured_retry_message	186	current
 src/openminion/modules/brain/retry.py	call_structured_with_retry	125	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/modules/brain/runner/lifecycle.py	run_until_idle	125	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
 src/openminion/modules/brain/runner/tick/confirmation.py	_process_adaptive_budget_extension_reply	115	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
-src/openminion/modules/brain/runner/tick/confirmation.py	process	152	OPPC extracts confirmed replay preparation while preserving tick ownership
+src/openminion/modules/brain/runner/tick/confirmation.py	process	151	OPPC extracts confirmed replay preparation while preserving tick ownership
 src/openminion/modules/brain/runner/tick/input_processing.py	handle_pending_replay	183	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
 src/openminion/modules/brain/runner/tick/input_processing.py	process_user_input	156	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
 src/openminion/modules/brain/runner/tick/mission_routing.py	handle	234	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
