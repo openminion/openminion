@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- A dropped turn-input audit write is no longer silent: the queue mutation reports the
+  failure as a bounded warning while the enqueued input still succeeds (Refs #653).
+
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
