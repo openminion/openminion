@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- A failed usage-event read is no longer indistinguishable from an empty turn: the
+  collector returns the events it did read plus a read-failed flag, and the metadata carries
+  `llm_usage_events_incomplete` so partial totals are not reported as complete
+  (Refs #648).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
