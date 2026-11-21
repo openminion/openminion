@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `docs/telemetry-export-quickstarts.md` now states the local trace-artifact contract:
+  opt-in recording under `<data_root>/traces`, the `0700`/`0600` protected layout, the
+  raw `json_body` next to a parsed `json` with redaction limited to URL and headers, the
+  absence of an artifact export path in the current source, and invocation-scoped
+  deletion that is not an operator command and has no time-to-live. (Refs #642)
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
