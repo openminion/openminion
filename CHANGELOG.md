@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Importing `openminion.modules.tool.executor` directly now succeeds without
+  circular-dependency failures: `ToolSpec` resolution inside the executor is
+  deferred until runtime so the registry re-export does not attempt to import
+  partially initialized executor symbols (Refs #733).
+
 - `build_timeline()` in `openminion.cli.presentation.session_timeline` now
   projects canonical durable `approval.requested` and `approval.resolved` events
   as `kind="approval"` entries (`actor="policy"`, distinguishing `pending`,
