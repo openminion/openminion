@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `validate_plugin_manifest` now distinguishes an omitted `contract_version` key from an
+  explicitly supplied value: omission continues to default to version `"1"`, while
+  supplied non-string, null, blank, or unsupported values (`2`, `1`, `null`, `false`,
+  `true`, `{}`, `[]`, `""`, `"   "`, `"2"`) fail manifest validation with
+  `PluginManifestError` (`PluginDiscoveryError` during discovery) before plugin module
+  code is loaded (Refs #859).
+
 - `build_timeline()` in `openminion.cli.presentation.session_timeline` now
   projects canonical durable `approval.requested` and `approval.resolved` events
   as `kind="approval"` entries (`actor="policy"`, distinguishing `pending`,
