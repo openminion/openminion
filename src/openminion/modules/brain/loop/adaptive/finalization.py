@@ -120,6 +120,60 @@ def _finalization_contract_missing_result(
     )
 
 
+def _mark_closure_unverified(action: ActionResult, reason: str) -> ActionResult:
+    outputs = dict(action.outputs or {})
+    outputs["closure.verdict"] = "unverified"
+    outputs["closure.reason"] = reason
+    return action.model_copy(update={"outputs": outputs}, deep=True)
+
+
+def _closure_unverified_result(
+    ctx: ExecutionContext,
+    *,
+    reason: str,
+) -> ExecutionResult:
+    message = (
+        f"{_public_act_tag()} closure judgment unavailable; turn marked unverified "
+        "and stopped. Retry the turn or inspect the closure judge."
+    )
+    action = _mark_closure_unverified(
+        _build_error_result(message, "act_closure_unverified"),
+        reason,
+    )
+    return ExecutionResult(
+        status=BRAIN_STATE_ERROR,
+        working_state=ctx.state,
+        message=message,
+        action_result=action,
+    )
+
+
+def _closure_unverified_reason(result: ExecutionResult) -> str:
+    action = result.action_result
+    if action is None:
+        return ""
+    return str(dict(action.outputs or {}).get("closure.reason", ""))
+
+
+def _evaluate_closure_or_unverified(
+    ctx: ExecutionContext,
+    *,
+    action_result: ActionResult,
+    completion_reason: str,
+) -> tuple[Any, str] | ExecutionResult:
+    try:
+        judgment = ctx.evaluate_turn_closure(
+            action_result=action_result,
+            completion_reason=completion_reason,
+        )
+        return judgment, ctx.apply_closure_judgment(judgment=judgment)
+    except Exception as exc:  # noqa: BLE001
+        return _closure_unverified_result(
+            ctx,
+            reason=f"{type(exc).__name__}: {exc}",
+        )
+
+
 def _closure_final_answer(judgment: Any, disposition: str) -> str:
     if judgment is None or disposition != BRAIN_DISPOSITION_CLOSE:
         return ""
@@ -276,15 +330,17 @@ class ActLoopFinalizationMixin:
                 details={"reason_code": code},
             ),
         )
-        try:
-            judgment = ctx.evaluate_turn_closure(
-                action_result=blocked_action,
-                completion_reason=code,
+        closure = _evaluate_closure_or_unverified(
+            ctx,
+            action_result=blocked_action,
+            completion_reason=code,
+        )
+        if isinstance(closure, ExecutionResult):
+            return None, _mark_closure_unverified(
+                blocked_action,
+                _closure_unverified_reason(closure),
             )
-            disposition = ctx.apply_closure_judgment(judgment=judgment)
-        except Exception:  # noqa: BLE001
-            judgment = None
-            disposition = ""
+        judgment, disposition = closure
         if (
             judgment is None
             or disposition != BRAIN_DISPOSITION_CLOSE
@@ -586,17 +642,14 @@ class ActLoopFinalizationMixin:
             if loop_outcome.termination_reason == ADAPTIVE_TERM_CONFIDENT_COMPLETE
             else "act_adaptive_final_text"
         )
-        judgment = None
-        disposition = ""
-        try:
-            judgment = ctx.evaluate_turn_closure(
-                action_result=final_action,
-                completion_reason=completion_reason,
-            )
-            disposition = ctx.apply_closure_judgment(judgment=judgment)
-        except Exception:  # noqa: BLE001
-            judgment = None
-            disposition = ""
+        closure = _evaluate_closure_or_unverified(
+            ctx,
+            action_result=final_action,
+            completion_reason=completion_reason,
+        )
+        if isinstance(closure, ExecutionResult):
+            return closure
+        judgment, disposition = closure
         closure_final_answer = _closure_final_answer(judgment, disposition)
         if (
             requires_typed_finalization
