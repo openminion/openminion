@@ -68,9 +68,12 @@ class _ScriptedHandler(BaseHTTPRequestHandler):
         )
         if forced == "submit_output":
             schema = payload["tools"][0]["function"].get("parameters", {})
+            title = schema.get("title")
             arguments = (
-                {"status": "final_answer", "reasoning": "answered"}
-                if schema.get("title") == "FinalizationStatus"
+                {"satisfied": True, "next_action": "close"}
+                if title == "ClosureJudgment"
+                else {"status": "final_answer", "reasoning": "answered"}
+                if title == "FinalizationStatus"
                 else {}
             )
             _send_json(self, 200, _tool_call("submit_output", arguments))
