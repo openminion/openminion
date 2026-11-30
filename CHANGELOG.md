@@ -7,6 +7,15 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Remove `pyodide` from the selectable sandbox registry and from the
+  `modules/runtime/sandboxes` and `services/runtime/sandboxes` package exports.
+  `build_sandbox_adapter("pyodide")` now rejects it as an unknown sandbox. The explicit
+  `modules.runtime.sandboxes.pyodide` adapter remains available for callers that
+  intentionally accept its trust boundary; it runs Deno with `--allow-all`, is not an
+  isolation sandbox, and must only receive trusted source. This change does not certify
+  the remaining providers and does not make the explicit adapter safe for untrusted
+  source (Refs #907).
+
 - Add `openminion sessions timeline <session-id>` (alias `openminion session timeline`)
   and the `/timeline` slash command: a compact chronology built from the
   configured session store's messages, recorded tool results in the outbound
