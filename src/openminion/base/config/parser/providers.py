@@ -168,9 +168,7 @@ def _coerce_value(raw_value: Any, kind: str, default: Any) -> Any:
         }
     if kind == _KIND_INT_LIST:
         return _as_int_list(raw_value)
-    if kind == _KIND_RAW:
-        return raw_value
-    raise ValueError(f"unknown provider field kind: {kind}")
+    return raw_value
 
 
 def _extract_provider_payloads(
