@@ -7,6 +7,15 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Add `openminion sessions timeline <session-id>` (alias `openminion session timeline`)
+  and the `/timeline` slash command: a compact chronology built from the
+  configured session store's messages, recorded tool results in the outbound
+  message transcript (tool name, reported outcome, and an optional bounded
+  error code; tool data, content, and error text are not included), approval
+  prompts, agent switches, and recorded outcome and observation events, with
+  `--limit` (default 500, maximum 5000) and `--json`; empty sessions exit 0
+  (Refs #891).
+
 - `CortensorProvider` now honors `tool_call_strategy` for fallback tool-call parsing
   when tools are declared (`supports_fallback_tool_calling(tool_call_strategy)`) instead
   of hardcoding `fallback_enabled=False`, and forwards
