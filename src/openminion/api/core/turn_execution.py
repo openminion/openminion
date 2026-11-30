@@ -5,6 +5,7 @@ from typing import Any
 
 from openminion.api.config import close_api_runtime_if_owned, resolve_api_runtime
 from openminion.api.runtime import APIRuntime
+from openminion.modules.runtime.live_turn_control import control_for_handle
 from openminion.services.runtime.daemon import turn_chunk_to_dict, turn_response_to_dict
 
 
@@ -38,6 +39,9 @@ def open_turn_submission(
     )
     try:
         runtime_handle = active_runtime.submit_turn(payload=body)
+        control_handle = getattr(runtime_handle, "handle", None)
+        if control_handle is not None:
+            control_for_handle(control_handle)
         return TurnSubmission(
             active_runtime=active_runtime,
             own_runtime=own_runtime,
