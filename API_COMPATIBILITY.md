@@ -205,6 +205,9 @@ Remote active-work inspection uses the existing durable owners:
    links only when their required identifiers are present in task metadata.
 4. `POST /v1/approvals/resume` applies an explicit typed approval decision;
    deny decisions do not create a grant.
+5. `GET /v1/approvals/pending?session_id=...` lists unresolved, non-expired
+   approval requests from persisted session events for one session. A decision
+   recorded after a restart is durable-only and does not resume the turn.
 
 The HTTP server requires `runtime.ipc_token` when bound to a non-loopback host,
 including when it is created through the Python server factory. Requests use

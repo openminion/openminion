@@ -13,6 +13,7 @@ from openminion.api.core.turn_execution import (
     TurnSubmission,
     close_submission,
     open_turn_submission,
+    persist_approval_chunk,
 )
 from openminion.api.core.deps import resolve_runtime_manager
 from openminion.api.runtime import APIRuntime
@@ -264,6 +265,20 @@ def _emit_stream_chunks(
     write_sse_event: Callable[..., None],
 ) -> bool:
     for chunk in submission.handle.stream(timeout_s=0.25):
+        active_runtime = getattr(submission, "active_runtime", None)
+        if active_runtime is not None:
+            persist_approval_chunk(
+                config_path=None,
+                runtime=active_runtime,
+                session_id=getattr(submission, "session_id", "") or "",
+                agent_id=str(
+                    getattr(submission.request, "agent_id", "")
+                    or getattr(submission.handle, "agent_id", "")
+                    or ""
+                ),
+                trace_id=str(getattr(submission, "run_id", "") or ""),
+                chunk=chunk,
+            )
         chunk_payload = turn_chunk_to_dict(chunk)
         chunk_payload.setdefault("trace_id", run_id_for_meta or "")
         chunk_payload.setdefault("kind", "progress")
@@ -524,6 +539,8 @@ def _stream_attached_turn(
     trace_id: str,
     after_sequence: int,
     resolved_request_id: str,
+    config_path: str | None,
+    runtime: APIRuntime,
     start_sse_response: Callable[[], None],
     write_sse_event: Callable[..., None],
 ) -> tuple[HTTPStatus, dict[str, Any]]:
@@ -540,6 +557,14 @@ def _stream_attached_turn(
     )
     if connected:
         for chunk in handle.subscribe(after_sequence=after_sequence, timeout_s=0.25):
+            persist_approval_chunk(
+                config_path=config_path,
+                runtime=runtime,
+                session_id=str(getattr(handle, "session_id", "") or ""),
+                agent_id=str(getattr(handle, "agent_id", "") or ""),
+                trace_id=trace_id,
+                chunk=chunk,
+            )
             if not _safe_stream_event(
                 event="chunk",
                 data=turn_chunk_to_dict(chunk),
@@ -656,6 +681,8 @@ def handle_turn_stream_attach_request(
             trace_id=trace_id,
             after_sequence=after_sequence,
             resolved_request_id=resolved_request_id,
+            config_path=config_path,
+            runtime=active_runtime,
             start_sse_response=start_sse_response,
             write_sse_event=write_sse_event,
         )

@@ -22,6 +22,14 @@ This file tracks package-facing release notes for `openminion`.
   the remaining providers and does not make the explicit adapter safe for untrusted
   source (Refs #907).
 
+- Approval requests and decisions are persisted as bounded `approval.requested`
+  and `approval.resolved` session events by the API streaming, sync collection,
+  and resume paths, keyed by approval id and phase so duplicate delivery and
+  repeated resolution settle once. `GET /v1/approvals/pending?session_id=...`
+  lists unresolved, non-expired requests for one session with their live status,
+  and `POST /v1/approvals/resume` records a decision durably after a restart with
+  `live=false` without resuming the turn (Refs #910).
+
 - Add `openminion sessions timeline <session-id>` (alias `openminion session timeline`)
   and the `/timeline` slash command: a compact chronology built from the
   configured session store's messages, recorded tool results in the outbound
