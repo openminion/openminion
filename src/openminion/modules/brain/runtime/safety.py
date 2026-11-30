@@ -1,8 +1,15 @@
+import logging
 import threading
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Any, Protocol
 
+from openminion.modules.runtime.audit import (
+    AuditEvent,
+    AuditLog,
+    record_audit_events_best_effort,
+)
 from openminion.modules.telemetry.events.module import emit_module_telemetry
 
 SAFETY_INTERFACE_VERSION = "v1"
@@ -93,11 +100,17 @@ class SafetyContract(Protocol):
 class SafetyService:
     """Runtime skeleton for safety control."""
 
-    def __init__(self, *, telemetryctl: Any | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        telemetryctl: Any | None = None,
+        audit_log: AuditLog | None = None,
+    ) -> None:
         self._state = SafetyState.NORMAL
         self._lock = threading.RLock()
         self._events: list[SafetyEvent] = []
         self._telemetryctl = telemetryctl
+        self._audit_log = audit_log
 
     @property
     def contract_version(self) -> str:
@@ -164,6 +177,10 @@ class SafetyService:
                 )
             )
             self._emit_event(self._events[-1])
+            self._record_kill_audit(
+                session_id=session_id,
+                metadata=dict(metadata or {}),
+            )
             self._state = SafetyState.KILLED
             return True
 
@@ -208,6 +225,32 @@ class SafetyService:
         """Clear event history."""
         with self._lock:
             self._events.clear()
+
+    def _record_kill_audit(
+        self, *, session_id: str | None, metadata: dict[str, Any]
+    ) -> None:
+        if self._audit_log is None:
+            return
+        event = AuditEvent(
+            kind="intervention_issued",
+            actor_ref="safety.service",
+            target_ref=f"session:{session_id}" if session_id else "safety:service",
+            timestamp=datetime.now(UTC),
+            trace_id=str(metadata.get("trace_id") or session_id or "safety:service"),
+            session_id=session_id or "",
+            policy_ref="safety.kill",
+            artifact_refs=(),
+            redaction_mode="none",
+            immutable=True,
+            aggregate=not session_id,
+        )
+        outcome = record_audit_events_best_effort((event,), audit_log=self._audit_log)
+        if outcome.failure is not None:
+            logging.getLogger(__name__).warning(
+                "safety.audit.persist.failed session_id=%s error=%s",
+                session_id or "",
+                outcome.failure,
+            )
 
     def _emit_event(self, event: SafetyEvent) -> None:
         metadata = event.metadata

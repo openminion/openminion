@@ -193,8 +193,14 @@ def create_policy_api(
     return create_policy_adapter(mode=mode, db_path=db_dir)
 
 
-def create_safety_api(*, mode: str) -> Any:
-    return create_safety_adapter(mode=mode)
+def create_safety_api(*, mode: str, audit_log: Any | None = None) -> Any:
+    return create_safety_adapter(mode=mode, audit_log=audit_log)
+
+
+def create_safety_api_for_service(service: Any) -> Any:
+    return create_safety_api(
+        mode=service.mode, audit_log=getattr(service, "_audit_log", None)
+    )
 
 
 def create_compress_api(

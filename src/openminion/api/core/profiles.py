@@ -245,6 +245,7 @@ class RuntimeProfilesMixin:
     _agent_services: dict[str, AgentService]
     _gateways: dict[str, GatewayService]
     _memory_assemblies: dict[str, Any]
+    durable_audit_log: object | None = None
     turn_input_queue: TurnInputQueue = field(default_factory=TurnInputQueue)
     run_profile_overrides: RunProfileOverrides = field(
         default_factory=RunProfileOverrides
