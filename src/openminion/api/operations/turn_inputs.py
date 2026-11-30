@@ -128,6 +128,26 @@ def enqueue_turn_input(
         return resolved
     runtime, own_runtime = resolved
     try:
+        return _enqueue_turn_input_on_runtime(
+            ctx=ctx,
+            runtime=runtime,
+            path=path,
+            session_id=session_id,
+            body=body,
+        )
+    finally:
+        close_api_runtime_if_owned(runtime, own_runtime=own_runtime)
+
+
+def _enqueue_turn_input_on_runtime(
+    *,
+    ctx: APIRouteContext,
+    runtime: APIRuntime,
+    path: str,
+    session_id: str,
+    body: dict[str, Any],
+) -> RouteResult:
+    try:
         requested_intent = str(body.get("intent", TurnInputIntent.QUEUE_NEXT.value))
         metadata = dict(body.get("metadata") or {})
         intent = TurnInputIntent(requested_intent)
@@ -191,6 +211,43 @@ def enqueue_turn_input(
         return _queue_error_result(exc)
     except ValueError as exc:
         return _invalid_request(path=path, exc=exc)
+
+
+def redirect_turn_input(
+    ctx: APIRouteContext,
+    *,
+    path: str,
+    trace_id: str,
+    instruction: str,
+) -> RouteResult:
+    """Enqueue one live-turn redirect through the steering admission path."""
+    resolved = _resolve_runtime_for_queue(ctx, path=path)
+    if isinstance(resolved, RouteResult):
+        return resolved
+    runtime, own_runtime = resolved
+    try:
+        handle = runtime.runtime_manager.get_turn_handle(trace_id)
+        if handle is None:
+            return error_route_result(
+                HTTPStatus.NOT_FOUND,
+                code="trace_not_found",
+                message=f"Trace not found: {trace_id}",
+                details={"trace_id": trace_id},
+                retryable=False,
+            )
+        return _enqueue_turn_input_on_runtime(
+            ctx=ctx,
+            runtime=runtime,
+            path=path,
+            session_id=handle.session_id,
+            body={
+                "intent": TurnInputIntent.STEER_CURRENT.value,
+                "trace_id": trace_id,
+                "text": instruction,
+                "agent_id": handle.agent_id,
+                "source_client": "api",
+            },
+        )
     finally:
         close_api_runtime_if_owned(runtime, own_runtime=own_runtime)
 
@@ -638,4 +695,5 @@ __all__ = [
     "enqueue_turn_input",
     "list_turn_inputs",
     "move_turn_input",
+    "redirect_turn_input",
 ]

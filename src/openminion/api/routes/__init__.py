@@ -16,6 +16,7 @@ _HANDLER_MODULES = {
     "handle_skill_request": ".skill",
     "handle_tasks_request": ".tasks",
     "handle_tools_request": ".tools",
+    "handle_turn_control_request": ".turn_control",
     "handle_turns_request": ".turns",
 }
 

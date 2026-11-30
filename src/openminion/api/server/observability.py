@@ -31,6 +31,22 @@ _PATTERN_ROUTES = (
     ("GET", re.compile(r"/v1/tools/([^/]+)/schema"), "GET /v1/tools/{tool}/schema"),
     ("POST", re.compile(r"/v1/tools/([^/]+)/run"), "POST /v1/tools/{tool}/run"),
     ("POST", re.compile(r"/v1/turn/([^/]+)/cancel"), "POST /v1/turn/{trace_id}/cancel"),
+    ("GET", re.compile(r"/v1/turns/([^/]+)"), "GET /v1/turns/{trace_id}"),
+    (
+        "POST",
+        re.compile(r"/v1/turns/([^/]+)/pause"),
+        "POST /v1/turns/{trace_id}/pause",
+    ),
+    (
+        "POST",
+        re.compile(r"/v1/turns/([^/]+)/resume"),
+        "POST /v1/turns/{trace_id}/resume",
+    ),
+    (
+        "POST",
+        re.compile(r"/v1/turns/([^/]+)/redirect"),
+        "POST /v1/turns/{trace_id}/redirect",
+    ),
     ("POST", re.compile(r"/v1/agents/([^/]+)/evict"), "POST /v1/agents/{id}/evict"),
     ("GET", re.compile(r"/v1/agents/([^/]+)/inspect"), "GET /v1/agents/{id}/inspect"),
     (

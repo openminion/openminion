@@ -164,6 +164,19 @@ Best for:
 2. request/response adaptation,
 3. runtime composition that should stay outside the interactive CLI.
 
+### 3a. Live turn control
+
+`GET /v1/turns/{trace_id}` reports a queued or running turn's admission and
+control state. `POST /v1/turns/{trace_id}/pause`, `/resume` and `/redirect`,
+and the matching `openminion runs status|pause|resume|redirect|cancel
+<trace_id>` commands, control only a turn that the current process still owns.
+Pause takes effect at the adaptive loop's next model boundary; an in-flight tool
+finishes and is not interrupted or rolled back. Resume accepts only a live
+`pause_requested` or `paused` turn, and redirect enqueues one steering entry in
+the existing turn-input queue for the next model call. There is no terminal or
+budget resume, no checkpoint or restart-safe continuation, and no duplicate
+protection across restarts.
+
 ### 4. Companion operator CLIs
 
 Use when you need narrower subsystem control:
