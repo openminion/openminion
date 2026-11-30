@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Add `memctl consolidate --session-id ... --agent-id ... --target-scope agent:<agent-id>`
+  to run one manual memory-consolidation cycle through the existing coordinator,
+  eligibility checker, extraction, merge and write owners. It reports the
+  eligibility reason, `--force` bypasses only the idle/rate-limit gate and says
+  so, and `--json` emits the typed cycle facts. The manual marker is in-memory,
+  so the scheduled `task.consolidate_memory` maintenance path is unchanged
+  (Refs #915).
+
 - Fail closed when the adaptive closure judge raises: the turn is marked `unverified`
   and stopped with `act_closure_unverified` instead of completing without a verdict;
   blocked outcomes keep their blocked result. The reason is a bounded structured code

@@ -195,6 +195,29 @@ whole-store backup and restore.
   records as new candidates; bundle `candidates`, `relations`, and
   `tier_transitions` are skipped in that mode and reported back to the operator.
 
+## Manual consolidation
+
+`memctl consolidate` runs one memory-consolidation cycle for an
+operator-selected session, agent and target scope through the existing runtime
+coordinator, candidate eligibility, extraction, merge and write owners:
+
+```bash
+memctl consolidate \
+  --session-id session-1 \
+  --agent-id agent-1 \
+  --target-scope agent:agent-1
+```
+
+`--target-scope` must be `agent:<agent-id>`. The command reports the eligibility
+reason; `--force` bypasses only the idle and rate-limit gates and says so.
+`--json` emits the typed cycle facts. `--model` overrides the configured
+`consolidation.consolidation_model`, which otherwise falls back to the
+configured primary runtime model.
+
+The manual working state and its consolidation marker are in memory only for
+the command run. The command writes no durable marker, so the scheduled
+`task.consolidate_memory` maintenance path and its cron behavior are unchanged.
+
 ## Write-time poisoning defense (shipped)
 
 Write-time defense against contradictory memory injection is implemented at
