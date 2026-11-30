@@ -203,6 +203,17 @@ def _resolve_ollama_schema_format(request: LLMRequest) -> dict[str, Any] | str |
     return dict(schema) if isinstance(schema, dict) else "json"
 
 
+def ollama_num_ctx(config: dict[str, Any]) -> int:
+    num_ctx: object = config.get("num_ctx", 0)
+    if isinstance(num_ctx, bool) or not isinstance(num_ctx, int) or num_ctx < 0:
+        raise LLMCtlError(
+            "INVALID_ARGUMENT",
+            "providers.ollama.num_ctx must be a non-negative integer; "
+            "0 keeps the Ollama server default.",
+        )
+    return num_ctx
+
+
 def _ollama_options(request: LLMRequest, config: dict[str, Any]) -> dict[str, Any]:
     options: dict[str, Any] = {}
     if request.temperature is not None:
@@ -213,14 +224,7 @@ def _ollama_options(request: LLMRequest, config: dict[str, Any]) -> dict[str, An
         options["num_predict"] = request.max_output_tokens
     if request.stop:
         options["stop"] = request.stop
-    num_ctx = config.get("num_ctx", 0)
-    if isinstance(num_ctx, bool) or not isinstance(num_ctx, int) or num_ctx < 0:
-        raise LLMCtlError(
-            "INVALID_ARGUMENT",
-            "providers.ollama.num_ctx must be a non-negative integer; "
-            "0 keeps the Ollama server default.",
-        )
-    if num_ctx:
+    if num_ctx := ollama_num_ctx(config):
         options["num_ctx"] = num_ctx
     return options
 
