@@ -11,6 +11,10 @@ from typing import Any, Protocol, cast
 
 from openminion.base.config import OpenMinionConfig
 from openminion.base.time import utc_now_iso as _iso_now
+from openminion.modules.controlplane.constants import (
+    _RUNTIME_AUDIT_MARKER,
+    _RUNTIME_AUDIT_READ_LIMIT,
+)
 from openminion.modules.controlplane.runtime.events import validate_audit_event
 from openminion.modules.runtime.audit import (
     AUDIT_EVENT_KINDS,
@@ -20,9 +24,6 @@ from openminion.modules.runtime.audit import (
 from openminion.modules.runtime.audit import (
     AuditEvent as RuntimeAuditEvent,
 )
-
-_RUNTIME_AUDIT_MARKER = "runtime_audit"
-_RUNTIME_AUDIT_READ_LIMIT = 5000
 
 
 class AuditRecordInvalidError(ValueError):
