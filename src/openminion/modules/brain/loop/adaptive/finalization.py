@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -120,25 +120,43 @@ def _finalization_contract_missing_result(
     )
 
 
-def _mark_closure_unverified(action: ActionResult, reason: str) -> ActionResult:
+@dataclass(frozen=True)
+class _ClosureFailure:
+    code: str
+    error_type: str
+
+
+def _mark_closure_unverified(
+    action: ActionResult,
+    failure: _ClosureFailure,
+) -> ActionResult:
     outputs = dict(action.outputs or {})
     outputs["closure.verdict"] = "unverified"
-    outputs["closure.reason"] = reason
-    return action.model_copy(update={"outputs": outputs}, deep=True)
+    error = action.error
+    if error is not None:
+        details = dict(error.details or {})
+        details["closure_reason_code"] = failure.code
+        details["closure_error_type"] = failure.error_type
+        error = error.model_copy(update={"details": details})
+    return action.model_copy(
+        update={"outputs": outputs, "error": error},
+        deep=True,
+    )
 
 
 def _closure_unverified_result(
     ctx: ExecutionContext,
     *,
-    reason: str,
+    failure: _ClosureFailure,
 ) -> ExecutionResult:
     message = (
         f"{_public_act_tag()} closure judgment unavailable; turn marked unverified "
-        "and stopped. Retry the turn or inspect the closure judge."
+        "and stopped. Inspect the closure judge before retrying; earlier tool side "
+        "effects may exist."
     )
     action = _mark_closure_unverified(
         _build_error_result(message, "act_closure_unverified"),
-        reason,
+        failure,
     )
     return ExecutionResult(
         status=BRAIN_STATE_ERROR,
@@ -148,19 +166,12 @@ def _closure_unverified_result(
     )
 
 
-def _closure_unverified_reason(result: ExecutionResult) -> str:
-    action = result.action_result
-    if action is None:
-        return ""
-    return str(dict(action.outputs or {}).get("closure.reason", ""))
-
-
 def _evaluate_closure_or_unverified(
     ctx: ExecutionContext,
     *,
     action_result: ActionResult,
     completion_reason: str,
-) -> tuple[Any, str] | ExecutionResult:
+) -> tuple[Any, str] | _ClosureFailure:
     try:
         judgment = ctx.evaluate_turn_closure(
             action_result=action_result,
@@ -168,9 +179,9 @@ def _evaluate_closure_or_unverified(
         )
         return judgment, ctx.apply_closure_judgment(judgment=judgment)
     except Exception as exc:  # noqa: BLE001
-        return _closure_unverified_result(
-            ctx,
-            reason=f"{type(exc).__name__}: {exc}",
+        return _ClosureFailure(
+            code="closure_judge_exception",
+            error_type=type(exc).__name__,
         )
 
 
@@ -335,11 +346,8 @@ class ActLoopFinalizationMixin:
             action_result=blocked_action,
             completion_reason=code,
         )
-        if isinstance(closure, ExecutionResult):
-            return None, _mark_closure_unverified(
-                blocked_action,
-                _closure_unverified_reason(closure),
-            )
+        if isinstance(closure, _ClosureFailure):
+            return None, _mark_closure_unverified(blocked_action, closure)
         judgment, disposition = closure
         if (
             judgment is None
@@ -647,8 +655,8 @@ class ActLoopFinalizationMixin:
             action_result=final_action,
             completion_reason=completion_reason,
         )
-        if isinstance(closure, ExecutionResult):
-            return closure
+        if isinstance(closure, _ClosureFailure):
+            return _closure_unverified_result(ctx, failure=closure)
         judgment, disposition = closure
         closure_final_answer = _closure_final_answer(judgment, disposition)
         if (
