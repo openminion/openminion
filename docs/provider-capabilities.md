@@ -104,4 +104,4 @@ for runs on the connection, and `0` there turns it off. An agent profile's
 `provider_config_overrides` applies only when the run keeps the profile's own
 provider and gives no explicit provider override. Use a non-negative integer:
 `0`, the default, sends no `num_ctx`, and a null, boolean, string or negative value
-fails the request with `INVALID_ARGUMENT` before it is sent.
+fails with `INVALID_ARGUMENT` before any request is sent.
