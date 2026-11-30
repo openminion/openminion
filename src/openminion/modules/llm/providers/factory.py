@@ -21,6 +21,7 @@ from openminion.modules.llm.providers.bridge import (
     LLMCTLBridgeProvider,
     llmctl_bridge_available,
 )
+from openminion.modules.llm.providers.ollama.adapter import ollama_num_ctx
 
 
 # Supported provider names (for health-check / doctor "is this provider known?" checks).
@@ -357,6 +358,7 @@ def _provider_settings_for_llmctl_bridge(
 
     if key == "ollama":
         payload = asdict(config.providers.ollama)
+        ollama_num_ctx(payload)  # the shared resolver drops an explicit null
         payload["api_key"] = _resolve_api_key(
             config_key=config.providers.ollama.api_key,
             env_name=config.providers.ollama.api_key_env,
