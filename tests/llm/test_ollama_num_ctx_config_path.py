@@ -13,7 +13,7 @@ from openminion.base.config import (
     RunProfileOverrides,
     build_runtime_config,
 )
-from openminion.modules.llm.config import LLMCTLConfig, resolve_provider_config
+from openminion.modules.llm.errors import LLMCtlError
 from openminion.modules.llm.providers.factory import build_runtime_llm_handle
 from openminion.modules.llm.schemas import LLMRequest
 
@@ -43,13 +43,18 @@ def _config(
     }
 
 
-def _send(payload: dict[str, Any], provider_override: str = ""):
-    runtime_config = build_runtime_config(
+def _runtime_config(payload: dict[str, Any], provider_override: str) -> Any:
+    return build_runtime_config(
         OpenMinionConfig.from_dict(payload),
         agent_id="local",
         overrides=RunProfileOverrides(provider=provider_override),
     )
-    handle = build_runtime_llm_handle(runtime_config, logging.getLogger(__name__))
+
+
+def _send(payload: dict[str, Any], provider_override: str = ""):
+    handle = build_runtime_llm_handle(
+        _runtime_config(payload, provider_override), logging.getLogger(__name__)
+    )
     bodies: list[dict[str, Any]] = []
 
     def _post(**kwargs: Any) -> dict[str, Any]:
@@ -131,31 +136,16 @@ def test_parsed_num_ctx_reaches_the_request_body(
 def test_invalid_parsed_num_ctx_fails_before_sending(
     payload: dict[str, Any], provider_override: str
 ) -> None:
-    response, bodies = _send(payload, provider_override)
+    runtime_config = _runtime_config(payload, provider_override)
 
-    assert not response.ok
-    assert response.error is not None
-    assert response.error.code == "INVALID_ARGUMENT"
-    assert "num_ctx" in response.error.message
-    assert bodies == []
+    with (
+        patch(
+            "openminion.modules.llm.providers.ollama.adapter._http_json_post"
+        ) as post,
+        pytest.raises(LLMCtlError) as error,
+    ):
+        build_runtime_llm_handle(runtime_config, logging.getLogger(__name__))
 
-
-def test_resolve_provider_config_keeps_explicit_null_extensions_only() -> None:
-    config = LLMCTLConfig.model_validate(
-        {
-            "providers": {
-                "ollama": {"base_url": None, "num_ctx": None, "model": "qwen2.5:7b"},
-                "openai": {"base_url": None, "model": "gpt-4.1-mini", "timeout_s": 30},
-            }
-        }
-    )
-
-    assert resolve_provider_config(config, "ollama") == {
-        "headers": {},
-        "num_ctx": None,
-        "model": "qwen2.5:7b",
-    }
-    openai = resolve_provider_config(config, "openai")
-    assert "base_url" not in openai
-    assert openai["timeout_s"] == 30
-    assert None not in openai.values()
+    assert error.value.code == "INVALID_ARGUMENT"
+    assert "num_ctx" in error.value.message
+    post.assert_not_called()

@@ -8,6 +8,7 @@ from urllib.error import HTTPError
 from unittest.mock import patch
 
 from openminion.modules.llm import LLMCTL
+from openminion.modules.llm.config import LLMCTLConfig, resolve_provider_config
 from openminion.modules.llm.errors import LLMCtlError
 from openminion.modules.llm.providers.adapters import (
     AnthropicProvider,
@@ -2055,6 +2056,52 @@ class ProviderHTTPTests(unittest.TestCase):
         self.assertEqual(len(response.tool_calls), 1)
         self.assertEqual(response.tool_calls[0].name, "web.search")
         self.assertEqual(response.tool_calls[0].arguments, {"query": "current news"})
+
+    def test_anthropic_explicit_null_strategy_is_sent_like_omission(self) -> None:
+        provider = AnthropicProvider()
+        request = LLMRequest.model_validate(
+            {
+                "messages": [{"role": "user", "content": "search"}],
+                "tools": [
+                    {
+                        "name": "web.search",
+                        "description": "Search the web",
+                        "input_schema": {"type": "object", "properties": {}},
+                    }
+                ],
+            }
+        )
+        payload = {
+            "model": "claude-sonnet-5",
+            "content": [{"type": "text", "text": "ok"}],
+            "usage": {"input_tokens": 5, "output_tokens": 1},
+        }
+        bodies: list[dict[str, Any]] = []
+
+        def _fake_urlopen(http_request, timeout=None):
+            del timeout
+            bodies.append(json.loads(http_request.data.decode("utf-8")))
+            return _FakeHTTPResponse(payload)
+
+        anthropic = {"api_key": "test-key"}
+        with patch(
+            "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+            side_effect=_fake_urlopen,
+        ):
+            for provider_config in (
+                {**anthropic, "tool_call_strategy": None},
+                anthropic,
+            ):
+                config = LLMCTLConfig.model_validate(
+                    {"providers": {"anthropic": provider_config}}
+                )
+                resolved = resolve_provider_config(config, "anthropic")
+                self.assertTrue(provider.complete(request, resolved).ok)
+
+        explicit_null, omitted = bodies
+        self.assertEqual(explicit_null, omitted)
+        for key in ("tools", "tool_choice", "system"):
+            self.assertNotIn(key, explicit_null)
 
     def test_anthropic_two_turn_tools_round_trip_and_name_restore(self) -> None:
         provider = AnthropicProvider()
