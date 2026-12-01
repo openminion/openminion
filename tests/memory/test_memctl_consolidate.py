@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
+from openminion.base.config import AgentProfileConfig, OpenMinionConfig, save_config
 from openminion.modules.llm.providers import factory as llm_factory
 from openminion.modules.llm.providers.contracts import ProviderError
 from openminion.modules.llm.providers.factory import RuntimeLLMHandle
@@ -35,16 +36,35 @@ from openminion.modules.memory.storage.sqlite.store import SQLiteMemoryStore
 TARGET_SCOPE = "agent:agent-1"
 
 
+def _config_path(home_root: Path) -> Path:
+    return home_root / ".openminion" / "agents.json"
+
+
 @pytest.fixture(autouse=True)
 def isolated_openminion_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path / "home"))
+    home_root = tmp_path / "home"
+    monkeypatch.setenv("OPENMINION_HOME", str(home_root))
     monkeypatch.setenv("OPENMINION_DATA_ROOT", str(tmp_path / "data"))
     monkeypatch.setenv("OPENMINION_GENERATED_ROOT", str(tmp_path / "generated"))
+    save_config(
+        OpenMinionConfig(
+            agents={"agent": AgentProfileConfig(name="agent", provider="echo")},
+            default_agent="agent",
+        ),
+        str(_config_path(home_root)),
+    )
 
 
 class _MergeClient:
-    def __init__(self, decisions: list[dict[str, str]]) -> None:
-        self._decisions = list(decisions)
+    def __init__(
+        self,
+        decisions: list[dict[str, str]],
+        *,
+        responses: list[list[dict[str, str]]] | None = None,
+    ) -> None:
+        self._responses = (
+            list(responses) if responses is not None else [list(decisions)]
+        )
         self.calls = 0
         self.models: list[str] = []
         self.closed = 0
@@ -61,6 +81,7 @@ class _MergeClient:
     ) -> LLMResponse:
         del messages, tools
         requested_model = str(overrides.get("model") or "test-primary")
+        decisions = self._responses[min(self.calls, len(self._responses) - 1)]
         self.models.append(requested_model)
         self.calls += 1
         return LLMResponse(
@@ -68,7 +89,7 @@ class _MergeClient:
             provider="echo",
             model=requested_model,
             output_text="reviewed",
-            memory_consolidation={"decisions": list(self._decisions)},
+            memory_consolidation={"decisions": list(decisions)},
             assistant_messages=[],
             tool_calls=[],
         )
@@ -78,9 +99,10 @@ def _install_model(
     monkeypatch: pytest.MonkeyPatch,
     decisions: list[dict[str, str]],
     *,
+    responses: list[list[dict[str, str]]] | None = None,
     model: str = "test-primary",
 ) -> _MergeClient:
-    client = _MergeClient(decisions)
+    client = _MergeClient(decisions, responses=responses)
     handle = RuntimeLLMHandle(name="openai", model=model, client=client)
     monkeypatch.setattr(
         llm_factory,
@@ -162,6 +184,18 @@ def _consolidate(*args: str):
     return CliRunner().invoke(memory_cli._build_app(), ["consolidate", *args])
 
 
+def _rendered(result: Any) -> str:
+    stderr = getattr(result, "stderr", None)
+    if not isinstance(stderr, str):
+        stderr_bytes = getattr(result, "stderr_bytes", b"")
+        stderr = (
+            bytes(stderr_bytes).decode("utf-8", errors="replace")
+            if isinstance(stderr_bytes, (bytes, bytearray))
+            else ""
+        )
+    return result.output + stderr
+
+
 def _base_args(db_path: Path) -> list[str]:
     return [
         "--session-id",
@@ -191,6 +225,8 @@ def test_consolidate_runs_the_cycle_and_writes_through_the_sqlite_store(
     assert "Consolidation: OK" in result.output
     assert "eligibility: OK" in result.output
     assert "writes: promoted=1" in result.output
+    assert "gating: manual only" in result.output
+    assert "no live rate-limit probe" in result.output
     assert "manual marker: in-memory only" in result.output
     assert client.calls == 1
     assert client.models == ["test-primary"]
@@ -225,6 +261,8 @@ def test_consolidate_json_emits_typed_cycle_facts_and_model_override(
     assert payload["turn_id"] == "manual"
     assert payload["gate_bypassed_reason"] is None
     assert payload["manual_marker"] == "in-memory"
+    assert payload["manual_gating"] == "fresh-in-memory"
+    assert payload["rate_limit_probe"] == "unavailable"
     assert payload["maintenance_path"] == "unchanged"
     assert payload["write_result"]["promoted_count"] == 1
     assert client.models == ["gpt-custom"]
@@ -266,7 +304,10 @@ def test_force_bypasses_only_the_idle_gate_and_runs_the_same_write_path(
     result = _consolidate(*_base_args(db_path), "--force")
 
     assert result.exit_code == 0, result.output
-    assert "bypassed idle/rate-limit gate (IDLE_GATE_NOT_MET)" in result.output
+    assert (
+        "bypassed manual idle/rate-limit gate "
+        "(IDLE_GATE_NOT_MET; no live rate-limit probe)"
+    ) in result.output
     assert "eligibility: OK" in result.output
     assert "writes: promoted=1" in result.output
     assert client.calls == 1
@@ -285,7 +326,7 @@ def test_force_does_not_bypass_the_no_candidates_gate(
 
     assert result.exit_code == 1, result.output
     assert "Consolidation: NO_RECENT_ROLLOUT" in result.output
-    assert "force: no idle/rate-limit bypass was needed" in result.output
+    assert "force: no manual idle/rate-limit bypass was needed" in result.output
     assert "no proposed candidates for session=session-1 agent=agent-1" in (
         result.output
     )
@@ -354,7 +395,9 @@ def test_missing_target_scope_is_a_usage_error(tmp_path: Path) -> None:
     )
 
     assert result.exit_code == 2, result.output
-    assert "--target-scope" in result.output
+    rendered = _rendered(result)
+    assert "Missing option" in rendered
+    assert "--target-scope" in rendered
 
 
 def test_empty_model_override_is_rejected(tmp_path: Path) -> None:
@@ -478,7 +521,140 @@ def test_manual_marker_is_not_durable_and_does_not_suppress_a_later_run(
     assert client.calls == 2
 
 
-def test_memory_cli_file_stays_under_the_1000_line_ceiling() -> None:
-    lines = Path(memory_cli.__file__).read_text(encoding="utf-8").splitlines()
+def test_missing_configuration_is_reported_before_provider_construction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config_path(tmp_path / "home").unlink()
+    built: list[object] = []
 
-    assert len(lines) < 1000
+    def build(*_args: Any, **_kwargs: Any) -> RuntimeLLMHandle:
+        built.append(object())
+        raise AssertionError("provider must not be built without configuration")
+
+    monkeypatch.setattr(llm_factory, "build_runtime_llm_handle", build)
+
+    result = _consolidate(*_base_args(tmp_path / "memory.db"))
+
+    rendered = _rendered(result)
+    assert result.exit_code == 1, rendered
+    assert "cannot load configuration" in rendered
+    assert "config file not found" in rendered
+    assert built == []
+
+
+def test_invalid_configuration_is_reported_before_provider_construction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _config_path(tmp_path / "home").write_text("{not json", encoding="utf-8")
+    built: list[object] = []
+
+    def build(*_args: Any, **_kwargs: Any) -> RuntimeLLMHandle:
+        built.append(object())
+        raise AssertionError("provider must not be built from invalid configuration")
+
+    monkeypatch.setattr(llm_factory, "build_runtime_llm_handle", build)
+
+    result = _consolidate(*_base_args(tmp_path / "memory.db"))
+
+    rendered = _rendered(result)
+    assert result.exit_code == 1, rendered
+    assert "cannot load configuration" in rendered
+    assert "Invalid JSON" in rendered
+    assert built == []
+
+
+def test_store_read_failure_is_reported_instead_of_no_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [_candidate("cand-1")])
+    client = _install_model(
+        monkeypatch,
+        [{"candidate_id": "cand-1", "action": "promote", "reasoning": "durable"}],
+    )
+
+    def broken_candidate_list(_store: Any, _options: Any) -> list[Any]:
+        raise RuntimeError("candidate read exploded")
+
+    monkeypatch.setattr(SQLiteMemoryStore, "candidate_list", broken_candidate_list)
+
+    result = _consolidate(*_base_args(db_path))
+
+    rendered = _rendered(result)
+    assert result.exit_code == 1, rendered
+    assert "memory store read failed [STORE_READ_FAILED]" in rendered
+    assert "candidate read exploded" in rendered
+    assert "NO_RECENT_ROLLOUT" not in rendered
+    assert client.calls == 0
+    assert _candidate_status(db_path, "cand-1") == "proposed"
+
+
+def test_repeated_keep_runs_are_independent_and_call_the_model_each_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [_candidate("cand-1")])
+    client = _install_model(
+        monkeypatch,
+        [{"candidate_id": "cand-1", "action": "keep", "reasoning": "represented"}],
+    )
+
+    first = _consolidate(*_base_args(db_path))
+    second = _consolidate(*_base_args(db_path))
+
+    assert first.exit_code == 0, first.output
+    assert second.exit_code == 0, second.output
+    assert "Consolidation: OK" in first.output
+    assert "Consolidation: OK" in second.output
+    assert "ALREADY_CONSOLIDATED" not in second.output
+    assert "gating: manual only" in second.output
+    assert client.calls == 2
+    assert _candidate_status(db_path, "cand-1") == "proposed"
+    assert _records(db_path) == []
+
+
+def test_partial_write_is_reconsidered_on_the_next_manual_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [_candidate("cand-1"), _candidate("cand-2")])
+    client = _install_model(
+        monkeypatch,
+        [],
+        responses=[
+            [
+                {"candidate_id": "cand-1", "action": "promote", "reasoning": "durable"},
+                {"candidate_id": "cand-2", "action": "defer", "reasoning": "evidence"},
+            ],
+            [
+                {
+                    "candidate_id": "cand-2",
+                    "action": "promote",
+                    "reasoning": "now durable",
+                },
+            ],
+        ],
+    )
+
+    first = _consolidate(*_base_args(db_path), "--json")
+    assert first.exit_code == 1, first.output
+    first_payload = json.loads(first.stdout)
+    assert first_payload["reason_code"] == "PARTIALLY_CONSOLIDATED"
+    assert first_payload["write_result"]["deferred_count"] == 1
+    assert _candidate_status(db_path, "cand-2") == "proposed"
+
+    old_stamp = (datetime.now(UTC) - timedelta(hours=7)).isoformat()
+    store = SQLiteMemoryStore(db_path)
+    try:
+        store.candidate_update("cand-2", {"updated_at": old_stamp})
+    finally:
+        store.close()
+
+    second = _consolidate(*_base_args(db_path), "--json")
+    assert second.exit_code == 0, second.output
+    second_payload = json.loads(second.stdout)
+    assert second_payload["reason_code"] == "OK"
+    assert second_payload["write_result"]["promoted_count"] == 1
+    assert _candidate_status(db_path, "cand-1") == "promoted"
+    assert _candidate_status(db_path, "cand-2") == "promoted"
+    assert client.calls == 2

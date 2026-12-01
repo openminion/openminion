@@ -13,12 +13,13 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import typer
 
-from openminion.base.config import OpenMinionConfig
+from openminion.base.config import ConfigError, OpenMinionConfig
 from openminion.base.config.manager import ConfigManagerError
 from openminion.cli.config import load_cli_config
 from openminion.modules.llm.errors import LLMCtlError
 from openminion.modules.memory.config import load_config
 from openminion.modules.memory.diagnostics.operability import serialize_for_json
+from openminion.modules.memory.errors import StoreReadError
 
 if TYPE_CHECKING:
     from openminion.modules.llm import RuntimeLLMHandle
@@ -64,17 +65,10 @@ def _selected_model(config: Any, explicit_model: str | None) -> str | None:
     return configured or None
 
 
-def _load_base_config() -> OpenMinionConfig:
-    try:
-        return load_cli_config()
-    except ConfigManagerError:
-        return OpenMinionConfig()
-
-
-def _build_primary_model_handle() -> RuntimeLLMHandle:
+def _build_primary_model_handle(base_config: OpenMinionConfig) -> RuntimeLLMHandle:
     from openminion.modules.llm.providers.factory import build_runtime_llm_handle
 
-    return build_runtime_llm_handle(_load_base_config(), _LOGGER)
+    return build_runtime_llm_handle(base_config, _LOGGER)
 
 
 def _cycle_config(config: Any, selected_model: str | None) -> ConsolidationConfig:
@@ -91,29 +85,6 @@ def _cycle_config(config: Any, selected_model: str | None) -> ConsolidationConfi
             config.consolidation.min_rate_limit_remaining_percent
         ),
         consolidation_model=selected_model,
-    )
-
-
-def _run_cycle(
-    service: Any,
-    *,
-    state: SimpleNamespace,
-    handle: RuntimeLLMHandle,
-    config: ConsolidationConfig,
-    target_scope: str,
-    turn_id: str,
-) -> ConsolidationCycleResult:
-    from openminion.modules.memory.runtime.consolidation.coordinator import (
-        run_consolidation_cycle,
-    )
-
-    return run_consolidation_cycle(
-        service,
-        working_state=state,
-        primary_model_handle=handle,
-        config=config,
-        target_scope=target_scope,
-        turn_id=turn_id,
     )
 
 
@@ -139,16 +110,12 @@ def _cycle_facts(
             "force": force,
             "gate_bypassed_reason": gate_bypassed_reason,
             "manual_marker": "in-memory",
+            "manual_gating": "fresh-in-memory",
+            "rate_limit_probe": "unavailable",
             "maintenance_path": "unchanged",
         }
     )
     return payload
-
-
-def _exit_code(result: ConsolidationCycleResult) -> int:
-    if str(result.reason_code) in {"OK", "ALREADY_CONSOLIDATED"}:
-        return 0
-    return 1
 
 
 def _render_human(facts: dict[str, Any]) -> None:
@@ -160,10 +127,16 @@ def _render_human(facts: dict[str, Any]) -> None:
     typer.echo(f"  model: {facts['model']}")
     gate_bypassed = facts.get("gate_bypassed_reason")
     if gate_bypassed:
-        typer.echo(f"  force: bypassed idle/rate-limit gate ({gate_bypassed})")
+        typer.echo(
+            "  force: bypassed manual idle/rate-limit gate "
+            f"({gate_bypassed}; no live rate-limit probe)"
+        )
     elif facts.get("force"):
-        typer.echo("  force: no idle/rate-limit bypass was needed")
+        typer.echo("  force: no manual idle/rate-limit bypass was needed")
     typer.echo(f"  eligibility: {facts['eligibility_reason_code']}")
+    typer.echo(
+        "  gating: manual only; fresh in-memory working state; no live rate-limit probe"
+    )
 
     write_result = facts.get("write_result") or {}
     if write_result:
@@ -182,7 +155,10 @@ def _render_human(facts: dict[str, Any]) -> None:
             f"session={facts['session_id']} agent={facts['agent_id']}"
         )
     if facts["reason_code"] in _FORCEABLE_GATES:
-        typer.echo("  hint: rerun with --force to bypass only the idle/rate-limit gate")
+        typer.echo(
+            "  hint: rerun with --force to bypass the manual idle/rate-limit "
+            "gate; manual runs have no live rate-limit probe"
+        )
     if facts.get("marker_result"):
         typer.echo(
             "  manual marker: in-memory only (not durable); "
@@ -210,10 +186,15 @@ def _execute_manual(
         _abort_command(f"cannot load memory config: {exc}", 1)
     selected_model = _selected_model(config, model)
 
+    try:
+        base_config = load_cli_config()
+    except (ConfigManagerError, ConfigError) as exc:
+        _abort_command(f"cannot load configuration: {exc}", 1)
+
     handle: RuntimeLLMHandle | None = None
     try:
         try:
-            handle = _build_primary_model_handle()
+            handle = _build_primary_model_handle(base_config)
         except _COMMAND_ERRORS as exc:
             _abort_command(f"consolidation model unavailable: {exc}", 2)
         model_name = selected_model or str(handle.model or "").strip()
@@ -234,11 +215,15 @@ def _execute_manual(
             agent_id=agent,
             module_state={},
         )
+        from openminion.modules.memory.runtime.consolidation.coordinator import (
+            run_consolidation_cycle,
+        )
+
         try:
-            result = _run_cycle(
+            result = run_consolidation_cycle(
                 service,
-                state=state,
-                handle=handle,
+                working_state=state,
+                primary_model_handle=handle,
                 config=cycle_config,
                 target_scope=scope,
                 turn_id=turn,
@@ -246,10 +231,10 @@ def _execute_manual(
             gate_bypassed_reason = None
             if force and str(result.reason_code) in _FORCEABLE_GATES:
                 gate_bypassed_reason = str(result.reason_code)
-                result = _run_cycle(
+                result = run_consolidation_cycle(
                     service,
-                    state=state,
-                    handle=handle,
+                    working_state=state,
+                    primary_model_handle=handle,
                     config=replace(
                         cycle_config,
                         idle_seconds_before_eligible=0,
@@ -258,9 +243,12 @@ def _execute_manual(
                     target_scope=scope,
                     turn_id=turn,
                 )
+        except StoreReadError as exc:
+            _abort_command(f"memory store read failed [{exc.code}]: {exc}", 1)
         except _COMMAND_ERRORS as exc:
             _abort_command(f"consolidation cycle failed: {exc}", 1)
 
+        code = 0 if str(result.reason_code) in {"OK", "ALREADY_CONSOLIDATED"} else 1
         return (
             _cycle_facts(
                 result,
@@ -272,7 +260,7 @@ def _execute_manual(
                 force=force,
                 gate_bypassed_reason=gate_bypassed_reason,
             ),
-            _exit_code(result),
+            code,
         )
     finally:
         if handle is not None:
@@ -300,9 +288,15 @@ def register_consolidate_command(
     ) -> None:
         """Run one manual memory-consolidation cycle.
 
-        The cycle reuses the runtime coordinator, candidate eligibility,
-        extraction, merge and write owners. The manual marker lives only in the
-        in-memory working state, so the scheduled maintenance path is unchanged.
+        Manual runs are independent: each invocation uses a fresh in-memory
+        working state, so repeated runs re-read the store and
+        ALREADY_CONSOLIDATED is not a cross-invocation outcome. No live
+        rate-limit probe is supplied, so the rate gate treats remaining budget
+        as 100 percent and only the idle gate can block. `--force` bypasses the
+        manual idle/rate thresholds and says so. Partial writes leave the
+        in-memory marker unrecorded for the next run. Concurrent runs are not
+        serialized end to end. The scheduled task.consolidate_memory path is
+        separate and unchanged.
         """
         session = _require_text(session_id, "--session-id")
         agent = _require_text(agent_id, "--agent-id")
