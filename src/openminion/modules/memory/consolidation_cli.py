@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, NoReturn
 
 import typer
 
-from openminion.base.config import ConfigError, OpenMinionConfig
+from openminion.base.config import ConfigError
 from openminion.base.config.manager import ConfigManagerError
 from openminion.cli.config import load_cli_config
 from openminion.modules.llm.errors import LLMCtlError
@@ -63,12 +63,6 @@ def _selected_model(config: Any, explicit_model: str | None) -> str | None:
         return normalized
     configured = str(config.consolidation.consolidation_model or "").strip()
     return configured or None
-
-
-def _build_primary_model_handle(base_config: OpenMinionConfig) -> RuntimeLLMHandle:
-    from openminion.modules.llm.providers.factory import build_runtime_llm_handle
-
-    return build_runtime_llm_handle(base_config, _LOGGER)
 
 
 def _cycle_config(config: Any, selected_model: str | None) -> ConsolidationConfig:
@@ -193,8 +187,10 @@ def _execute_manual(
 
     handle: RuntimeLLMHandle | None = None
     try:
+        from openminion.modules.llm.providers.factory import build_runtime_llm_handle
+
         try:
-            handle = _build_primary_model_handle(base_config)
+            handle = build_runtime_llm_handle(base_config, _LOGGER)
         except _COMMAND_ERRORS as exc:
             _abort_command(f"consolidation model unavailable: {exc}", 2)
         model_name = selected_model or str(handle.model or "").strip()
