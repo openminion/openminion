@@ -79,12 +79,11 @@ class CortensorProvider:
         api_mode = self._resolve_api_mode(
             configured_mode=configured_api_mode, base_url=base_url
         )
-        tool_call_strategy = str(config.get("tool_call_strategy", "hybrid"))
-
-        empty_result_max_attempts = _as_int(
-            config.get("empty_result_max_attempts"),
-            self._DEFAULT_EMPTY_RESULT_MAX_ATTEMPTS,
+        tool_call_strategy = self._resolve_tool_call_strategy(
+            request=request, config=config
         )
+
+        empty_result_max_attempts = self._resolve_empty_result_max_attempts(config)
         empty_result_backoff_ms = _as_int(
             config.get("empty_result_backoff_ms"), self._DEFAULT_EMPTY_RESULT_BACKOFF_MS
         )
@@ -140,46 +139,44 @@ class CortensorProvider:
                 )
                 break
             except LLMCtlError as exc:
-                if (
-                    exc.code in {"EMPTY_PAYLOAD", "EMPTY_URN_CONTENT"}
-                    and attempt < empty_result_max_attempts
-                ):
-                    if api_mode == "openai_chat":
-                        last_error = exc
-                        telemetry_attempt = attempt
-                        telemetry_empty_reason = exc.code
-                        telemetry_urn_present = exc.details.get("urn_present", False)
-                        backoff = min(
-                            empty_result_backoff_ms * (2 ** (attempt - 1)),
-                            empty_result_max_backoff_ms,
-                        )
-                        jitter = random.randint(0, int(backoff * 0.3))
-                        sleep_seconds = (backoff + jitter) / 1000.0
-                        time.sleep(sleep_seconds)
-                        continue
-                    if (
-                        api_mode == "cortensor_completion"
-                        and self._api_mode_allows_completion_to_chat_fallback(
-                            configured_api_mode
-                        )
-                    ):
-                        response_payload = self._complete_via_openai_chat_mode(
-                            request=request,
-                            config=config,
-                            model=model,
-                            headers=headers,
-                            tool_call_strategy=tool_call_strategy,
-                            base_url=base_url,
-                        )
-                        parsed = self._parse_response_payload(
-                            response_payload=response_payload,
-                            request=request,
-                            tool_call_strategy=tool_call_strategy,
-                            fallback_model=model,
-                            behavior_profile=behavior_profile,
-                        )
-                        break
-                    raise
+                if exc.code in {"EMPTY_PAYLOAD", "EMPTY_URN_CONTENT"}:
+                    last_error = exc
+                    telemetry_attempt = attempt
+                    telemetry_empty_reason = exc.code
+                    telemetry_urn_present = exc.details.get("urn_present", False)
+                    if attempt < empty_result_max_attempts:
+                        if api_mode == "openai_chat":
+                            backoff = min(
+                                empty_result_backoff_ms * (2 ** (attempt - 1)),
+                                empty_result_max_backoff_ms,
+                            )
+                            jitter = random.randint(0, int(backoff * 0.3))
+                            sleep_seconds = (backoff + jitter) / 1000.0
+                            time.sleep(sleep_seconds)
+                            continue
+                        if (
+                            api_mode == "cortensor_completion"
+                            and self._api_mode_allows_completion_to_chat_fallback(
+                                configured_api_mode
+                            )
+                        ):
+                            response_payload = self._complete_via_openai_chat_mode(
+                                request=request,
+                                config=config,
+                                model=model,
+                                headers=headers,
+                                tool_call_strategy=tool_call_strategy,
+                                base_url=base_url,
+                            )
+                            parsed = self._parse_response_payload(
+                                response_payload=response_payload,
+                                request=request,
+                                tool_call_strategy=tool_call_strategy,
+                                fallback_model=model,
+                                behavior_profile=behavior_profile,
+                            )
+                            break
+                    break
                 raise
 
         if parsed is None and last_error is not None:
@@ -289,7 +286,6 @@ class CortensorProvider:
         tool_call_strategy: str,
         base_url: str,
     ) -> dict[str, Any]:
-        del tool_call_strategy
         candidates = self._resolve_session_candidates(request=request, config=config)
         if not candidates:
             raise LLMCtlError(
@@ -318,6 +314,7 @@ class CortensorProvider:
                     config=config,
                     model=model,
                     session_id=session_id,
+                    tool_call_strategy=tool_call_strategy,
                 )
                 timeout_seconds = self._resolve_transport_timeout_seconds(
                     api_mode="cortensor_completion",
@@ -540,6 +537,7 @@ class CortensorProvider:
         config: dict[str, Any],
         model: str,
         session_id: int,
+        tool_call_strategy: str,
     ) -> dict[str, Any]:
         timeout_seconds = self._resolve_positive_int(
             request.metadata.get("timeout_seconds"),
@@ -561,7 +559,10 @@ class CortensorProvider:
         return {
             "model": model,
             "session_id": int(session_id),
-            "prompt": self._build_completion_prompt(request),
+            "prompt": self._build_completion_prompt(
+                request,
+                tool_call_strategy=tool_call_strategy,
+            ),
             "max_tokens": int(self._resolve_max_tokens(request=request, config=config)),
             "temperature": _as_float(
                 request.temperature
@@ -584,7 +585,12 @@ class CortensorProvider:
             "client_reference": str(request.metadata.get("client_reference", "")),
         }
 
-    def _build_completion_prompt(self, request: LLMRequest) -> str:
+    def _build_completion_prompt(
+        self,
+        request: LLMRequest,
+        *,
+        tool_call_strategy: str | None = None,
+    ) -> str:
         sections: list[str] = []
         messages: list[tuple[str, str]] = []
         for msg in request.messages:
@@ -616,9 +622,12 @@ class CortensorProvider:
         if system_chunks:
             sections.append("System instruction:\n" + "\n\n".join(system_chunks))
 
-        if request.tools and supports_fallback_tool_calling(
-            request.metadata.get("tool_call_strategy", "hybrid")
-        ):
+        effective_strategy = (
+            tool_call_strategy
+            if tool_call_strategy is not None
+            else self._resolve_tool_call_strategy(request=request, config={})
+        )
+        if request.tools and supports_fallback_tool_calling(effective_strategy):
             fallback_instruction = build_fallback_tool_call_instruction(request.tools)
             if fallback_instruction:
                 sections.append(fallback_instruction)
@@ -868,6 +877,46 @@ class CortensorProvider:
             return normalized
 
         return urlunparse(parsed._replace(path=replacement_path))
+
+    @staticmethod
+    def _resolve_tool_call_strategy(
+        *,
+        request: LLMRequest,
+        config: Mapping[str, Any],
+    ) -> str:
+        metadata_strategy = str(
+            request.metadata.get("tool_call_strategy") or ""
+        ).strip()
+        if metadata_strategy:
+            return metadata_strategy
+        configured_strategy = str(config.get("tool_call_strategy") or "").strip()
+        return configured_strategy or "hybrid"
+
+    def _resolve_empty_result_max_attempts(self, config: Mapping[str, Any]) -> int:
+        raw_value = config.get("empty_result_max_attempts")
+        if raw_value is None:
+            return self._DEFAULT_EMPTY_RESULT_MAX_ATTEMPTS
+        if isinstance(raw_value, bool):
+            raise LLMCtlError(
+                "INVALID_ARGUMENT",
+                "empty_result_max_attempts must be >= 1",
+                details={"empty_result_max_attempts": raw_value},
+            )
+        try:
+            parsed = int(raw_value)
+        except (TypeError, ValueError) as exc:
+            raise LLMCtlError(
+                "INVALID_ARGUMENT",
+                "empty_result_max_attempts must be >= 1",
+                details={"empty_result_max_attempts": raw_value},
+            ) from exc
+        if parsed < 1:
+            raise LLMCtlError(
+                "INVALID_ARGUMENT",
+                "empty_result_max_attempts must be >= 1",
+                details={"empty_result_max_attempts": parsed},
+            )
+        return parsed
 
     def _resolve_positive_int(self, raw_value: Any, *, default_value: int) -> int:
         try:

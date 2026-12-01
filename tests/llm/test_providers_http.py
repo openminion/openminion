@@ -1,3 +1,4 @@
+import asyncio
 import io
 import json
 import tempfile
@@ -3597,3 +3598,422 @@ class ProviderHTTPTests(unittest.TestCase):
         self.assertTrue(disabled_response.ok)
         self.assertIs(captured_clients[0], provider._http_client)
         self.assertIsNone(captured_clients[1])
+
+    def test_cortensor_completion_strategy_propagation_and_metadata_precedence(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        fallback_payload = {
+            "model": "gpt-oss-20b",
+            "choices": [
+                {
+                    "text": json.dumps(
+                        {
+                            "tool_calls": [
+                                {
+                                    "name": "weather",
+                                    "arguments": {"location": "Tokyo"},
+                                }
+                            ]
+                        }
+                    ),
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+        healthy_payload = {
+            "model": "gpt-oss-20b",
+            "choices": [{"text": "healthy reply", "finish_reason": "stop"}],
+        }
+        weather_tools = [{"name": "weather", "description": "Lookup weather"}]
+        cases = (
+            ("config_native", {}, "native", weather_tools, False, fallback_payload),
+            ("config_hybrid", {}, "hybrid", weather_tools, True, fallback_payload),
+            ("config_fallback", {}, "fallback", weather_tools, True, fallback_payload),
+            (
+                "metadata_native_overrides_config_hybrid",
+                {"tool_call_strategy": "native"},
+                "hybrid",
+                weather_tools,
+                False,
+                fallback_payload,
+            ),
+            (
+                "metadata_hybrid_overrides_config_native",
+                {"tool_call_strategy": "hybrid"},
+                "native",
+                weather_tools,
+                True,
+                fallback_payload,
+            ),
+            (
+                "healthy_no_tools_neighbor",
+                {},
+                "hybrid",
+                None,
+                False,
+                healthy_payload,
+            ),
+        )
+        for (
+            case_name,
+            metadata,
+            config_strategy,
+            tools,
+            expect_fallback,
+            response_body,
+        ) in cases:
+            with self.subTest(case=case_name):
+                captured_prompts: list[str] = []
+
+                def _fake_urlopen(http_request, timeout=None):
+                    del timeout
+                    body = json.loads(http_request.data.decode("utf-8"))
+                    captured_prompts.append(str(body["prompt"]))
+                    return _FakeHTTPResponse(response_body)
+
+                request_data: dict[str, Any] = {
+                    "messages": [{"role": "user", "content": "check Tokyo weather"}],
+                    "metadata": metadata,
+                }
+                if tools is not None:
+                    request_data["tools"] = tools
+                request = LLMRequest.model_validate(request_data)
+
+                with patch(
+                    "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+                    side_effect=_fake_urlopen,
+                ):
+                    response = provider.complete(
+                        request,
+                        {
+                            "model": "gpt-oss-20b",
+                            "base_url": "https://router.example/api/v2/completions",
+                            "api_mode": "cortensor_completion",
+                            "session_id": 35,
+                            "result_wait_attempts": 1,
+                            "tool_call_strategy": config_strategy,
+                        },
+                    )
+
+                self.assertTrue(response.ok)
+                self.assertEqual(len(captured_prompts), 1)
+                prompt = captured_prompts[0]
+                normalization = response.telemetry.get("normalization", {})
+                if expect_fallback:
+                    self.assertIn("Tool-calling contract:", prompt)
+                    self.assertEqual(len(response.tool_calls), 1)
+                    self.assertEqual(response.tool_calls[0].name, "weather")
+                    self.assertEqual(
+                        response.tool_calls[0].arguments, {"location": "Tokyo"}
+                    )
+                    self.assertEqual(
+                        normalization.get("tool_call_source"), "choice.text"
+                    )
+                else:
+                    self.assertNotIn("Tool-calling contract:", prompt)
+                    self.assertEqual(response.tool_calls, [])
+                    if tools is not None:
+                        self.assertIn(
+                            "choice.text",
+                            normalization.get("tool_call_skipped_fallback_sources", []),
+                        )
+                    else:
+                        self.assertEqual(response.output_text, "healthy reply")
+
+    def test_cortensor_rejects_nonpositive_empty_result_max_attempts_without_http(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        request = LLMRequest.model_validate(
+            {"messages": [{"role": "user", "content": "hello"}]}
+        )
+
+        for raw_limit in (0, -1, "0", "-2", False):
+            with self.subTest(empty_result_max_attempts=raw_limit):
+                calls = {"count": 0}
+
+                def _fake_urlopen(http_request, timeout=None):
+                    del http_request, timeout
+                    calls["count"] += 1
+                    raise AssertionError("HTTP transport should not be called")
+
+                with (
+                    patch(
+                        "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+                        side_effect=_fake_urlopen,
+                    ),
+                    self.assertRaises(LLMCtlError) as ctx,
+                ):
+                    provider.complete(
+                        request,
+                        {
+                            "model": "gpt-oss-20b",
+                            "base_url": "https://router.example/api/v2/completions",
+                            "api_mode": "openai_chat",
+                            "empty_result_max_attempts": raw_limit,
+                        },
+                    )
+
+                self.assertEqual(ctx.exception.code, "INVALID_ARGUMENT")
+                self.assertIn("empty_result_max_attempts", ctx.exception.message)
+                self.assertEqual(calls["count"], 0)
+
+    def test_cortensor_empty_exhaustion_reports_truthful_attempts_and_transport_counts(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        request = LLMRequest.model_validate(
+            {"messages": [{"role": "user", "content": "hello"}]}
+        )
+        cases = (
+            (
+                "chat_explicit_one_wait_one",
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "https://router.example/api/v2/completions",
+                    "api_mode": "openai_chat",
+                    "empty_result_max_attempts": 1,
+                    "result_wait_attempts": 1,
+                    "result_wait_interval_seconds": 0,
+                },
+                {"model": "gpt-oss-20b", "choices": [{"message": {"content": ""}}]},
+                1,
+                1,
+                ["https://router.example/api/v2/chat/completions"],
+            ),
+            (
+                "chat_explicit_one_default_lower_wait_three",
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "https://router.example/api/v2/completions",
+                    "api_mode": "openai_chat",
+                    "empty_result_max_attempts": 1,
+                    "result_wait_interval_seconds": 0,
+                },
+                {"model": "gpt-oss-20b", "choices": [{"message": {"content": ""}}]},
+                3,
+                1,
+                ["https://router.example/api/v2/chat/completions"] * 3,
+            ),
+            (
+                "chat_explicit_two_wait_one",
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "https://router.example/api/v2/completions",
+                    "api_mode": "openai_chat",
+                    "empty_result_max_attempts": 2,
+                    "result_wait_attempts": 1,
+                    "result_wait_interval_seconds": 0,
+                },
+                {"model": "gpt-oss-20b", "choices": [{"message": {"content": ""}}]},
+                2,
+                2,
+                ["https://router.example/api/v2/chat/completions"] * 2,
+            ),
+            (
+                "chat_omitted_default_three_wait_one",
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "https://router.example/api/v2/completions",
+                    "api_mode": "openai_chat",
+                    "result_wait_attempts": 1,
+                    "result_wait_interval_seconds": 0,
+                },
+                {"model": "gpt-oss-20b", "choices": [{"message": {"content": ""}}]},
+                3,
+                3,
+                ["https://router.example/api/v2/chat/completions"] * 3,
+            ),
+            (
+                "auto_mode_attempt_budget_one_skips_extra_chat_fallback",
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "https://router.example/api/v2/completions",
+                    "api_mode": "auto",
+                    "session_id": 35,
+                    "empty_result_max_attempts": 1,
+                    "result_wait_attempts": 1,
+                    "result_wait_interval_seconds": 0,
+                },
+                {"model": "gpt-oss-20b", "choices": [{"text": ""}]},
+                1,
+                1,
+                ["https://router.example/api/v2/completions"],
+            ),
+        )
+        for (
+            case_name,
+            config,
+            empty_body,
+            expected_posts,
+            expected_outer_attempts,
+            expected_urls,
+        ) in cases:
+            with self.subTest(case=case_name):
+                captured_urls: list[str] = []
+
+                def _fake_urlopen(http_request, timeout=None):
+                    del timeout
+                    captured_urls.append(str(getattr(http_request, "full_url", "")))
+                    return _FakeHTTPResponse(empty_body)
+
+                with (
+                    patch(
+                        "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+                        side_effect=_fake_urlopen,
+                    ),
+                    patch(
+                        "openminion.modules.llm.providers.cortensor.adapter.time.sleep"
+                    ),
+                    self.assertRaises(LLMCtlError) as ctx,
+                ):
+                    provider.complete(request, config)
+
+                self.assertEqual(len(captured_urls), expected_posts)
+                self.assertEqual(captured_urls, expected_urls)
+                self.assertEqual(ctx.exception.code, "EMPTY_PAYLOAD")
+                self.assertIs(ctx.exception.details.get("retryable"), True)
+                self.assertEqual(
+                    ctx.exception.details.get("attempts"), expected_outer_attempts
+                )
+                trace_id = ctx.exception.details.get("trace_id")
+                self.assertIsInstance(trace_id, str)
+                self.assertEqual(len(trace_id), 8)
+                self.assertIn(
+                    f"after {expected_outer_attempts} attempts", ctx.exception.message
+                )
+                self.assertIn(f"trace_id={trace_id}", ctx.exception.message)
+
+    def test_cortensor_preserves_malformed_error_and_cancellation_intact(self) -> None:
+        provider = CortensorProvider()
+        request = LLMRequest.model_validate(
+            {"messages": [{"role": "user", "content": "hello"}]}
+        )
+
+        malformed_posts = {"count": 0}
+
+        def _fake_malformed(http_request, timeout=None):
+            del http_request, timeout
+            malformed_posts["count"] += 1
+            return _FakeHTTPResponse(
+                {"model": "gpt-oss-20b", "choices": [{"message": None}]}
+            )
+
+        with (
+            patch(
+                "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+                side_effect=_fake_malformed,
+            ),
+            self.assertRaises(LLMCtlError) as malformed_ctx,
+        ):
+            provider.complete(
+                request,
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "https://router.example/api/v2/chat/completions",
+                    "api_mode": "openai_chat",
+                    "empty_result_max_attempts": 2,
+                    "result_wait_attempts": 1,
+                },
+            )
+
+        self.assertEqual(malformed_posts["count"], 1)
+        self.assertEqual(malformed_ctx.exception.code, "MALFORMED_PAYLOAD")
+        self.assertEqual(malformed_ctx.exception.details, {"retryable": False})
+
+        cancelled_posts = {"count": 0}
+
+        def _fake_cancelled(http_request, timeout=None):
+            del http_request, timeout
+            cancelled_posts["count"] += 1
+            raise asyncio.CancelledError("Turn cancelled.")
+
+        with (
+            patch(
+                "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+                side_effect=_fake_cancelled,
+            ),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            provider.complete(
+                request,
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "https://router.example/api/v2/chat/completions",
+                    "api_mode": "openai_chat",
+                    "empty_result_max_attempts": 3,
+                    "result_wait_attempts": 3,
+                },
+            )
+
+        self.assertEqual(cancelled_posts["count"], 1)
+
+    def test_cortensor_openai_chat_metadata_tool_call_strategy_precedence(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        request = LLMRequest.model_validate(
+            {
+                "messages": [{"role": "user", "content": "check Tokyo weather"}],
+                "tools": [{"name": "weather", "description": "Lookup weather"}],
+                "metadata": {"tool_call_strategy": "native"},
+            }
+        )
+        captured_bodies: list[dict[str, Any]] = []
+
+        def _fake_urlopen(http_request, timeout=None):
+            del timeout
+            captured_bodies.append(json.loads(http_request.data.decode("utf-8")))
+            return _FakeHTTPResponse(
+                {
+                    "model": "gpt-oss-20b",
+                    "choices": [
+                        {
+                            "message": {
+                                "role": "assistant",
+                                "content": json.dumps(
+                                    {
+                                        "tool_calls": [
+                                            {
+                                                "name": "weather",
+                                                "arguments": {"location": "Tokyo"},
+                                            }
+                                        ]
+                                    }
+                                ),
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                }
+            )
+
+        with patch(
+            "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+            side_effect=_fake_urlopen,
+        ):
+            response = provider.complete(
+                request,
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "https://router.example/api/v2/completions",
+                    "api_mode": "openai_chat",
+                    "result_wait_attempts": 1,
+                    "tool_call_strategy": "hybrid",
+                },
+            )
+
+        self.assertTrue(response.ok)
+        self.assertEqual(len(captured_bodies), 1)
+        body = captured_bodies[0]
+        self.assertIn("tools", body)
+        serialized_messages = json.dumps(body["messages"])
+        self.assertNotIn("Tool-calling contract:", serialized_messages)
+        self.assertEqual(response.tool_calls, [])
+        self.assertIn(
+            "message.content",
+            response.telemetry.get("normalization", {}).get(
+                "tool_call_skipped_fallback_sources", []
+            ),
+        )
