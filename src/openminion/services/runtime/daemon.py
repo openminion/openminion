@@ -20,6 +20,7 @@ from openminion.services.runtime.manager import (
 )
 from openminion.modules.brain.diagnostics.status import phase_status_payload
 from openminion.modules.policy.models import build_consent_preview
+from openminion.modules.session.approval import append_approval_event
 from openminion.modules.runtime.sync import raise_if_cancelled
 from openminion.modules.telemetry.lifecycle import (
     lifecycle_event_from_payload,
@@ -469,18 +470,22 @@ def _approval_callback_for_turn(
         raise_if_cancelled()
 
     def _record_event(payload: dict[str, Any]) -> None:
+        phase = str(payload.get("phase", "") or "")
         try:
-            runtime.sessions.append_event(
+            append_approval_event(
+                runtime.sessions,
                 session_id=request.session_id,
-                event_type=f"approval.{payload['phase']}",
+                phase=phase,
                 payload=payload,
+                agent_id=str(getattr(handle, "agent_id", "") or ""),
+                live=True if phase == "resolved" else None,
             )
-        except (OSError, sqlite3.Error, ValueError) as exc:
+        except (OSError, sqlite3.Error, RuntimeError, ValueError) as exc:
             _DAEMON_LOGGER.warning(
                 format_structured_event(
                     "approval.session_event_failed",
                     trace_id=request.trace_id,
-                    phase=payload["phase"],
+                    phase=phase,
                     error=exc,
                 )
             )

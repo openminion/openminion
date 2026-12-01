@@ -203,8 +203,18 @@ Remote active-work inspection uses the existing durable owners:
    artifact-reference projection.
 3. Task responses include session, event, message, turn-input, and live-stream
    links only when their required identifiers are present in task metadata.
-4. `POST /v1/approvals/resume` applies an explicit typed approval decision;
-   deny decisions do not create a grant.
+4. `POST /v1/approvals/resume` applies an explicit typed approval decision to a
+   live turn. Without a live handle it records a durable-only decision for the
+   exact session, trace, and approval identity; that decision creates no grant,
+   runs no tool, and does not resume the turn. Deny decisions create no grant.
+5. `GET /v1/approvals/pending?session_id=...` lists unresolved, non-expired
+   approval requests for one session from the configured session event store.
+   `complete=false` means the bounded approval-event read did not reach the
+   session high-water mark; callers must not treat the rows as full history.
+
+The runtime approval producer writes bounded `approval.requested` and
+`approval.resolved` session events with a canonical `approval:<id>:<phase>` key;
+readers accept older rows that predate that key.
 
 The HTTP server requires `runtime.ipc_token` when bound to a non-loopback host,
 including when it is created through the Python server factory. Requests use
