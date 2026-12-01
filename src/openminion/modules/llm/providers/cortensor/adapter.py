@@ -105,13 +105,17 @@ class CortensorProvider:
         last_error: LLMCtlError | None = None
         parsed: dict[str, Any] | None = None
         response_payload: dict[str, Any] | None = None
-        telemetry_attempt = 0
         telemetry_urn_present = False
         telemetry_empty_reason = ""
+        active_api_mode = api_mode
+        allow_fallback_to_chat = (
+            api_mode == "cortensor_completion"
+            and self._api_mode_allows_completion_to_chat_fallback(configured_api_mode)
+        )
         while attempt < empty_result_max_attempts:
             attempt += 1
             try:
-                if api_mode == "cortensor_completion":
+                if active_api_mode == "cortensor_completion":
                     response_payload = self._complete_via_completion_mode(
                         request=request,
                         config=config,
@@ -139,45 +143,28 @@ class CortensorProvider:
                 )
                 break
             except LLMCtlError as exc:
-                if exc.code in {"EMPTY_PAYLOAD", "EMPTY_URN_CONTENT"}:
-                    last_error = exc
-                    telemetry_attempt = attempt
-                    telemetry_empty_reason = exc.code
-                    telemetry_urn_present = exc.details.get("urn_present", False)
-                    if attempt < empty_result_max_attempts:
-                        if api_mode == "openai_chat":
-                            backoff = min(
-                                empty_result_backoff_ms * (2 ** (attempt - 1)),
-                                empty_result_max_backoff_ms,
-                            )
-                            jitter = random.randint(0, int(backoff * 0.3))
-                            sleep_seconds = (backoff + jitter) / 1000.0
-                            time.sleep(sleep_seconds)
-                            continue
-                        if (
-                            api_mode == "cortensor_completion"
-                            and self._api_mode_allows_completion_to_chat_fallback(
-                                configured_api_mode
-                            )
-                        ):
-                            response_payload = self._complete_via_openai_chat_mode(
-                                request=request,
-                                config=config,
-                                model=model,
-                                headers=headers,
-                                tool_call_strategy=tool_call_strategy,
-                                base_url=base_url,
-                            )
-                            parsed = self._parse_response_payload(
-                                response_payload=response_payload,
-                                request=request,
-                                tool_call_strategy=tool_call_strategy,
-                                fallback_model=model,
-                                behavior_profile=behavior_profile,
-                            )
-                            break
-                    break
-                raise
+                if exc.code not in {"EMPTY_PAYLOAD", "EMPTY_URN_CONTENT"}:
+                    raise
+                last_error = exc
+                telemetry_empty_reason = exc.code
+                telemetry_urn_present = exc.details.get("urn_present", False)
+                if attempt < empty_result_max_attempts:
+                    if active_api_mode == "openai_chat" and api_mode == "openai_chat":
+                        backoff = min(
+                            empty_result_backoff_ms * (2 ** (attempt - 1)),
+                            empty_result_max_backoff_ms,
+                        )
+                        jitter = random.randint(0, int(backoff * 0.3))
+                        sleep_seconds = (backoff + jitter) / 1000.0
+                        time.sleep(sleep_seconds)
+                        continue
+                    if (
+                        active_api_mode == "cortensor_completion"
+                        and allow_fallback_to_chat
+                    ):
+                        active_api_mode = "openai_chat"
+                        continue
+                break
 
         if parsed is None and last_error is not None:
             trace_id = uuid.uuid4().hex[:8]
@@ -202,7 +189,7 @@ class CortensorProvider:
             else []
         )
         telemetry = {
-            "attempt": telemetry_attempt or attempt,
+            "attempt": attempt,
             "empty_reason": telemetry_empty_reason or parsed.get("empty_reason"),
             "urn_present": telemetry_urn_present or parsed.get("urn_present", False),
             "urn_fetch_attempts": parsed.get("urn_fetch_attempts", 0),
@@ -589,7 +576,7 @@ class CortensorProvider:
         self,
         request: LLMRequest,
         *,
-        tool_call_strategy: str | None = None,
+        tool_call_strategy: str,
     ) -> str:
         sections: list[str] = []
         messages: list[tuple[str, str]] = []
@@ -622,12 +609,7 @@ class CortensorProvider:
         if system_chunks:
             sections.append("System instruction:\n" + "\n\n".join(system_chunks))
 
-        effective_strategy = (
-            tool_call_strategy
-            if tool_call_strategy is not None
-            else self._resolve_tool_call_strategy(request=request, config={})
-        )
-        if request.tools and supports_fallback_tool_calling(effective_strategy):
+        if request.tools and supports_fallback_tool_calling(tool_call_strategy):
             fallback_instruction = build_fallback_tool_call_instruction(request.tools)
             if fallback_instruction:
                 sections.append(fallback_instruction)

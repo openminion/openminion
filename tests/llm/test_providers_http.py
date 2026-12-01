@@ -3042,7 +3042,10 @@ class ProviderHTTPTests(unittest.TestCase):
             }
         )
 
-        prompt = provider._build_completion_prompt(request)  # noqa: SLF001 - intentional unit coverage
+        prompt = provider._build_completion_prompt(  # noqa: SLF001 - intentional unit coverage
+            request,
+            tool_call_strategy="hybrid",
+        )
 
         self.assertIn(
             "System instruction:\nYou are OpenMinion, a pragmatic assistant.", prompt
@@ -3627,6 +3630,14 @@ class ProviderHTTPTests(unittest.TestCase):
         }
         weather_tools = [{"name": "weather", "description": "Lookup weather"}]
         cases = (
+            (
+                "default_omitted_strategy",
+                {},
+                None,
+                weather_tools,
+                True,
+                fallback_payload,
+            ),
             ("config_native", {}, "native", weather_tools, False, fallback_payload),
             ("config_hybrid", {}, "hybrid", weather_tools, True, fallback_payload),
             ("config_fallback", {}, "fallback", weather_tools, True, fallback_payload),
@@ -3679,22 +3690,21 @@ class ProviderHTTPTests(unittest.TestCase):
                 if tools is not None:
                     request_data["tools"] = tools
                 request = LLMRequest.model_validate(request_data)
+                config: dict[str, Any] = {
+                    "model": "gpt-oss-20b",
+                    "base_url": "https://router.example/api/v2/completions",
+                    "api_mode": "cortensor_completion",
+                    "session_id": 35,
+                    "result_wait_attempts": 1,
+                }
+                if config_strategy is not None:
+                    config["tool_call_strategy"] = config_strategy
 
                 with patch(
                     "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
                     side_effect=_fake_urlopen,
                 ):
-                    response = provider.complete(
-                        request,
-                        {
-                            "model": "gpt-oss-20b",
-                            "base_url": "https://router.example/api/v2/completions",
-                            "api_mode": "cortensor_completion",
-                            "session_id": 35,
-                            "result_wait_attempts": 1,
-                            "tool_call_strategy": config_strategy,
-                        },
-                    )
+                    response = provider.complete(request, config)
 
                 self.assertTrue(response.ok)
                 self.assertEqual(len(captured_prompts), 1)
@@ -4017,3 +4027,154 @@ class ProviderHTTPTests(unittest.TestCase):
                 "tool_call_skipped_fallback_sources", []
             ),
         )
+
+    def test_cortensor_auto_mode_fallback_exhaustion_and_success_neighbor(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        request = LLMRequest.model_validate(
+            {"messages": [{"role": "user", "content": "hello"}]}
+        )
+        completion_url = "https://router.example/api/v2/completions"
+        chat_url = "https://router.example/api/v2/chat/completions"
+
+        exhaustion_cases = (
+            ("limit_2_wait_1", 2, 1, [completion_url, chat_url]),
+            ("limit_3_wait_1", 3, 1, [completion_url, chat_url]),
+            (
+                "limit_2_default_wait_3",
+                2,
+                None,
+                [completion_url] * 3 + [chat_url] * 3,
+            ),
+        )
+        for case_name, max_attempts, wait_attempts, expected_urls in exhaustion_cases:
+            with self.subTest(case=case_name):
+                captured_urls: list[str] = []
+
+                def _fake_empty_fallback(http_request, timeout=None):
+                    del timeout
+                    url = str(getattr(http_request, "full_url", ""))
+                    captured_urls.append(url)
+                    if url == completion_url:
+                        return _FakeHTTPResponse({"choices": [{"text": ""}]})
+                    if url == chat_url:
+                        return _FakeHTTPResponse(
+                            {"choices": [{"message": {"content": ""}}]}
+                        )
+                    raise AssertionError(f"Unexpected URL in test: {url}")
+
+                config: dict[str, Any] = {
+                    "model": "gpt-oss-20b",
+                    "base_url": completion_url,
+                    "api_mode": "auto",
+                    "session_id": 35,
+                    "empty_result_max_attempts": max_attempts,
+                    "result_wait_interval_seconds": 0,
+                }
+                if wait_attempts is not None:
+                    config["result_wait_attempts"] = wait_attempts
+
+                with (
+                    patch(
+                        "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+                        side_effect=_fake_empty_fallback,
+                    ),
+                    patch(
+                        "openminion.modules.llm.providers.cortensor.adapter.time.sleep"
+                    ),
+                    self.assertRaises(LLMCtlError) as ctx,
+                ):
+                    provider.complete(request, config)
+
+                self.assertEqual(captured_urls, expected_urls)
+                self.assertEqual(ctx.exception.code, "EMPTY_PAYLOAD")
+                self.assertIs(ctx.exception.details.get("retryable"), True)
+                self.assertEqual(ctx.exception.details.get("attempts"), 2)
+                trace_id = ctx.exception.details.get("trace_id")
+                self.assertIsInstance(trace_id, str)
+                self.assertEqual(len(trace_id), 8)
+                self.assertIn("after 2 attempts", ctx.exception.message)
+                self.assertIn(f"trace_id={trace_id}", ctx.exception.message)
+
+        with self.subTest(case="successful_chat_fallback_neighbor"):
+            captured_urls = []
+
+            def _fake_success_fallback(http_request, timeout=None):
+                del timeout
+                url = str(getattr(http_request, "full_url", ""))
+                captured_urls.append(url)
+                if url == completion_url:
+                    return _FakeHTTPResponse({"choices": [{"text": ""}]})
+                if url == chat_url:
+                    return _FakeHTTPResponse(
+                        {
+                            "model": "gpt-oss-20b",
+                            "choices": [{"message": {"content": "fallback chat text"}}],
+                            "usage": {
+                                "prompt_tokens": 5,
+                                "completion_tokens": 4,
+                                "total_tokens": 9,
+                            },
+                        }
+                    )
+                raise AssertionError(f"Unexpected URL in test: {url}")
+
+            with patch(
+                "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+                side_effect=_fake_success_fallback,
+            ):
+                response = provider.complete(
+                    request,
+                    {
+                        "model": "gpt-oss-20b",
+                        "base_url": completion_url,
+                        "api_mode": "auto",
+                        "session_id": 35,
+                        "empty_result_max_attempts": 2,
+                        "result_wait_attempts": 1,
+                        "result_wait_interval_seconds": 0,
+                    },
+                )
+
+            self.assertTrue(response.ok)
+            self.assertEqual(response.output_text, "fallback chat text")
+            self.assertEqual(captured_urls, [completion_url, chat_url])
+            self.assertEqual(response.telemetry.get("attempt"), 2)
+            self.assertEqual(response.telemetry.get("empty_reason"), "EMPTY_PAYLOAD")
+            self.assertEqual(response.telemetry.get("final_outcome"), "success")
+
+        with self.subTest(case="fallback_cancellation_intact"):
+            captured_urls = []
+
+            def _fake_cancel_fallback(http_request, timeout=None):
+                del timeout
+                url = str(getattr(http_request, "full_url", ""))
+                captured_urls.append(url)
+                if url == completion_url:
+                    return _FakeHTTPResponse({"choices": [{"text": ""}]})
+                if url == chat_url:
+                    raise asyncio.CancelledError("Turn cancelled.")
+                raise AssertionError(f"Unexpected URL in test: {url}")
+
+            with (
+                patch(
+                    "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+                    side_effect=_fake_cancel_fallback,
+                ),
+                self.assertRaises(asyncio.CancelledError),
+            ):
+                provider.complete(
+                    request,
+                    {
+                        "model": "gpt-oss-20b",
+                        "base_url": completion_url,
+                        "api_mode": "auto",
+                        "session_id": 35,
+                        "empty_result_max_attempts": 2,
+                        "result_wait_attempts": 1,
+                        "result_wait_interval_seconds": 0,
+                    },
+                )
+
+            self.assertEqual(captured_urls, [completion_url, chat_url])

@@ -7,6 +7,18 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `CortensorProvider` now resolves `tool_call_strategy` once per request
+  (`request.metadata["tool_call_strategy"]` taking precedence over
+  `config["tool_call_strategy"]`, defaulting to `"hybrid"`) and propagates it
+  consistently through completion prompt construction, OpenAI-chat payload
+  construction, and response parsing; validates explicit non-positive or invalid
+  `empty_result_max_attempts` values with `LLMCtlError("INVALID_ARGUMENT", ...)`
+  before any HTTP call (preserving the omitted default of `3` and explicit positive
+  limits); and routes exhausted `EMPTY_PAYLOAD` / `EMPTY_URN_CONTENT` failures
+  (including `api_mode="auto"` completion-to-chat fallback exhaustion) through the
+  bounded exhaustion diagnostics (`attempts`, `trace_id`, `retryable`) without adding
+  extra retries or altering lower-adapter `result_wait_attempts` polling (Refs #917).
+
 - The runtime manager kill switch persists typed `intervention_issued` records
   through the existing controlplane `cp_audit_events` store via a durable
   `AuditLog` adapter: one event per active trace plus one aggregate event for
