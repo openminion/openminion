@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Fail closed when the adaptive closure judge raises: the turn is marked `unverified`
+  and stopped with `act_closure_unverified` instead of completing without a verdict;
+  blocked outcomes keep their blocked result. The reason is a bounded structured code
+  and exception type, not raw provider text. Inspect the closure judge before retrying
+  because earlier tool side effects may exist (Refs #905).
+
 - Remove `pyodide` from the selectable sandbox registry and from the
   `modules/runtime/sandboxes` and `services/runtime/sandboxes` package exports.
   `build_sandbox_adapter("pyodide")` now rejects it as an unknown sandbox. The explicit

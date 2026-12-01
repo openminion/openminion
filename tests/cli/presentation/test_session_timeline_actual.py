@@ -73,6 +73,69 @@ class _Provider:
         return f"http://127.0.0.1:{self.server.server_port}/v1"
 
     def respond(self, body: dict[str, Any]) -> dict[str, Any]:
+        tool_choice = body.get("tool_choice")
+        forced = (
+            tool_choice.get("function", {}).get("name")
+            if isinstance(tool_choice, dict)
+            else ""
+        )
+        submit_tool = next(
+            (
+                tool
+                for tool in body.get("tools") or []
+                if tool["function"]["name"] == "submit_output"
+            ),
+            None,
+        )
+        if forced == "submit_output" and submit_tool is not None:
+            title = submit_tool["function"].get("parameters", {}).get("title")
+            if title == "ClosureJudgment":
+                return _completion(
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call-closure",
+                                "type": "function",
+                                "function": {
+                                    "name": "submit_output",
+                                    "arguments": json.dumps(
+                                        {
+                                            "satisfied": True,
+                                            "next_action": "close",
+                                            "final_answer": "DONE",
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    },
+                    "tool_calls",
+                )
+            if title == "FinalizationStatus":
+                return _completion(
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": "call-finalization",
+                                "type": "function",
+                                "function": {
+                                    "name": "submit_output",
+                                    "arguments": json.dumps(
+                                        {
+                                            "status": "final_answer",
+                                            "reasoning": "answered",
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    },
+                    "tool_calls",
+                )
         names = [tool["function"]["name"] for tool in body.get("tools") or []]
         with self._lock:
             call_now = not self._sent and any(name in names for name, _ in self._calls)
