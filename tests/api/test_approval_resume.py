@@ -87,6 +87,7 @@ def _well_formed_body(decision: str = "allow_once") -> dict:
 @pytest.fixture
 def fake_runtime():
     runtime = MagicMock()
+    runtime.sessions = _FakeApprovalStore()
     runtime.runtime_manager.get_turn_handle.return_value.session_id = "s-1"
     runtime.runtime_manager.get_turn_handle.return_value.resolve_approval.return_value = True
     runtime.action_policy = MagicMock()
@@ -504,7 +505,57 @@ class _FakeApprovalStore:
         limit: int,
         event_type_prefix: str | None = None,
     ) -> list[Any]:
-        return list(self.events)
+        return self._matching_events(
+            after_id=0,
+            high_water_id=self.event_high_water(session_id=session_id),
+            limit=limit,
+            event_type_prefix=event_type_prefix,
+        )
+
+    def event_high_water(self, *, session_id: str) -> int:
+        return max((int(event.id) for event in self.events), default=0)
+
+    def list_events_after_id(
+        self,
+        *,
+        session_id: str,
+        after_id: int,
+        high_water_id: int,
+        limit: int,
+        event_type_prefix: str | None = None,
+    ) -> list[Any]:
+        return self._matching_events(
+            after_id=after_id,
+            high_water_id=high_water_id,
+            limit=limit,
+            event_type_prefix=event_type_prefix,
+        )
+
+    def get_event_by_canonical_id(self, canonical_event_id: str) -> Any:
+        return next(
+            (
+                event
+                for event in self.events
+                if event.canonical_event_id == canonical_event_id
+            ),
+            None,
+        )
+
+    def _matching_events(
+        self,
+        *,
+        after_id: int,
+        high_water_id: int,
+        limit: int,
+        event_type_prefix: str | None,
+    ) -> list[Any]:
+        prefix = str(event_type_prefix or "")
+        return [
+            event
+            for event in sorted(self.events, key=lambda item: item.id)
+            if after_id < event.id <= high_water_id
+            and (not prefix or event.event_type.startswith(prefix))
+        ][:limit]
 
     def append_event(
         self,
@@ -514,6 +565,10 @@ class _FakeApprovalStore:
         payload: dict[str, Any],
         canonical_event_id: str | None = None,
     ) -> Any:
+        if canonical_event_id is not None:
+            existing = self.get_event_by_canonical_id(canonical_event_id)
+            if existing is not None:
+                return existing
         self.appended.append(
             {
                 "session_id": session_id,
@@ -523,7 +578,7 @@ class _FakeApprovalStore:
             }
         )
         event = SimpleNamespace(
-            id=len(self.events) + 1,
+            id=max((int(item.id) for item in self.events), default=0) + 1,
             session_id=session_id,
             event_type=event_type,
             payload=dict(payload),
@@ -613,6 +668,7 @@ def test_pending_approvals_route_lists_unresolved_non_expired_requests():
     assert result.status == HTTPStatus.OK
     assert result.payload["ok"] is True
     assert result.payload["count"] == 1
+    assert result.payload["complete"] is True
     row = result.payload["approvals"][0]
     assert row["approval_id"] == "ap-live"
     assert row["trace_id"] == "t-1"

@@ -19,22 +19,23 @@ from openminion.api.core.turn_execution import (
     close_submission,
     collect_sync_turn_payload,
     open_turn_submission,
-    persist_approval_chunk,
 )
 from openminion.api.operations.approve_pending import process_approval_decision
 from openminion.api.queries.sessions import (
-    correlate_approval_events,
     list_approval_events,
     list_pending_approvals,
-    record_approval_event,
 )
-from openminion.api.server.streaming import _emit_stream_chunks
+from openminion.api.server.streaming import _emit_stream_chunks, _stream_attached_turn
 from openminion.base.config import (
     ActionPolicyMatchConfig,
     ActionPolicyRuleConfig,
     OpenMinionConfig,
     load_config,
     save_config,
+)
+from openminion.modules.session.approval import (
+    append_approval_event,
+    correlate_approval_events,
 )
 from openminion.modules.tool.framework import build_registrar
 from tests._csc_fixtures import _csc_install_default_agent
@@ -173,16 +174,19 @@ def _pending(env: ApprovalEnv, session_id: str | None = None) -> dict[str, Any]:
     )
 
 
+def _approval_events(
+    env: ApprovalEnv, session_id: str | None = None
+) -> tuple[list[dict], bool]:
+    return list_approval_events(
+        None,
+        session_id=session_id or env.session_id,
+        runtime=env.runtime,
+    )
+
+
 def _canonical_events(env: ApprovalEnv, session_id: str | None = None) -> list[dict]:
-    return [
-        event
-        for event in list_approval_events(
-            None,
-            session_id=session_id or env.session_id,
-            runtime=env.runtime,
-        )
-        if event["canonical_event_id"]
-    ]
+    events, _complete = _approval_events(env, session_id)
+    return [event for event in events if event["canonical_event_id"]]
 
 
 def _resolve_body(
@@ -384,7 +388,7 @@ def test_cancelled_turn_records_cancelled_resolution(approval_env):
     assert _pending(approval_env)["approvals"] == []
 
 
-def test_sync_collection_path_persists_approval_events(approval_env):
+def test_sync_collection_without_chunks_uses_request_time_events(approval_env):
     submission = open_turn_submission(
         config_path=None,
         runtime=approval_env.runtime,
@@ -395,12 +399,12 @@ def test_sync_collection_path_persists_approval_events(approval_env):
     )
     resolver.start()
     try:
-        payload = collect_sync_turn_payload(submission, include_chunks=True)
+        payload = collect_sync_turn_payload(submission, include_chunks=False)
     finally:
         close_submission(submission)
     resolver.join(timeout=10)
 
-    assert payload["chunks"]
+    assert "chunks" not in payload
     assert approval_env.calls == ["A-104"]
     events = _canonical_events(approval_env)
     requested = [event for event in events if event["payload"]["phase"] == "requested"]
@@ -559,13 +563,14 @@ def test_duplicate_chunk_delivery_and_repeated_resolution_settle_once(approval_e
         len([event for event in events if event["payload"]["phase"] == "requested"])
         == 1
     )
-    persist_approval_chunk(
-        config_path=None,
-        runtime=approval_env.runtime,
+    requested_event = next(
+        event for event in events if event["payload"]["phase"] == "requested"
+    )
+    append_approval_event(
+        approval_env.runtime.sessions,
         session_id=approval_env.session_id,
-        agent_id="openminion",
-        trace_id=run.requested_chunk["trace_id"],
-        chunk=run.requested_chunk,
+        phase="requested",
+        payload=requested_event["payload"],
     )
     events = _canonical_events(approval_env)
     assert (
@@ -600,6 +605,230 @@ def test_duplicate_chunk_delivery_and_repeated_resolution_settle_once(approval_e
     )
 
 
+def _wait_for_requested(submission: Any) -> Any:
+    for chunk in submission.handle.handle.subscribe(timeout_s=10):
+        if chunk.kind == "approval" and chunk.data["phase"] == "requested":
+            return chunk
+    raise AssertionError("approval request was not emitted")
+
+
+def test_request_time_visibility_without_chunk_consumption(approval_env):
+    submission = open_turn_submission(
+        config_path=None,
+        runtime=approval_env.runtime,
+        body=_turn_body(approval_env.session_id),
+    )
+    try:
+        requested = _wait_for_requested(submission)
+        pending = _pending(approval_env)
+        assert pending["complete"] is True
+        assert pending["count"] == 1
+        assert pending["approvals"][0]["approval_id"] == requested.data["approval_id"]
+        assert pending["approvals"][0]["live"] is True
+        assert submission.handle.cancel() is True
+        submission.handle.result(timeout_s=10)
+    finally:
+        close_submission(submission)
+
+    resolved = [
+        event
+        for event in _canonical_events(approval_env)
+        if event["payload"]["phase"] == "resolved"
+    ]
+    assert len(resolved) == 1
+    assert resolved[0]["payload"]["outcome"] == "cancelled"
+    assert resolved[0]["payload"]["live"] is True
+
+
+def test_disconnect_and_reattach_do_not_rewrite_durable_facts(approval_env):
+    submission = open_turn_submission(
+        config_path=None,
+        runtime=approval_env.runtime,
+        body=_turn_body(approval_env.session_id),
+    )
+
+    def disconnect(**_kwargs: Any) -> None:
+        raise BrokenPipeError("client disconnected")
+
+    try:
+        assert (
+            _emit_stream_chunks(
+                submission=submission,
+                run_id_for_meta=submission.run_id,
+                write_sse_event=disconnect,
+            )
+            is False
+        )
+        requested = _wait_for_requested(submission)
+        assert submission.handle.resolve_approval(
+            approval_id=requested.data["approval_id"], decision="allow_once"
+        )
+        submission.handle.result(timeout_s=10)
+        before = _canonical_events(approval_env)
+        replayed: list[tuple[str, Any]] = []
+
+        def write_sse_event(
+            *, event: str, data: Any, event_id: str | None = None
+        ) -> bool:
+            replayed.append((event, data))
+            return True
+
+        status, _payload = _stream_attached_turn(
+            handle=submission.handle.handle,
+            trace_id=submission.run_id,
+            after_sequence=0,
+            resolved_request_id="reattach-test",
+            start_sse_response=lambda: None,
+            write_sse_event=write_sse_event,
+        )
+    finally:
+        close_submission(submission)
+
+    assert status == 200
+    assert any(event == "chunk" for event, _data in replayed)
+    after = _canonical_events(approval_env)
+    assert [event["id"] for event in after] == [event["id"] for event in before]
+    assert approval_env.calls == ["A-104"]
+
+
+def _filler_resolution_payload(index: int, now: str) -> dict[str, Any]:
+    return {
+        "phase": "resolved",
+        "approval_id": f"filler-{index}",
+        "trace_id": f"trace-filler-{index}",
+        "tool_name": "lookup_order",
+        "consent_preview": "lookup_order({})",
+        "decision": "deny",
+        "outcome": "denied",
+        "resolved_at": now,
+        "live": True,
+    }
+
+
+def test_real_sqlite_store_reads_resolution_and_later_request_past_2000_events(
+    approval_env,
+):
+    runtime = approval_env.runtime
+    session_id = "boundary-approval-session"
+    _ensure_session(runtime, session_id)
+    now = datetime.now(timezone.utc).isoformat()
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    target = {
+        "approval_id": "boundary-target",
+        "trace_id": "trace-boundary-target",
+        "agent_id": "openminion",
+        "tool_name": "lookup_order",
+        "consent_preview": 'lookup_order({"order_id":"A-104"})',
+        "requested_at": now,
+        "expires_at": expires_at,
+    }
+    runtime.sessions.append_event(
+        session_id=session_id,
+        event_type="approval.requested",
+        payload={"phase": "requested", **target},
+    )
+    for index in range(1999):
+        runtime.sessions.append_event(
+            session_id=session_id,
+            event_type="approval.resolved",
+            payload=_filler_resolution_payload(index, now),
+        )
+    runtime.sessions.append_event(
+        session_id=session_id,
+        event_type="approval.resolved",
+        payload={
+            "phase": "resolved",
+            **target,
+            "decision": "deny",
+            "outcome": "denied",
+            "resolved_at": now,
+            "live": False,
+        },
+    )
+    later = {
+        "approval_id": "boundary-later",
+        "trace_id": "trace-boundary-later",
+        "agent_id": "openminion",
+        "tool_name": "lookup_order",
+        "consent_preview": 'lookup_order({"order_id":"A-105"})',
+        "requested_at": now,
+        "expires_at": expires_at,
+    }
+    append_approval_event(
+        runtime.sessions, session_id=session_id, phase="requested", payload=later
+    )
+
+    events, complete = list_approval_events(
+        None, session_id=session_id, runtime=runtime
+    )
+    assert complete is True
+    assert len(events) == 2002
+    pending = list_pending_approvals(None, session_id=session_id, runtime=runtime)
+    assert pending["complete"] is True
+    assert pending["count"] == 1
+    assert pending["approvals"][0]["approval_id"] == "boundary-later"
+    resolved = process_approval_decision(
+        config_path=None,
+        runtime=runtime,
+        body=_resolve_body(
+            approval_id="boundary-target",
+            trace_id="trace-boundary-target",
+            session_id=session_id,
+            decision="allow_once",
+        ),
+    )
+    assert resolved["error"]["code"] == "APPROVAL_ALREADY_RESOLVED"
+
+
+def test_bounded_approval_history_reports_incomplete_and_refuses_decision(
+    approval_env, monkeypatch
+):
+    runtime = approval_env.runtime
+    session_id = "bounded-approval-session"
+    _ensure_session(runtime, session_id)
+    now = datetime.now(timezone.utc).isoformat()
+    expires_at = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    runtime.sessions.append_event(
+        session_id=session_id,
+        event_type="approval.requested",
+        payload={
+            "phase": "requested",
+            "approval_id": "bounded-legacy",
+            "trace_id": "trace-bounded",
+            "agent_id": "openminion",
+            "tool_name": "lookup_order",
+            "consent_preview": "lookup_order({})",
+            "requested_at": now,
+            "expires_at": expires_at,
+        },
+    )
+    for index in range(2):
+        runtime.sessions.append_event(
+            session_id=session_id,
+            event_type="approval.resolved",
+            payload=_filler_resolution_payload(index, now),
+        )
+    monkeypatch.setattr(
+        "openminion.api.queries.sessions._APPROVAL_EVENT_MAX",
+        2,
+    )
+
+    pending = list_pending_approvals(None, session_id=session_id, runtime=runtime)
+    assert pending["complete"] is False
+    result = process_approval_decision(
+        config_path=None,
+        runtime=runtime,
+        body=_resolve_body(
+            approval_id="bounded-legacy",
+            trace_id="trace-bounded",
+            session_id=session_id,
+            decision="allow_once",
+        ),
+    )
+    assert result["ok"] is False
+    assert result["error"]["code"] == "APPROVAL_HISTORY_INCOMPLETE"
+
+
 def _ensure_session(runtime: APIRuntime, session_id: str) -> None:
     if runtime.sessions.get_session(session_id) is not None:
         return
@@ -619,8 +848,8 @@ def _record_requested(
     trace_id: str,
     expires_at: str,
 ) -> None:
-    record_approval_event(
-        None,
+    append_approval_event(
+        runtime.sessions,
         session_id=session_id,
         phase="requested",
         payload={
@@ -632,7 +861,6 @@ def _record_requested(
             "requested_at": datetime.now(timezone.utc).isoformat(),
             "expires_at": expires_at,
         },
-        runtime=runtime,
     )
 
 
@@ -703,10 +931,10 @@ def test_durable_resolution_typed_errors_and_session_isolation(approval_env):
     )
     assert expired["error"]["code"] == "APPROVAL_EXPIRED"
     assert _pending_for(runtime, session_a)["count"] == 1
-    expired_record = correlate_approval_events(
-        list_approval_events(None, session_id=session_a, runtime=runtime),
-        "ap-expired",
+    events, _complete = list_approval_events(
+        None, session_id=session_a, runtime=runtime
     )
+    expired_record = correlate_approval_events(events, "ap-expired")
     assert expired_record["resolved"] is not None
     assert expired_record["resolved"]["payload"]["outcome"] == "expired"
 
@@ -835,9 +1063,9 @@ def test_concurrent_durable_resolution_settles_once(approval_env):
     loser = next(result for result in results if not result["ok"])
     assert loser["error"]["code"] == "APPROVAL_ALREADY_RESOLVED"
     assert _pending_for(runtime, session_id)["approvals"] == []
-    record = correlate_approval_events(
-        list_approval_events(None, session_id=session_id, runtime=runtime),
-        "ap-race",
+    events, _complete = list_approval_events(
+        None, session_id=session_id, runtime=runtime
     )
+    record = correlate_approval_events(events, "ap-race")
     assert record["resolved"] is not None
     assert record["resolved"]["payload"]["outcome"] in {"applied", "denied"}

@@ -2,7 +2,6 @@
 
 import logging
 import sqlite3
-from datetime import datetime, timezone
 from http import HTTPStatus
 from typing import Any, Mapping, cast
 
@@ -10,10 +9,8 @@ from openminion.api.config import close_api_runtime_if_owned
 from openminion.api.core.deps import resolve_runtime_manager
 from openminion.api.queries.sessions import (
     SessionQueryError,
-    correlate_approval_events,
-    list_approval_events,
     list_pending_approvals,
-    record_approval_event,
+    load_approval_record,
 )
 from openminion.api.routes.contracts import (
     APIRouteContext,
@@ -27,6 +24,10 @@ from openminion.modules.policy.constants import (
     POLICY_APPROVAL_CHOICES as APPROVAL_CHOICES,
 )
 from openminion.modules.policy.models import PolicyControlError
+from openminion.modules.session.approval import (
+    append_approval_event,
+    approval_is_expired,
+)
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.tools.ops.api import job_view
 from openminion.tools.ops.service import OpsService
@@ -200,7 +201,7 @@ def _resolve_active_approval(
     if decision not in {"allow_once", "deny"}:
         return _invalid_decision_error(decision, choices=("allow_once", "deny"))
 
-    record = _durable_approval_record(
+    record, complete = _load_approval_record(
         active_runtime,
         session_id=session_id,
         approval_id=approval_id,
@@ -221,7 +222,6 @@ def _resolve_active_approval(
         return _resolve_live_approval(
             active_runtime,
             handle=handle,
-            record=record,
             session_id=session_id,
             trace_id=trace_id,
             approval_id=approval_id,
@@ -230,6 +230,7 @@ def _resolve_active_approval(
     return _resolve_durable_approval(
         active_runtime,
         record=record,
+        complete=complete,
         session_id=session_id,
         trace_id=trace_id,
         approval_id=approval_id,
@@ -241,7 +242,6 @@ def _resolve_live_approval(
     active_runtime: Any,
     *,
     handle: Any,
-    record: Mapping[str, Any],
     session_id: str,
     trace_id: str,
     approval_id: str,
@@ -259,14 +259,12 @@ def _resolve_live_approval(
     if applied:
         return _live_resolution(
             active_runtime,
-            handle=handle,
-            record=record,
             session_id=session_id,
             trace_id=trace_id,
             approval_id=approval_id,
             decision=decision,
         )
-    record = _durable_approval_record(
+    record, complete = _load_approval_record(
         active_runtime,
         session_id=session_id,
         approval_id=approval_id,
@@ -281,6 +279,7 @@ def _resolve_live_approval(
     return _resolve_durable_approval(
         active_runtime,
         record=record,
+        complete=complete,
         session_id=session_id,
         trace_id=trace_id,
         approval_id=approval_id,
@@ -292,11 +291,18 @@ def _resolve_durable_approval(
     active_runtime: Any,
     *,
     record: Mapping[str, Any],
+    complete: bool,
     session_id: str,
     trace_id: str,
     approval_id: str,
     decision: str,
 ) -> dict[str, Any]:
+    if not complete:
+        return _history_incomplete_error(
+            session_id=session_id,
+            trace_id=trace_id,
+            approval_id=approval_id,
+        )
     requested_event = record["requested"]
     if requested_event is None:
         return _not_active_error(
@@ -317,7 +323,7 @@ def _resolve_durable_approval(
                 "stored_trace_id": stored_trace_id,
             },
         )
-    if _expired_request(requested_event):
+    if approval_is_expired(requested_payload):
         _record_expired_resolution(
             active_runtime,
             requested_event=requested_event,
@@ -343,14 +349,12 @@ def _resolve_durable_approval(
         outcome=outcome,
         resolved_at=resolved_at,
     )
-    recorded = _record_resolution(
+    if not _record_resolution(
         active_runtime,
         session_id=session_id,
-        approval_id=approval_id,
         payload=resolution_payload,
         live=False,
-    )
-    if recorded is None:
+    ):
         return _durable_resolution_failure(
             active_runtime,
             session_id=session_id,
@@ -368,8 +372,32 @@ def _resolve_durable_approval(
         "live": False,
         "durable_only": True,
         "durable_recorded": True,
-        "message": "Decision recorded durably; the turn was not resumed.",
+        "grant_created": False,
+        "tool_executed": False,
+        "turn_resumed": False,
+        "message": (
+            "Decision recorded durably; no grant was created, no tool ran, "
+            "and the turn was not resumed."
+        ),
     }
+
+
+def _history_incomplete_error(
+    *,
+    session_id: str,
+    trace_id: str,
+    approval_id: str,
+) -> dict[str, Any]:
+    return _approval_error(
+        "APPROVAL_HISTORY_INCOMPLETE",
+        "Approval history exceeded the bounded read; no decision was applied.",
+        details={
+            "session_id": session_id,
+            "trace_id": trace_id,
+            "approval_id": approval_id,
+            "complete": False,
+        },
+    )
 
 
 def _durable_resolution_failure(
@@ -379,7 +407,7 @@ def _durable_resolution_failure(
     trace_id: str,
     approval_id: str,
 ) -> dict[str, Any]:
-    record = _durable_approval_record(
+    record, _complete = _load_approval_record(
         active_runtime,
         session_id=session_id,
         approval_id=approval_id,
@@ -435,46 +463,20 @@ def _durable_resolution_payload(
 def _live_resolution(
     active_runtime: Any,
     *,
-    handle: Any,
-    record: Mapping[str, Any],
     session_id: str,
     trace_id: str,
     approval_id: str,
     decision: str,
 ) -> dict[str, Any]:
-    chunk_payload = _live_resolution_chunk(handle, approval_id)
-    agent_id = _approval_agent_id(
-        active_runtime,
-        requested_event=record["requested"],
-        handle=handle,
-        session_id=session_id,
-    )
-    outcome = "applied" if decision == "allow_once" else "denied"
-    resolved_at = (
-        str(chunk_payload.get("resolved_at", "") or "").strip()
-        if chunk_payload is not None
-        else ""
-    ) or utc_now_iso()
-    resolution_payload = dict(chunk_payload or {})
-    resolution_payload.update(
-        {
-            "approval_id": approval_id,
-            "session_id": session_id,
-            "trace_id": trace_id,
-            "agent_id": agent_id,
-            "decision": decision,
-            "outcome": outcome,
-            "resolved_at": resolved_at,
-            "live": True,
-        }
-    )
-    recorded = _record_resolution(
+    resolved_record, _complete = _load_approval_record(
         active_runtime,
         session_id=session_id,
         approval_id=approval_id,
-        payload=resolution_payload,
-        live=True,
     )
+    resolved_event = resolved_record["resolved"]
+    resolved_payload = resolved_event["payload"] if resolved_event is not None else {}
+    outcome = "applied" if decision == "allow_once" else "denied"
+    resolved_at = str(resolved_payload.get("resolved_at", "") or "") or utc_now_iso()
     return {
         "ok": True,
         "session_id": session_id,
@@ -485,29 +487,30 @@ def _live_resolution(
         "resolved_at": resolved_at,
         "live": True,
         "durable_only": False,
-        "durable_recorded": recorded is not None,
+        "durable_recorded": resolved_event is not None,
     }
 
 
-def _durable_approval_record(
+def _load_approval_record(
     active_runtime: Any,
     *,
     session_id: str,
     approval_id: str,
-) -> dict[str, dict[str, Any] | None]:
+) -> tuple[dict[str, dict[str, Any] | None], bool]:
     try:
-        events = list_approval_events(
-            None,
-            session_id=session_id,
-            runtime=active_runtime,
+        return cast(
+            tuple[dict[str, dict[str, Any] | None], bool],
+            load_approval_record(
+                None,
+                session_id=session_id,
+                approval_id=approval_id,
+                runtime=active_runtime,
+            ),
         )
     except SessionQueryError as exc:
         if exc.code != "session_not_found":
             raise
-        return {"requested": None, "resolved": None}
-    return cast(
-        dict[str, dict[str, Any] | None], correlate_approval_events(events, approval_id)
-    )
+        return {"requested": None, "resolved": None}, True
 
 
 def _live_handle(
@@ -522,42 +525,25 @@ def _live_handle(
     return handle
 
 
-def _live_resolution_chunk(handle: Any, approval_id: str) -> dict[str, Any] | None:
-    for chunk in reversed(list(getattr(handle, "_history", ()))):
-        data = getattr(chunk, "data", None)
-        if getattr(chunk, "kind", "") != "approval" or not isinstance(data, Mapping):
-            continue
-        if (
-            str(data.get("approval_id", "") or "") == approval_id
-            and str(data.get("phase", "") or "") == "resolved"
-        ):
-            return dict(data)
-    return None
-
-
 def _record_resolution(
     active_runtime: Any,
     *,
     session_id: str,
-    approval_id: str,
     payload: Mapping[str, Any],
     live: bool,
-) -> dict[str, Any] | None:
+) -> bool:
     try:
-        return cast(
-            dict[str, Any] | None,
-            record_approval_event(
-                None,
-                session_id=session_id,
-                phase="resolved",
-                payload=payload,
-                live=live,
-                runtime=active_runtime,
-            ),
+        append_approval_event(
+            active_runtime.sessions,
+            session_id=session_id,
+            phase="resolved",
+            payload=payload,
+            live=live,
         )
+        return True
     except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
         _LOGGER.warning("approval session event failed: %s", exc)
-        return None
+        return False
 
 
 def _record_expired_resolution(
@@ -568,50 +554,22 @@ def _record_expired_resolution(
     approval_id: str,
 ) -> None:
     requested_payload = requested_event["payload"]
-    try:
-        _record_resolution(
-            active_runtime,
-            session_id=session_id,
-            approval_id=approval_id,
-            payload={
-                "approval_id": approval_id,
-                "session_id": session_id,
-                "trace_id": str(requested_payload.get("trace_id", "") or ""),
-                "agent_id": str(requested_payload.get("agent_id", "") or ""),
-                "tool_name": str(requested_payload.get("tool_name", "") or ""),
-                "consent_preview": str(
-                    requested_payload.get("consent_preview", "") or ""
-                ),
-                "decision": None,
-                "outcome": "expired",
-                "resolved_at": utc_now_iso(),
-            },
-            live=False,
-        )
-    except SessionQueryError:
-        return
-
-
-def _expired_request(
-    requested_event: Mapping[str, Any] | None,
-) -> bool:
-    if requested_event is None:
-        return False
-    expires_at = _parse_instant(requested_event["payload"].get("expires_at"))
-    return expires_at is not None and expires_at <= datetime.now(timezone.utc)
-
-
-def _parse_instant(value: Any) -> datetime | None:
-    raw = str(value or "").strip()
-    if not raw:
-        return None
-    try:
-        parsed = datetime.fromisoformat(raw)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
+    _record_resolution(
+        active_runtime,
+        session_id=session_id,
+        payload={
+            "approval_id": approval_id,
+            "session_id": session_id,
+            "trace_id": str(requested_payload.get("trace_id", "") or ""),
+            "agent_id": str(requested_payload.get("agent_id", "") or ""),
+            "tool_name": str(requested_payload.get("tool_name", "") or ""),
+            "consent_preview": str(requested_payload.get("consent_preview", "") or ""),
+            "decision": None,
+            "outcome": "expired",
+            "resolved_at": utc_now_iso(),
+        },
+        live=False,
+    )
 
 
 def _approval_agent_id(
@@ -651,7 +609,7 @@ def _already_resolved_error(
             "decision": payload.get("decision"),
             "outcome": str(payload.get("outcome", "") or ""),
             "resolved_at": str(payload.get("resolved_at", "") or ""),
-            "live": bool(payload.get("live", False)),
+            "live": payload.get("live"),
         },
     )
 
