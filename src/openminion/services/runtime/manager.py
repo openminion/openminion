@@ -51,6 +51,7 @@ RuntimeEventHook = Callable[[str, dict[str, Any]], None]
 AgentCreateHook = Callable[[str], None]
 AgentEvictHook = Callable[[str, str], None]
 
+
 class _ConcurrencyLimiter:
     def __init__(self, limit: int) -> None:
         self._limit = max(1, int(limit))
