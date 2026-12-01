@@ -171,11 +171,13 @@ control state. `POST /v1/turns/{trace_id}/pause`, `/resume` and `/redirect`,
 and the matching `openminion runs status|pause|resume|redirect|cancel
 <trace_id>` commands, control only a turn that the current process still owns.
 Pause takes effect at the adaptive loop's next model boundary; an in-flight tool
-finishes and is not interrupted or rolled back. Resume accepts only a live
-`pause_requested` or `paused` turn, and redirect enqueues one steering entry in
-the existing turn-input queue for the next model call. There is no terminal or
-budget resume, no checkpoint or restart-safe continuation, and no duplicate
-protection across restarts.
+finishes and is not interrupted or rolled back. A paused worker also exits when
+the inherited turn deadline expires or a parent cancel stops the caller. Resume
+accepts only a live `pause_requested` or `paused` turn, and redirect enqueues one
+steering entry in the active runtime's existing turn-input queue for the next
+model call. Terminal identity is bounded and belongs to the runtime that owned
+the turn, so another runtime does not report that trace. There is no terminal or budget resume, no checkpoint or
+restart-safe continuation, and no duplicate protection across restarts.
 
 ### 4. Companion operator CLIs
 

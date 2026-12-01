@@ -4,19 +4,24 @@ The control is attached to the existing turn handle's cancellation event, so
 the adaptive loop can find it from the inherited cancellation context without a
 second queue or a durable record. Resume applies only while this process still
 owns the handle; a finished turn is reported terminal and never resumed, and a
-restart or unknown trace has no control.
+restart or unknown trace has no control. The boundary wait also ends when the
+inherited turn deadline or parent cancellation stops the caller.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 from enum import StrEnum
-from threading import Condition, Event, RLock
+from threading import Event, RLock
 from typing import Any, Protocol
 
-from openminion.modules.runtime.constants import LIVE_TURN_CONTROL_RECENT_LIMIT
-from openminion.modules.runtime.sync import current_turn_cancel_events
+from openminion.modules.runtime.sync import (
+    add_turn_stop_listener,
+    current_turn_cancel_events,
+    raise_if_cancelled,
+    remaining_turn_timeout,
+    remove_turn_stop_listener,
+)
 
 __all__ = [
     "CONTROL_ATTRIBUTE",
@@ -25,7 +30,6 @@ __all__ = [
     "LiveTurnControlState",
     "control_for_handle",
     "live_steering_scope",
-    "recent_live_control",
     "wait_at_live_turn_boundary",
 ]
 
@@ -64,7 +68,8 @@ class LiveTurnControl:
 
     def __init__(self, handle: LiveTurnHandle) -> None:
         self._handle = handle
-        self._condition = Condition(RLock())
+        self._lock = RLock()
+        self._wake = Event()
         self._state = LiveTurnControlState.RUNNING
 
     @property
@@ -83,7 +88,7 @@ class LiveTurnControl:
     def pause(self) -> dict[str, Any]:
         """Request a pause at the next supported boundary; idempotent."""
         self._raise_if_uncontrollable("pause")
-        with self._condition:
+        with self._lock:
             if self._state is not LiveTurnControlState.RUNNING:
                 return self._snapshot_locked()
             self._state = LiveTurnControlState.PAUSE_REQUESTED
@@ -92,18 +97,18 @@ class LiveTurnControl:
     def resume(self) -> dict[str, Any]:
         """Release a pause_requested or paused live turn."""
         self._raise_if_uncontrollable("resume")
-        with self._condition:
+        with self._lock:
             if self._state is LiveTurnControlState.RUNNING:
                 raise LiveTurnControlError(
                     "turn_not_paused",
                     f"resume requires a paused live turn: {self.trace_id}",
                 )
             self._state = LiveTurnControlState.RUNNING
-            self._condition.notify_all()
-            return self._snapshot_locked()
+        self._wake.set()
+        return self.snapshot()
 
     def snapshot(self) -> dict[str, Any]:
-        with self._condition:
+        with self._lock:
             return self._snapshot_locked()
 
     def steering_scope(self) -> tuple[str, str, str]:
@@ -114,16 +119,23 @@ class LiveTurnControl:
         )
 
     def wait_at_boundary(self) -> None:
-        """Block a pause_requested turn and raise when cancellation wins."""
-        while True:
-            if self._handle.cancel_event.is_set():
-                raise asyncio.CancelledError("Turn cancelled.")
-            with self._condition:
-                if self._state is LiveTurnControlState.PAUSE_REQUESTED:
-                    self._state = LiveTurnControlState.PAUSED
-                if self._state is not LiveTurnControlState.PAUSED:
-                    return
-                self._condition.wait(timeout=0.05)
+        """Block until resume while the inherited turn context can still stop."""
+        listener = self._wake.set
+        add_turn_stop_listener(listener)
+        try:
+            while True:
+                raise_if_cancelled()
+                if self._handle.cancel_event.is_set():
+                    raise asyncio.CancelledError("Turn cancelled.")
+                with self._lock:
+                    if self._state is LiveTurnControlState.PAUSE_REQUESTED:
+                        self._state = LiveTurnControlState.PAUSED
+                    if self._state is not LiveTurnControlState.PAUSED:
+                        return
+                self._wake.wait(timeout=remaining_turn_timeout(0.05))
+                self._wake.clear()
+        finally:
+            remove_turn_stop_listener(listener)
 
     def _raise_if_uncontrollable(self, action: str) -> None:
         if self._handle.cancel_event.is_set():
@@ -149,32 +161,18 @@ class LiveTurnControl:
         }
 
 
-_recent_lock = RLock()
-_recent_controls: OrderedDict[str, LiveTurnControl] = OrderedDict()
+_attach_lock = RLock()
 
 
 def control_for_handle(handle: LiveTurnHandle) -> LiveTurnControl:
     """Return the control attached to this handle's cancellation event."""
-    with _recent_lock:
+    with _attach_lock:
         existing = getattr(handle.cancel_event, CONTROL_ATTRIBUTE, None)
         if isinstance(existing, LiveTurnControl):
             return existing
         control = LiveTurnControl(handle)
         setattr(handle.cancel_event, CONTROL_ATTRIBUTE, control)
-        _recent_controls[handle.trace_id] = control
-        _recent_controls.move_to_end(handle.trace_id)
-        while len(_recent_controls) > LIVE_TURN_CONTROL_RECENT_LIMIT:
-            _recent_controls.popitem(last=False)
         return control
-
-
-def recent_live_control(trace_id: str) -> LiveTurnControl | None:
-    """Return a bounded in-memory control that the manager already released."""
-    normalized = str(trace_id or "").strip()
-    if not normalized:
-        return None
-    with _recent_lock:
-        return _recent_controls.get(normalized)
 
 
 def live_steering_scope() -> tuple[str, str, str] | None:

@@ -17,9 +17,10 @@ from openminion.api.core.turn_execution import close_submission, open_turn_submi
 from openminion.api.routes.contracts import APIRouteContext
 from openminion.api.routes.turn_control import handle_request
 from openminion.api.routes.turns import handle_request as turns_request
-from openminion.modules.runtime.live_turn_control import (
-    control_for_handle,
-    recent_live_control,
+from openminion.modules.runtime.live_turn_control import control_for_handle
+from openminion.services.runtime.turn_input import (
+    TurnInputIntent,
+    TurnInputQueueStatus,
 )
 from openminion.modules.tool.framework import derive_tool_specs
 from tests._csc_fixtures import _csc_install_default_agent
@@ -112,7 +113,13 @@ def _call(runtime: APIRuntime, method: str, path: str, body=None):  # noqa: ANN0
     )
 
 
-def _submit(runtime: APIRuntime, *, message: str, session_id: str):
+def _submit(
+    runtime: APIRuntime,
+    *,
+    message: str,
+    session_id: str,
+    timeout_seconds: float = 30,
+):
     return runtime.submit_turn(
         payload={
             "message": message,
@@ -121,7 +128,7 @@ def _submit(runtime: APIRuntime, *, message: str, session_id: str):
             "target": "api-user",
             "deliver": False,
             "allowed_tools": ["lookup_order"],
-            "timeout_seconds": 30,
+            "timeout_seconds": timeout_seconds,
         }
     )
 
@@ -208,6 +215,13 @@ def test_cancel_wakes_a_paused_turn_and_stops_model_calls(scripted_runtime) -> N
         _call(runtime, "POST", f"/v1/turns/{submitted.trace_id}/pause")
         release_tool.set()
         _wait_for_paused(submitted.handle)
+        redirected = _call(
+            runtime,
+            "POST",
+            f"/v1/turns/{submitted.trace_id}/redirect",
+            {"instruction": "This must not run after cancel."},
+        )
+        assert redirected is not None and redirected.status == 202
         paused_requests = len(requests)
 
         cancelled = turns_request(
@@ -222,6 +236,12 @@ def test_cancel_wakes_a_paused_turn_and_stops_model_calls(scripted_runtime) -> N
         assert result.errors and result.errors[0].code == "cancelled"
         time.sleep(0.2)
         assert len(requests) == paused_requests
+        pending = runtime.turn_input_queue.list_entries(
+            session_id="turn-control-cancel"
+        )
+        assert [(entry.intent, entry.status) for entry in pending] == [
+            (TurnInputIntent.STEER_CURRENT, TurnInputQueueStatus.QUEUED)
+        ]
     finally:
         release_tool.set()
 
@@ -279,12 +299,54 @@ def test_terminal_resume_is_rejected_without_a_new_attempt(scripted_runtime) -> 
     finally:
         close_submission(submission)
     assert CODE in result.final_text
-    control = recent_live_control(trace_id)
-    assert control is not None
-    assert control.is_terminal() is True
+    state = _call(runtime, "GET", f"/v1/turns/{trace_id}")
+    assert state is not None and state.status == 409
+    assert state.payload["error"]["code"] == "turn_terminal"
 
     resumed = _call(runtime, "POST", f"/v1/turns/{trace_id}/resume")
     assert resumed is not None and resumed.status == 409
     assert resumed.payload["error"]["code"] == "turn_terminal"
     assert "new_trace_id" not in resumed.payload
     assert runtime.runtime_manager.get_turn_handle(trace_id) is None
+
+
+def test_api_turn_deadline_releases_paused_worker(
+    scripted_runtime, monkeypatch
+) -> None:
+    from openminion.modules.runtime.live_turn_control import LiveTurnControl
+
+    runtime, _script, requests, tool_entered, release_tool = scripted_runtime
+    exited = threading.Event()
+    original_wait = LiveTurnControl.wait_at_boundary
+
+    def tracked_wait(self) -> None:
+        try:
+            original_wait(self)
+        finally:
+            exited.set()
+
+    monkeypatch.setattr(LiveTurnControl, "wait_at_boundary", tracked_wait)
+    submitted = _submit(
+        runtime,
+        message="Check order A-104",
+        session_id="turn-control-deadline",
+        timeout_seconds=1.0,
+    )
+    try:
+        assert tool_entered.wait(timeout=20)
+        paused = _call(runtime, "POST", f"/v1/turns/{submitted.trace_id}/pause")
+        assert paused is not None and paused.status == 200
+        release_tool.set()
+        _wait_for_paused(submitted.handle)
+        paused_requests = len(requests)
+
+        result = submitted.result(timeout_s=10)
+        assert result.errors and result.errors[0].code == "turn_timeout"
+        assert exited.wait(timeout=5)
+        assert len(requests) == paused_requests
+        assert runtime.runtime_manager.get_turn_handle(submitted.trace_id) is None
+        state = _call(runtime, "GET", f"/v1/turns/{submitted.trace_id}")
+        assert state is not None and state.status == 409
+        assert state.payload["error"]["code"] == "turn_terminal"
+    finally:
+        release_tool.set()

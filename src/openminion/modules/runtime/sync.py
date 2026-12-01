@@ -2,7 +2,7 @@
 
 import asyncio
 import concurrent.futures
-from collections.abc import Awaitable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from contextvars import ContextVar, copy_context
 from threading import Event
 from time import monotonic
@@ -16,6 +16,32 @@ _turn_cancellations: ContextVar[tuple[Event, ...]] = ContextVar(
 )
 
 _turn_deadline: ContextVar[float | None] = ContextVar("turn_deadline", default=None)
+
+
+def add_turn_stop_listener(listener: Callable[[], None]) -> None:
+    """Wake a boundary wait when an inherited await_with_cancel stops."""
+    for event in _turn_cancellations.get():
+        listeners = getattr(event, "_turn_stop_listeners", None)
+        if not isinstance(listeners, list):
+            listeners = []
+            setattr(event, "_turn_stop_listeners", listeners)
+        listeners.append(listener)
+
+
+def remove_turn_stop_listener(listener: Callable[[], None]) -> None:
+    for event in _turn_cancellations.get():
+        listeners = getattr(event, "_turn_stop_listeners", None)
+        if isinstance(listeners, list) and listener in listeners:
+            listeners.remove(listener)
+
+
+def _notify_turn_stop(events: tuple[Event, ...]) -> None:
+    for event in events:
+        listeners = getattr(event, "_turn_stop_listeners", None)
+        if isinstance(listeners, list):
+            delattr(event, "_turn_stop_listeners")
+            for listener in listeners:
+                listener()
 
 
 def remaining_turn_timeout(timeout_s: float) -> float:
@@ -88,6 +114,7 @@ async def await_with_cancel(
         raise
     finally:
         stopped.set()
+        _notify_turn_stop(events)
         _turn_cancellations.reset(token)
         _turn_deadline.reset(deadline_token)
 
@@ -114,10 +141,12 @@ def run_async_compat(coro: Coroutine[Any, Any, _T]) -> _T:
 
 
 __all__ = [
+    "add_turn_stop_listener",
     "await_with_cancel",
     "current_turn_cancel_events",
     "is_turn_deadline_elapsed",
     "raise_if_cancelled",
     "remaining_turn_timeout",
+    "remove_turn_stop_listener",
     "run_async_compat",
 ]
