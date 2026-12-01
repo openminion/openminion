@@ -411,6 +411,26 @@ def test_runtime_turn_request_rejects_unknown_profile_in_single_agent_mode() -> 
         )
 
 
+@pytest.mark.parametrize("agent_id", [None, "main"])
+def test_runtime_turn_request_uses_profile_key_when_name_differs(agent_id) -> None:
+    runtime = _RuntimeStub()
+    runtime.config.agents["main"].name = "Release Bot"
+    payload = {"message": "hi there", "session_id": "session-display-name"}
+    if agent_id:
+        payload["agent_id"] = agent_id
+
+    direct = runtime_turn_request_from_payload(runtime=runtime, payload=payload)
+    managed = runtime_turn_request_from_manager_request(
+        runtime=runtime,
+        request=build_manager_turn_request(payload, default_agent_id="main"),
+    )
+
+    assert direct.profile_agent_id == "main"
+    assert managed.profile_agent_id == "main"
+    assert direct.timeout_seconds > 0
+    assert managed.timeout_seconds > 0
+
+
 def test_runtime_turn_request_uses_runtime_level_overrides_for_timeout_floor() -> None:
     runtime = _RuntimeStub()
     runtime.config.agents[next(iter(runtime.config.agents.keys()))].provider = "openai"
