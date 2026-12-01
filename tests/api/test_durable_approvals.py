@@ -35,7 +35,7 @@ from openminion.base.config import (
 )
 from openminion.modules.session.approval import (
     append_approval_event,
-    correlate_approval_events,
+    group_approval_events,
 )
 from openminion.modules.tool.framework import build_registrar
 from tests._csc_fixtures import _csc_install_default_agent
@@ -93,6 +93,47 @@ def approval_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ApprovalEnv
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            tool_choice = payload.get("tool_choice")
+            forced = (
+                tool_choice.get("function", {}).get("name")
+                if isinstance(tool_choice, dict)
+                else ""
+            )
+            submit_tool = next(
+                (
+                    tool
+                    for tool in payload.get("tools") or []
+                    if tool["function"]["name"] == "submit_output"
+                ),
+                None,
+            )
+            if forced == "submit_output" and submit_tool is not None:
+                title = submit_tool["function"].get("parameters", {}).get("title")
+                if title == "ClosureJudgment":
+                    _send_json(
+                        self,
+                        _tool_call(
+                            "submit_output",
+                            {
+                                "satisfied": True,
+                                "next_action": "close",
+                                "final_answer": "LOCAL_FINAL_ANSWER",
+                            },
+                        ),
+                    )
+                    return
+                if title == "FinalizationStatus":
+                    _send_json(
+                        self,
+                        _tool_call(
+                            "submit_output",
+                            {
+                                "status": "final_answer",
+                                "reasoning": "answered",
+                            },
+                        ),
+                    )
+                    return
             offered = {item["function"]["name"] for item in payload.get("tools", [])}
             tool_seen = any(
                 message.get("role") == "tool" for message in payload["messages"]
@@ -934,7 +975,7 @@ def test_durable_resolution_typed_errors_and_session_isolation(approval_env):
     events, _complete = list_approval_events(
         None, session_id=session_a, runtime=runtime
     )
-    expired_record = correlate_approval_events(events, "ap-expired")
+    expired_record = group_approval_events(events)["ap-expired"]
     assert expired_record["resolved"] is not None
     assert expired_record["resolved"]["payload"]["outcome"] == "expired"
 
@@ -1066,6 +1107,6 @@ def test_concurrent_durable_resolution_settles_once(approval_env):
     events, _complete = list_approval_events(
         None, session_id=session_id, runtime=runtime
     )
-    record = correlate_approval_events(events, "ap-race")
+    record = group_approval_events(events)["ap-race"]
     assert record["resolved"] is not None
     assert record["resolved"]["payload"]["outcome"] in {"applied", "denied"}

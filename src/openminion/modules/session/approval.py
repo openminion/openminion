@@ -134,22 +134,9 @@ def group_approval_events(
         entry = grouped.setdefault(approval_id, {"requested": None, "resolved": None})
         current = entry[phase]
         candidate = dict(event)
-        if current is None or _prefer_event(candidate, current):
+        if current is None or _event_rank(candidate) > _event_rank(current):
             entry[phase] = candidate
     return grouped
-
-
-def correlate_approval_events(
-    events: Sequence[Mapping[str, Any]],
-    approval_id: str,
-) -> dict[str, dict[str, Any] | None]:
-    """Return the preferred requested/resolved event for one approval id."""
-    normalized_approval_id = str(approval_id or "").strip()
-    grouped = group_approval_events(events)
-    return grouped.get(
-        normalized_approval_id,
-        {"requested": None, "resolved": None},
-    )
 
 
 def parse_approval_instant(value: Any) -> datetime | None:
@@ -176,10 +163,6 @@ def approval_is_expired(
     if expires_at is None:
         return False
     return expires_at <= (now or datetime.now(timezone.utc))
-
-
-def _prefer_event(candidate: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
-    return _event_rank(candidate) > _event_rank(current)
 
 
 def _event_rank(event: Mapping[str, Any]) -> tuple[int, int]:
@@ -272,7 +255,6 @@ __all__ = [
     "approval_event_record",
     "approval_is_expired",
     "build_approval_event_payload",
-    "correlate_approval_events",
     "group_approval_events",
     "parse_approval_instant",
 ]

@@ -449,7 +449,6 @@ def _durable_resolution_payload(
         "agent_id": _approval_agent_id(
             active_runtime,
             requested_event=requested_event,
-            handle=None,
             session_id=session_id,
         ),
         "tool_name": str(requested_payload.get("tool_name", "") or ""),
@@ -575,18 +574,12 @@ def _record_expired_resolution(
 def _approval_agent_id(
     active_runtime: Any,
     *,
-    requested_event: Mapping[str, Any] | None,
-    handle: Any,
+    requested_event: Mapping[str, Any],
     session_id: str,
 ) -> str:
-    if requested_event is not None:
-        agent_id = str(requested_event["payload"].get("agent_id", "") or "").strip()
-        if agent_id:
-            return agent_id
-    if handle is not None:
-        agent_id = str(getattr(handle, "agent_id", "") or "").strip()
-        if agent_id:
-            return agent_id
+    agent_id = str(requested_event["payload"].get("agent_id", "") or "").strip()
+    if agent_id:
+        return agent_id
     session = active_runtime.sessions.get_session(session_id)
     return str(getattr(session, "owner_agent_id", "") or "").strip()
 

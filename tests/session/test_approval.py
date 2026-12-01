@@ -9,7 +9,6 @@ from openminion.modules.session.approval import (
     approval_canonical_event_id,
     approval_is_expired,
     build_approval_event_payload,
-    correlate_approval_events,
     group_approval_events,
     parse_approval_instant,
 )
@@ -129,7 +128,7 @@ def test_consent_preview_over_bound_is_rejected():
         )
 
 
-def test_group_and_correlate_prefer_canonical_rows():
+def test_group_approval_events_prefers_canonical_rows():
     legacy_requested = {
         "id": 1,
         "canonical_event_id": None,
@@ -167,21 +166,17 @@ def test_group_and_correlate_prefer_canonical_rows():
     )
     assert grouped["ap-1"]["requested"] == canonical_requested
     assert grouped["ap-1"]["resolved"] == canonical_resolved
-    record = correlate_approval_events(
+    record = group_approval_events(
         [
             legacy_requested,
             canonical_requested,
             legacy_resolved,
             canonical_resolved,
-        ],
-        "ap-1",
-    )
+        ]
+    )["ap-1"]
     assert record["requested"] == canonical_requested
     assert record["resolved"] == canonical_resolved
-    assert correlate_approval_events([unrelated], "missing") == {
-        "requested": None,
-        "resolved": None,
-    }
+    assert group_approval_events([unrelated]).get("missing") is None
 
 
 def test_append_approval_event_uses_the_logical_key():
