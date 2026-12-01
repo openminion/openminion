@@ -90,7 +90,7 @@ def _make_event(
     )
 
 
-def test_audit_event_has_exactly_ten_fields() -> None:
+def test_audit_event_has_exactly_eleven_fields() -> None:
     expected = {
         "kind",
         "actor_ref",
@@ -102,9 +102,10 @@ def test_audit_event_has_exactly_ten_fields() -> None:
         "artifact_refs",
         "redaction_mode",
         "immutable",
+        "aggregate",
     }
     assert set(AuditEvent.__dataclass_fields__.keys()) == expected
-    assert len(AuditEvent.__dataclass_fields__) == 10
+    assert len(AuditEvent.__dataclass_fields__) == 11
 
 
 def test_audit_event_is_frozen_dataclass() -> None:

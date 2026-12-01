@@ -7,6 +7,17 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- The runtime manager kill switch persists typed `intervention_issued` records
+  through the existing controlplane `cp_audit_events` store via a durable
+  `AuditLog` adapter: one event per active trace plus one aggregate event for
+  every kill, including when no traces are active. The brain `SafetyService.kill`
+  persists one session/trace event, marked aggregate only when no session is
+  supplied. Both writes are attempted best-effort: ordinary sink failures are
+  logged and, for the manager, surfaced as a bounded runtime event without
+  blocking the kill. Cancellation and other control-flow exceptions propagate
+  only after kill state and cleanup complete. Records carry actor, target,
+  trace/session, policy, redaction and immutable facts (Refs #913).
+
 - Add `memctl consolidate --session-id ... --agent-id ... --target-scope agent:<agent-id>`
   to run one manual memory-consolidation cycle through the existing coordinator,
   eligibility checker, extraction, merge and write owners. It reports the

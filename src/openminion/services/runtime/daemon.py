@@ -163,6 +163,7 @@ def build_runtime_manager(runtime: "RuntimeFacade") -> Any:
         sweep_interval_seconds=5,
         on_runtime_event=_on_runtime_event,
         on_agent_evict=_on_agent_evict,
+        audit_log=getattr(runtime, "durable_audit_log", None),
     )
     manager.start()
     return manager

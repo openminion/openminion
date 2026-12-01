@@ -124,6 +124,7 @@ def test_build_brain_runner_bundle_uses_brain_runtime_db_and_artifact_ownership(
         _env=None,
         _vector_sync=None,
         _terminal_capture_writer=None,
+        _audit_log=None,
         _sandbox_runner=sandbox_runner,
         _security_lab_runner=security_lab_runner,
         _identity_security_lab_facts=lambda: {},
