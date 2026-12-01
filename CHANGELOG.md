@@ -7,11 +7,15 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Preserve accepted Pydantic argument contracts through SDK tool
-  sanitizing and execution. Alias-only inputs remain usable; recursive checks
-  follow only fields and nested values present in the actual `model_dump()`
-  output, so excluded fields do not discard unrelated transformed values.
-  Transformed values are retained without an extra validation pass (Refs #454).
+- Add `memctl consolidate --session-id ... --agent-id ... --target-scope agent:<agent-id>`
+  to run one manual memory-consolidation cycle through the existing coordinator,
+  eligibility checker, extraction, merge and write owners. It reports the
+  eligibility reason and its manual-only gating contract, `--force` bypasses the
+  manual idle/rate-limit thresholds and says so, and `--json` emits the typed
+  cycle facts. No live rate-limit probe is supplied, each invocation uses a fresh
+  in-memory state, and the manual marker is not durable, so repeated runs re-read
+  the store, concurrent runs are not serialized end to end, and the scheduled
+  `task.consolidate_memory` maintenance path is unchanged (Refs #915).
 
 - Fail closed when the adaptive closure judge raises: the turn is marked `unverified`
   and stopped with `act_closure_unverified` instead of completing without a verdict;
@@ -27,6 +31,16 @@ This file tracks package-facing release notes for `openminion`.
   isolation sandbox, and must only receive trusted source. This change does not certify
   the remaining providers and does not make the explicit adapter safe for untrusted
   source (Refs #907).
+
+- The runtime approval producer now writes bounded canonical
+  `approval.requested` and `approval.resolved` session events with `agent_id`,
+  `live`, and a deterministic `approval:<id>:<phase>` key, while readers keep
+  accepting legacy rows without that key. `GET /v1/approvals/pending?session_id=...`
+  reads the configured session store, lists unresolved and non-expired requests
+  with their live status, and reports `complete=false` instead of silently
+  truncating a large approval history. `POST /v1/approvals/resume` records a
+  durable-only decision after a restart with `live=false`; that record creates
+  no grant, runs no tool, and does not resume the turn (Refs #910).
 
 - Add `openminion sessions timeline <session-id>` (alias `openminion session timeline`)
   and the `/timeline` slash command: a compact chronology built from the
@@ -138,6 +152,11 @@ This file tracks package-facing release notes for `openminion`.
   legacy hash-only, malformed, root-changed, or version-changed cache entries instead
   of returning empty or stale-root symbol maps (Refs #825).
 
+- Preserve accepted Pydantic argument contracts through SDK tool
+  sanitizing and execution. Alias-only inputs remain usable; recursive checks
+  follow only fields and nested values present in the actual `model_dump()`
+  output, so excluded fields do not discard unrelated transformed values.
+  Transformed values are retained without an extra validation pass (Refs #454).
 
 ## Current package line - 2026-11-21
 

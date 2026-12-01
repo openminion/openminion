@@ -89,7 +89,14 @@ results; those are separate from LLM usage observations.
 Action-policy confirmations reach `approval_callback` before tool execution.
 Returning true grants that invocation once; false or a callback failure prevents
 execution. Without a callback, the interactive confirmation flow remains in
-place. Submitted turns deliver the same request through approval stream events.
+place. Submitted turns deliver the same request through approval stream events
+and persist bounded `approval.requested` and `approval.resolved` session events
+with a canonical `approval:<id>:<phase>` key. A durable-only resume after the
+live handle is gone records the decision with `live=false`; it creates no grant,
+runs no tool, and does not resume the turn. Readers keep accepting legacy
+approval rows without the canonical key, and a pending read reports
+`complete=false` when its bounded event scan does not reach the session
+high-water mark.
 
 Which `@tool` functions get a confirmation depends on how they are declared.
 Under the default action policy:
