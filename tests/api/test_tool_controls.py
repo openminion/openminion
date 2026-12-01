@@ -30,6 +30,72 @@ def sdk_tools(tmp_path, monkeypatch):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             requests.append(request)
+            tool_choice = request.get("tool_choice")
+            forced_name = (
+                tool_choice.get("function", {}).get("name")
+                if isinstance(tool_choice, dict)
+                else ""
+            )
+            submit_tool = next(
+                (
+                    item
+                    for item in request.get("tools", [])
+                    if item["function"]["name"] == "submit_output"
+                ),
+                None,
+            )
+            special_arguments = None
+            if forced_name == "submit_output" and submit_tool is not None:
+                schema = submit_tool["function"].get("parameters", {})
+                title = schema.get("title")
+                if title == "ClosureJudgment":
+                    special_arguments = {"satisfied": True, "next_action": "close"}
+                elif title == "FinalizationStatus":
+                    special_arguments = {
+                        "status": "final_answer",
+                        "reasoning": "answered",
+                    }
+            if special_arguments is not None:
+                body = json.dumps(
+                    {
+                        "id": "local-response",
+                        "object": "chat.completion",
+                        "model": "local",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "local-submit",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "submit_output",
+                                                "arguments": json.dumps(
+                                                    special_arguments
+                                                ),
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 5,
+                            "completion_tokens": 5,
+                            "total_tokens": 10,
+                        },
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             names = [item["function"]["name"] for item in request.get("tools", [])]
             name = next(
                 (

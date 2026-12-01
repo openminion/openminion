@@ -117,6 +117,8 @@ class _FakeServices:
     runner: Any = None
     closure_judgment: ClosureJudgment | None = None
     closure_disposition: str | None = None
+    closure_error: Exception | None = None
+    closure_apply_error: Exception | None = None
 
     def save_state(self, *, state: WorkingState) -> None:
         del state
@@ -198,12 +200,16 @@ class _FakeServices:
 
     def evaluate_turn_closure(self, **kwargs) -> ClosureJudgment:
         del kwargs
+        if self.closure_error is not None:
+            raise self.closure_error
         if self.closure_judgment is not None:
             return self.closure_judgment
         return ClosureJudgment(satisfied=True, next_action="close")
 
     def apply_closure_judgment(self, *, state, judgment) -> str:
         del state, judgment
+        if self.closure_apply_error is not None:
+            raise self.closure_apply_error
         if self.closure_disposition is not None:
             return self.closure_disposition
         return "close"
@@ -814,6 +820,180 @@ def test_act_adaptive_final_text_fail_closes_without_typed_finalization_contract
     assert result.action_result is not None
     assert result.action_result.error is not None
     assert result.action_result.error.code == "act_finalization_contract_missing"
+
+
+def test_act_adaptive_closure_exception_marks_unverified_and_stops() -> None:
+    llm_client = _FakeLLMClient(responses=[])
+    executor = _FakeCommandExecutor()
+    ctx, services = _ctx(llm_client, executor)
+    services.closure_error = RuntimeError("closure judge unavailable")
+
+    result = ActLoopMode()._result_from_outcome(
+        ctx,
+        outcome=AdaptiveToolLoopOutcome(
+            profile_name="general_adaptive_v1",
+            mode_name="act_adaptive",
+            termination_reason=ADAPTIVE_TERM_FINAL_TEXT,
+            state=AdaptiveToolLoopState(
+                scratchpad={
+                    "adaptive.tool_results": [
+                        {"tool_name": "web.search", "ok": True, "content": "search"},
+                    ]
+                }
+            ),
+            allowed_tools=frozenset({"web.search"}),
+            final_text="A completed answer.",
+        ),
+    )
+
+    assert result.status == "error"
+    assert "unverified" in str(result.message or "")
+    assert "Inspect the closure judge" in str(result.message or "")
+    assert "closure judge unavailable" not in str(result.message or "")
+    assert result.action_result is not None
+    assert result.action_result.error is not None
+    assert result.action_result.error.code == "act_closure_unverified"
+    assert result.action_result.outputs["closure.verdict"] == "unverified"
+    assert result.action_result.error.details["closure_reason_code"] == (
+        "closure_judge_exception"
+    )
+    assert result.action_result.error.details["closure_error_type"] == "RuntimeError"
+    assert "closure judge unavailable" not in str(result.action_result.outputs)
+    assert "closure judge unavailable" not in str(result.action_result.error.details)
+    assert "closure judge unavailable" not in str(result.action_result.error.message)
+    assert result.judgment is None
+
+
+def test_act_adaptive_closure_apply_exception_marks_unverified_and_stops() -> None:
+    llm_client = _FakeLLMClient(responses=[])
+    executor = _FakeCommandExecutor()
+    ctx, services = _ctx(llm_client, executor)
+    services.closure_apply_error = RuntimeError("apply judge failed")
+
+    result = ActLoopMode()._result_from_outcome(
+        ctx,
+        outcome=AdaptiveToolLoopOutcome(
+            profile_name="general_adaptive_v1",
+            mode_name="act_adaptive",
+            termination_reason=ADAPTIVE_TERM_FINAL_TEXT,
+            state=AdaptiveToolLoopState(
+                scratchpad={
+                    "adaptive.tool_results": [
+                        {"tool_name": "web.search", "ok": True, "content": "search"},
+                    ]
+                }
+            ),
+            allowed_tools=frozenset({"web.search"}),
+            final_text="A completed answer.",
+        ),
+    )
+
+    assert result.status == "error"
+    assert result.action_result is not None
+    assert result.action_result.error is not None
+    assert result.action_result.error.code == "act_closure_unverified"
+    assert result.action_result.outputs["closure.verdict"] == "unverified"
+    assert result.action_result.error.details["closure_reason_code"] == (
+        "closure_judge_exception"
+    )
+    assert result.action_result.error.details["closure_error_type"] == "RuntimeError"
+    assert "apply judge failed" not in str(result.action_result.outputs)
+    assert "apply judge failed" not in str(result.action_result.error.details)
+
+
+def test_act_adaptive_closure_exception_bounds_and_hides_judge_text() -> None:
+    secret = "SYNTHETIC-CLOSURE-SECRET"
+    llm_client = _FakeLLMClient(responses=[])
+    executor = _FakeCommandExecutor()
+    ctx, services = _ctx(llm_client, executor)
+    services.closure_error = RuntimeError(secret + ("x" * 10_000))
+
+    result = ActLoopMode()._result_from_outcome(
+        ctx,
+        outcome=AdaptiveToolLoopOutcome(
+            profile_name="general_adaptive_v1",
+            mode_name="act_adaptive",
+            termination_reason=ADAPTIVE_TERM_FINAL_TEXT,
+            state=AdaptiveToolLoopState(
+                scratchpad={
+                    "adaptive.tool_results": [
+                        {"tool_name": "web.search", "ok": True, "content": "search"},
+                    ]
+                }
+            ),
+            allowed_tools=frozenset({"web.search"}),
+            final_text="A completed answer.",
+        ),
+    )
+
+    assert result.action_result is not None
+    assert result.action_result.error is not None
+    observed = " ".join(
+        [
+            str(result.message or ""),
+            str(result.action_result.outputs),
+            str(result.action_result.error.details),
+            str(result.action_result.error.message or ""),
+        ]
+    )
+    assert secret not in observed
+    assert "closure_reason_code" in result.action_result.error.details
+    assert result.action_result.error.details["closure_error_type"] == "RuntimeError"
+
+
+def test_act_adaptive_closure_exception_marks_blocked_outcome_unverified() -> None:
+    llm_client = _FakeLLMClient(responses=[])
+    executor = _FakeCommandExecutor()
+    ctx, services = _ctx(llm_client, executor)
+    services.closure_error = RuntimeError("closure judge unavailable")
+
+    closed_result, blocked_action = ActLoopMode()._maybe_close_from_blocked_outcome(
+        ctx,
+        telemetry_payload={},
+        message="budget exhausted before a final answer",
+        code="act_adaptive_budget_exhausted",
+        status_detail="done",
+        closed_flag="adaptive.exhaustion_closed_by_closure_gate",
+        profile_name="general_adaptive_v1",
+    )
+
+    assert closed_result is None
+    assert blocked_action.outputs["closure.verdict"] == "unverified"
+    assert blocked_action.error is not None
+    assert blocked_action.error.code == "act_adaptive_budget_exhausted"
+    assert blocked_action.error.details["closure_reason_code"] == (
+        "closure_judge_exception"
+    )
+    assert blocked_action.error.details["closure_error_type"] == "RuntimeError"
+    assert "closure judge unavailable" not in str(blocked_action.outputs)
+
+
+def test_act_adaptive_blocked_closure_exception_through_result_from_outcome() -> None:
+    llm_client = _FakeLLMClient(responses=[])
+    executor = _FakeCommandExecutor()
+    ctx, services = _ctx(llm_client, executor)
+    services.closure_error = RuntimeError("closure judge unavailable")
+    outcome = _failure_outcome("budget_exhausted")
+    outcome.state.scratchpad["budget_answer_only_finalization_forced"] = True
+    outcome.state.scratchpad["adaptive.tool_results"] = [
+        {"tool_name": "web.search", "ok": True, "content": "search ok"},
+        {"tool_name": "web.fetch", "ok": True, "content": "fetch ok"},
+        {"tool_name": "web.fetch", "ok": True, "content": "fetch ok 2"},
+    ]
+
+    result = ActLoopMode()._result_from_outcome(ctx, outcome=outcome)
+
+    assert result.status == "waiting_user"
+    assert "budget exhausted" in str(result.message or "")
+    assert result.action_result is not None
+    assert result.action_result.error is not None
+    assert result.action_result.error.code == "act_adaptive_budget_exhausted"
+    assert result.action_result.outputs["closure.verdict"] == "unverified"
+    assert result.action_result.error.details["closure_reason_code"] == (
+        "closure_judge_exception"
+    )
+    assert result.action_result.error.details["closure_error_type"] == "RuntimeError"
+    assert "closure judge unavailable" not in str(result.action_result.outputs)
 
 
 def test_act_adaptive_direct_tool_closure_failed_returns_specific_error() -> None:

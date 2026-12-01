@@ -3,7 +3,10 @@ import time
 from datetime import datetime
 from typing import Any
 
+from openminion.modules.brain.tools.schema import runtime_tool_scope
+
 from openminion.modules.brain.adapters.llm.request import (
+    _context_manifest,
     _insert_retry_system_message,
 )
 from openminion.modules.brain.bootstrap.context import _inject_decide_prompt_contract
@@ -464,7 +467,7 @@ def decide(
     entry_scope: dict[str, Any] = {
         "act_profile": act_profile,
         "execution_target_kind": target_kind,
-        "metadata": {"session_id": state.session_id},
+        "metadata": runtime_tool_scope(state),
     }
     tool_specs, supports_seed_response = build_entry_tool_specs(
         runner,
@@ -483,7 +486,7 @@ def decide(
         runner,
         tool_specs,
         explicit_runtime_tools,
-        metadata={"session_id": state.session_id},
+        metadata=entry_scope["metadata"],
     )
     if forced_tools:
         forced = {str(name).strip() for name in forced_tools if str(name).strip()}
@@ -517,14 +520,12 @@ def decide(
             for spec in tool_specs
             if str(getattr(spec, "name", "") or "").strip() == "plan"
         ]
-    runtime_tool_names = {
-        str(spec.name or "").strip()
-        for spec in tool_specs
-        if str(spec.name or "").strip()
-    }
+    runtime_tool_names = {spec.name for spec in tool_specs}
     runtime_tool_schemas = [
         item
-        for item in _runner_delegate("_collect_runtime_tool_schemas", runner)
+        for item in _runner_delegate(
+            "_collect_runtime_tool_schemas", runner, metadata=entry_scope["metadata"]
+        )
         if str(item.get("name", "") or "").strip() in runtime_tool_names
     ]
     hints: dict[str, Any] = {
@@ -624,6 +625,7 @@ def decide(
     has_real_tools = any(spec.name != "clarify" for spec in tool_specs)
     entry_metadata: dict[str, Any] = {
         "purpose": "entry",
+        "context_llm_call_id": _context_manifest(context).get("llm_call_id"),
         "mode_name": "act",
         "agent_id": state.agent_id,
         "trace_id": state.trace_id,
@@ -664,7 +666,7 @@ def decide(
                     model=model,
                     tool_choice="auto" if tool_specs else "none",
                     max_output_tokens=budget_max_tokens,
-                    metadata=entry_metadata,
+                    metadata={**entry_metadata, "llm_call_id": call_id},
                 )
             except Exception as exc:  # noqa: BLE001
                 if isinstance(exc, TaskContextBudgetError):
@@ -891,13 +893,12 @@ def decide(
         return task_error
 
     if last_detection.path == "clarify":
-        decision = RespondDecision(
+        return RespondDecision(
             confidence=0.5,
             reason_code="entry_clarify",
             respond_kind="clarify",
             question=last_detection.clarify_question,
         )
-        return decision
     if last_detection.path == "respond":
         decision = _respond_decision(
             confidence=0.5,

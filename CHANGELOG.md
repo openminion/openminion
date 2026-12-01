@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-11-23
+Last updated: 2026-11-26
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -12,6 +12,87 @@ This file tracks package-facing release notes for `openminion`.
   follow only fields and nested values present in the actual `model_dump()`
   output, so excluded fields do not discard unrelated transformed values.
   Transformed values are retained without an extra validation pass (Refs #454).
+
+- Fail closed when the adaptive closure judge raises: the turn is marked `unverified`
+  and stopped with `act_closure_unverified` instead of completing without a verdict;
+  blocked outcomes keep their blocked result. The reason is a bounded structured code
+  and exception type, not raw provider text. Inspect the closure judge before retrying
+  because earlier tool side effects may exist (Refs #905).
+
+- Remove `pyodide` from the selectable sandbox registry and from the
+  `modules/runtime/sandboxes` and `services/runtime/sandboxes` package exports.
+  `build_sandbox_adapter("pyodide")` now rejects it as an unknown sandbox. The explicit
+  `modules.runtime.sandboxes.pyodide` adapter remains available for callers that
+  intentionally accept its trust boundary; it runs Deno with `--allow-all`, is not an
+  isolation sandbox, and must only receive trusted source. This change does not certify
+  the remaining providers and does not make the explicit adapter safe for untrusted
+  source (Refs #907).
+
+- Add `openminion sessions timeline <session-id>` (alias `openminion session timeline`)
+  and the `/timeline` slash command: a compact chronology built from the
+  configured session store's messages, recorded tool results in the outbound
+  message transcript (tool name, reported outcome, and an optional bounded
+  error code; tool data, content, and error text are not included), approval
+  prompts, agent switches, and recorded outcome and observation events, with
+  `--limit` (default 500, maximum 5000) and `--json`; empty sessions exit 0
+  (Refs #891).
+
+- `CortensorProvider` now honors `tool_call_strategy` for fallback tool-call parsing
+  when tools are declared (`supports_fallback_tool_calling(tool_call_strategy)`) instead
+  of hardcoding `fallback_enabled=False`, and forwards
+  `http_client_for_config(self._http_client, config)` in `openai_chat` mode so pooled
+  HTTP connection reuse matches completion mode while preserving native tool-call
+  precedence and `native`/no-tools behavior (Refs #862).
+
+- Respect directory boundaries in `find`/`search` file globs: a single `*` no longer
+  crosses a separator, `**` recurses to any depth, character classes and ranges match like
+  `fnmatch` without matching `/`, and hidden, pruning and limit behaviour is unchanged
+  (Refs #492).
+
+- `openminion time <subcommand>` now works for all nine registered operations
+  (`time.now`, `time.in_zone`, `time.convert`, `time.parse_iso`, `time.diff`,
+  `time.format`, `time.start_of_day`, `time.end_of_day`, `time.next_cron`) on the
+  default daemon route. One declaration in the `time` manifest drives both the direct
+  tool schema lookup and the runtime-direct exposure mapping, so each name returns its
+  own live parameters and executes under the existing `time` exposure boundary. An
+  explicitly requested declared command that is not registered is refused instead of
+  falling back to another candidate. The model-facing `time` tool remains `time.now`,
+  no profiles or model-facing `time.*` aliases are added, and the schema route stays
+  session-blind while inproc activations stay process-local (Refs #751).
+
+- `SQLiteSessionStore(":memory:")` and `PostgresSessionStore(":memory:")` now remove
+  only the temporary storage directory they created on `close()` (idempotently across
+  repeated calls) and clean up owned resources (`_owned_temp_root`, owned default
+  `artifactctl`, and owned SQLite `record_store`) when construction fails at any stage,
+  without masking `close()` or initialization exceptions or deleting caller-supplied
+  paths (Refs #857).
+
+- A new request that is too long to seed verbatim as the task objective (over the
+  12,000-character `TASK_CONTEXT_MAX_CHARS` bound, with no model-supplied
+  `task_update`) now gets its own clarify decision instead of the generic
+  `invalid_task_context_update` restate question: reason code
+  `task_context_capacity_exceeded`, a `brain.task_context.rejected` event with that
+  reason, and a question that states the request's length and the task-context limit
+  for a verbatim seed. The bound, the task state left by the rejection and every other
+  task-update validation reason are unchanged; nothing is truncated. Carrying the
+  reason to response metadata and handling it before SDK output coercion are separate,
+  held work (Refs #804).
+
+- Security repair projects expose only their admitted delegation modes and reject
+  unsupported delegation modes before requesting approval. Generic delegation and
+  execution-time permission checks remain unchanged. Denied calls retain their
+  acknowledgement message without becoming pending approvals or replay commands.
+- `AgentProfileConfig.default_channel` and `_parse_agent_profiles` now default to
+  `"console"` when the `default_channel` key is omitted (matching `openminion config init`
+  so programmatic `APIRuntime.from_config(...)` turns succeed without specifying
+  `default_channel`), while preserving explicitly supplied values (including empty or
+  non-string inputs) unchanged (Refs #864).
+
+- `_permission_finding` in `openminion doctor` and `run_security_validate` now skips
+  POSIX `stat.S_IWOTH` world-writable warnings on Windows (`os.name == "nt"`), reporting
+  an informational finding that Windows POSIX mode bits are not assessed and that this
+  check does not inspect or verify Windows ACL safety, while preserving missing-path and
+  POSIX world-writable diagnostics unchanged (Refs #863).
 
 - `import_omx` and `export_omx` now confine table payload paths inside `omx_dir`
   (normalizing Windows separators while rejecting `..` escapes, absolute paths, and
@@ -38,6 +119,11 @@ This file tracks package-facing release notes for `openminion`.
   review evidence, exact writable files, a failing baseline and independent child
   review bind the candidate; separate operator application and a fresh source
   follow-up remain required for resolution.
+
+- Project-scoped skills can be bound to an explicit local repository at ingest.
+  Admitted skills appear in that repository's runtime catalog and Focus details,
+  with the same scope boundary on selection and resource reads. Discovery remains
+  read-only, approval stays explicit, and cross-owner skill IDs are rejected.
 
 - The PostgreSQL pool options are emitted as the factory's own `pool_size` and
   `pool_max_overflow`, so `storage.postgres_pool_min` / `postgres_pool_max` reach the pool
@@ -71,6 +157,11 @@ This file tracks package-facing release notes for `openminion`.
   exact-boundary instants are physically purged on both backends without altering
   supersession protection or candidate/artifact-edge cleanup (Refs #824).
 
+- The context manifest and the `context.manifest.created` payload now carry the context-budget stage's identity
+  outcome as counts, `identity_budget = {truncated, cap_tokens, used_tokens}` (that stage's own estimates for the
+  rendered identity, including caller `instructions`; never the text, and not the earlier renderer or the final
+  request). Older manifests leave the fields `None` and still emit `identity_budget: {}`, so an unmeasured identity
+  is not reported as untruncated. No budget, cap or permission behaviour changes. (Refs #811)
 
 - The shared `PromptBlockKind` literal now includes `self_awareness` and `memory`,
   `segments_to_messages` merges `cache_invalidation_refs` across combined system
@@ -79,6 +170,13 @@ This file tracks package-facing release notes for `openminion`.
   and `memory` system segments pass LLM request adaptation and `Agent.run` before
   the final user `turn_input` while keeping bucket ordering, roles, cache/provenance
   metadata, secret redaction, and budget caps intact (Refs #483).
+
+- `memctl` now derives the default configuration when the implicit default
+  `memory.yaml` is absent, instead of failing with `FileNotFoundError` on a fresh
+  home where nothing has created the file. The derivation covers the CLI's own
+  default invocation only: it does not open or imply any other configured runtime
+  memory store. An explicit path or `MEMCTL_CONFIG` naming a missing file still
+  fails, and a present file is parsed exactly as before (Refs #805).
 
 - PostgreSQL runtime and in-place module schema ownership checks now verify base-schema
   storage engine tables (`core_events`, `core_sidecar_rows`, `sidecar_ingest_log`) before
