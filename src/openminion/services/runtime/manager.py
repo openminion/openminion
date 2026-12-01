@@ -440,8 +440,7 @@ class AgentRuntimeManager:
             aggregate_trace_id="runtime:manager:kill",
             aggregate_session_id="runtime:manager",
         )
-        if self._audit_log is None:
-            return 0
+        if self._audit_log is None: return 0
         outcome = runtime_audit.record_audit_events_best_effort(
             events, audit_log=self._audit_log
         )
