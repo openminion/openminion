@@ -8,6 +8,11 @@ from threading import Event
 from types import SimpleNamespace
 from typing import Any
 
+from openminion.api.operations import turn_control as turn_control_operations
+from openminion.api.operations.turn_control import (
+    _terminal_index,
+    remember_turn_identity,
+)
 from openminion.api.routes.contracts import APIRouteContext
 from openminion.api.routes.turn_control import handle_request
 from openminion.services.runtime.turn_input import (
@@ -76,6 +81,7 @@ class _Runtime:
             gateway=SimpleNamespace(api_turn_timeout_seconds=1)
         )
         self.closed = False
+        self.close_calls = 0
 
     def resolve_agent_service(self, agent_id: str, overrides=None):  # noqa: ANN001
         del agent_id, overrides
@@ -87,6 +93,7 @@ class _Runtime:
 
     def close(self) -> None:
         self.closed = True
+        self.close_calls += 1
 
 
 def _ctx(runtime: _Runtime) -> APIRouteContext:
@@ -248,3 +255,100 @@ def test_redirect_uses_steering_queue_order_and_active_scope() -> None:
     control = _call(runtime, "GET", "/v1/turns/queue-trace")
     assert control is not None and control.status == HTTPStatus.CONFLICT
     assert control.payload["error"]["code"] == "turn_terminal"
+
+
+def test_terminal_identity_is_scoped_to_the_owning_runtime() -> None:
+    runtime_a = _Runtime()
+    handle = _Handle(trace_id="scoped-trace")
+    runtime_a.runtime_manager.handles[handle.trace_id] = handle
+    assert _call(runtime_a, "POST", "/v1/turns/scoped-trace/pause") is not None
+    handle.terminal.set()
+    runtime_a.runtime_manager.handles.pop(handle.trace_id)
+
+    runtime_b = _Runtime()
+    unknown = _call(runtime_b, "GET", "/v1/turns/scoped-trace")
+    assert unknown is not None and unknown.status == HTTPStatus.NOT_FOUND
+    assert unknown.payload["error"]["code"] == "trace_not_found"
+    own = _call(runtime_a, "GET", "/v1/turns/scoped-trace")
+    assert own is not None and own.status == HTTPStatus.CONFLICT
+    assert own.payload["error"]["code"] == "turn_terminal"
+
+
+def test_terminal_identity_is_bounded_metadata_not_handle_history() -> None:
+    manager = _Manager()
+    for index in range(70):
+        handle = _Handle(trace_id=f"bounded-{index}")
+        remember_turn_identity(manager, handle)
+    index = _terminal_index(manager)
+    assert len(index) == 64
+    assert "bounded-0" not in index
+    assert "bounded-69" in index
+    assert all(isinstance(value, tuple) and len(value) == 2 for value in index.values())
+    assert all(not hasattr(value, "cancel_event") for value in index.values())
+
+
+def test_disposed_runtime_loses_terminal_identity() -> None:
+    runtime_a = _Runtime()
+    handle = _Handle(trace_id="disposed-trace")
+    runtime_a.runtime_manager.handles[handle.trace_id] = handle
+    assert _call(runtime_a, "GET", "/v1/turns/disposed-trace") is not None
+    handle.terminal.set()
+    runtime_a.runtime_manager.handles.pop(handle.trace_id)
+    assert (
+        _call(runtime_a, "GET", "/v1/turns/disposed-trace").status
+        == HTTPStatus.CONFLICT
+    )
+
+    runtime_b = _Runtime()
+    assert (
+        _call(runtime_b, "GET", "/v1/turns/disposed-trace").status
+        == HTTPStatus.NOT_FOUND
+    )
+    del runtime_a
+
+
+def test_redirect_keeps_the_resolved_runtime_open_through_enqueue(monkeypatch) -> None:
+    runtime = _Runtime()
+    handle = _Handle(trace_id="lifetime-trace")
+    runtime.runtime_manager.handles[handle.trace_id] = handle
+    observed_closed: list[bool] = []
+    enqueue = runtime.turn_input_queue.enqueue
+
+    def recording_enqueue(**kwargs):  # noqa: ANN003
+        observed_closed.append(runtime.closed)
+        return enqueue(**kwargs)
+
+    monkeypatch.setattr(runtime.turn_input_queue, "enqueue", recording_enqueue)
+    monkeypatch.setattr(
+        turn_control_operations,
+        "_resolve",
+        lambda *_args, **_kwargs: (
+            runtime.runtime_manager,
+            runtime,
+            True,
+        ),
+    )
+    response = _call(
+        runtime,
+        "POST",
+        "/v1/turns/lifetime-trace/redirect",
+        {"instruction": "keep this runtime alive"},
+    )
+    assert response is not None and response.status == HTTPStatus.ACCEPTED
+    assert observed_closed == [False]
+    assert runtime.close_calls == 1
+
+
+def test_redirect_rejects_cancelled_turn() -> None:
+    runtime = _Runtime()
+    handle = _Handle(trace_id="redirect-cancelled")
+    handle.cancel_event.set()
+    runtime.runtime_manager.handles[handle.trace_id] = handle
+    response = _call(
+        runtime,
+        "POST",
+        "/v1/turns/redirect-cancelled/redirect",
+        {"instruction": "too late"},
+    )
+    assert response is not None and response.status == HTTPStatus.CONFLICT
+    assert response.payload["error"]["code"] == "turn_cancelled"

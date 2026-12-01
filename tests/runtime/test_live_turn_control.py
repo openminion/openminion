@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass, field
 from threading import Event, Thread
 from time import monotonic, sleep
 
@@ -232,3 +233,134 @@ def test_cancel_settles_a_pending_approval() -> None:
     assert approved == [False]
     assert events[-1]["phase"] == "resolved"
     assert events[-1]["outcome"] == "cancelled"
+
+
+@dataclass
+class _BoundaryHandle:
+    cancel_event: Event = field(default_factory=Event)
+    trace_id: str = "boundary-trace"
+    session_id: str = "session-1"
+    agent_id: str = "agent-1"
+
+    def current_phase_status(self) -> dict | None:
+        return None
+
+    def result(self, timeout_s: float | None = None) -> object:
+        del timeout_s
+        raise TimeoutError
+
+
+def _paused_worker_control() -> tuple[_BoundaryHandle, object]:
+    handle = _BoundaryHandle()
+    control = control_for_handle(handle)
+    control.pause()
+    return handle, control
+
+
+def test_inherited_deadline_releases_paused_worker() -> None:
+    from openminion.modules.runtime.sync import await_with_cancel
+
+    handle, control = _paused_worker_control()
+    started = Event()
+    exited = Event()
+
+    def worker() -> None:
+        started.set()
+        try:
+            control.wait_at_boundary()
+        except asyncio.CancelledError:
+            exited.set()
+
+    async def run() -> None:
+        with pytest.raises(TimeoutError):
+            await await_with_cancel(
+                asyncio.to_thread(worker),
+                timeout_s=0.2,
+                cancel_event=handle.cancel_event,
+            )
+
+    asyncio.run(run())
+    assert started.is_set()
+    assert exited.wait(2)
+
+
+def test_parent_cancellation_releases_paused_worker() -> None:
+    from openminion.modules.runtime.sync import await_with_cancel
+
+    handle, control = _paused_worker_control()
+    parent_cancel = Event()
+    started = Event()
+    exited = Event()
+
+    def worker() -> None:
+        started.set()
+        try:
+            control.wait_at_boundary()
+        except asyncio.CancelledError:
+            exited.set()
+
+    async def run() -> None:
+        async def inner() -> None:
+            await await_with_cancel(
+                asyncio.to_thread(worker),
+                timeout_s=10,
+                cancel_event=handle.cancel_event,
+            )
+
+        try:
+            await await_with_cancel(
+                inner(),
+                timeout_s=10,
+                cancel_event=parent_cancel,
+            )
+        except (RuntimeError, asyncio.CancelledError):
+            pass
+
+    thread = Thread(target=lambda: asyncio.run(run()), daemon=True)
+    thread.start()
+    assert started.wait(2)
+    parent_cancel.set()
+    thread.join(timeout=3)
+    assert not thread.is_alive()
+    assert exited.wait(2)
+
+
+def test_manager_deadline_releases_paused_worker_and_cleans_up() -> None:
+    from openminion.modules.runtime.sync import await_with_cancel
+
+    ready = Event()
+    started = Event()
+    exited = Event()
+    control_holder: list = []
+
+    def worker() -> None:
+        assert ready.wait(3)
+        started.set()
+        try:
+            control_holder[0].wait_at_boundary()
+        except asyncio.CancelledError:
+            exited.set()
+
+    def execute(_request, _emit, cancel_event):  # noqa: ANN001
+        return asyncio.run(
+            await_with_cancel(
+                asyncio.to_thread(worker),
+                timeout_s=0.2,
+                cancel_event=cancel_event,
+            )
+        )
+
+    manager = AgentRuntimeManager(turn_executor=execute)
+    try:
+        _submit(manager, "manager-deadline")
+        handle = manager.get_turn_handle("manager-deadline")
+        assert handle is not None
+        control_holder.append(control_for_handle(handle))
+        control_holder[0].pause()
+        ready.set()
+        response = handle.result(timeout_s=3)
+        assert response.errors
+        assert exited.wait(2)
+        assert _wait_for(lambda: manager.get_turn_handle("manager-deadline") is None)
+    finally:
+        manager.shutdown()

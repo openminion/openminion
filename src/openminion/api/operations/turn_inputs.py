@@ -219,12 +219,16 @@ def redirect_turn_input(
     path: str,
     trace_id: str,
     instruction: str,
+    runtime: APIRuntime | None = None,
 ) -> RouteResult:
     """Enqueue one live-turn redirect through the steering admission path."""
-    resolved = _resolve_runtime_for_queue(ctx, path=path)
-    if isinstance(resolved, RouteResult):
-        return resolved
-    runtime, own_runtime = resolved
+    if runtime is None:
+        resolved = _resolve_runtime_for_queue(ctx, path=path)
+        if isinstance(resolved, RouteResult):
+            return resolved
+        runtime, own_runtime = resolved
+    else:
+        own_runtime = False
     try:
         handle = runtime.runtime_manager.get_turn_handle(trace_id)
         if handle is None:
