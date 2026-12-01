@@ -51,9 +51,6 @@ RuntimeEventHook = Callable[[str, dict[str, Any]], None]
 AgentCreateHook = Callable[[str], None]
 AgentEvictHook = Callable[[str, str], None]
 
-_AUDIT_LOG = logging.getLogger(__name__)
-
-
 class _ConcurrencyLimiter:
     def __init__(self, limit: int) -> None:
         self._limit = max(1, int(limit))
@@ -440,13 +437,14 @@ class AgentRuntimeManager:
             aggregate_trace_id="runtime:manager:kill",
             aggregate_session_id="runtime:manager",
         )
-        if self._audit_log is None: return 0
+        if self._audit_log is None:
+            return 0
         outcome = runtime_audit.record_audit_events_best_effort(
             events, audit_log=self._audit_log
         )
         if outcome.failure is None:
             return 0
-        _AUDIT_LOG.warning(
+        logging.getLogger(__name__).warning(
             "runtime.audit.persist.failed failed=%d error=%s",
             outcome.failed,
             outcome.failure,
