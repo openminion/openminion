@@ -465,24 +465,31 @@ class AgentRuntimeManager:
             handles = list(self._traces.values())
         for handle in handles:
             self.cancel_turn(handle.trace_id)
-        audit_failed = self._record_kill_audit(handles, datetime.now(UTC))
-        self._emit(
-            "runtime.manager.kill",
-            {
-                "active_traces": len(handles),
-                "at": _utc_now_iso(),
-                "audit_failures": audit_failed,
-                "native_lifecycle_emitted": True,
-            },
-        )
-        self._emit_lifecycle(
-            event_type="component.crashed",
-            component=self._runtime_manager_component(),
-            reason="kill_switch",
-            status=RUNTIME_TURN_STATUS_ERROR,
-            metrics={"active_traces": len(handles)},
-        )
-        self.shutdown(grace_s=grace_s)
+        audit_failed: int | None = None
+        try:
+            audit_failed = self._record_kill_audit(handles, datetime.now(UTC))
+        finally:
+            # Cancellation and other control-flow exceptions still run the
+            # existing kill facts and shutdown before they escape.
+            try:
+                self._emit(
+                    "runtime.manager.kill",
+                    {
+                        "active_traces": len(handles),
+                        "at": _utc_now_iso(),
+                        "audit_failures": audit_failed,
+                        "native_lifecycle_emitted": True,
+                    },
+                )
+                self._emit_lifecycle(
+                    event_type="component.crashed",
+                    component=self._runtime_manager_component(),
+                    reason="kill_switch",
+                    status=RUNTIME_TURN_STATUS_ERROR,
+                    metrics={"active_traces": len(handles)},
+                )
+            finally:
+                self.shutdown(grace_s=grace_s)
 
     def _sweeper_loop(self) -> None:
         while not self._stop_event.is_set():

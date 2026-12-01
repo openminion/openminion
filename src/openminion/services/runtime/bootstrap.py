@@ -10,6 +10,7 @@ from openminion.base.config import AgentProfileConfig, ConfigManager, OpenMinion
 from openminion.base.config.core import resolve_default_agent_id
 from openminion.base.config.env import EnvironmentConfig
 from openminion.modules.artifact.refs import create_default_artifactctl
+from openminion.services.brain.factory.adapter import create_safety_api
 from openminion.services.runtime.plugins import PluginManifest, PluginRegistry
 from openminion.services.runtime.a2a_delegate import A2aRuntimeDelegateAdapter
 from openminion.modules.storage.runtime.idempotency_store import IdempotencyStore
@@ -752,7 +753,7 @@ def build_brain_runner_bundle(service: Any) -> Any:
         tool_registry=service._tools,
         tool_resources=getattr(runtime_handle, "tool_resources", {}),
     )
-    safety_api = bridge_module.create_safety_api_for_service(service)
+    safety_api = create_safety_api(mode=service.mode, audit_log=service._audit_log)
     skill_api = bridge_module.create_skill_api(
         mode=service.mode,
         db_dir=db_dir,

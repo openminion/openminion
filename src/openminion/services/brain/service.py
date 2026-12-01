@@ -35,7 +35,6 @@ from openminion.services.brain.factory.adapter import (
     create_memory_api,
     create_policy_api,
     create_safety_api,
-    create_safety_api_for_service,  # noqa: F401  (bootstrap helper re-export)
     create_session_api,
     create_skill_api,
     create_tool_api,

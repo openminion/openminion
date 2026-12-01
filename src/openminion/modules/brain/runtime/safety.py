@@ -176,12 +176,15 @@ class SafetyService:
                     metadata=dict(metadata or {}),
                 )
             )
-            self._emit_event(self._events[-1])
-            self._record_kill_audit(
-                session_id=session_id,
-                metadata=dict(metadata or {}),
-            )
-            self._state = SafetyState.KILLED
+            try:
+                self._emit_event(self._events[-1])
+                self._record_kill_audit(
+                    session_id=session_id,
+                    metadata=dict(metadata or {}),
+                )
+            finally:
+                # Cancellation must not leave the terminal kill state behind.
+                self._state = SafetyState.KILLED
             return True
 
     def panic(

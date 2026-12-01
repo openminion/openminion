@@ -622,6 +622,7 @@ class RuntimeProfilesMixin:
                 runtime_memory_assembly=memory_assembly,
                 sandbox_runner=self.sandbox_runner,
                 security_lab_runner=self.security_lab_runner,
+                audit_log=self.durable_audit_log,
             )
             agent_service = cast(AgentService, service)
             self._bind_runtime_handle(agent_service, self)

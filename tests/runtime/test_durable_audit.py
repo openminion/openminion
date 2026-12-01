@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import threading
+from asyncio import CancelledError
 from datetime import UTC, datetime
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -18,7 +18,7 @@ from openminion.modules.runtime.audit import (
     AuditEvent,
     AuditRetentionUnsupportedError,
 )
-from openminion.services.brain.factory.adapter import create_safety_api_for_service
+from openminion.services.brain.factory.adapter import create_safety_api
 from openminion.services.runtime import AgentRuntimeManager, TurnRequest, TurnResponse
 
 
@@ -56,6 +56,41 @@ def _blocking_executor(started: threading.Event):
 def _fast_executor(req, emit_chunk, cancel_event):  # noqa: ANN001
     del emit_chunk, cancel_event
     return TurnResponse(final_text=f"done:{req.trace_id}")
+
+
+class _FailingStore:
+    def put_audit(self, event: object) -> None:
+        del event
+        raise RuntimeError("audit store unavailable")
+
+    def list_audit(self, **kwargs: object) -> list[dict[str, object]]:
+        del kwargs
+        return []
+
+    def close(self) -> None:
+        return
+
+
+class _CancellingStore:
+    def put_audit(self, event: object) -> None:
+        del event
+        raise CancelledError
+
+    def list_audit(self, **kwargs: object) -> list[dict[str, object]]:
+        del kwargs
+        return []
+
+    def close(self) -> None:
+        return
+
+
+class _RecordingTelemetry:
+    def __init__(self) -> None:
+        self.events: list[tuple[object, ...]] = []
+
+    def emit_canonical_event(self, *args: object, **kwargs: object) -> bool:
+        self.events.append((*args, kwargs))
+        return True
 
 
 def test_durable_adapter_round_trips_typed_event(tmp_path: Path) -> None:
@@ -184,18 +219,6 @@ def test_repeated_kill_does_not_duplicate_per_trace_events(tmp_path: Path) -> No
 def test_audit_failure_does_not_block_kill_and_is_observable(
     tmp_path: Path,
 ) -> None:
-    class _FailingStore:
-        def put_audit(self, event: object) -> None:
-            del event
-            raise RuntimeError("audit store unavailable")
-
-        def list_audit(self, **kwargs: object) -> list[dict[str, object]]:
-            del kwargs
-            return []
-
-        def close(self) -> None:
-            return
-
     failed: object = _FailingStore()
     events: list[tuple[str, dict[str, object]]] = []
     manager = AgentRuntimeManager(
@@ -231,14 +254,9 @@ def test_safety_kill_persists_session_trace_event_and_keeps_telemetry(
     tmp_path: Path,
 ) -> None:
     store, log = _open_log(tmp_path / "cp.db")
-    telemetry: list[tuple[object, ...]] = []
+    telemetry = _RecordingTelemetry()
 
-    class _Telemetry:
-        def emit_canonical_event(self, *args: object, **kwargs: object) -> bool:
-            telemetry.append((*args, kwargs))
-            return True
-
-    service = SafetyService(telemetryctl=_Telemetry(), audit_log=log)
+    service = SafetyService(telemetryctl=telemetry, audit_log=log)
 
     assert service.kill(
         session_id="session-1",
@@ -246,7 +264,7 @@ def test_safety_kill_persists_session_trace_event_and_keeps_telemetry(
         metadata={"trace_id": "trace-1", "turn_id": "turn-1"},
     )
     assert service.state is SafetyState.KILLED
-    assert telemetry and telemetry[0][2] == "safety.preempted"
+    assert telemetry.events and telemetry.events[0][2] == "safety.preempted"
 
     records = [event for _event_id, event in log.iter_records()]
     assert len(records) == 1
@@ -257,11 +275,76 @@ def test_safety_kill_persists_session_trace_event_and_keeps_telemetry(
     store.close()
 
 
-def test_safety_api_factory_wires_service_audit_log(tmp_path: Path) -> None:
-    store, log = _open_log(tmp_path / "cp.db")
-    service = create_safety_api_for_service(
-        SimpleNamespace(mode="local", _audit_log=log)
+def test_kill_switch_cancellation_completes_shutdown_then_propagates() -> None:
+    started = threading.Event()
+    events: list[tuple[str, dict[str, object]]] = []
+    manager = AgentRuntimeManager(
+        turn_executor=_blocking_executor(started),
+        audit_log=ControlPlaneAuditLog(lambda: _CancellingStore()),
+        on_runtime_event=lambda event_type, payload: events.append(
+            (event_type, payload)
+        ),
     )
+    manager.start()
+    handle = manager.submit_turn(
+        TurnRequest(
+            trace_id="trace-1",
+            agent_id="agent-1",
+            session_id="session-1",
+            input_text="a",
+        )
+    )
+    assert started.wait(2)
+
+    with pytest.raises(CancelledError):
+        manager.kill_switch(grace_s=1)
+
+    handle.result(timeout_s=3)
+    names = [event_type for event_type, _payload in events]
+    assert "runtime.manager.kill" in names
+    assert "runtime.manager.audit_failed" not in names
+    kill_payload = dict(events[names.index("runtime.manager.kill")][1])
+    assert kill_payload["audit_failures"] is None
+    with pytest.raises(RuntimeError):
+        manager.submit_turn(
+            TurnRequest(
+                trace_id="trace-after-kill",
+                agent_id="agent-1",
+                session_id="session-1",
+                input_text="x",
+            )
+        )
+
+
+def test_safety_kill_survives_ordinary_audit_failure() -> None:
+    telemetry = _RecordingTelemetry()
+    service = SafetyService(
+        telemetryctl=telemetry,
+        audit_log=ControlPlaneAuditLog(lambda: _FailingStore()),
+    )
+
+    assert service.kill(session_id="session-1", metadata={"trace_id": "trace-1"})
+    assert service.state is SafetyState.KILLED
+    assert telemetry.events and telemetry.events[0][2] == "safety.preempted"
+
+
+def test_safety_kill_cancellation_keeps_killed_state_then_propagates() -> None:
+    telemetry = _RecordingTelemetry()
+    service = SafetyService(
+        telemetryctl=telemetry,
+        audit_log=ControlPlaneAuditLog(lambda: _CancellingStore()),
+    )
+
+    with pytest.raises(CancelledError):
+        service.kill(session_id="session-1", metadata={"trace_id": "trace-1"})
+
+    assert service.state is SafetyState.KILLED
+    assert telemetry.events and telemetry.events[0][2] == "safety.preempted"
+
+
+def test_safety_api_factory_passes_audit_log(tmp_path: Path) -> None:
+    store, log = _open_log(tmp_path / "cp.db")
+    service = create_safety_api(mode="local", audit_log=log)
 
     assert service.kill(session_id="session-2", metadata={"trace_id": "trace-2"})
 

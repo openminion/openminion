@@ -21,7 +21,7 @@ from openminion.base.constants import (
 from openminion.base.logging import configure_logging
 from openminion.api.core.lifecycle import close_runtime_infrastructure
 from openminion.modules.llm.providers.factory import build_runtime_llm_handle
-from openminion.modules.controlplane.runtime.audit import build_controlplane_audit_log
+from openminion.modules.controlplane import build_controlplane_audit_log
 from openminion.modules.storage.runtime import (
     build_runtime_storage,
     resolve_database_path,
