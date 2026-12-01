@@ -5,7 +5,6 @@ from typing import Any
 
 from openminion.api.config import close_api_runtime_if_owned, resolve_api_runtime
 from openminion.api.runtime import APIRuntime
-from openminion.api.operations.turn_control import remember_turn_identity
 from openminion.services.runtime.daemon import turn_chunk_to_dict, turn_response_to_dict
 
 
@@ -39,12 +38,6 @@ def open_turn_submission(
     )
     try:
         runtime_handle = active_runtime.submit_turn(payload=body)
-        terminal_handle = getattr(runtime_handle, "handle", None)
-        if terminal_handle is not None:
-            remember_turn_identity(
-                active_runtime.runtime_manager,
-                terminal_handle,
-            )
         return TurnSubmission(
             active_runtime=active_runtime,
             own_runtime=own_runtime,

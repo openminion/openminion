@@ -16,11 +16,9 @@ from threading import Event, RLock
 from typing import Any, Protocol
 
 from openminion.modules.runtime.sync import (
-    add_turn_stop_listener,
     current_turn_cancel_events,
     raise_if_cancelled,
     remaining_turn_timeout,
-    remove_turn_stop_listener,
 )
 
 __all__ = [
@@ -120,22 +118,17 @@ class LiveTurnControl:
 
     def wait_at_boundary(self) -> None:
         """Block until resume while the inherited turn context can still stop."""
-        listener = self._wake.set
-        add_turn_stop_listener(listener)
-        try:
-            while True:
-                raise_if_cancelled()
-                if self._handle.cancel_event.is_set():
-                    raise asyncio.CancelledError("Turn cancelled.")
-                with self._lock:
-                    if self._state is LiveTurnControlState.PAUSE_REQUESTED:
-                        self._state = LiveTurnControlState.PAUSED
-                    if self._state is not LiveTurnControlState.PAUSED:
-                        return
-                self._wake.wait(timeout=remaining_turn_timeout(0.05))
-                self._wake.clear()
-        finally:
-            remove_turn_stop_listener(listener)
+        while True:
+            raise_if_cancelled()
+            if self._handle.cancel_event.is_set():
+                raise asyncio.CancelledError("Turn cancelled.")
+            with self._lock:
+                if self._state is LiveTurnControlState.PAUSE_REQUESTED:
+                    self._state = LiveTurnControlState.PAUSED
+                if self._state is not LiveTurnControlState.PAUSED:
+                    return
+            self._wake.wait(timeout=remaining_turn_timeout(0.05))
+            self._wake.clear()
 
     def _raise_if_uncontrollable(self, action: str) -> None:
         if self._handle.cancel_event.is_set():

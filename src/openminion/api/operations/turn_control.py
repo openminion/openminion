@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
 from collections.abc import Callable
 from http import HTTPStatus
-from threading import RLock
 from typing import Any, cast
 
 from openminion.api.core.deps import resolve_runtime_manager
@@ -17,15 +15,11 @@ from openminion.api.routes.contracts import (
     runtime_unavailable_route_result,
 )
 from openminion.api.runtime import APIRuntime
-from openminion.modules.runtime.constants import LIVE_TURN_TERMINAL_IDENTITY_LIMIT
 from openminion.modules.runtime.live_turn_control import (
     LiveTurnControl,
     LiveTurnControlError,
     control_for_handle,
 )
-
-_TERMINAL_INDEX_ATTRIBUTE = "_live_turn_terminal_index"
-_terminal_index_lock = RLock()
 
 _ERROR_STATUS = {
     "turn_terminal": HTTPStatus.CONFLICT,
@@ -46,34 +40,8 @@ def _resolve(
         return runtime_unavailable_route_result(path=path, exc=exc)
 
 
-def _terminal_index(manager: Any) -> OrderedDict[str, tuple[str, str]]:
-    index = getattr(manager, _TERMINAL_INDEX_ATTRIBUTE, None)
-    if not isinstance(index, OrderedDict):
-        index = OrderedDict()
-        setattr(manager, _TERMINAL_INDEX_ATTRIBUTE, index)
-    return index
-
-
-def remember_turn_identity(manager: Any, handle: Any) -> None:
-    """Keep bounded terminal identity with the manager that owns the trace."""
-    trace_id = str(handle.trace_id or "").strip()
-    if not trace_id:
-        return
-    with _terminal_index_lock:
-        index = _terminal_index(manager)
-        index[trace_id] = (
-            str(handle.session_id or "").strip(),
-            str(handle.agent_id or "").strip(),
-        )
-        index.move_to_end(trace_id)
-        while len(index) > LIVE_TURN_TERMINAL_IDENTITY_LIMIT:
-            index.popitem(last=False)
-
-
 def _released_control_result(*, manager: Any, path: str, trace_id: str) -> RouteResult:
-    with _terminal_index_lock:
-        known = str(trace_id or "").strip() in _terminal_index(manager)
-    if known:
+    if cast(Any, manager).is_terminal_trace(trace_id):
         return error_route_result(
             HTTPStatus.CONFLICT,
             code="turn_terminal",
@@ -173,7 +141,6 @@ def turn_state(ctx: APIRouteContext, *, path: str, trace_id: str) -> RouteResult
             return _released_control_result(
                 manager=manager, path=path, trace_id=trace_id
             )
-        remember_turn_identity(manager, handle)
         control = control_for_handle(handle)
         return RouteResult(
             status=HTTPStatus.OK,
@@ -246,7 +213,6 @@ def _control_action(
             return _released_control_result(
                 manager=manager, path=path, trace_id=trace_id
             )
-        remember_turn_identity(manager, handle)
         control = control_for_handle(handle)
         try:
             snapshot = transition(control)
@@ -291,7 +257,6 @@ def redirect_turn(
             return _released_control_result(
                 manager=manager, path=path, trace_id=trace_id
             )
-        remember_turn_identity(manager, handle)
         snapshot = control_for_handle(handle).snapshot()
         if snapshot["cancel_requested"]:
             return error_route_result(
@@ -324,7 +289,6 @@ def redirect_turn(
 __all__ = [
     "pause_turn",
     "redirect_turn",
-    "remember_turn_identity",
     "resume_turn",
     "turn_state",
 ]

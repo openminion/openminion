@@ -36,7 +36,10 @@ from openminion.modules.telemetry.lifecycle import (
     build_runtime_manager_component_identity,
 )
 from .events import emit_runtime_operation
-from .constants import RUNTIME_HEARTBEAT_INTERVAL_SECONDS
+from .constants import (
+    RUNTIME_HEARTBEAT_INTERVAL_SECONDS,
+    TURN_TERMINAL_TRACE_LIMIT,
+)
 from .turn_handle import TurnHandle
 
 from openminion.base.time import utc_now_iso as _utc_now_iso
@@ -147,6 +150,7 @@ class AgentRuntimeManager:
         self._lock = RLock()
         self._instances: OrderedDict[str, _AgentInstance] = OrderedDict()
         self._traces: dict[str, TurnHandle] = {}
+        self._terminal_traces: dict[str, None] = {}
         self._limiter = _ConcurrencyLimiter(self._max_global_concurrency)
         self._stop_event = Event()
         self._started = False
@@ -300,6 +304,13 @@ class AgentRuntimeManager:
             return None
         with self._lock:
             return self._traces.get(normalized)
+
+    def is_terminal_trace(self, trace_id: str) -> bool:
+        normalized = str(trace_id or "").strip()
+        if not normalized:
+            return False
+        with self._lock:
+            return normalized in self._terminal_traces
 
     def get_active_turn_handle(
         self,
@@ -762,6 +773,9 @@ class AgentRuntimeManager:
             if instance.agent_id in self._instances:
                 self._instances.move_to_end(instance.agent_id)
             self._traces.pop(request.trace_id, None)
+            self._terminal_traces[request.trace_id] = None
+            while len(self._terminal_traces) > TURN_TERMINAL_TRACE_LIMIT:
+                self._terminal_traces.pop(next(iter(self._terminal_traces)), None)
         self._emit(
             f"runtime.turn.{status}",
             {

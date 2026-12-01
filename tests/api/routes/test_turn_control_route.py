@@ -9,12 +9,13 @@ from types import SimpleNamespace
 from typing import Any
 
 from openminion.api.operations import turn_control as turn_control_operations
-from openminion.api.operations.turn_control import (
-    _terminal_index,
-    remember_turn_identity,
-)
 from openminion.api.routes.contracts import APIRouteContext
 from openminion.api.routes.turn_control import handle_request
+from openminion.services.runtime import (
+    AgentRuntimeManager,
+    TurnRequest,
+    TurnResponse,
+)
 from openminion.services.runtime.turn_input import (
     TurnInputIntent,
     TurnInputQueue,
@@ -53,10 +54,14 @@ class _Sessions:
 class _Manager:
     def __init__(self) -> None:
         self.handles: dict[str, _Handle] = {}
+        self.terminal_traces: set[str] = set()
         self.active = True
 
     def get_turn_handle(self, trace_id: str) -> _Handle | None:
         return self.handles.get(trace_id)
+
+    def is_terminal_trace(self, trace_id: str) -> bool:
+        return str(trace_id or "").strip() in self.terminal_traces
 
     def get_active_turn_handle(
         self, *, trace_id: str, session_id: str, agent_id: str
@@ -121,6 +126,12 @@ def _call(
     )
 
 
+def _finish(runtime: _Runtime, handle: _Handle) -> None:
+    handle.terminal.set()
+    runtime.runtime_manager.handles.pop(handle.trace_id)
+    runtime.runtime_manager.terminal_traces.add(handle.trace_id)
+
+
 def test_state_reports_queued_and_running_admission_and_pause_resume() -> None:
     runtime = _Runtime()
     handle = _Handle(trace_id="live-trace")
@@ -157,8 +168,7 @@ def test_terminal_and_unknown_traces_return_typed_errors_without_resume() -> Non
     runtime.runtime_manager.handles[handle.trace_id] = handle
     assert _call(runtime, "POST", "/v1/turns/terminal-trace/pause") is not None
 
-    handle.terminal.set()
-    runtime.runtime_manager.handles.pop(handle.trace_id)
+    _finish(runtime, handle)
 
     for action in ("pause", "resume"):
         response = _call(runtime, "POST", f"/v1/turns/terminal-trace/{action}")
@@ -249,8 +259,7 @@ def test_redirect_uses_steering_queue_order_and_active_scope() -> None:
     assert not_active.payload["error"]["code"] == "turn_not_active"
 
     assert _call(runtime, "GET", "/v1/turns/queue-trace") is not None
-    handle.terminal.set()
-    runtime.runtime_manager.handles.pop(handle.trace_id)
+    _finish(runtime, handle)
     runtime.runtime_manager.active = True
     control = _call(runtime, "GET", "/v1/turns/queue-trace")
     assert control is not None and control.status == HTTPStatus.CONFLICT
@@ -262,8 +271,7 @@ def test_terminal_identity_is_scoped_to_the_owning_runtime() -> None:
     handle = _Handle(trace_id="scoped-trace")
     runtime_a.runtime_manager.handles[handle.trace_id] = handle
     assert _call(runtime_a, "POST", "/v1/turns/scoped-trace/pause") is not None
-    handle.terminal.set()
-    runtime_a.runtime_manager.handles.pop(handle.trace_id)
+    _finish(runtime_a, handle)
 
     runtime_b = _Runtime()
     unknown = _call(runtime_b, "GET", "/v1/turns/scoped-trace")
@@ -274,17 +282,33 @@ def test_terminal_identity_is_scoped_to_the_owning_runtime() -> None:
     assert own.payload["error"]["code"] == "turn_terminal"
 
 
-def test_terminal_identity_is_bounded_metadata_not_handle_history() -> None:
-    manager = _Manager()
-    for index in range(70):
-        handle = _Handle(trace_id=f"bounded-{index}")
-        remember_turn_identity(manager, handle)
-    index = _terminal_index(manager)
-    assert len(index) == 64
-    assert "bounded-0" not in index
-    assert "bounded-69" in index
-    assert all(isinstance(value, tuple) and len(value) == 2 for value in index.values())
-    assert all(not hasattr(value, "cancel_event") for value in index.values())
+def test_terminal_identity_is_bounded_membership_not_handle_history() -> None:
+    def execute(request, _emit, _cancel_event):  # noqa: ANN001
+        return TurnResponse(final_text=request.input_text)
+
+    manager = AgentRuntimeManager(turn_executor=execute)
+    try:
+        for index in range(70):
+            handle = manager.submit_turn(
+                TurnRequest(
+                    trace_id=f"bounded-{index}",
+                    agent_id="agent-1",
+                    session_id="session-1",
+                    input_text="work",
+                )
+            )
+            handle.result(timeout_s=3)
+        assert manager.is_terminal_trace("bounded-69") is True
+        assert manager.is_terminal_trace("bounded-0") is False
+        assert manager.get_turn_handle("bounded-69") is None
+    finally:
+        manager.shutdown()
+
+    disposed = AgentRuntimeManager(turn_executor=execute)
+    try:
+        assert disposed.is_terminal_trace("bounded-69") is False
+    finally:
+        disposed.shutdown()
 
 
 def test_disposed_runtime_loses_terminal_identity() -> None:
@@ -292,8 +316,7 @@ def test_disposed_runtime_loses_terminal_identity() -> None:
     handle = _Handle(trace_id="disposed-trace")
     runtime_a.runtime_manager.handles[handle.trace_id] = handle
     assert _call(runtime_a, "GET", "/v1/turns/disposed-trace") is not None
-    handle.terminal.set()
-    runtime_a.runtime_manager.handles.pop(handle.trace_id)
+    _finish(runtime_a, handle)
     assert (
         _call(runtime_a, "GET", "/v1/turns/disposed-trace").status
         == HTTPStatus.CONFLICT
