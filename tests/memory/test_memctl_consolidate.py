@@ -9,6 +9,7 @@ loader, the memory service, the SQLite store and its audit sink, and
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -184,6 +185,9 @@ def _consolidate(*args: str):
     return CliRunner().invoke(memory_cli._build_app(), ["consolidate", *args])
 
 
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def _rendered(result: Any) -> str:
     stderr = getattr(result, "stderr", None)
     if not isinstance(stderr, str):
@@ -193,7 +197,7 @@ def _rendered(result: Any) -> str:
             if isinstance(stderr_bytes, (bytes, bytearray))
             else ""
         )
-    return result.output + stderr
+    return _ANSI_ESCAPE.sub("", result.output + stderr)
 
 
 def _base_args(db_path: Path) -> list[str]:
