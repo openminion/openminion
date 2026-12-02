@@ -268,6 +268,7 @@ class BrainBridgeService(BrainBridgeTurnMixin, AgentService):
         runtime_memory_assembly: Any | None = None,
         sandbox_runner: Any | None = None,
         security_lab_runner: Any | None = None,
+        audit_log: Any | None = None,
     ) -> None:
         super().__init__(
             config=config,
@@ -296,6 +297,7 @@ class BrainBridgeService(BrainBridgeTurnMixin, AgentService):
             sandbox_runner=sandbox_runner,
             security_lab_runner=security_lab_runner,
         )
+        self._audit_log = audit_log
         self._init_bridge_telemetry(config=config, telemetryctl=telemetryctl)
         self._context = BrainBridgeContext(
             home_paths=self._home_paths,

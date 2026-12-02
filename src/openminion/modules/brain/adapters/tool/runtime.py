@@ -4,7 +4,7 @@ from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Iterator, Mapping, cast
+from typing import TYPE_CHECKING, Any, Iterator, Mapping
 
 from openminion.base.config import resolve_data_root, resolve_home_root
 from openminion.base.config.env import resolve_environment_config
@@ -39,7 +39,6 @@ from .command_metadata import (
     _extract_runtime_message_ref,
     _first_non_empty,
     _inject_runtime_message_ref,
-    _merge_orchestration_context_metadata,
     _orchestration_metadata_from_command,
     _runtime_permissions_from_command,
     _runtime_workspace_from_command,
@@ -62,13 +61,13 @@ from .policy_context import (
     _agent_id_from_policy,
     _apply_agent_command_policy,
     _apply_reactions_default_policy,
+    _prepare_tool_policy,
     _background_write_authorized,
     _build_policy_adapter,
     _permission_mode_origin,
     _coerce_policy,
     _is_confirm_required_code,
     _policy_context_metadata,
-    _tool_run_policy,
     _resolve_auto_confirm,
     _runtime_background_write_authorization_enabled,
     _runtime_env_from_policy,
@@ -81,13 +80,15 @@ from .results import (
     run_runtime_tool,
     run_tool_spec,
 )
-from .workspace_policy import workspace_context_policy
 
 if TYPE_CHECKING:
     from .execution_context import ToolExecutionContextBuilder
 
 _WORKSPACE_OVERRIDE: ContextVar[Path | None] = ContextVar(
     "openminion_tool_workspace_override", default=None
+)
+_REPOSITORY_ROOT: ContextVar[str | None] = ContextVar(
+    "openminion_repository_root", default=None
 )
 _ADDED_WORKSPACE_ROOTS: ContextVar[tuple[Path, ...]] = ContextVar(
     "openminion_tool_added_workspace_roots",
@@ -128,6 +129,10 @@ def _availability_error(
             details=dict(exc.details or {}),
         )
     return None
+
+
+def current_repository_root() -> str | None:
+    return _REPOSITORY_ROOT.get()
 
 
 class ToolAdapter:
@@ -244,29 +249,6 @@ class ToolAdapter:
             ),
             exposure_service=getattr(self.registry, "exposure_service", None),
         )
-
-    def _project_execution_context(
-        self,
-        policy: Policy,
-        *,
-        session_id: str,
-        orchestration_metadata: dict[str, Any],
-        replay_confirmation_metadata: dict[str, str],
-    ) -> None:
-        policy_raw = getattr(policy, "raw", None)
-        if not isinstance(policy_raw, dict):
-            return
-        policy_raw["agent_id"] = self.agent_id
-        _merge_orchestration_context_metadata(policy_raw, orchestration_metadata)
-        context_metadata = cast(dict[str, Any], policy_raw["context_metadata"])
-        context_metadata.setdefault("agent_id", self.agent_id)
-        self._build_execution_context_builder().project_security_lab(
-            context_metadata, session_id
-        )
-        scan_context = _SECURITY_SCAN_CONTEXT.get()
-        if scan_context is not None:
-            context_metadata["security_scan_context"] = scan_context
-        context_metadata.update(replay_confirmation_metadata)
 
     def close(self) -> None:
         if self.secret_service is not None:
@@ -392,9 +374,10 @@ class ToolAdapter:
         *,
         added_roots: tuple[Path, ...] = (),
         security_scan_context: str | None = None,
+        repository_root: str | None = None,
     ) -> Iterator[None]:
-        workspace = Path(workspace_root).expanduser()
-        workspace_token = _WORKSPACE_OVERRIDE.set(workspace)
+        workspace_token = _WORKSPACE_OVERRIDE.set(Path(workspace_root).expanduser())
+        repository_token = _REPOSITORY_ROOT.set(repository_root)
         roots_token = _ADDED_WORKSPACE_ROOTS.set(
             tuple(Path(root).expanduser().resolve() for root in added_roots)
         )
@@ -402,6 +385,7 @@ class ToolAdapter:
         try:
             yield
         finally:
+            _REPOSITORY_ROOT.reset(repository_token)
             _SECURITY_SCAN_CONTEXT.reset(scan_token)
             _ADDED_WORKSPACE_ROOTS.reset(roots_token)
             _WORKSPACE_OVERRIDE.reset(workspace_token)
@@ -436,33 +420,33 @@ class ToolAdapter:
             spec = runtime_tool
             runtime_tool = None
         try:
-            policy_for_run = workspace_context_policy(
+            policy_for_run = _prepare_tool_policy(
                 self.policy,
-                args=args,
                 parent=self.workspace_root,
-                requested=requested_workspace,
                 active=_WORKSPACE_OVERRIDE.get(),
                 added_roots=_ADDED_WORKSPACE_ROOTS.get(),
+                task_manager=self.task_manager,
+                agent_id=self.agent_id,
+                builder=self._build_execution_context_builder(),
+                scan_context=_SECURITY_SCAN_CONTEXT.get(),
+                args=args,
+                requested_workspace=requested_workspace,
+                spec=spec,
+                runtime_message_ref=runtime_message_ref,
+                tool_name=tool_name,
+                session_id=session_id,
+                orchestration_metadata=orchestration_metadata,
+                replay_confirmation_metadata=replay_confirmation_metadata,
             )
-        except ValueError as exc:
+        except (ValueError, ToolRuntimeError) as exc:
             return _error_envelope(
                 status=BRAIN_STATE_ERROR,
-                summary="Invalid runtime workspace context",
-                code="INVALID_RUNTIME_CONTEXT",
+                summary="Tool policy blocked execution",
+                code=exc.code
+                if isinstance(exc, ToolRuntimeError)
+                else "INVALID_RUNTIME_CONTEXT",
                 message=str(exc),
             )
-        policy_for_run = _tool_run_policy(
-            policy_for_run,
-            runtime_message_ref=runtime_message_ref,
-            spec=spec if isinstance(spec, ToolSpec) else None,
-            tool_name=tool_name,
-        )
-        self._project_execution_context(
-            policy_for_run,
-            session_id=session_id,
-            orchestration_metadata=orchestration_metadata,
-            replay_confirmation_metadata=replay_confirmation_metadata,
-        )
         if runtime_tool is not None:
             return self._execute_openminion_runtime_tool(
                 tool=runtime_tool,
@@ -495,9 +479,10 @@ class ToolAdapter:
                 capabilities=getattr(spec, "capabilities", None),
             )
         try:
-            args_model = spec.args_model
-            if hasattr(args_model, "model_validate"):
-                validated_args = validate_model_tool_args(args, args_model, tool_name)
+            if hasattr(spec.args_model, "model_validate"):
+                validated_args = validate_model_tool_args(
+                    args, spec.args_model, tool_name
+                )
             else:
                 validated_args = dict(args)
         except (TypeError, ValueError) as exc:
@@ -605,13 +590,12 @@ class ToolAdapter:
         ctx = RuntimeContext(
             policy=policy_for_run,
             workspace=effective_workspace_root,
+            repository_root=current_repository_root(),
             run_root=run_root,
             env=env_owner,
             scope=policy_for_run.max_scope(),
             confirm=auto_confirm,
             repositories=build_runtime_repositories(context_metadata=context_metadata),
-            logs=[],
-            artifacts=[],
             safety_adapter=AllowAllSafetyAdapter(),
             policy_adapter=policy_adapter,
             skill_api=self.skill_api,
@@ -937,7 +921,6 @@ class ToolAdapter:
                 "source": str(getattr(result, "source", "") or "openminion"),
             }
         )
-        summary = content if ok else error_message or content or "Tool execution failed"
         error_code = ""
         error_details: dict[str, Any] = {}
         if isinstance(data, Mapping):
@@ -963,22 +946,17 @@ class ToolAdapter:
             )
             if replay is not None:
                 return replay
-        status = BRAIN_ACTION_STATUS_SUCCESS
-        if not ok:
-            status = (
-                BRAIN_ACTION_STATUS_NEEDS_USER
-                if requires_confirm
-                else BRAIN_STATE_ERROR
-            )
+        status = BRAIN_ACTION_STATUS_SUCCESS if ok else BRAIN_STATE_ERROR
+        if not ok and requires_confirm:
+            status = BRAIN_ACTION_STATUS_NEEDS_USER
         response: dict[str, Any] = {
             "status": status,
-            "summary": summary,
+            "summary": content
+            if ok
+            else error_message or content or "Tool execution failed",
             "outputs": outputs,
             "artifact_refs": _normalized_artifact_refs(
-                outputs.get("artifact_refs")
-                or outputs.get("artifacts")
-                or data.get("artifact_refs")
-                or data.get("artifacts")
+                outputs.get("artifact_refs") or outputs.get("artifacts")
             ),
             "memory_refs": [],
             "metrics": {

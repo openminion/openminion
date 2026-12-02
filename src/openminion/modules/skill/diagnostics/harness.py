@@ -6,6 +6,11 @@ from collections.abc import Mapping, Sequence
 
 import yaml
 
+from openminion.modules.skill.runtime.bundle_metadata import (
+    companion_metadata_unavailable_warning,
+    invocation_policy_warnings,
+    load_companion_metadata,
+)
 from openminion.modules.skill.runtime.parser import (
     build_recipe,
     front_matter_unknown_key_warnings,
@@ -93,7 +98,7 @@ def run_skill_harness(root: str | Path = ".") -> SkillHarnessReport:
             error_count=1,
             results=(),
             global_errors=(
-                "no skills discovered under examples/, agents/, or skills/",
+                "no skills discovered under .agents/skills/, examples/, agents/, or skills/",
             ),
         )
 
@@ -116,13 +121,18 @@ def discover_skill_roots(root: Path) -> tuple[Path, ...]:
     if (root / "SKILL.md").is_file():
         return (root.resolve(),)
 
-    candidates = (root / "examples", root / "agents", root / "skills")
+    candidates = (
+        root / ".agents" / "skills",
+        root / "examples",
+        root / "agents",
+        root / "skills",
+    )
     found: dict[str, Path] = {}
     for base in candidates:
-        if not base.exists() or not base.is_dir():
+        if base.is_symlink() or base.parent.is_symlink() or not base.is_dir():
             continue
         for skill_file in sorted(base.rglob("SKILL.md")):
-            if not skill_file.is_file():
+            if skill_file.is_symlink() or not skill_file.is_file():
                 continue
             if _has_skill_ancestor(skill_file.parent, base):
                 continue
@@ -148,6 +158,11 @@ def validate_skill(skill_root: Path) -> SkillHarnessResult:
     if not content.strip():
         errors.append("SKILL.md is empty")
     front_matter, sections, _summary, parser_warnings = parse_markdown(content)
+    companion = load_companion_metadata(skill_root, warnings=warnings)
+    companion_warning = companion_metadata_unavailable_warning(companion)
+    if companion_warning is not None:
+        warnings.append(companion_warning)
+    warnings.extend(invocation_policy_warnings(front_matter, companion))
     portable_errors = _portable_conformance_errors(content, front_matter)
     unknown_warnings = front_matter_unknown_key_warnings(front_matter)
     recipe, recipe_warnings = build_recipe(
