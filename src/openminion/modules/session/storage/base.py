@@ -32,9 +32,6 @@ class SessionStore(ABC):
     def get_session(self, session_id: str) -> dict[str, Any] | None: ...
 
     @abstractmethod
-    def set_status(self, session_id: str, status: str) -> None: ...
-
-    @abstractmethod
     def update_session_status(self, session_id: str, status: str) -> None: ...
 
     @abstractmethod
