@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion sessions continue --last` continues the most recent active
+  session. `--agent` is optional and inferred from the session's
+  `active_agent_id` when omitted; the explicit source path, `--target-session`,
+  `--dry-run` and the continuation service are unchanged (Refs #947).
+
 - `Agent` temporary tool registration now reuses an already-registered `ToolSpec`
   when it comes from the same `@openminion.tool` declaration (for example when a
   parent agent and its same-thread `Handoff` or `subagent` share a decorated tool
