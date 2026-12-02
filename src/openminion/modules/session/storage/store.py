@@ -6,7 +6,7 @@ import sqlite3
 import tempfile
 from pathlib import Path
 from threading import RLock
-from typing import Any, Mapping
+from typing import Any, Mapping, cast
 
 from openminion.base.config.env import (
     EnvironmentConfig,
@@ -200,16 +200,19 @@ def _resolve_session_storage_provider(
     env: EnvironmentConfig | Mapping[str, Any] | None = None,
 ) -> str:
     resolved_env = resolve_environment_config_with_explicit_env(env)
-    return resolve_storage_provider(
-        module="session",
-        raw_provider=resolved_env.get("OPENMINION_SESSION_STORAGE_PROVIDER", ""),
-        source_label="OPENMINION_SESSION_STORAGE_PROVIDER",
-        error_factory=RuntimeError,
-        unsupported_message_builder=(
-            lambda provider, _supported, _source: (
-                "Unsupported session storage provider "
-                f"{provider!r}. Supported provider: sqlite."
-            )
+    return cast(
+        str,
+        resolve_storage_provider(
+            module="session",
+            raw_provider=resolved_env.get("OPENMINION_SESSION_STORAGE_PROVIDER", ""),
+            source_label="OPENMINION_SESSION_STORAGE_PROVIDER",
+            error_factory=RuntimeError,
+            unsupported_message_builder=(
+                lambda provider, _supported, _source: (
+                    "Unsupported session storage provider "
+                    f"{provider!r}. Supported provider: sqlite."
+                )
+            ),
         ),
     )
 
@@ -638,8 +641,8 @@ class SQLiteSessionStore(SessionStore):
     def get_session(self, session_id: str) -> dict[str, Any] | None:
         return self._session_helper.get_session(session_id)
 
-    def set_status(self, session_id: str, status: str) -> None:
-        self._session_helper.set_status(session_id, status)
+    def update_session(self, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        return self._session_helper.update_session(session_id, patch)
 
     def update_session_status(self, session_id: str, status: str) -> None:
         self._session_helper.update_session_status(session_id, status)

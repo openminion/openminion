@@ -1333,6 +1333,49 @@ class MemoryAdapterTests(unittest.TestCase):
 
 
 class SessctlAdapterTests(unittest.TestCase):
+    def test_first_user_message_sets_session_title(self) -> None:
+        from openminion.modules.brain.adapters.session import SessctlAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = SessctlAdapter(Path(tmp) / "sessions.db")
+            sid = adapter.store.create_session()
+            adapter.append_turn(sid, "user", "  Plan   the launch  ")
+            session = adapter.store.get_session(sid)
+
+        assert session is not None
+        assert session["meta"]["name"] == "Plan the launch"
+        assert session["title"] == "Plan the launch"
+
+    def test_first_user_message_does_not_override_existing_title(self) -> None:
+        from openminion.modules.brain.adapters.session import SessctlAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = SessctlAdapter(Path(tmp) / "sessions.db")
+            sid = adapter.store.create_session(title="Kept", meta={"name": "Kept"})
+            adapter.append_turn(sid, "user", "ignored")
+            session = adapter.store.get_session(sid)
+
+        assert session is not None
+        assert session["meta"]["name"] == "Kept"
+        assert session["title"] == "Kept"
+
+    def test_first_user_message_title_is_bounded_and_has_fallback(self) -> None:
+        from openminion.modules.brain.adapters.session import SessctlAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = SessctlAdapter(Path(tmp) / "sessions.db")
+            long_sid = adapter.store.create_session()
+            empty_sid = adapter.store.create_session()
+            adapter.append_turn(long_sid, "user", "x" * 200)
+            adapter.append_turn(empty_sid, "user", "   ")
+            long_session = adapter.store.get_session(long_sid)
+            empty_session = adapter.store.get_session(empty_sid)
+
+        assert long_session is not None
+        assert empty_session is not None
+        assert long_session["meta"]["name"] == "x" * 80
+        assert empty_session["meta"]["name"] == "New session"
+
     def test_owned_artifactctl_closes_with_borrowed_store(self) -> None:
         from openminion.modules.brain.adapters.session import SessctlAdapter
 

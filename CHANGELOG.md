@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- A session created by its first user message now receives a deterministic
+  title from that message: whitespace-normalized, bounded to 80 characters,
+  with `New session` as the empty fallback. The title is written to the
+  session store's metadata and title column only while neither is set, so
+  explicit titles and concurrently committed metadata are preserved
+  (Refs #937).
+
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
