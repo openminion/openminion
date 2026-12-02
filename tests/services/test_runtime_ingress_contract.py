@@ -411,24 +411,55 @@ def test_runtime_turn_request_rejects_unknown_profile_in_single_agent_mode() -> 
         )
 
 
-@pytest.mark.parametrize("agent_id", [None, "main"])
-def test_runtime_turn_request_uses_profile_key_when_name_differs(agent_id) -> None:
-    runtime = _RuntimeStub()
-    runtime.config.agents["main"].name = "Release Bot"
-    payload = {"message": "hi there", "session_id": "session-display-name"}
+def _shape_both(runtime: _RuntimeStub, agent_id: str | None):
+    payload = {"message": "hi there", "session_id": "session-profile-key"}
     if agent_id:
         payload["agent_id"] = agent_id
-
     direct = runtime_turn_request_from_payload(runtime=runtime, payload=payload)
     managed = runtime_turn_request_from_manager_request(
         runtime=runtime,
         request=build_manager_turn_request(payload, default_agent_id="main"),
     )
+    return direct, managed
 
-    assert direct.profile_agent_id == "main"
-    assert managed.profile_agent_id == "main"
-    assert direct.timeout_seconds > 0
-    assert managed.timeout_seconds > 0
+
+@pytest.mark.parametrize("display_name", ["main", "Release Bot"])
+@pytest.mark.parametrize("agent_id", [None, "main"])
+def test_runtime_turn_request_identifies_the_profile_by_its_key(
+    agent_id, display_name
+) -> None:
+    runtime = _RuntimeStub()
+    runtime.config.agents["main"].name = display_name
+
+    for request in _shape_both(runtime, agent_id):
+        assert request.agent_id == "main"
+        assert request.profile_agent_id == "main"
+        assert request.timeout_seconds > 0
+
+
+def test_runtime_turn_request_display_name_never_selects_a_neighbor_profile() -> None:
+    runtime = _RuntimeStub()
+    _csc_install_default_agent(runtime.config, name="helper", provider="echo")
+    runtime.config.agents["main"] = AgentProfileConfig(
+        name="helper", provider="echo", default_channel="console"
+    )
+    runtime.config.agents["helper"].name = "Helper Bot"
+    runtime.config.default_agent = "main"
+
+    for request in _shape_both(runtime, None):
+        assert request.profile_agent_id == "main"
+    for request in _shape_both(runtime, "helper"):
+        assert request.profile_agent_id == "helper"
+
+
+def test_runtime_turn_request_rejects_a_display_name_as_agent_id() -> None:
+    runtime = _RuntimeStub()
+    runtime.config.agents["main"].name = "Release Bot"
+    with pytest.raises(UnknownProfileError):
+        runtime_turn_request_from_payload(
+            runtime=runtime,
+            payload={"message": "hi there", "agent_id": "Release Bot"},
+        )
 
 
 def test_runtime_turn_request_uses_runtime_level_overrides_for_timeout_floor() -> None:
