@@ -12,7 +12,7 @@ from openminion.modules.brain.diagnostics.status import (
     phase_status_from_runtime,
     phase_status_payload,
 )
-from openminion.modules.runtime import audit as runtime_audit
+from openminion.modules.runtime import audit as runtime_audit, live_turn_control
 from openminion.base.runtime.constants import (
     RUNTIME_TURN_STATUS_CANCELLED,
     RUNTIME_TURN_STATUS_COMPLETED,
@@ -36,10 +36,7 @@ from openminion.modules.telemetry.lifecycle import (
     build_runtime_manager_component_identity,
 )
 from .events import emit_runtime_operation
-from .constants import (
-    RUNTIME_HEARTBEAT_INTERVAL_SECONDS,
-    TURN_TERMINAL_TRACE_LIMIT,
-)
+from .constants import RUNTIME_HEARTBEAT_INTERVAL_SECONDS
 from .turn_handle import TurnHandle
 
 from openminion.base.time import utc_now_iso as _utc_now_iso
@@ -121,6 +118,7 @@ class _AgentInstance:
 
 class AgentRuntimeManager:
     contract_version = RUNTIME_INTERFACE_VERSION
+    is_terminal_trace = live_turn_control.is_terminal_trace
 
     def __init__(
         self,
@@ -150,7 +148,6 @@ class AgentRuntimeManager:
         self._lock = RLock()
         self._instances: OrderedDict[str, _AgentInstance] = OrderedDict()
         self._traces: dict[str, TurnHandle] = {}
-        self._terminal_traces: dict[str, None] = {}
         self._limiter = _ConcurrencyLimiter(self._max_global_concurrency)
         self._stop_event = Event()
         self._started = False
@@ -304,13 +301,6 @@ class AgentRuntimeManager:
             return None
         with self._lock:
             return self._traces.get(normalized)
-
-    def is_terminal_trace(self, trace_id: str) -> bool:
-        normalized = str(trace_id or "").strip()
-        if not normalized:
-            return False
-        with self._lock:
-            return normalized in self._terminal_traces
 
     def get_active_turn_handle(
         self,
@@ -772,10 +762,7 @@ class AgentRuntimeManager:
             instance.last_used_at = _utc_now_iso()
             if instance.agent_id in self._instances:
                 self._instances.move_to_end(instance.agent_id)
-            self._traces.pop(request.trace_id, None)
-            self._terminal_traces[request.trace_id] = None
-            while len(self._terminal_traces) > TURN_TERMINAL_TRACE_LIMIT:
-                self._terminal_traces.pop(next(iter(self._terminal_traces)), None)
+            live_turn_control.record_terminal_trace(self, request.trace_id)
         self._emit(
             f"runtime.turn.{status}",
             {
