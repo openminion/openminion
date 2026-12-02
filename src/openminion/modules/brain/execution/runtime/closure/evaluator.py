@@ -248,6 +248,9 @@ def _run_closure_judge(
                 "completion_reason": completion_reason,
             },
         )
+    _runner_delegate(
+        "_track_call_started", runner, context.llm_call_id, "judge", context.model
+    )
     try:
         raw = closure_api.call_structured_with_retry(
             runner.llm_api,
@@ -281,6 +284,8 @@ def _run_closure_judge(
             status="warning",
         )
         raise
+    finally:
+        _runner_delegate("_track_call_completed", runner, context.llm_call_id)
     state.llm_calls_used += 1
     if isinstance(raw, dict):
         _runner_delegate("_debit_tokens", runner, state, raw, logger)

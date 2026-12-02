@@ -55,7 +55,9 @@ class _JudgeClient:
         return _submit_output_response(self.arguments)
 
 
-def _evaluate_closure(tmp: Path, client: _JudgeClient) -> ClosureJudgment:
+def _evaluate_closure(
+    tmp: Path, client: _JudgeClient, logger: Any = None
+) -> ClosureJudgment:
     session = LocalSessionStore(tmp / "sessions")
     runner = BrainRunner(
         profile=AgentProfile(
@@ -96,7 +98,7 @@ def _evaluate_closure(tmp: Path, client: _JudgeClient) -> ClosureJudgment:
             summary=_GROUNDED_ANSWER,
             outputs={},
         ),
-        logger=MagicMock(),
+        logger=logger or MagicMock(),
         completion_reason="act_adaptive_final_text",
     )
 
@@ -235,3 +237,22 @@ def test_closure_preserves_complete_model_verdict(
     assert payload["verification"]["signal"] == "unavailable"
     assert payload["review"]["severity"] == "unavailable"
     assert ClosureJudgment.model_validate(payload) == judgment
+
+
+def test_closure_judge_registers_its_call_before_building_context() -> None:
+    logger = MagicMock()
+    client = _JudgeClient(
+        {
+            "satisfied": True,
+            "reason": "model verdict",
+            "next_action": "close",
+            "final_answer": _GROUNDED_ANSWER,
+        }
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _evaluate_closure(Path(tmp), client, logger)
+
+    events = [call.args[0] for call in logger.emit.call_args_list]
+    assert "context.manifest.created" in events
+    assert "context.manifest.validation_failed" not in events
