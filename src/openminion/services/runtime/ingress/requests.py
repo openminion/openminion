@@ -4,11 +4,7 @@ from types import MappingProxyType
 from uuid import UUID
 from typing import TYPE_CHECKING, Any
 
-from openminion.base.config import (
-    combine_run_profile_overrides,
-    resolve_agent_identity,
-    resolve_default_agent_id,
-)
+from openminion.base.config import combine_run_profile_overrides, resolve_agent_identity
 from openminion.modules.artifact.constants import MAX_TURN_IMAGES
 from openminion.modules.task.cron_payloads import strip_untrusted_task_context
 from openminion.services.runtime.manager import TurnRequest
@@ -100,23 +96,21 @@ def runtime_turn_request_from_payload(
     )
     agent_resolution = resolve_agent_identity(runtime.config, requested_agent_id)
     agent_profile = agent_resolution.profile
-    # Profiles are keyed by ``config.agents``; ``name`` is display-only (#922).
-    profile_key = requested_agent_id or resolve_default_agent_id(runtime.config)
     timeout_seconds = resolve_timeout_seconds(
         payload=payload,
         default_seconds=int(runtime.config.runtime.chat_turn_timeout_seconds),
         config=runtime.config,
-        agent_id=profile_key,
+        agent_id=agent_resolution.public_agent_id,
         run_profile_overrides=effective_run_profile_overrides,
     )
     inbound_metadata = _security_lab_inbound_metadata(
         runtime=runtime,
-        agent_id=profile_key,
+        agent_id=agent_resolution.public_agent_id,
         inbound_metadata=_direct_inbound_metadata(runtime=runtime, payload=payload),
     )
     return RuntimeTurnRequest(
         agent_id=agent_resolution.public_agent_id,
-        profile_agent_id=profile_key,
+        profile_agent_id=agent_resolution.public_agent_id,
         message=message,
         image_refs=image_refs,
         channel=str(payload.get("channel", "")).strip()
@@ -205,20 +199,17 @@ def runtime_turn_request_from_manager_request(
     )
     agent_resolution = resolve_agent_identity(runtime.config, request.agent_id)
     agent_profile = agent_resolution.profile
-    profile_key = (request.agent_id or "").strip() or resolve_default_agent_id(
-        runtime.config
-    )
     timeout_payload: dict[str, Any] = {}
     if "timeout_seconds" in meta:
         timeout_payload["timeout_seconds"] = meta.get("timeout_seconds")
     inbound_metadata = _security_lab_inbound_metadata(
         runtime=runtime,
-        agent_id=profile_key,
+        agent_id=agent_resolution.public_agent_id,
         inbound_metadata=_managed_inbound_metadata(runtime=runtime, meta=meta),
     )
     return RuntimeTurnRequest(
         agent_id=agent_resolution.public_agent_id,
-        profile_agent_id=profile_key,
+        profile_agent_id=agent_resolution.public_agent_id,
         message=str(request.input_text or "").strip(),
         image_refs=parse_image_refs(request.image_refs),
         channel=str(meta.get("channel", "")).strip() or agent_profile.default_channel,
@@ -227,7 +218,7 @@ def runtime_turn_request_from_manager_request(
             payload=timeout_payload,
             default_seconds=int(runtime.config.runtime.chat_turn_timeout_seconds),
             config=runtime.config,
-            agent_id=profile_key,
+            agent_id=agent_resolution.public_agent_id,
             run_profile_overrides=effective_run_profile_overrides,
         ),
         session_id=str(request.session_id or "").strip() or None,
