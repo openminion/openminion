@@ -40,7 +40,7 @@ def test_status_updates_and_archive(store: SQLiteSessionStore) -> None:
         initial_agent_id="agent.main", profile_version="pv1"
     )
 
-    store.set_status(session_id, "paused")
+    store.update_session_status(session_id, "paused")
     assert store.get_session(session_id)["status"] == "paused"
 
     store.update_session_status(session_id, "active")
