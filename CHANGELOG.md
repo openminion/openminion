@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion tools list --verbose` now shows each tool's risk, idempotent,
+  dangerous and sandbox_kind metadata, and the inventory JSON includes the
+  same fields (Refs #932).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`

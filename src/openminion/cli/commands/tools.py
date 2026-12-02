@@ -111,6 +111,10 @@ def _print_tools_verbose(tools: list) -> None:
                     "enabled": item.get("enabled", True),
                     "runtime_binding_id": item.get("runtime_binding_id", ""),
                     "runtime_tool_name": item.get("runtime_tool_name", ""),
+                    "risk": item.get("risk", ""),
+                    "dangerous": bool(item.get("dangerous", False)),
+                    "idempotent": bool(item.get("idempotent", True)),
+                    "sandbox_kind": str(item.get("sandbox_kind", "") or ""),
                 }
             )
 
@@ -133,6 +137,14 @@ def _print_tools_verbose(tools: list) -> None:
                 if len(desc) > 60:
                     desc = desc[:57] + "..."
                 print(f"      {desc}")
+            meta = (
+                f"      risk={t['risk'] or 'medium'}"
+                f" idempotent={t['idempotent']}"
+                f" dangerous={t['dangerous']}"
+            )
+            if t["sandbox_kind"]:
+                meta += f" sandbox_kind={t['sandbox_kind']}"
+            print(meta)
             runtime_tool = str(t.get("runtime_tool_name", "") or "").strip()
             runtime_binding = str(t.get("runtime_binding_id", "") or "").strip()
             if runtime_tool or runtime_binding:
