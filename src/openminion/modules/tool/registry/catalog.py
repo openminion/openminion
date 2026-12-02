@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import BaseModel
 
 from openminion.modules.tool.base import Tool, ToolCategoryInfo
+from openminion.modules.tool.contracts import ProviderToolSpec
 from openminion.modules.tool.contracts.dependencies import ToolDependencyDecl
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool.plugin_api import (
@@ -73,6 +74,34 @@ class ToolPolicyProfile:
     required_scopes_all: frozenset[str]
     risk: str
     budget_cost: int
+
+
+def build_tool_inventory_item(
+    *,
+    spec: ProviderToolSpec,
+    runtime_tool: Any,
+    mapping: dict[str, Any],
+    source: str,
+) -> dict[str, Any]:
+    """Build one inventory row with the declared risk metadata."""
+    dangerous = bool(getattr(runtime_tool, "dangerous", False))
+    risk = ""
+    if runtime_tool is not None and hasattr(runtime_tool, "execution_policy"):
+        risk = str(getattr(runtime_tool.execution_policy(), "risk", "") or "").strip()
+    return {
+        "name": spec.name,
+        "description": spec.description,
+        "parameters": dict(spec.parameters),
+        "enabled": True,
+        "policy_allowed": True,
+        "runtime_binding_id": str(mapping.get("runtime_binding_id", "") or "").strip(),
+        "runtime_tool_name": str(mapping.get("runtime_tool_name", "") or "").strip(),
+        "risk": risk or ("high" if dangerous else "medium"),
+        "dangerous": dangerous,
+        "idempotent": bool(getattr(runtime_tool, "idempotent", True)),
+        "sandbox_kind": str(getattr(runtime_tool, "sandbox_kind", "") or ""),
+        "source": source,
+    }
 
 
 def _wrap_runtime_handler(handler: Handler) -> Handler:
