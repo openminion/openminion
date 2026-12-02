@@ -686,9 +686,7 @@ class RuntimeProfilesMixin:
                 overrides=effective_overrides,
             )
             gateway = build_gateway_service(
-                agent_service=self.resolve_agent_service(
-                    profile.name, overrides=overrides
-                ),
+                agent_service=self.resolve_agent_service(agent_id, overrides=overrides),
                 profile_name=profile.name,
                 config=runtime_config,
                 channels=self.channels,
