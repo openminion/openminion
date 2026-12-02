@@ -101,6 +101,7 @@ class RunnerExecutionServices:
         action_result: ActionResult | None = None,
         kind: RespondKindLiteral = RESPOND_KIND_ASSISTANT,
         accepted_finish_reason: str = "",
+        task_context_wait_reason: str = "",
     ) -> StepOutput:
         if self.suppress_lifecycle_exit_statuses:
             preserve_clarify_phase = (
@@ -135,6 +136,7 @@ class RunnerExecutionServices:
             kwargs["kind"] = kind
         if accepts_extra_kwargs or "accepted_finish_reason" in signature.parameters:
             kwargs["accepted_finish_reason"] = accepted_finish_reason
+            kwargs["task_context_wait_reason"] = task_context_wait_reason
         return delegate(**kwargs)
 
     def direct_response(

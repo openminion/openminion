@@ -357,6 +357,7 @@ def respond_with_meta(
     action_result: ActionResult | None = None,
     kind: RespondKindLiteral = RESPOND_KIND_ASSISTANT,
     accepted_finish_reason: str = "",
+    task_context_wait_reason: str = "",
 ) -> StepOutput:
     final_message = message
     final_status = status
@@ -420,6 +421,7 @@ def respond_with_meta(
     )
     if not replaced_answer:
         step_output._accepted_finish_reason = str(accepted_finish_reason or "").strip()
+        step_output._task_context_wait_reason = task_context_wait_reason
     return step_output
 
 

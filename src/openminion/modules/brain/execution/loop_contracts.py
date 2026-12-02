@@ -30,6 +30,7 @@ class ExecutionResult:
     kind: RespondKindLiteral = RESPOND_KIND_ASSISTANT
     # In-process only, never serialized: the accepted answer's termination.
     accepted_finish_reason: str = ""
+    task_context_wait_reason: str = ""
 
     @classmethod
     def from_step_output(
@@ -54,6 +55,7 @@ class ExecutionResult:
             judgment=judgment,
             kind=kind,
             accepted_finish_reason=getattr(output, "_accepted_finish_reason", ""),
+            task_context_wait_reason=getattr(output, "_task_context_wait_reason", ""),
         )
 
     def to_step_output(self) -> StepOutput:
@@ -66,6 +68,7 @@ class ExecutionResult:
             kind=self.kind,
         )
         output._accepted_finish_reason = self.accepted_finish_reason
+        output._task_context_wait_reason = self.task_context_wait_reason
         return output
 
 
@@ -134,6 +137,7 @@ class ExecutionContext:
         action_result: ActionResult | None = None,
         kind: RespondKindLiteral = RESPOND_KIND_ASSISTANT,
         accepted_finish_reason: str = "",
+        task_context_wait_reason: str = "",
     ) -> StepOutput:
         options: dict[str, Any] = {
             "state": state or self.state,
@@ -145,6 +149,8 @@ class ExecutionContext:
         }
         if accepted_finish_reason:
             options["accepted_finish_reason"] = accepted_finish_reason
+        if task_context_wait_reason:
+            options["task_context_wait_reason"] = task_context_wait_reason
         return self._services.respond_with_meta(**options)
 
     def direct_response(

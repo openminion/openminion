@@ -8,16 +8,23 @@ from __future__ import annotations
 
 import json
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
 
+from openminion.modules.brain.constants import TASK_CONTEXT_MAX_CHARS
 from openminion.modules.brain.execution.dispatch import _respond_execute
 from openminion.modules.brain.execution.loop_contracts import (
     ExecutionContext,
     ExecutionResult,
 )
 from openminion.modules.brain.execution.services import RunnerExecutionServices
+from openminion.modules.brain.loop.context.task_context import updated_task_context
+from openminion.modules.brain.loop.context.task_entry import (
+    apply_entry_task_context,
+    entry_task_preflight,
+)
 from openminion.modules.brain.meta import (
     MetaDirective,
     MetaMetrics,
@@ -25,16 +32,21 @@ from openminion.modules.brain.meta import (
     MetaState,
 )
 from openminion.modules.brain.runner import BrainRunner
-from openminion.modules.brain.schemas import BudgetCounters, StepOutput, WorkingState
+from openminion.modules.brain.schemas import (
+    BudgetCounters,
+    RespondDecision,
+    StepOutput,
+    WorkingState,
+)
 from openminion.modules.brain.schemas.freshness import (
     FreshnessContract,
     FreshnessObligations,
 )
 from openminion.modules.llm.schemas import LLMRequest, LLMResponse, Message, UsageInfo
-from openminion.services.brain.post_execution.postprocess_response import (
-    _attach_finish_reason,
-)
+from openminion.services.brain.post_execution import postprocess_response
 from tests.brain.runner_test_support import _profile, fake_logger, patch
+from tests.brain.test_resolved_task_context import delta
+from tests.brain.test_unified_turn_entry import _tool_response
 
 ANSWER = "Order A-104 is ready."
 USER_INPUT = "Summarize the report"
@@ -145,21 +157,25 @@ def _respond(
     *,
     directive: MetaDirective | None = None,
     state_setup=None,
+    decision: RespondDecision | None = None,
+    nested: bool = False,
 ) -> tuple[ExecutionResult, StepOutput, dict[str, str]]:
-    runner, state, decision = _decide(response)
+    runner, state, entry_decision = _decide(response)
     if state_setup is not None:
         state_setup(state)
     if directive is not None:
         _meta_override(runner, directive)
     ctx = ExecutionContext(
         state=state,
-        decision=decision,
+        decision=entry_decision if decision is None else decision,
         user_input=USER_INPUT,
         logger=fake_logger(),
         options=runner.options,
         llm_adapter=None,
         command_executor=_NoCommands(),
-        _services=RunnerExecutionServices(runner=runner),
+        _services=RunnerExecutionServices(
+            runner=runner, suppress_lifecycle_exit_statuses=nested
+        ),
     )
     result = _respond_execute(ctx)
     step_output = result.to_step_output()
@@ -177,14 +193,27 @@ def _turn_metadata(
     tool_results_payload: list | None = None,
     termination_reason: str = "model_final",
 ) -> dict[str, str]:
-    metadata: dict[str, str] = {}
-    _attach_finish_reason(
-        metadata=metadata,
-        step_out=step_output,
-        tool_results_payload=list(tool_results_payload or []),
-        termination_reason=termination_reason,
-    )
-    return metadata
+    owner = MagicMock(_telemetryctl=None)
+    owner._build_turn_response_metadata.return_value = {}
+    owner._identity_metadata.return_value = {}
+    owner._extract_memory_policy_metadata.return_value = {}
+    with patch.object(
+        postprocess_response, "_attach_postprocess_action_metadata", autospec=True
+    ):
+        return postprocess_response._build_postprocess_response_metadata(
+            owner,
+            runner=MagicMock(),
+            step_out=step_output,
+            session_id="finish-reason-session",
+            request_id=None,
+            elapsed_ms=0.0,
+            llm_steps=1,
+            termination_reason=termination_reason,
+            tool_results_payload=list(tool_results_payload or []),
+            finalization_payload=None,
+            response_text="",
+            is_pae_idle_tick_noop=False,
+        )
 
 
 def test_an_unchanged_truncated_answer_reports_the_provider_termination() -> None:
@@ -325,6 +354,8 @@ def test_step_output_public_schema_is_unchanged() -> None:
     """`finish_reason` is not part of the serialized StepOutput contract."""
     assert "finish_reason" not in StepOutput.model_fields
     assert "_accepted_finish_reason" not in StepOutput.model_fields
+    assert "_task_context_wait_reason" not in StepOutput.model_fields
+    assert "_task_context_wait_reason" not in RespondDecision.model_fields
 
     working_state = WorkingState(
         session_id="finish-reason-session",
@@ -354,3 +385,177 @@ def test_step_output_public_schema_is_unchanged() -> None:
     assert step_output.model_dump() == StepOutput(**payload).model_dump()
     assert "finish_reason" not in json.dumps(step_output.model_dump())
     assert "finish_reason" not in json.dumps(StepOutput.model_json_schema())
+
+
+WAIT_KEY = "task_context_wait_reason"
+CAPACITY = "task_context_capacity_exceeded"
+INVALID = "invalid_task_context_update"
+REQUIRED = "task_context_update_required"
+_LONG_INPUT = "x" * (TASK_CONTEXT_MAX_CHARS + 1)
+
+
+def _active_task():
+    text = "Compare ALPHA"
+    return updated_task_context(
+        None, delta(0, text, operation="start", objective=text), user_input=text
+    )
+
+
+def _producer(reason: str, *, recovery_only: bool = False) -> RespondDecision:
+    state = SimpleNamespace(
+        resolved_task_context=_active_task() if reason == INVALID else None,
+        task_context_needs_update=reason == REQUIRED,
+        trace_id="trace-1",
+    )
+    if reason == REQUIRED:
+        decision = entry_task_preflight(state, has_new_input=False)
+    else:
+        decision = apply_entry_task_context(
+            state,
+            _tool_response("research", {"sub_intents": []}),
+            user_input=_LONG_INPUT,
+            clarify=False,
+            logger=SimpleNamespace(emit=lambda *_args, **_kwargs: None),
+            recovery_only=recovery_only,
+        )
+    assert decision is not None and decision.reason_code == reason
+    return decision
+
+
+def _model_clarify(reason: str) -> RespondDecision:
+    return RespondDecision.model_validate(
+        {
+            "route": "respond",
+            "respond_kind": "clarify",
+            "reason_code": reason,
+            "question": "Please shorten the request.",
+        }
+    )
+
+
+@pytest.mark.parametrize("reason", [CAPACITY, INVALID, REQUIRED])
+def test_an_admitted_producer_wait_reports_its_reason(reason: str) -> None:
+    result, step_output, metadata = _respond(
+        _entry_response(), decision=_producer(reason)
+    )
+
+    assert result.status == "waiting_user"
+    assert metadata[WAIT_KEY] == reason
+    assert metadata["finish_reason"] == "stop"
+    assert step_output.status == "waiting_user"
+
+
+def test_a_model_shaped_clarify_with_a_producer_code_reports_no_reason() -> None:
+    result, _, metadata = _respond(_entry_response(), decision=_model_clarify(CAPACITY))
+
+    assert result.status == "waiting_user"
+    assert WAIT_KEY not in metadata
+    assert metadata["finish_reason"] == "stop"
+
+
+def test_a_model_cannot_supply_the_private_producer_field() -> None:
+    payload = {
+        "route": "respond",
+        "respond_kind": "clarify",
+        "reason_code": CAPACITY,
+        "question": "q",
+    }
+    for key in ("_task_context_wait_reason", WAIT_KEY):
+        with pytest.raises(ValidationError) as error:
+            RespondDecision.model_validate({**payload, key: CAPACITY})
+        assert error.value.errors()[0]["type"] == "extra_forbidden"
+    dumped = json.dumps(_producer(CAPACITY).model_dump())
+    assert "_task_context_wait_reason" not in dumped and WAIT_KEY not in dumped
+
+
+def test_a_recovery_only_rejection_keeps_its_text_but_reports_no_reason() -> None:
+    admitted = _producer(CAPACITY)
+    recovery = _producer(CAPACITY, recovery_only=True)
+
+    assert recovery.reason_code == CAPACITY
+    assert recovery.question == admitted.question
+    _, _, metadata = _respond(_entry_response(), decision=recovery)
+    assert WAIT_KEY not in metadata
+
+
+@pytest.mark.parametrize(
+    "directive",
+    [
+        MetaDirective(override_next_state="STOPPED", note_to_user="stop now"),
+        MetaDirective(override_next_state="WAITING", escalation_question="clarify now"),
+        MetaDirective(
+            override_next_state="RESPOND", note_to_user=_producer(CAPACITY).question
+        ),
+        MetaDirective(note_to_user="NOTE:"),
+    ],
+    ids=["stopped", "waiting", "byte_identical", "prepended"],
+)
+def test_a_replaced_producer_wait_reports_no_reason(directive: MetaDirective) -> None:
+    decision = _producer(CAPACITY)
+    result, _, metadata = _respond(
+        _entry_response(), directive=directive, decision=decision
+    )
+
+    assert result.task_context_wait_reason == ""
+    assert WAIT_KEY not in metadata
+    assert metadata["finish_reason"] == "stop"
+
+
+def test_a_respond_without_an_accepted_decision_reports_no_reason() -> None:
+    runner, state, _ = _decide(_entry_response())
+
+    step_output = runner._respond_with_meta(
+        state=state,
+        logger=fake_logger(),
+        message="Please restate the request.",
+        status="waiting_user",
+    )
+
+    assert step_output.status == "waiting_user"
+    assert WAIT_KEY not in _turn_metadata(step_output)
+
+
+def test_the_next_turn_does_not_inherit_a_producer_reason() -> None:
+    runner, state, entry_decision = _decide(_entry_response())
+    services = RunnerExecutionServices(runner=runner)
+
+    def turn(decision: RespondDecision) -> dict[str, str]:
+        ctx = ExecutionContext(
+            state=state,
+            decision=decision,
+            user_input=USER_INPUT,
+            logger=fake_logger(),
+            options=runner.options,
+            llm_adapter=None,
+            command_executor=_NoCommands(),
+            _services=services,
+        )
+        return _turn_metadata(_respond_execute(ctx).to_step_output())
+
+    assert turn(_producer(CAPACITY))[WAIT_KEY] == CAPACITY
+    assert state.decision_reason_code == ""
+    assert WAIT_KEY not in turn(_model_clarify(CAPACITY))
+    assert WAIT_KEY not in turn(entry_decision)
+
+
+def test_a_producer_reason_is_not_persisted_or_inferred_after_restart() -> None:
+    _, step_output, metadata = _respond(_entry_response(), decision=_producer(CAPACITY))
+    assert metadata[WAIT_KEY] == CAPACITY
+
+    # Even a stored decision_reason_code equal to the producer code is not read.
+    step_output.working_state.decision_reason_code = CAPACITY
+    restored = StepOutput.model_validate_json(step_output.model_dump_json())
+
+    assert WAIT_KEY not in json.dumps(restored.model_dump())
+    assert WAIT_KEY not in _turn_metadata(restored)
+
+
+def test_a_nested_passthrough_wait_reports_no_reason() -> None:
+    result, step_output, metadata = _respond(
+        _entry_response(), decision=_producer(CAPACITY), nested=True
+    )
+
+    assert result.status == "waiting_user"
+    assert result.task_context_wait_reason == ""
+    assert step_output.status == "waiting_user"
+    assert WAIT_KEY not in metadata
