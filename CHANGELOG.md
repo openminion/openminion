@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-11-26
+Last updated: 2026-12-02
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -14,6 +14,8 @@ This file tracks package-facing release notes for `openminion`.
   during run-scoped registration. Ordinary string-name selectors, scoped registration,
   and runtime `ToolRegistry` collision rollback across `run()` and `run_stream()` are
   unchanged (Refs #918).
+
+## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
   through the existing controlplane `cp_audit_events` store via a durable

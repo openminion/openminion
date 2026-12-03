@@ -9,6 +9,8 @@ name: Release
 #   2. Pre-release tags (`v*alpha*`, `v*beta*`, `v*rc*`): publish to TestPyPI.
 #   3. Final release tags (`v*` not matching a pre-release pattern): publish to
 #      PyPI through the `pypi` GitHub environment.
+#   4. One-time fixed-version recovery: publish the unchanged reviewed tag after
+#      GitHub left its original tag run queued without jobs.
 #
 # Normal PR and branch validation belongs to the required CI workflows. Keeping
 # it out of this workflow avoids repeating the full release suite on promotion
@@ -31,6 +33,7 @@ on:
         type: choice
         options:
           - testpypi
+          - pypi-recovery
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -55,19 +58,41 @@ jobs:
         run: python -m pip install 'packaging==26.0'
       - name: Validate release event and target
         id: route
+        env:
+          RELEASE_EVENT_NAME: ${{ github.event_name }}
+          RELEASE_REF: ${{ github.ref }}
+          RELEASE_REQUESTED_TARGET: ${{ github.event.inputs.target }}
         run: >-
           python -m scripts.ci.release_event
-          --event-name "${{ github.event_name }}"
-          --ref "${{ github.ref }}"
-          --requested-target "${{ github.event.inputs.target }}"
+          --event-name "$RELEASE_EVENT_NAME"
+          --ref "$RELEASE_REF"
+          --requested-target "$RELEASE_REQUESTED_TARGET"
           --github-output "$GITHUB_OUTPUT"
+      - name: Verify immutable recovery tag and unpublished version
+        id: recovery
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi-recovery'
+        env:
+          RECOVERY_TAG: v${{ steps.route.outputs.version }}
+        run: |
+          git fetch --no-tags --depth=1 origin "refs/tags/$RECOVERY_TAG"
+          test "$(git cat-file -t FETCH_HEAD)" = tag
+          test "$(git rev-parse 'FETCH_HEAD^{commit}')" = 19ec40cdaf11871d01e99fa677cbf27225f16a37
+          status="$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/openminion/${RECOVERY_TAG#v}/json")"
+          test "$status" = 404
 
   release-prerequisites:
     needs: validate-release-request
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'workflow_dispatch' || inputs.target != 'pypi-recovery'
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi-recovery'
+        with:
+          ref: 19ec40cdaf11871d01e99fa677cbf27225f16a37
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -101,11 +126,18 @@ jobs:
           make test-ci
 
   build:
-    needs: release-prerequisites
+    needs: [validate-release-request, release-prerequisites]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'workflow_dispatch' || inputs.target != 'pypi-recovery'
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi-recovery'
+        with:
+          ref: 19ec40cdaf11871d01e99fa677cbf27225f16a37
           persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -123,7 +155,7 @@ jobs:
           path: dist/
 
   verify-built-artifacts:
-    needs: build
+    needs: [validate-release-request, build]
     name: Verify ${{ matrix.artifact }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -133,7 +165,14 @@ jobs:
         artifact: [wheel, sdist]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name != 'workflow_dispatch' || inputs.target != 'pypi-recovery'
         with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi-recovery'
+        with:
+          ref: 19ec40cdaf11871d01e99fa677cbf27225f16a37
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
