@@ -36,6 +36,7 @@ from ..core import (
     OpenMinionConfig,
     _merge_trailer_guidance_variant,
     resolve_agent_config,
+    resolve_default_agent_id,
 )
 
 
@@ -122,9 +123,8 @@ def build_runtime_config(
         runtime_set=config.runtime.has_trailer_guidance_variant,
     )
     new_agents = dict(config.agents)
-    effective_id = selected_agent_id or effective_profile.name.strip()
-    if effective_id and effective_id in new_agents:
-        new_agents[effective_id] = effective_profile
+    effective_id = selected_agent_id or resolve_default_agent_id(config)
+    new_agents[effective_id] = effective_profile
     effective_config = replace(
         config,
         default_agent=(
