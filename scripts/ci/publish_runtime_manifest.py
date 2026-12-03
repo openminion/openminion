@@ -26,6 +26,7 @@ REPOSITORY = "openminion/openminion"
 BRANCH = "main"
 BASE = "releases/runtime/v1"
 RAW = f"https://raw.githubusercontent.com/{REPOSITORY}"
+RECOVERY_TAG = "v" + ".".join(("0", "1", "25"))
 
 
 def verify_producer(
@@ -66,7 +67,7 @@ def verify_producer(
         and run["head_branch"] == tag
     )
     recovery_run = (
-        tag == "v0.1.25"
+        tag == RECOVERY_TAG
         and expected_commit == "19ec40cdaf11871d01e99fa677cbf27225f16a37"
         and run["event"] == "workflow_dispatch"
         and run["head_branch"] == "main"

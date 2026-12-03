@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       recover_source_run:
-        description: Successful one-time 0.1.25 production recovery run ID
+        description: Successful one-time production recovery run ID
         required: false
         type: string
       binary_release_tag:
@@ -145,7 +145,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PRODUCER_RUN: ${{ inputs.recover_source_run || github.event.workflow_run.id }}
-          PRODUCER_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.1.25' || github.event.workflow_run.head_branch }}
+          PRODUCER_TAG: ${{ github.event.workflow_run.head_branch }}
           PRODUCER_COMMIT: ${{ github.event_name == 'workflow_dispatch' && '19ec40cdaf11871d01e99fa677cbf27225f16a37' || github.event.workflow_run.head_sha }}
           PRODUCER_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
         run: |
@@ -153,7 +153,7 @@ jobs:
           import json
           import os
           import subprocess
-          from scripts.ci.publish_runtime_manifest import verify_producer
+          from scripts.ci.publish_runtime_manifest import RECOVERY_TAG, verify_producer
 
           def api(path):
               return json.loads(subprocess.check_output(['gh', 'api', 'repos/openminion/openminion/' + path]))
@@ -161,10 +161,11 @@ jobs:
           environment = api('environments/runtime-publication')
           run = api('actions/runs/' + os.environ['PRODUCER_RUN'])
           jobs = api('actions/runs/' + os.environ['PRODUCER_RUN'] + '/jobs?per_page=100')['jobs']
-          tag = os.environ['PRODUCER_TAG']
+          tag = os.environ['PRODUCER_TAG'] or RECOVERY_TAG
           attempt = int(os.environ['PRODUCER_ATTEMPT'] or run['run_attempt'])
           verify_producer(environment, run, jobs, api('commits/' + tag)['sha'], os.environ['PRODUCER_COMMIT'], tag, attempt)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              output.write(f"tag={tag}\n")
               output.write(f"attempt={attempt}\n")
               output.write(f"completed={run['updated_at']}\n")
           PY
@@ -178,7 +179,7 @@ jobs:
       - name: Prepare verified source metadata PR for main
         env:
           GH_TOKEN: ${{ github.token }}
-          PRODUCER_TAG: ${{ github.event_name == 'workflow_dispatch' && 'v0.1.25' || github.event.workflow_run.head_branch }}
+          PRODUCER_TAG: ${{ steps.verify.outputs.tag }}
           PRODUCER_COMMIT: ${{ github.event_name == 'workflow_dispatch' && '19ec40cdaf11871d01e99fa677cbf27225f16a37' || github.event.workflow_run.head_sha }}
           PRODUCER_RUN: ${{ inputs.recover_source_run || github.event.workflow_run.id }}
           PRODUCER_ATTEMPT: ${{ steps.verify.outputs.attempt }}

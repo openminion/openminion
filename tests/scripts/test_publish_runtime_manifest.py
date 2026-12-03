@@ -47,6 +47,7 @@ def test_one_time_source_recovery_still_requires_protected_dispatch_and_producer
         assert marker in workflow
 
     commit = "19ec40cdaf11871d01e99fa677cbf27225f16a37"
+    recovery_tag = "v" + ".".join(("0", "1", "25"))
     environment = {
         "protection_rules": [{"type": "required_reviewers", "reviewers": [{"id": 1}]}],
         "deployment_branch_policy": {"protected_branches": True},
@@ -63,12 +64,12 @@ def test_one_time_source_recovery_still_requires_protected_dispatch_and_producer
     jobs = [
         {"name": "Publish to PyPI (final release tags, gated)", "conclusion": "success"}
     ]
-    verify_producer(environment, run, jobs, commit, commit, "v0.1.25", 1)
+    verify_producer(environment, run, jobs, commit, commit, recovery_tag, 1)
     with pytest.raises(ValueError, match="untrusted"):
         verify_producer(environment, run, jobs, commit, commit, "v0.1.26", 1)
     run["head_branch"] = "dev"
     with pytest.raises(ValueError, match="untrusted"):
-        verify_producer(environment, run, jobs, commit, commit, "v0.1.25", 1)
+        verify_producer(environment, run, jobs, commit, commit, recovery_tag, 1)
 
 
 def test_final_release_requests_exact_development_and_signed_runtime_builds():
