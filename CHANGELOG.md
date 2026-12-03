@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-11-26
+Last updated: 2026-12-02
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -18,6 +18,8 @@ This file tracks package-facing release notes for `openminion`.
   (including `api_mode="auto"` completion-to-chat fallback exhaustion) through the
   bounded exhaustion diagnostics (`attempts`, `trace_id`, `retryable`) without adding
   extra retries or altering lower-adapter `result_wait_attempts` polling (Refs #917).
+
+## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
   through the existing controlplane `cp_audit_events` store via a durable
