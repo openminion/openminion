@@ -42,6 +42,7 @@ class GatewayStreamEvent(BaseModel):
     runtime_resolution_source: str | None = None
     fallback_index: int | None = None
     state: str | None = None
+    reason_code: str | None = None
     tokens_delta: int | None = None
     effort_level: str | None = None
 
@@ -59,15 +60,10 @@ def _extract_provenance_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
     Pydantic's default-None handling applies.
     """
     out: dict[str, Any] = {}
-    model_tool_name = str(payload.get("model_tool_name", "") or "").strip()
-    if model_tool_name:
-        out["model_tool_name"] = model_tool_name
-    runtime_tool_name = str(payload.get("runtime_tool_name", "") or "").strip()
-    if runtime_tool_name:
-        out["runtime_tool_name"] = runtime_tool_name
-    runtime_binding_id = str(payload.get("runtime_binding_id", "") or "").strip()
-    if runtime_binding_id:
-        out["runtime_binding_id"] = runtime_binding_id
+    for field in ("model_tool_name", "runtime_tool_name", "runtime_binding_id"):
+        value = str(payload.get(field, "") or "").strip()
+        if value:
+            out[field] = value
     if "runtime_fallback_used" in payload:
         out["runtime_fallback_used"] = bool(payload.get("runtime_fallback_used"))
     chain = payload.get("runtime_fallback_chain")
@@ -130,6 +126,7 @@ def gateway_stream_event_from_progress(
             duration_ms=_coerce_optional_int(payload.get("duration_ms")),
             exit_code=_coerce_optional_int(payload.get("exit_code")),
             text=str(payload.get("content", "") or "") or None,
+            reason_code=str(payload.get("reason_code", "") or "").strip() or None,
             **_extract_provenance_fields(payload),
         )
     if kind == "budget_event":

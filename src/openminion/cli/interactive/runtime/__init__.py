@@ -920,6 +920,7 @@ class OpenMinionRuntime(
                 "exit_code": getattr(event, "exit_code", None),
                 "content": str(getattr(event, "text", "") or ""),
                 "state": str(getattr(event, "state", "") or ""),
+                "reason_code": str(getattr(event, "reason_code", "") or ""),
                 "model_tool_name": str(getattr(event, "model_tool_name", "") or ""),
                 "runtime_tool_name": str(getattr(event, "runtime_tool_name", "") or ""),
                 "runtime_binding_id": str(

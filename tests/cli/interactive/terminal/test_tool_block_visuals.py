@@ -239,3 +239,107 @@ def test_render_full_tool_block_preserves_long_single_line() -> None:
 
     assert "TAIL" in output
     assert "output truncated" not in output
+
+
+def test_validation_error_appends_schema_hint() -> None:
+    from openminion.cli.presentation.tool.progress import build_tool_event_from_progress
+
+    event = build_tool_event_from_progress(
+        {
+            "kind": "tool_completed",
+            "tool_name": "web.fetch",
+            "model_tool_name": "web.fetch",
+            "content": "Invalid tool arguments: query required",
+            "ok": False,
+            "reason_code": "tool_arg_validation_failed",
+        }
+    )
+
+    output = _capture(_render_tool_block(event))
+
+    assert "openminion tools schema web.fetch" in output
+
+
+def test_validation_error_hint_uses_model_name_not_runtime_binding() -> None:
+    from openminion.cli.presentation.tool.progress import build_tool_event_from_progress
+
+    event = build_tool_event_from_progress(
+        {
+            "kind": "tool_completed",
+            "tool_name": "fetch.get",
+            "model_tool_name": "web.fetch",
+            "content": "Invalid tool arguments: query required",
+            "ok": False,
+            "reason_code": "tool_arg_validation_failed",
+        }
+    )
+
+    output = _capture(_render_tool_block(event))
+
+    assert "openminion tools schema web.fetch" in output
+    assert "openminion tools schema fetch.get" not in output
+
+
+def test_policy_denial_has_no_schema_hint() -> None:
+    from openminion.cli.presentation.tool.progress import build_tool_event_from_progress
+
+    event = build_tool_event_from_progress(
+        {
+            "kind": "tool_completed",
+            "tool_name": "file.read",
+            "content": "policy denied",
+            "ok": False,
+            "reason_code": "policy_denied",
+        }
+    )
+
+    output = _capture(_render_tool_block(event))
+
+    assert "openminion tools schema" not in output
+
+
+def test_gateway_stream_carries_schema_hint_to_tui() -> None:
+    from openminion.cli.interactive.runtime import OpenMinionRuntime
+    from openminion.cli.presentation.tool.progress import build_tool_event_from_progress
+    from openminion.services.gateway.streaming import gateway_stream_event_from_progress
+
+    stream_event = gateway_stream_event_from_progress(
+        {
+            "kind": "tool_completed",
+            "trace_id": "trace-1",
+            "tool_name": "web.fetch",
+            "model_tool_name": "web.fetch",
+            "content": "Invalid tool arguments: query required",
+            "ok": False,
+            "reason_code": "tool_arg_validation_failed",
+            "call_id": "call-1",
+        }
+    )
+    assert stream_event is not None
+    payload = OpenMinionRuntime._progress_payload_from_stream_event(
+        object(), stream_event
+    )
+    event = build_tool_event_from_progress(payload)
+
+    output = _capture(_render_tool_block(event))
+
+    assert "openminion tools schema web.fetch" in output
+
+
+def test_history_tool_row_carries_schema_hint() -> None:
+    from openminion.cli.interactive.runtime.messages import RuntimeMessageMixin
+
+    event = RuntimeMessageMixin()._tool_event_from_payload(
+        {
+            "tool_name": "file.read",
+            "data": {
+                "error_details": {"reason_code": "tool_arg_validation_failed"},
+                "model_tool_name": "file.read",
+            },
+        }
+    )
+    assert event is not None
+
+    output = _capture(_render_tool_block(event))
+
+    assert "openminion tools schema file.read" in output
