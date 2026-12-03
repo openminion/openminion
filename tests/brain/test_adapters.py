@@ -1376,6 +1376,70 @@ class SessctlAdapterTests(unittest.TestCase):
         assert long_session["meta"]["name"] == "x" * 80
         assert empty_session["meta"]["name"] == "New session"
 
+    def test_first_user_message_preserves_neighboring_metadata(self) -> None:
+        from openminion.modules.brain.adapters.session import SessctlAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = SessctlAdapter(Path(tmp) / "sessions.db")
+            sid = adapter.store.create_session(meta={"neighbor": "kept"})
+            adapter.append_turn(sid, "user", "  Plan  ")
+            session = adapter.store.get_session(sid)
+
+        assert session is not None
+        assert session["title"] == "Plan"
+        assert session["meta"] == {"neighbor": "kept", "name": "Plan"}
+
+    def test_first_user_message_preserves_explicit_title_column(self) -> None:
+        from openminion.modules.brain.adapters.session import SessctlAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = SessctlAdapter(Path(tmp) / "sessions.db")
+            sid = adapter.store.create_session(
+                title="Manual title", meta={"neighbor": "kept"}
+            )
+            adapter.append_turn(sid, "user", "New message")
+            session = adapter.store.get_session(sid)
+
+        assert session is not None
+        assert session["title"] == "Manual title"
+        assert session["meta"] == {"neighbor": "kept"}
+
+    def test_first_user_message_keeps_interleaved_title_and_metadata(self) -> None:
+        from openminion.modules.brain.adapters.session import SessctlAdapter
+
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = SessctlAdapter(Path(tmp) / "sessions.db")
+            sid = adapter.store.create_session()
+            store = adapter.store
+            helper = store._session_helper
+            original_get_session = store.get_session
+            interleaved = False
+
+            def get_session_then_commit(session_id: str):
+                nonlocal interleaved
+                session = original_get_session(session_id)
+                if not interleaved:
+                    interleaved = True
+                    helper.update_session(
+                        session_id,
+                        {
+                            "title": "Manual title",
+                            "meta": {
+                                "name": "Manual title",
+                                "neighbor": "kept",
+                            },
+                        },
+                    )
+                return session
+
+            with patch.object(store, "get_session", get_session_then_commit):
+                adapter.append_turn(sid, "user", "New message")
+            session = store.get_session(sid)
+
+        assert session is not None
+        assert session["title"] == "Manual title"
+        assert session["meta"] == {"name": "Manual title", "neighbor": "kept"}
+
     def test_owned_artifactctl_closes_with_borrowed_store(self) -> None:
         from openminion.modules.brain.adapters.session import SessctlAdapter
 
