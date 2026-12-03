@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Register closure judge calls in `_run_closure_judge` with the runner's existing
+  started/completed call-order tracker before `_build_context` executes, completing
+  tracker cleanup in `finally` without emitting `context.manifest.validation_failed`
+  while keeping response-only call and token accounting unchanged (Refs #926).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
