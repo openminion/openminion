@@ -289,7 +289,7 @@ def test_ineligible_without_force_reports_reason_and_does_not_write(
     assert "eligibility: IDLE_GATE_NOT_MET" in result.output
     assert "hint: rerun with --force" in result.output
     assert client.calls == 0
-    assert client.closed == 1
+    assert client.closed == 0
     assert _candidate_status(db_path, "cand-1") == "proposed"
     assert _records(db_path) == []
     assert not default_memory_audit_db_path(db_path).exists()
@@ -662,3 +662,171 @@ def test_partial_write_is_reconsidered_on_the_next_manual_run(
     assert _candidate_status(db_path, "cand-1") == "promoted"
     assert _candidate_status(db_path, "cand-2") == "promoted"
     assert client.calls == 2
+
+
+def _install_missing_key(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Provider factory that behaves like a configured provider with no API key."""
+    built: list[str] = []
+
+    def unavailable(_config: Any, _logger: Any) -> RuntimeLLMHandle:
+        built.append("attempted")
+        raise ProviderError("OpenRouter provider selected but API key is missing")
+
+    monkeypatch.setattr(llm_factory, "build_runtime_llm_handle", unavailable)
+    return built
+
+
+@pytest.mark.parametrize(
+    ("candidates", "reason"),
+    [
+        ([], "NO_RECENT_ROLLOUT"),
+        ([_candidate("cand-1", age_hours=0.0)], "IDLE_GATE_NOT_MET"),
+    ],
+)
+def test_idle_run_without_a_model_key_reports_the_gate_not_the_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    candidates: list[MemoryCandidate],
+    reason: str,
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, candidates)
+    built = _install_missing_key(monkeypatch)
+
+    result = _consolidate(*_base_args(db_path), "--json")
+
+    rendered = _rendered(result)
+    assert result.exit_code == 1, rendered
+    payload = json.loads(result.stdout)
+    assert payload["reason_code"] == reason
+    assert payload["eligibility_reason_code"] == reason
+    assert payload["applied"] is False
+    assert payload["model"] is None
+    assert "model unavailable" not in rendered
+    assert built == []
+
+
+def test_idle_human_output_says_no_model_was_resolved(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [])
+    _install_missing_key(monkeypatch)
+
+    result = _consolidate(*_base_args(db_path))
+
+    assert result.exit_code == 1, result.output
+    assert "Consolidation: NO_RECENT_ROLLOUT" in result.output
+    assert "model: not resolved (no eligible work)" in result.output
+
+
+def test_eligible_run_without_a_model_key_is_still_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [_candidate("cand-1")])
+    built = _install_missing_key(monkeypatch)
+
+    result = _consolidate(*_base_args(db_path))
+
+    assert result.exit_code == 2, result.output
+    assert "consolidation model unavailable" in result.output
+    assert "API key is missing" in result.output
+    assert built == ["attempted"]
+    assert _candidate_status(db_path, "cand-1") == "proposed"
+
+
+def test_force_admits_idle_work_and_then_requires_the_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [_candidate("cand-1", age_hours=0.0)])
+    built = _install_missing_key(monkeypatch)
+
+    result = _consolidate(*_base_args(db_path), "--force")
+
+    assert result.exit_code == 2, result.output
+    assert "consolidation model unavailable" in result.output
+    assert built == ["attempted"]
+    assert _candidate_status(db_path, "cand-1") == "proposed"
+
+
+def test_force_without_candidates_needs_no_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [])
+    built = _install_missing_key(monkeypatch)
+
+    result = _consolidate(*_base_args(db_path), "--force")
+
+    assert result.exit_code == 1, result.output
+    assert "Consolidation: NO_RECENT_ROLLOUT" in result.output
+    assert "force: no manual idle/rate-limit bypass was needed" in result.output
+    assert built == []
+
+
+def test_scope_mismatch_is_rejected_before_store_or_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    built = _install_missing_key(monkeypatch)
+
+    result = _consolidate(
+        "--session-id",
+        "session-1",
+        "--agent-id",
+        "agent-1",
+        "--target-scope",
+        "agent:agent-2",
+        "--db",
+        str(db_path),
+        "--force",
+    )
+
+    assert result.exit_code == 2, result.output
+    assert "--target-scope must be 'agent:agent-1'" in result.output
+    assert built == []
+
+
+def test_store_errors_are_reported_without_a_model_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    built = _install_missing_key(monkeypatch)
+    broken_path = tmp_path / "not-a-database"
+    broken_path.mkdir()
+
+    unavailable = _consolidate(*_base_args(broken_path))
+    assert unavailable.exit_code == 1, unavailable.output
+    assert "memory store unavailable" in unavailable.output
+
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [_candidate("cand-1")])
+
+    def broken_candidate_list(_store: Any, _options: Any) -> list[Any]:
+        raise RuntimeError("candidate read exploded")
+
+    monkeypatch.setattr(SQLiteMemoryStore, "candidate_list", broken_candidate_list)
+    read_failed = _consolidate(*_base_args(db_path))
+    rendered = _rendered(read_failed)
+    assert read_failed.exit_code == 1, rendered
+    assert "memory store read failed [STORE_READ_FAILED]" in rendered
+    assert "model unavailable" not in rendered
+    assert built == []
+
+
+def test_admitted_run_builds_and_closes_the_model_handle_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [_candidate("cand-1", age_hours=0.0)])
+    client = _install_model(
+        monkeypatch,
+        [{"candidate_id": "cand-1", "action": "keep", "reasoning": "not yet"}],
+    )
+
+    result = _consolidate(*_base_args(db_path), "--force")
+
+    assert result.exit_code == 0, result.output
+    assert client.calls == 1
+    assert client.closed == 1
