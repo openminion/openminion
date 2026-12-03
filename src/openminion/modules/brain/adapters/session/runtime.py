@@ -98,16 +98,8 @@ class SessctlAdapter:
                 meta={"name": title} if title else None,
             )
             return
-        if not title:
-            return
-        current_meta = dict(existing.get("meta") or {})
-        if str(current_meta.get("name", "")).strip():
-            return
-        current_meta["name"] = title
-        self.store.update_session(
-            session_id,
-            {"title": existing.get("title") or title, "meta": current_meta},
-        )
+        if title:
+            self.store.set_title_if_absent(session_id, title)
 
     def _emit_event_side_effects(
         self,

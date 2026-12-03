@@ -40,7 +40,7 @@ def test_status_updates_and_archive(store: SQLiteSessionStore) -> None:
         initial_agent_id="agent.main", profile_version="pv1"
     )
 
-    store.update_session_status(session_id, "paused")
+    store.set_status(session_id, "paused")
     assert store.get_session(session_id)["status"] == "paused"
 
     store.update_session_status(session_id, "active")
@@ -53,6 +53,12 @@ def test_status_updates_and_archive(store: SQLiteSessionStore) -> None:
 def test_status_update_missing_session_raises(store: SQLiteSessionStore) -> None:
     with pytest.raises(ValueError):
         store.update_session_status("missing-session", "paused")
+
+
+def test_session_store_contract_retains_set_status() -> None:
+    from openminion.modules.session.storage.base import SessionStore
+
+    assert "set_status" in SessionStore.__abstractmethods__
 
 
 def test_bind_agent_updates_session(store: SQLiteSessionStore) -> None:
