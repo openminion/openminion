@@ -550,6 +550,57 @@ def test_a_producer_reason_is_not_persisted_or_inferred_after_restart() -> None:
     assert WAIT_KEY not in _turn_metadata(restored)
 
 
+def _old_only(*, state, logger, message, status, action_result, accepted_finish_reason):
+    return {"accepted_finish_reason": accepted_finish_reason}
+
+
+def _neither(*, state, logger, message, status, action_result):
+    return {}
+
+
+def _new_only(
+    *, state, logger, message, status, action_result, task_context_wait_reason
+):
+    return {"task_context_wait_reason": task_context_wait_reason}
+
+
+def _both(**kwargs):
+    return kwargs
+
+
+@pytest.mark.parametrize(
+    ("delegate", "expected"),
+    [
+        (_old_only, {"accepted_finish_reason": "stop"}),
+        (_neither, {}),
+        (_new_only, {"task_context_wait_reason": CAPACITY}),
+        (
+            _both,
+            {"accepted_finish_reason": "stop", "task_context_wait_reason": CAPACITY},
+        ),
+    ],
+    ids=["old_only", "neither", "new_only", "var_kwargs"],
+)
+def test_services_pass_each_respond_keyword_the_delegate_accepts(
+    delegate, expected: dict[str, str]
+) -> None:
+    services = RunnerExecutionServices(
+        runner=SimpleNamespace(_respond_with_meta=delegate)
+    )
+
+    received = services.respond_with_meta(
+        state=SimpleNamespace(),
+        logger=fake_logger(),
+        message=ANSWER,
+        status="completed",
+        accepted_finish_reason="stop",
+        task_context_wait_reason=CAPACITY,
+    )
+
+    reason_keys = ("accepted_finish_reason", "task_context_wait_reason")
+    assert {key: received[key] for key in reason_keys if key in received} == expected
+
+
 def test_a_nested_passthrough_wait_reports_no_reason() -> None:
     result, step_output, metadata = _respond(
         _entry_response(), decision=_producer(CAPACITY), nested=True

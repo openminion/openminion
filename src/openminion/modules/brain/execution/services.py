@@ -136,6 +136,7 @@ class RunnerExecutionServices:
             kwargs["kind"] = kind
         if accepts_extra_kwargs or "accepted_finish_reason" in signature.parameters:
             kwargs["accepted_finish_reason"] = accepted_finish_reason
+        if accepts_extra_kwargs or "task_context_wait_reason" in signature.parameters:
             kwargs["task_context_wait_reason"] = task_context_wait_reason
         return delegate(**kwargs)
 
