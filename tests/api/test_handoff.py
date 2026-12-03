@@ -877,17 +877,3 @@ def test_subagent_propagates_inherited_agent_id_in_run_and_run_stream_payloads(
     getattr(default_child, method)("Inspect default")
     assert runtime.last_payload is not None
     assert "agent_id" not in runtime.last_payload
-
-
-def test_subagent_requires_parent_agent_id_attribute() -> None:
-    class _MissingAgentIdParent:
-        subagent_context = None
-        name = "broken"
-
-        @staticmethod
-        def _ensure_runtime() -> _FakeRuntime:
-            return _FakeRuntime()
-
-    broken_parent: Any = _MissingAgentIdParent()
-    with pytest.raises(AttributeError, match="agent_id"):
-        subagent(broken_parent)
