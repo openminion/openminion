@@ -1013,3 +1013,98 @@ def test_feasibility_prompt_preserves_security_scope(
     assert mode.get("enum") == (
         ["sync", "review", "accept", "reject"] if task_id else None
     )
+
+
+@pytest.mark.parametrize(
+    "phase,newer_binding", [("entry", False), ("cleanup", False), ("cleanup", True)]
+)
+def test_security_repair_scope_preserves_peer_metadata(
+    repair_runtime, tmp_path, monkeypatch, phase, newer_binding
+):
+    from openminion.modules.task import TaskManager
+    from openminion.modules.task.project.policy import security_repair_child_scope
+
+    manager = repair_runtime.manager
+    peer = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    update = manager.update_task_metadata
+    mutate = manager.mutate_task_metadata
+    pending = phase == "entry"
+    expected = {}
+
+    def commit_peer_update():
+        nonlocal pending
+        if not pending:
+            return
+        pending = False
+        metadata = dict(peer.get_task("repair-task").metadata)
+        metadata["peer_progress"] = {"revision": 2}
+        if newer_binding:
+            metadata["security_repair_child"] = {
+                **metadata["security_repair_child"],
+                "binding_id": "newer-child",
+            }
+        expected.update(metadata)
+        peer.update_task_metadata(task_id="repair-task", metadata=metadata)
+
+    def update_after_peer(**kwargs):
+        commit_peer_update()
+        return update(**kwargs)
+
+    def mutate_after_peer(**kwargs):
+        commit_peer_update()
+        return mutate(**kwargs)
+
+    # Commit at the write boundary, after any unprotected scope read.
+    monkeypatch.setattr(manager, "update_task_metadata", update_after_peer)
+    monkeypatch.setattr(manager, "mutate_task_metadata", mutate_after_peer)
+    try:
+        with security_repair_child_scope(
+            manager, "repair-task", "parent", "child", repair_runtime.repository
+        ):
+            if phase == "entry":
+                assert peer.get_task("repair-task").metadata["peer_progress"] == {
+                    "revision": 2
+                }
+            pending = phase == "cleanup"
+        assert not pending
+        if not newer_binding:
+            expected.pop("security_repair_child", None)
+        assert peer.get_task("repair-task").metadata == expected
+    finally:
+        peer.close()
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+def test_security_repair_scope_binding_and_cleanup(repair_runtime, readonly, fails):
+    from contextlib import nullcontext
+
+    from openminion.modules.task.project.policy import security_repair_child_scope
+
+    manager = repair_runtime.manager
+    initial = manager.get_task("repair-task").metadata
+    failure = RuntimeError("child failed")
+    with pytest.raises(RuntimeError, match="child failed") if fails else nullcontext():
+        with security_repair_child_scope(
+            manager,
+            "repair-task",
+            "parent",
+            "child",
+            repair_runtime.repository,
+            readonly=readonly,
+        ) as binding:
+            assert binding["task_id"] == "repair-task"
+            assert manager.get_task("repair-task").metadata == {
+                **initial,
+                "security_repair_child": {
+                    "binding_id": binding["binding_id"],
+                    "checkpoint_id": repair_runtime.checkpoint.checkpoint_id,
+                    "parent_agent_id": "parent",
+                    "target_agent_id": "child",
+                    "workspace": str(repair_runtime.repository.resolve()),
+                    "readonly": readonly,
+                },
+            }
+            if fails:
+                raise failure
+    assert manager.get_task("repair-task").metadata == initial
