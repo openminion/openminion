@@ -1,6 +1,7 @@
 from uuid import uuid4
 
 from openminion.base.types import Message
+from openminion.modules.runtime.sync import bind_turn_identity
 from openminion.modules.task.run import (
     THREAD_DECISION_REPLAY,
     THREAD_DECISION_RESUME,
@@ -168,7 +169,7 @@ class GatewayTurnRoutingMixin:
             explicit_thread=explicit_thread,
             auto_resume_inferred=auto_resume_inferred,
         )
-        resolved_thread_id = routing_decision.thread_id
+        resolved_thread_id = bind_turn_identity(session, routing_decision.thread_id)
         routing_action = routing_decision.action
         routing_reason = routing_decision.reason_code
 
