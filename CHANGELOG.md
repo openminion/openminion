@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-11-26
+Last updated: 2026-12-02
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -17,6 +17,8 @@ This file tracks package-facing release notes for `openminion`.
   other wait. It is not persisted or inferred after a restart. `finish_reason`,
   `run_state` and the public `StepOutput` and decision schemas are unchanged
   (Refs #895, #718).
+
+## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
   through the existing controlplane `cp_audit_events` store via a durable
