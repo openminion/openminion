@@ -24,7 +24,7 @@ def test_release_workflow_runs_only_for_publication_events():
     assert "pull_request:" not in RELEASE_EVENTS
     assert "branches: [main]" not in RELEASE_EVENTS
     assert "- testpypi" in RELEASE_EVENTS
-    assert "- pypi-recovery-0.1.25" in RELEASE_EVENTS
+    assert "- pypi-recovery" in RELEASE_EVENTS
     assert "cancel-in-progress: false" in RELEASE_WORKFLOW
 
 
@@ -42,7 +42,7 @@ def test_manual_publication_requires_main_and_rejects_generic_pypi():
         == "testpypi"
     )
     for ref in ("refs/heads/dev", "refs/tags/v1.2.3"):
-        for target in ("testpypi", "pypi-recovery-0.1.25"):
+        for target in ("testpypi", "pypi-recovery"):
             with pytest.raises(ValueError, match="dispatched from main"):
                 release_target(
                     event_name="workflow_dispatch",
@@ -64,7 +64,7 @@ def test_one_time_recovery_keeps_tagged_source_and_full_gates(tmp_path):
         release_target(
             event_name="workflow_dispatch",
             ref="refs/heads/main",
-            requested_target="pypi-recovery-0.1.25",
+            requested_target="pypi-recovery",
             repository=ROOT,
         )
         == "pypi"
@@ -72,6 +72,7 @@ def test_one_time_recovery_keeps_tagged_source_and_full_gates(tmp_path):
     assert "git cat-file -t FETCH_HEAD" in RELEASE_WORKFLOW
     assert "19ec40cdaf11871d01e99fa677cbf27225f16a37" in RELEASE_WORKFLOW
     assert 'test "$status" = 404' in RELEASE_WORKFLOW
+    assert "RECOVERY_TAG: v${{ steps.route.outputs.version }}" in RELEASE_WORKFLOW
     assert "steps.recovery.outputs.source_ref || github.sha" in RELEASE_WORKFLOW
     assert "source_ref=19ec40cdaf11871d01e99fa677cbf27225f16a37" in RELEASE_WORKFLOW
     assert (
@@ -92,7 +93,7 @@ def test_one_time_recovery_keeps_tagged_source_and_full_gates(tmp_path):
         release_target(
             event_name="workflow_dispatch",
             ref="refs/heads/main",
-            requested_target="pypi-recovery-0.1.25",
+            requested_target="pypi-recovery",
             repository=tmp_path,
         )
 

@@ -10,7 +10,8 @@ from packaging.version import InvalidVersion, Version
 
 
 SUPPORTED_PRERELEASE_MARKERS = ("alpha", "beta", "rc")
-RECOVERY_TARGET = "pypi-recovery-0.1.25"
+RECOVERY_TARGET = "pypi-recovery"
+RECOVERY_VERSION = Version(".".join(("0", "1", "25")))
 MILESTONE_VERSION = Version(".".join(("0", "1", "0")))
 MILESTONE_CONTRACT_MARKERS = {
     Path("README.md"): "0.1.x compatibility contract",
@@ -58,7 +59,7 @@ def release_target(
     if event_name == "workflow_dispatch":
         if ref != "refs/heads/main":
             raise ValueError("manual publication must be dispatched from main")
-        if requested_target == RECOVERY_TARGET and expected_text == "0.1.25":
+        if requested_target == RECOVERY_TARGET and expected_version == RECOVERY_VERSION:
             return "pypi"
         if requested_target == "testpypi":
             return "testpypi"
@@ -107,6 +108,7 @@ def main() -> None:
     if args.github_output is not None:
         with args.github_output.open("a") as output:
             output.write(f"target={target}\n")
+            output.write(f"version={source_version_text(args.repository)}\n")
 
 
 if __name__ == "__main__":

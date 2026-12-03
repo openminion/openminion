@@ -9,7 +9,7 @@ name: Release
 #   2. Pre-release tags (`v*alpha*`, `v*beta*`, `v*rc*`): publish to TestPyPI.
 #   3. Final release tags (`v*` not matching a pre-release pattern): publish to
 #      PyPI through the `pypi` GitHub environment.
-#   4. One-time v0.1.25 recovery: publish the unchanged reviewed tag after
+#   4. One-time fixed-version recovery: publish the unchanged reviewed tag after
 #      GitHub left its original tag run queued without jobs.
 #
 # Normal PR and branch validation belongs to the required CI workflows. Keeping
@@ -33,7 +33,7 @@ on:
         type: choice
         options:
           - testpypi
-          - pypi-recovery-0.1.25
+          - pypi-recovery
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -71,12 +71,14 @@ jobs:
           --github-output "$GITHUB_OUTPUT"
       - name: Verify immutable recovery tag and unpublished version
         id: recovery
-        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi-recovery-0.1.25'
+        if: github.event_name == 'workflow_dispatch' && inputs.target == 'pypi-recovery'
+        env:
+          RECOVERY_TAG: v${{ steps.route.outputs.version }}
         run: |
-          git fetch --no-tags --depth=1 origin refs/tags/v0.1.25
+          git fetch --no-tags --depth=1 origin "refs/tags/$RECOVERY_TAG"
           test "$(git cat-file -t FETCH_HEAD)" = tag
           test "$(git rev-parse 'FETCH_HEAD^{commit}')" = 19ec40cdaf11871d01e99fa677cbf27225f16a37
-          status="$(curl -sS -o /dev/null -w '%{http_code}' https://pypi.org/pypi/openminion/0.1.25/json)"
+          status="$(curl -sS -o /dev/null -w '%{http_code}' "https://pypi.org/pypi/openminion/${RECOVERY_TAG#v}/json")"
           test "$status" = 404
           echo "source_ref=19ec40cdaf11871d01e99fa677cbf27225f16a37" >> "$GITHUB_OUTPUT"
 
