@@ -1,9 +1,14 @@
-"""Profiles are selected by their key in ``agents``; ``name`` is display-only (#922)."""
+"""Profiles are selected by their key in ``agents``, not by ``name`` (#922)."""
 
 import pytest
 
 from openminion import Agent, APIRuntime
-from openminion.base.config import AgentProfileConfig, OpenMinionConfig, save_config
+from openminion.base.config import (
+    AgentProfileConfig,
+    OpenMinionConfig,
+    UnknownProfileError,
+    save_config,
+)
 
 
 def _runtime(tmp_path, names: dict[str, str]) -> APIRuntime:
@@ -65,3 +70,23 @@ def test_display_name_equal_to_another_key_keeps_its_own_profile(tmp_path):
 
     assert default_reply.text == "helper: hello"
     assert helper_reply.text == "Helper Bot: hello"
+
+
+@pytest.mark.parametrize("agent_id", [None, "helper"])
+def test_run_stream_selects_profile_by_key_when_name_differs(two_profiles, agent_id):
+    events: list[object] = []
+    with Agent(runtime=two_profiles, agent_id=agent_id) as agent:
+        result = agent.run_stream("hello", on_delta=events.append)
+
+    expected = "Helper Bot" if agent_id else "Release Bot"
+    assert result.run_state == "completed"
+    assert result.text == f"{expected}: hello"
+
+
+def test_unknown_key_and_display_name_are_refused(two_profiles):
+    for agent_id in ("missing", "Release Bot"):
+        with (
+            pytest.raises(UnknownProfileError),
+            Agent(runtime=two_profiles, agent_id=agent_id) as agent,
+        ):
+            agent.run("hello")
