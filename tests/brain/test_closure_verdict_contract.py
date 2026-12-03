@@ -281,14 +281,19 @@ def test_closure_keeps_a_valid_critique_without_rejection_fact() -> None:
             "RAW_CRITIQUE_",
         ),
         (
+            {**_VALID_CRITIQUE, "lessons": ["RAW_LESSON_" + ("y" * 120)]},
+            "lessons:string_too_long",
+            "RAW_LESSON_",
+        ),
+        (
             {**_VALID_CRITIQUE, "summary": ""},
             "summary:string_too_short",
             "lookup returned",
         ),
         (
-            {**_VALID_CRITIQUE, "unexpected": "RAW_EXTRA_VAL"},
-            "unexpected:extra_forbidden",
-            "RAW_EXTRA_VAL",
+            {**_VALID_CRITIQUE, "SYNTHETIC_EXTRA_KEY_" + ("k" * 2023): "RAW_EXTRA_VAL"},
+            "<unknown_field>:extra_forbidden",
+            "SYNTHETIC_EXTRA_KEY_",
         ),
         ({"summary": "RAW_NO_INTENT"}, "intent_id:missing", "RAW_NO_INTENT"),
         ("RAW_NOT_OBJECT", "<root>:model_type", "RAW_NOT_OBJECT"),
@@ -308,8 +313,10 @@ def test_closure_discards_invalid_critique_with_observable_value_free_rejection(
     assert judgment.final_answer == _GROUNDED_ANSWER
     assert judgment.post_completion_critique is None
     (event,) = _emitted(logger, "brain.closure_gate.critique_rejected")
-    assert expected_error in event["errors"]
+    assert event["errors"] == expected_error
     assert leaked_marker not in event["errors"]
+    assert "RAW_EXTRA_VAL" not in event["errors"]
+    assert len(event["errors"]) < 64
     assert len(client.requests) == 1
 
 
