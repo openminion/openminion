@@ -10,6 +10,10 @@ This file tracks package-facing release notes for `openminion`.
 - Preserve `parent.agent_id` when constructing a child agent with `subagent(...)`
   so inherited profile routing, `agent_id=None` defaults, and runtime payloads
   stay aligned with the parent `Agent` (PR #972).
+- Security repair children no longer advertise nested delegation or ask for an
+  approval that cannot permit it. Repair parents also reject non-code-bearing
+  delegation before approval. Child scope comes from the current canonical lease;
+  dispatch and replay retain their existing restrictions.
 
 - Preserve concurrently committed task metadata when entering and leaving a
   security-repair child scope. Cleanup removes only its own matching binding,
