@@ -75,10 +75,7 @@ def test_one_time_recovery_keeps_tagged_source_and_full_gates(tmp_path):
     assert "RECOVERY_TAG: v${{ steps.route.outputs.version }}" in RELEASE_WORKFLOW
     assert "source_ref" not in RELEASE_WORKFLOW
     assert RELEASE_WORKFLOW.count("ref: ${{ github.sha }}") == 3
-    assert (
-        RELEASE_WORKFLOW.count("ref: 19ec40cdaf11871d01e99fa677cbf27225f16a37")
-        == 3
-    )
+    assert RELEASE_WORKFLOW.count("ref: 19ec40cdaf11871d01e99fa677cbf27225f16a37") == 3
     assert (
         "needs: [validate-release-request, release-prerequisites]" in RELEASE_WORKFLOW
     )
