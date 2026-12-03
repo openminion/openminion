@@ -47,12 +47,17 @@ def input_digest(text: str) -> str:
     return sha256(text.strip().encode()).hexdigest()
 
 
-def with_task_update_schema(spec: ToolSpec, *, required: bool) -> ToolSpec:
+def with_task_update_schema(
+    spec: ToolSpec, *, required: bool, answers_question: bool
+) -> ToolSpec:
     schema = dict(spec.input_schema)
     properties = dict(schema.get("properties") or {})
     if TASK_UPDATE_FIELD in properties:
         raise ValueError("Entry task_update conflicts with a runtime tool argument")
     update_schema = _validation_schema(TaskContextUpdate.model_json_schema())
+    if not answers_question:
+        # Without a pending clarification every question_quote is rejected; don't offer it.
+        del update_schema["$defs"]["TaskCondition"]["properties"]["question_quote"]
     update_schema = merge_task_definitions(schema, update_schema)
     update_schema["description"] = (
         "Include task_update on exactly one entry tool call per response, even "

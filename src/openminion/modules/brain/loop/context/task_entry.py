@@ -312,12 +312,15 @@ def entry_task_tool_specs(
 
     if not has_new_input:
         return specs, None
+    pending = getattr(state, "pending_llm_clarify_context", None)
+    answers_question = bool(getattr(pending, "clarify_question", ""))
     try:
         return [
             with_task_update_schema(
                 spec,
                 required=state.resolved_task_context is not None
                 and spec.name == "respond",
+                answers_question=answers_question,
             )
             for spec in specs
         ], None
