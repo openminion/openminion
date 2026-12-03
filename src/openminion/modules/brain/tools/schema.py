@@ -20,6 +20,7 @@ def runtime_tool_scope(state: "WorkingState") -> dict[str, Any]:
     return {
         "session_id": state.session_id,
         "project_task_id": state.resume_task_id_hint,
+        "security_repair_binding": state.module_state.get("security_repair_binding"),
     }
 
 
@@ -63,7 +64,12 @@ def collect_runtime_tool_schemas(
         getattr(tool_api, "task_manager", None),
         task_id=metadata.get("project_task_id"),
         agent_id=getattr(tool_api, "agent_id", ""),
+        child_binding=metadata.get("security_repair_binding"),
     )
+    if modes == ():
+        schemas = [
+            schema for schema in schemas if schema["name"] != MODEL_TASK_DELEGATE
+        ]
     if modes is not None:
         for index, schema in enumerate(schemas):
             if schema["name"] != MODEL_TASK_DELEGATE:
@@ -72,7 +78,7 @@ def collect_runtime_tool_schemas(
             mode = schema["parameters"]["properties"]["mode"]
             mode["enum"] = list(modes)
             mode["description"] = (
-                "Security repair: sync starts code-bearing work; review verifies the "
+                "Security repair: sync requires code_bearing=true; review verifies the "
                 "candidate; accept applies the reviewed candidate; reject discards it."
             )
             schemas[index] = schema
