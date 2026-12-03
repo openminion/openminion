@@ -8,6 +8,7 @@ import os
 import sqlite3
 from collections.abc import Callable
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, NoReturn
 
@@ -26,6 +27,9 @@ if TYPE_CHECKING:
     from openminion.modules.memory.runtime.consolidation.coordinator import (
         ConsolidationConfig,
         ConsolidationCycleResult,
+    )
+    from openminion.modules.memory.runtime.consolidation.eligibility import (
+        EligibilityResult,
     )
 
 ServiceFactory = Callable[[str | None, typer.Context], Any]
@@ -89,7 +93,7 @@ def _cycle_facts(
     agent_id: str,
     target_scope: str,
     turn_id: str,
-    model_name: str,
+    model_name: str | None,
     force: bool,
     gate_bypassed_reason: str | None,
 ) -> dict[str, Any]:
@@ -118,7 +122,7 @@ def _render_human(facts: dict[str, Any]) -> None:
     typer.echo(f"  agent: {facts['agent_id']}")
     typer.echo(f"  target_scope: {facts['target_scope']}")
     typer.echo(f"  turn_id: {facts['turn_id']}")
-    typer.echo(f"  model: {facts['model']}")
+    typer.echo(f"  model: {facts['model'] or 'not resolved (no eligible work)'}")
     gate_bypassed = facts.get("gate_bypassed_reason")
     if gate_bypassed:
         typer.echo(
@@ -162,6 +166,52 @@ def _render_human(facts: dict[str, Any]) -> None:
         typer.echo("  manual marker: not recorded; maintenance/cron path unchanged")
 
 
+def _admit_manual_run(
+    service: Any,
+    state: SimpleNamespace,
+    cycle_config: ConsolidationConfig,
+    *,
+    force: bool,
+) -> tuple[EligibilityResult, ConsolidationConfig, str | None]:
+    """Decide whether this manual run has work, before any model is built.
+
+    Uses the same eligibility checker as `run_consolidation_cycle`. `--force`
+    re-checks with only the manual idle/rate-limit thresholds cleared, exactly
+    as the cycle is then run.
+    """
+    from openminion.modules.memory.runtime.consolidation.eligibility import (
+        ConsolidationEligibilityChecker,
+    )
+
+    checker = ConsolidationEligibilityChecker(
+        service,
+        working_state_probe=lambda _session_id, _agent_id: state,
+    )
+    now = datetime.now(timezone.utc)
+    decision = checker.is_eligible(
+        session_id=state.session_id,
+        agent_id=state.agent_id,
+        config=cycle_config,
+        now=now,
+    )
+    if decision.is_eligible or not force:
+        return decision, cycle_config, None
+    if str(decision.reason_code) not in _FORCEABLE_GATES:
+        return decision, cycle_config, None
+    forced_config = replace(
+        cycle_config,
+        idle_seconds_before_eligible=0,
+        min_rate_limit_remaining_percent=0,
+    )
+    forced = checker.is_eligible(
+        session_id=state.session_id,
+        agent_id=state.agent_id,
+        config=forced_config,
+        now=now,
+    )
+    return forced, forced_config, str(decision.reason_code)
+
+
 def _execute_manual(
     *,
     service_factory: ServiceFactory,
@@ -185,6 +235,83 @@ def _execute_manual(
     except (ConfigManagerError, ConfigError) as exc:
         _abort_command(f"cannot load configuration: {exc}", 1)
 
+    cycle_config = _cycle_config(config, selected_model)
+    try:
+        service = service_factory(db, ctx)
+    except _COMMAND_ERRORS as exc:
+        _abort_command(f"memory store unavailable: {exc}", 1)
+
+    state = SimpleNamespace(
+        session_id=session,
+        agent_id=agent,
+        module_state={},
+    )
+    from openminion.modules.memory.runtime.consolidation.coordinator import (
+        ConsolidationCycleResult as CycleResult,
+    )
+
+    try:
+        decision, run_config, gate_bypassed_reason = _admit_manual_run(
+            service, state, cycle_config, force=force
+        )
+    except StoreReadError as exc:
+        _abort_command(f"memory store read failed [{exc.code}]: {exc}", 1)
+    except _COMMAND_ERRORS as exc:
+        _abort_command(f"consolidation cycle failed: {exc}", 1)
+
+    if not decision.is_eligible:
+        # Nothing was admitted, so no model client is built or required.
+        result = CycleResult(
+            applied=False,
+            reason_code=decision.reason_code,
+            eligibility_reason_code=decision.reason_code,
+            state_hash=decision.state_hash,
+        )
+        return (
+            _cycle_facts(
+                result,
+                session_id=session,
+                agent_id=agent,
+                target_scope=scope,
+                turn_id=turn,
+                model_name=selected_model,
+                force=force,
+                gate_bypassed_reason=gate_bypassed_reason,
+            ),
+            1,
+        )
+
+    return _run_admitted_cycle(
+        service=service,
+        state=state,
+        base_config=base_config,
+        selected_model=selected_model,
+        run_config=run_config,
+        facts={
+            "session_id": session,
+            "agent_id": agent,
+            "target_scope": scope,
+            "turn_id": turn,
+            "force": force,
+            "gate_bypassed_reason": gate_bypassed_reason,
+        },
+    )
+
+
+def _run_admitted_cycle(
+    *,
+    service: Any,
+    state: SimpleNamespace,
+    base_config: Any,
+    selected_model: str | None,
+    run_config: ConsolidationConfig,
+    facts: dict[str, Any],
+) -> tuple[dict[str, Any], int]:
+    """Build the model handle for admitted work, run the cycle, then close it."""
+    from openminion.modules.memory.runtime.consolidation.coordinator import (
+        run_consolidation_cycle,
+    )
+
     handle: RuntimeLLMHandle | None = None
     try:
         from openminion.modules.llm.providers.factory import build_runtime_llm_handle
@@ -200,64 +327,23 @@ def _execute_manual(
                 "consolidation.consolidation_model",
                 2,
             )
-        cycle_config = _cycle_config(config, selected_model)
-        try:
-            service = service_factory(db, ctx)
-        except _COMMAND_ERRORS as exc:
-            _abort_command(f"memory store unavailable: {exc}", 1)
-
-        state = SimpleNamespace(
-            session_id=session,
-            agent_id=agent,
-            module_state={},
-        )
-        from openminion.modules.memory.runtime.consolidation.coordinator import (
-            run_consolidation_cycle,
-        )
 
         try:
             result = run_consolidation_cycle(
                 service,
                 working_state=state,
                 primary_model_handle=handle,
-                config=cycle_config,
-                target_scope=scope,
-                turn_id=turn,
+                config=run_config,
+                target_scope=facts["target_scope"],
+                turn_id=facts["turn_id"],
             )
-            gate_bypassed_reason = None
-            if force and str(result.reason_code) in _FORCEABLE_GATES:
-                gate_bypassed_reason = str(result.reason_code)
-                result = run_consolidation_cycle(
-                    service,
-                    working_state=state,
-                    primary_model_handle=handle,
-                    config=replace(
-                        cycle_config,
-                        idle_seconds_before_eligible=0,
-                        min_rate_limit_remaining_percent=0,
-                    ),
-                    target_scope=scope,
-                    turn_id=turn,
-                )
         except StoreReadError as exc:
             _abort_command(f"memory store read failed [{exc.code}]: {exc}", 1)
         except _COMMAND_ERRORS as exc:
             _abort_command(f"consolidation cycle failed: {exc}", 1)
 
         code = 0 if str(result.reason_code) in {"OK", "ALREADY_CONSOLIDATED"} else 1
-        return (
-            _cycle_facts(
-                result,
-                session_id=session,
-                agent_id=agent,
-                target_scope=scope,
-                turn_id=turn,
-                model_name=model_name,
-                force=force,
-                gate_bypassed_reason=gate_bypassed_reason,
-            ),
-            code,
-        )
+        return _cycle_facts(result, model_name=model_name, **facts), code
     finally:
         if handle is not None:
             handle.close()
