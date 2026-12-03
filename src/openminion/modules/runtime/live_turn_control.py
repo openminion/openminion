@@ -11,7 +11,6 @@ inherited turn deadline or parent cancellation stops the caller.
 from __future__ import annotations
 
 import asyncio
-from collections import OrderedDict
 from enum import StrEnum
 from threading import Event, RLock
 from typing import Any, Protocol
@@ -173,20 +172,16 @@ def control_for_handle(handle: LiveTurnHandle) -> LiveTurnControl:
 
 
 def record_terminal_trace(manager: Any, trace_id: str) -> None:
-    """Record bounded terminal membership on the owning runtime manager."""
+    """Record bounded terminal membership; the caller holds the manager lock."""
     normalized = str(trace_id or "").strip()
     if not normalized:
         return
-    with manager._lock:
-        manager._traces.pop(normalized, None)
-        terminal = manager.__dict__.get("_terminal_traces")
-        if not isinstance(terminal, OrderedDict):
-            terminal = OrderedDict()
-            manager._terminal_traces = terminal
-        terminal[normalized] = None
-        terminal.move_to_end(normalized)
-        while len(terminal) > TURN_TERMINAL_TRACE_LIMIT:
-            terminal.popitem(last=False)
+    manager._traces.pop(normalized, None)
+    terminal = manager._terminal_traces
+    terminal[normalized] = None
+    terminal.move_to_end(normalized)
+    while len(terminal) > TURN_TERMINAL_TRACE_LIMIT:
+        terminal.popitem(last=False)
 
 
 def is_terminal_trace(manager: Any, trace_id: str) -> bool:
@@ -195,8 +190,7 @@ def is_terminal_trace(manager: Any, trace_id: str) -> bool:
     if not normalized:
         return False
     with manager._lock:
-        terminal = manager.__dict__.get("_terminal_traces", {})
-        return normalized in terminal
+        return normalized in manager._terminal_traces
 
 
 def live_steering_scope() -> tuple[str, str, str] | None:

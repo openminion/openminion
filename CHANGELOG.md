@@ -7,6 +7,16 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Add live-only operator controls for queued and running turns:
+  `GET /v1/turns/{trace_id}`, `POST /v1/turns/{trace_id}/pause|resume|redirect`,
+  and `openminion runs status|pause|resume|redirect|cancel <trace_id>`. Pause
+  cooperates only at the adaptive-loop model boundary and exits on the inherited
+  turn deadline or parent cancellation, resume accepts only a paused live turn,
+  redirect reuses the existing steering queue on the active runtime, and cancel
+  is the existing runtime cancellation. Terminal identity is bounded and stays
+  with the runtime that owned the turn. No terminal, budget or restart-safe
+  resume is added (Refs #903).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
@@ -88,16 +98,6 @@ This file tracks package-facing release notes for `openminion`.
   isolation sandbox, and must only receive trusted source. This change does not certify
   the remaining providers and does not make the explicit adapter safe for untrusted
   source (Refs #907).
-
-- Add live-only operator controls for queued and running turns:
-  `GET /v1/turns/{trace_id}`, `POST /v1/turns/{trace_id}/pause|resume|redirect`,
-  and `openminion runs status|pause|resume|redirect|cancel <trace_id>`. Pause
-  cooperates only at the adaptive-loop model boundary and exits on the inherited
-  turn deadline or parent cancellation, resume accepts only a paused live turn,
-  redirect reuses the existing steering queue on the active runtime, and cancel
-  is the existing runtime cancellation. Terminal identity is bounded and stays
-  with the runtime that owned the turn. No terminal, budget or restart-safe
-  resume is added (Refs #903).
 
 - The runtime approval producer now writes bounded canonical
   `approval.requested` and `approval.resolved` session events with `agent_id`,
