@@ -25,6 +25,15 @@ This file tracks package-facing release notes for `openminion`.
   modified durable rows. The `expected_scope` replay and its consolidation error
   are unchanged, and the Postgres store is not covered by this change (Refs #950).
 
+- The PostgreSQL memory store's `supersede_by_contradiction` now uses one
+  stale-state check for the public path and the `expected_scope` path.
+  Re-superseding an already-superseded record raises `InvalidArgumentError`
+  instead of a raw `sqlalchemy.exc.IntegrityError`. The public path also now
+  refuses a deleted or invalidated source or target with `InvalidArgumentError`
+  and leaves the rows unchanged; before this change those four cases were
+  accepted. The shared SQLite/PostgreSQL conformance tests cover both refusals,
+  the four supported-state neighbors and unchanged rows (Refs #954).
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
