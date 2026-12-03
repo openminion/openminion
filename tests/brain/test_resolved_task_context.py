@@ -53,7 +53,9 @@ def h(tmp_path):
 
 
 def test_entry_schema_has_valid_resolvable_task_delta():
-    schema = with_task_update_schema(clarify_tool_spec(), required=True).input_schema
+    schema = with_task_update_schema(
+        clarify_tool_spec(), required=True, answers_question=False
+    ).input_schema
     Draft202012Validator.check_schema(schema)
     value = dict(
         question="Filename?",

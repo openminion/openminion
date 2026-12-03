@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Gate `question_quote` in `entry_task_tool_specs` and `with_task_update_schema` on
+  explicit `answers_question` derived from `pending_llm_clarify_context.clarify_question`
+  so entry schemas omit `question_quote` when no clarification is pending while
+  keeping quote validation and recovery-only behavior unchanged (Refs #927).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
