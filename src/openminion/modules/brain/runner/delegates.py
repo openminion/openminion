@@ -209,7 +209,7 @@ def _evaluate_policy_decision(
     command: Command,
     logger: Any,
 ) -> PolicyDecision:
-    unsupported_mode = False
+    outside_repair_scope = False
     if isinstance(command, ToolCommand) and command.tool_name == MODEL_TASK_DELEGATE:
         modes = security_repair_delegation_modes(
             getattr(runner, "task_manager", None),
@@ -217,13 +217,15 @@ def _evaluate_policy_decision(
             agent_id=state.agent_id,
             child_binding=state.module_state.get("security_repair_binding"),
         )
-        unsupported_mode = (
-            modes is not None and command.args.get("mode", "sync") not in modes
+        mode = command.args.get("mode", "sync")
+        outside_repair_scope = modes is not None and (
+            mode not in modes
+            or (mode == "sync" and command.args.get("code_bearing") is not True)
         )
-    if unsupported_mode:
+    if outside_repair_scope:
         decision = PolicyDecision(
             outcome="DENY",
-            explanation="Delegation mode is outside the approved security repair scope.",
+            explanation="Delegation is outside the approved security repair scope.",
         )
     elif runner.policy_api is None:
         decision = PolicyDecision(

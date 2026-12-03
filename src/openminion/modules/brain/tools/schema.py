@@ -78,7 +78,7 @@ def collect_runtime_tool_schemas(
             mode = schema["parameters"]["properties"]["mode"]
             mode["enum"] = list(modes)
             mode["description"] = (
-                "Security repair: sync starts code-bearing work; review verifies the "
+                "Security repair: sync requires code_bearing=true; review verifies the "
                 "candidate; accept applies the reviewed candidate; reject discards it."
             )
             schemas[index] = schema

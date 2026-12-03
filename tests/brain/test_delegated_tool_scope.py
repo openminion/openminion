@@ -576,6 +576,7 @@ def test_security_repair_delegate_schema_uses_canonical_owner(
     if restricted:
         assert mode["enum"] == ["sync", "review", "accept", "reject"]
         assert "list" not in mode["description"]
+        assert "code_bearing=true" in mode["description"]
     else:
         assert "enum" not in mode
         assert "list" in mode["description"]
@@ -586,9 +587,13 @@ def test_security_repair_delegate_schema_uses_canonical_owner(
 
 
 @pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize("mode", ["list", "async", "status", "result", "cancel"])
+@pytest.mark.parametrize(
+    "args",
+    [{"mode": mode} for mode in ("list", "async", "status", "result", "cancel")]
+    + [{"mode": "sync"}, {"mode": "sync", "code_bearing": False}],
+)
 def test_security_repair_delegate_denied_before_confirmation(
-    repair_runtime, mode, replay
+    repair_runtime, args, replay
 ):
     from unittest.mock import Mock
     from openminion.modules.brain.runner.delegates import _approve_delegate
@@ -615,9 +620,7 @@ def test_security_repair_delegate_denied_before_confirmation(
         agent_id="parent",
         resume_task_id_hint="repair-task",
     )
-    command = ToolCommand(
-        title="delegate", tool_name="task.delegate", args={"mode": mode}
-    )
+    command = ToolCommand(title="delegate", tool_name="task.delegate", args=args)
     if replay:
         command.inputs.update(
             confirmation_source="policy_replay",
@@ -634,12 +637,21 @@ def test_security_repair_delegate_denied_before_confirmation(
 
 
 @pytest.mark.parametrize(
-    "task_id,agent_id,mode",
-    [("repair-task", "parent", mode) for mode in ("sync", "review", "accept", "reject")]
-    + [(None, "parent", "list"), ("repair-task", "foreign", "list")],
+    "task_id,agent_id,args",
+    [
+        ("repair-task", "parent", {"mode": "sync", "code_bearing": True}),
+        *[
+            ("repair-task", "parent", {"mode": mode})
+            for mode in ("review", "accept", "reject")
+        ],
+        (None, "parent", {"mode": "list"}),
+        ("repair-task", "foreign", {"mode": "list"}),
+        (None, "parent", {"mode": "sync"}),
+        (None, "parent", {"mode": "sync", "code_bearing": False}),
+    ],
 )
 def test_security_repair_supported_and_generic_delegation_keep_confirmation(
-    repair_runtime, task_id, agent_id, mode
+    repair_runtime, task_id, agent_id, args
 ):
     from unittest.mock import Mock
     from openminion.modules.brain.runner.delegates import _approve_delegate
@@ -666,7 +678,9 @@ def test_security_repair_supported_and_generic_delegation_keep_confirmation(
         runner,
         state=state,
         command=ToolCommand(
-            title="delegate", tool_name="task.delegate", args={"mode": mode}
+            title="delegate",
+            tool_name="task.delegate",
+            args=args,
         ),
         logger=Mock(),
     )
