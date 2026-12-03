@@ -95,6 +95,10 @@ def _tools_list(args) -> int:
     return 0
 
 
+def _verbose_fact(value: object) -> str:
+    return "unknown" if value is None else str(value)
+
+
 def _print_tools_verbose(tools: list) -> None:
     if not tools:
         print("(no tools available)")
@@ -112,8 +116,8 @@ def _print_tools_verbose(tools: list) -> None:
                     "runtime_binding_id": item.get("runtime_binding_id", ""),
                     "runtime_tool_name": item.get("runtime_tool_name", ""),
                     "risk": item.get("risk", ""),
-                    "dangerous": bool(item.get("dangerous", False)),
-                    "idempotent": bool(item.get("idempotent", True)),
+                    "dangerous": item.get("dangerous"),
+                    "idempotent": item.get("idempotent"),
                     "sandbox_kind": str(item.get("sandbox_kind", "") or ""),
                 }
             )
@@ -138,9 +142,9 @@ def _print_tools_verbose(tools: list) -> None:
                     desc = desc[:57] + "..."
                 print(f"      {desc}")
             meta = (
-                f"      risk={t['risk'] or 'medium'}"
-                f" idempotent={t['idempotent']}"
-                f" dangerous={t['dangerous']}"
+                f"      risk={t['risk'] or 'unknown'}"
+                f" idempotent={_verbose_fact(t['idempotent'])}"
+                f" dangerous={_verbose_fact(t['dangerous'])}"
             )
             if t["sandbox_kind"]:
                 meta += f" sandbox_kind={t['sandbox_kind']}"
