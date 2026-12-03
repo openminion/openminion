@@ -10,6 +10,7 @@ from packaging.version import InvalidVersion, Version
 
 
 SUPPORTED_PRERELEASE_MARKERS = ("alpha", "beta", "rc")
+RECOVERY_TARGET = "pypi-recovery-0.1.25"
 MILESTONE_VERSION = Version(".".join(("0", "1", "0")))
 MILESTONE_CONTRACT_MARKERS = {
     Path("README.md"): "0.1.x compatibility contract",
@@ -56,10 +57,12 @@ def release_target(
 
     if event_name == "workflow_dispatch":
         if ref != "refs/heads/main":
-            raise ValueError("final TestPyPI publication must be dispatched from main")
-        if requested_target != "testpypi":
-            raise ValueError("manual release dispatch supports only testpypi")
-        return "testpypi"
+            raise ValueError("manual publication must be dispatched from main")
+        if requested_target == RECOVERY_TARGET and expected_text == "0.1.25":
+            return "pypi"
+        if requested_target == "testpypi":
+            return "testpypi"
+        raise ValueError("unsupported manual release target")
 
     if event_name != "push" or not ref.startswith("refs/tags/v"):
         raise ValueError(

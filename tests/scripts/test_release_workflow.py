@@ -24,11 +24,11 @@ def test_release_workflow_runs_only_for_publication_events():
     assert "pull_request:" not in RELEASE_EVENTS
     assert "branches: [main]" not in RELEASE_EVENTS
     assert "- testpypi" in RELEASE_EVENTS
-    assert "- pypi" not in RELEASE_EVENTS
+    assert "- pypi-recovery-0.1.25" in RELEASE_EVENTS
     assert "cancel-in-progress: false" in RELEASE_WORKFLOW
 
 
-def test_manual_publication_is_testpypi_only_and_requires_main():
+def test_manual_publication_requires_main_and_rejects_generic_pypi():
     assert "python -m scripts.ci.release_event" in RELEASE_WORKFLOW
     assert "requested-target" in RELEASE_WORKFLOW
     assert "github.event.inputs.target == 'pypi'" not in RELEASE_WORKFLOW
@@ -42,16 +42,60 @@ def test_manual_publication_is_testpypi_only_and_requires_main():
         == "testpypi"
     )
     for ref in ("refs/heads/dev", "refs/tags/v1.2.3"):
-        with pytest.raises(ValueError, match="dispatched from main"):
-            release_target(
-                event_name="workflow_dispatch",
-                ref=ref,
-                requested_target="testpypi",
-                repository=ROOT,
-            )
+        for target in ("testpypi", "pypi-recovery-0.1.25"):
+            with pytest.raises(ValueError, match="dispatched from main"):
+                release_target(
+                    event_name="workflow_dispatch",
+                    ref=ref,
+                    requested_target=target,
+                    repository=ROOT,
+                )
+    with pytest.raises(ValueError, match="unsupported manual release target"):
+        release_target(
+            event_name="workflow_dispatch",
+            ref="refs/heads/main",
+            requested_target="pypi",
+            repository=ROOT,
+        )
 
 
-def test_production_publication_is_final_tag_only(tmp_path):
+def test_one_time_recovery_keeps_tagged_source_and_full_gates(tmp_path):
+    assert (
+        release_target(
+            event_name="workflow_dispatch",
+            ref="refs/heads/main",
+            requested_target="pypi-recovery-0.1.25",
+            repository=ROOT,
+        )
+        == "pypi"
+    )
+    assert "git cat-file -t FETCH_HEAD" in RELEASE_WORKFLOW
+    assert "19ec40cdaf11871d01e99fa677cbf27225f16a37" in RELEASE_WORKFLOW
+    assert 'test "$status" = 404' in RELEASE_WORKFLOW
+    assert "steps.recovery.outputs.source_ref || github.sha" in RELEASE_WORKFLOW
+    assert "source_ref=19ec40cdaf11871d01e99fa677cbf27225f16a37" in RELEASE_WORKFLOW
+    assert (
+        RELEASE_WORKFLOW.count(
+            "ref: ${{ needs.validate-release-request.outputs.source_ref }}"
+        )
+        == 3
+    )
+    assert "needs: [validate-release-request, release-prerequisites]" in RELEASE_WORKFLOW
+    assert "needs: [validate-release-request, build]" in RELEASE_WORKFLOW
+
+    version_owner = tmp_path / "src/openminion/base"
+    version_owner.mkdir(parents=True)
+    (version_owner / "version.py").write_text('OPENMINION_VERSION = "0.0.99"\n')
+    with pytest.raises(ValueError, match="unsupported manual release target"):
+        release_target(
+            event_name="workflow_dispatch",
+            ref="refs/heads/main",
+            requested_target="pypi-recovery-0.1.25",
+            repository=tmp_path,
+        )
+
+
+def test_production_publication_requires_final_tag_or_fixed_recovery(tmp_path):
     publish_pypi = RELEASE_WORKFLOW.split("  publish-pypi:", 1)[1]
     version_owner = tmp_path / "src/openminion/base"
     version_owner.mkdir(parents=True)
