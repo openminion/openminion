@@ -640,3 +640,266 @@ def test_extract_json_object_handles_nested_braces() -> None:
 def test_extract_json_object_returns_none_when_no_object() -> None:
     assert _extract_json_object("no braces here") is None
     assert _extract_json_object("") is None
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+def test_agent_deduplicates_identical_decorated_tool_preserving_order(
+    method: str,
+) -> None:
+    registry = ToolRegistry()
+    before_profiles = _profile_ids(registry)
+    runtime = _FakeRuntime(tools=registry)
+
+    @tool
+    def add(left: int, right: int) -> int:
+        """Add two integers."""
+
+        return left + right
+
+    @tool
+    def multiply(left: int, right: int) -> int:
+        """Multiply two integers."""
+
+        return left * right
+
+    agent = Agent(tools=["search", add, "fetch", add, multiply], runtime=runtime)
+
+    assert agent.tools == ["search", "add", "fetch", "multiply"]
+    assert len(agent._tool_family_builders) == 2
+
+    getattr(agent, method)("add two numbers")
+
+    assert runtime.last_payload is not None
+    assert runtime.last_payload["allowed_tools"] == [
+        "search",
+        "add",
+        "fetch",
+        "multiply",
+    ]
+    assert runtime.tool_result == 5
+    assert "add" not in registry.list()
+    assert "multiply" not in registry.list()
+    assert _profile_ids(registry) == before_profiles
+
+
+def test_agent_rejects_distinct_decorated_tools_with_same_resolved_name() -> None:
+    registry = ToolRegistry()
+    runtime = _FakeRuntime(tools=registry)
+
+    @tool(name="scan")
+    def scan_v1(path: str) -> str:
+        """First scan implementation."""
+
+        return f"v1:{path}"
+
+    @tool(name=" scan ")
+    def scan_v2(path: str) -> str:
+        """Second scan implementation."""
+
+        return f"v2:{path}"
+
+    with pytest.raises(ValueError, match='duplicate decorated tool name "scan"'):
+        Agent(tools=[scan_v1, scan_v2], runtime=runtime)
+
+    assert runtime.run_count == 0
+    assert registry.list() == {}
+
+
+def test_agent_rejects_distinct_callable_objects_sharing_name_even_if_equal() -> None:
+    class _EqualCallable:
+        def __call__(self, value: str) -> str:
+            return value
+
+        def __eq__(self, other: object) -> bool:
+            return isinstance(other, _EqualCallable)
+
+    first = tool(name="equal_tool")(_EqualCallable())
+    second = tool(name="equal_tool")(_EqualCallable())
+    assert first == second
+    assert first is not second
+
+    with pytest.raises(ValueError, match='duplicate decorated tool name "equal_tool"'):
+        Agent(tools=[first, second], runtime=_FakeRuntime())
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "handoff_name"),
+    [
+        ("delegate_audit", "delegate_audit"),
+        ("transfer_to_peer", None),
+    ],
+    ids=["explicit-handoff-name", "default-handoff-name"],
+)
+def test_agent_rejects_handoff_colliding_with_decorated_tool_name(
+    tool_name: str, handoff_name: str | None
+) -> None:
+    from openminion.api.handoff import Handoff
+
+    @tool(name=tool_name)
+    def decorated_tool(target: str) -> str:
+        """Decorated tool colliding with handoff."""
+
+        return target
+
+    peer = Agent(runtime=_FakeRuntime(), name="peer")
+    handoff = (
+        Handoff(target=peer, name=handoff_name)
+        if handoff_name is not None
+        else Handoff(target=peer)
+    )
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            f'Handoff resolved name "{tool_name}" collides with decorated '
+            f'tool "{tool_name}"'
+        ),
+    ):
+        Agent(tools=[decorated_tool], handoffs=[handoff], runtime=_FakeRuntime())
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+@pytest.mark.parametrize(
+    "duplicate_tool", [False, True], ids=["unique-tools", "repeated-identical-tool"]
+)
+def test_agent_healthy_mixed_tools_and_handoff_scoped_cleanup(
+    method: str, duplicate_tool: bool
+) -> None:
+    from openminion.api.handoff import Handoff
+    from openminion.modules.tool.schema_service import ToolSchemaService
+
+    registry = ToolRegistry()
+    before_profiles = _profile_ids(registry)
+    seen: dict[str, Any] = {}
+
+    class _InspectingRuntime(_FakeRuntime):
+        def run_turn(self, *, payload, progress_callback=None, **kwargs):
+            seen["registered"] = set(registry.list())
+            seen["schemas"] = {
+                item["name"]
+                for item in ToolSchemaService().collect_execution_tool_schemas(
+                    registry=registry
+                )
+            }
+            seen["handoff_result"] = registry.get("transfer_to_peer").handler(
+                {"message": "delegate ping"}, None
+            )
+            return super().run_turn(
+                payload=payload, progress_callback=progress_callback, **kwargs
+            )
+
+    @tool
+    def add(left: int, right: int) -> int:
+        """Add two integers."""
+
+        return left + right
+
+    peer = Agent(runtime=_FakeRuntime("peer reply"), name="peer")
+    runtime = _InspectingRuntime(tools=registry)
+    configured_tools: list[str | Any] = (
+        ["search", add, add] if duplicate_tool else ["search", add]
+    )
+    agent = Agent(
+        tools=configured_tools,
+        handoffs=[Handoff(target=peer)],
+        runtime=runtime,
+    )
+
+    assert agent.tools == ["search", "add", "transfer_to_peer"]
+    assert agent.handoff_tool_names == ["transfer_to_peer"]
+
+    result = getattr(agent, method)("work")
+
+    assert result.text == "hello back"
+    assert runtime.tool_result == 5
+    assert seen["handoff_result"]["content"] == "peer reply"
+    assert runtime.last_payload is not None
+    assert runtime.last_payload["allowed_tools"] == [
+        "search",
+        "add",
+        "transfer_to_peer",
+    ]
+    assert {"add", "transfer_to_peer"} <= seen["registered"]
+    assert {"add", "transfer_to_peer"} <= seen["schemas"]
+    assert "add" not in registry.list()
+    assert "transfer_to_peer" not in registry.list()
+    assert _profile_ids(registry) == before_profiles
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+def test_agent_preserves_string_selectors_and_runtime_registry_rollback(
+    method: str,
+) -> None:
+    from openminion.api.handoff import Handoff
+    from openminion.modules.tool.errors import ToolRuntimeError
+    from openminion.modules.tool.framework import derive_tool_specs
+
+    registry = ToolRegistry()
+    peer = Agent(runtime=_FakeRuntime("peer reply"), name="peer")
+
+    class _NoInvokeRuntime(_FakeRuntime):
+        def run_turn(self, *, payload, progress_callback=None, **kwargs):
+            self.run_count += 1
+            self.last_payload = payload
+            self.last_progress_callback = progress_callback
+            self.last_run_kwargs = dict(kwargs)
+            return {
+                "body": self.reply_body,
+                "id": "fake-result-1",
+                "metadata": {"request_id": "fake-req-1"},
+                "stats": {"tokens_in": 3, "tokens_out": 2},
+                "session_id": payload.get("session_id"),
+            }
+
+    selector_runtime = _NoInvokeRuntime(tools=registry)
+    selector_agent = Agent(
+        tools=["search", "transfer_to_peer"],
+        handoffs=[Handoff(target=peer)],
+        runtime=selector_runtime,
+    )
+    assert selector_agent.tools == ["search", "transfer_to_peer"]
+    getattr(selector_agent, method)("hello")
+    assert selector_runtime.last_payload is not None
+    assert selector_runtime.last_payload["allowed_tools"] == [
+        "search",
+        "transfer_to_peer",
+    ]
+    assert "transfer_to_peer" not in registry.list()
+
+    @tool
+    def first(left: int, right: int) -> int:
+        """First tool."""
+
+        return left
+
+    @tool(name="add")
+    def clashing(left: int, right: int) -> int:
+        """Clashes with a pre-registered tool."""
+
+        return right
+
+    @tool(name="add")
+    def pre_existing(left: int, right: int) -> int:
+        """Already registered in runtime registry."""
+
+        return left + right
+
+    for spec in derive_tool_specs(pre_existing.tool_family_spec()):
+        registry.add(spec)
+    tools_before = set(registry.list())
+    profiles_before = _profile_ids(registry)
+    runtime = _FakeRuntime(tools=registry)
+
+    with pytest.raises(ToolRuntimeError):
+        getattr(
+            Agent(
+                tools=[first, clashing],
+                handoffs=[Handoff(target=peer)],
+                runtime=runtime,
+            ),
+            method,
+        )("go")
+
+    assert runtime.run_count == 0
+    assert set(registry.list()) == tools_before
+    assert _profile_ids(registry) == profiles_before

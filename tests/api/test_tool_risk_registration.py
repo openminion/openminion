@@ -8,7 +8,7 @@ from openminion.modules.policy.models import RiskSpec
 from openminion.modules.policy.runtime.action_policy import build_action_policy_service
 from openminion.modules.policy.runtime.service import PolicyCtl
 from openminion.modules.tool.errors import ToolRuntimeError
-from openminion.modules.tool.framework import build_registrar
+from openminion.modules.tool.framework import build_registrar, derive_tool_specs
 from tests.api.test_handoff import _FakeRuntime
 from openminion.modules.tool.registry import ToolRegistry
 
@@ -128,18 +128,27 @@ def test_registration_failure_rolls_back_tools_profiles_and_preserves_risks():
     def first(order_id: str) -> str:
         return order_id
 
-    @tool(name="format_report", dangerous=True)
-    def duplicate(order_id: str) -> str:
+    @tool(name="existing_report", dangerous=True)
+    def clashing(order_id: str) -> str:
         return order_id
+
+    @tool(name="existing_report", min_scope="READ_ONLY", idempotent=True)
+    def pre_existing(order_id: str) -> str:
+        return order_id
+
+    for spec in derive_tool_specs(pre_existing.tool_family_spec()):
+        registry.add(spec)
+    tools_before = set(registry.list())
+    profiles_before = registry.exposure_service.profiles
 
     runtime = _FakeRuntime(tools=registry, action_policy=policy)
     policy.register_risk("format_report.default", RiskSpec(risk_class="financial"))
     before = dict(policy._risk_registry)
     try:
         with pytest.raises(ToolRuntimeError, match="already registered"):
-            Agent(runtime=runtime, tools=[first, duplicate]).run("report")
-        assert registry.list() == {}
-        assert registry.exposure_service.profiles == ()
+            Agent(runtime=runtime, tools=[first, clashing]).run("report")
+        assert set(registry.list()) == tools_before
+        assert registry.exposure_service.profiles == profiles_before
         assert policy._risk_registry == before
     finally:
         policy.close()

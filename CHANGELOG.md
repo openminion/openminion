@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `Agent.__init__` now deduplicates repeated references to the same decorated `@tool`
+  callable identity (`is`) while preserving `tools` order, and rejects distinct
+  decorated `@tool` definitions sharing a resolved name as well as decorated-tool and
+  `Handoff` resolved-name collisions early with `ValueError` instead of failing later
+  during run-scoped registration. Ordinary string-name selectors, scoped registration,
+  and runtime `ToolRegistry` collision rollback across `run()` and `run_stream()` are
+  unchanged (Refs #918).
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records

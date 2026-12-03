@@ -92,6 +92,7 @@ class Agent(Generic[InputT, OutputT]):
         self._tools_supplied = tools is not None
         self.tools: list[str] = []
         self._tool_family_builders: list[Callable[[], Any]] = []
+        decorated_tools_by_name: dict[str, Callable[..., Any]] = {}
         for configured_tool in tools or []:
             if isinstance(configured_tool, str):
                 self.tools.append(configured_tool)
@@ -108,6 +109,15 @@ class Agent(Generic[InputT, OutputT]):
                     "Agent tools must be registered tool names or functions decorated "
                     "with openminion.tool"
                 )
+            existing_tool = decorated_tools_by_name.get(tool_name)
+            if existing_tool is not None:
+                if existing_tool is configured_tool:
+                    continue
+                raise ValueError(
+                    f'duplicate decorated tool name "{tool_name}"; '
+                    "set a distinct name= on each @tool"
+                )
+            decorated_tools_by_name[tool_name] = configured_tool
             self._tool_family_builders.append(family_builder)
             if tool_name not in self.tools:
                 self.tools.append(tool_name)
@@ -131,6 +141,12 @@ class Agent(Generic[InputT, OutputT]):
             self.handoff_tool_names: list[str] = [
                 build_delegate_tool(h).name for h in self.handoffs
             ]
+            for tname in self.handoff_tool_names:
+                if tname in decorated_tools_by_name:
+                    raise ValueError(
+                        f'Handoff resolved name "{tname}" collides with decorated '
+                        f'tool "{tname}"; set a distinct name='
+                    )
             for tname in self.handoff_tool_names:
                 if tname not in self.tools:
                     self.tools.append(tname)
