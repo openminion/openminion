@@ -26,6 +26,8 @@ from ..transport.sse import iter_sse_post_lines
 from ..contract import PROVIDER_INTERFACE_VERSION
 from ..message_payloads import (
     _collapse_system_messages,
+    _merge_config_headers,
+    _resolve_config_headers,
     _extract_message_text,
     _extract_openai_like_thinking_blocks,
     _extract_openai_like_primary_text,
@@ -654,13 +656,16 @@ class OpenAIProvider:
         empty_payload_retry_used = False
         transcript_retry = False
         response_metadata: dict[str, str] = {}
-        http_kwargs = {
+        http_kwargs: dict[str, Any] = {
             "url": f"{base_url}/chat/completions",
             "payload": payload,
-            "headers": {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
+            "headers": _merge_config_headers(
+                {
+                    "Authorization": f"Bearer {api_key}",
+                    "Content-Type": "application/json",
+                },
+                _resolve_config_headers(config),
+            ),
             "timeout_seconds": _resolve_timeout_seconds(
                 config, metadata=request.metadata
             ),
@@ -917,11 +922,14 @@ class OpenAIProvider:
             include_tool_contract=stream_contract_enabled,
         )
         _apply_default_max_tokens(payload, config)
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        }
+        headers = _merge_config_headers(
+            {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            },
+            _resolve_config_headers(config),
+        )
         timeout_seconds = _resolve_timeout_seconds(config, metadata=request.metadata)
         response_metadata: dict[str, str] = {}
         lines = iter_sse_post_lines(

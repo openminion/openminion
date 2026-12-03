@@ -15,6 +15,8 @@ from ...errors import LLMCtlError
 from ...schemas import LLMRequest, LLMResponse, LLMStreamEvent, Message, ResponseError
 from ..message_payloads import (
     _extract_message_text,
+    _merge_config_headers,
+    _resolve_config_headers,
     _extract_openai_like_thinking_blocks,
     _extract_openai_like_primary_text,
     _coerce_tool_calls,
@@ -116,10 +118,13 @@ class OpenRouterProvider(OpenAIProvider):
                 ),
             )
 
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
+        headers = _merge_config_headers(
+            {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
+            _resolve_config_headers(config),
+        )
         app_url = str(config.get("app_url") or "").strip()
         app_name = str(config.get("app_name") or "").strip()
         if app_url:
@@ -325,11 +330,14 @@ class OpenRouterProvider(OpenAIProvider):
                 canonical_to_external=name_overrides,
             )
 
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        }
+        headers = _merge_config_headers(
+            {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream",
+            },
+            _resolve_config_headers(config),
+        )
         app_url = str(config.get("app_url") or "").strip()
         app_name = str(config.get("app_name") or "").strip()
         if app_url:

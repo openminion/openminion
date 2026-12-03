@@ -28,6 +28,8 @@ from .payloads import (
 from ..message_payloads import (
     _as_int,
     _coerce_tool_calls,
+    _merge_config_headers,
+    _resolve_config_headers,
     _extract_message_text,
     _list_models_from_config,
     _resolve_api_key,
@@ -63,7 +65,7 @@ def _headers(
     }
     if stream:
         headers["accept"] = "text/event-stream"
-    return headers
+    return _merge_config_headers(headers, _resolve_config_headers(config))
 
 
 def _resolve_max_tokens(request: LLMRequest, config: Dict[str, Any]) -> int:

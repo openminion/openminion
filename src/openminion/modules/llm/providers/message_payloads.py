@@ -37,6 +37,31 @@ _SCHEMA_ONLY_SUBMIT_OUTPUT_NATIVE_INSTRUCTION = (
 _VISIBLE_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>([\s\S]*?)</think>", re.IGNORECASE)
 
 
+def _resolve_config_headers(config: Mapping[str, Any]) -> dict[str, str]:
+    headers = config.get("headers")
+    if not isinstance(headers, Mapping):
+        return {}
+    resolved: dict[str, str] = {}
+    for name, value in headers.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            continue
+        resolved[name] = value
+    return resolved
+
+
+def _merge_config_headers(
+    adapter_headers: Mapping[str, str],
+    config_headers: Mapping[str, str],
+) -> dict[str, str]:
+    merged: dict[str, str] = dict(config_headers)
+    for name, value in adapter_headers.items():
+        lowered = name.lower()
+        for existing in [key for key in merged if key.lower() == lowered]:
+            del merged[existing]
+        merged[name] = value
+    return merged
+
+
 def _resolve_timeout_seconds(
     config: Dict[str, Any],
     default_value: int = 60,

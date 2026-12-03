@@ -17,6 +17,8 @@ from ..contract import PROVIDER_INTERFACE_VERSION
 from ..message_payloads import (
     _as_float,
     _as_int,
+    _merge_config_headers,
+    _resolve_config_headers,
     _extract_message_text,
     _coerce_tool_calls,
     _http_json_post,
@@ -93,14 +95,18 @@ class CortensorProvider:
             self._DEFAULT_EMPTY_RESULT_MAX_BACKOFF_MS,
         )
 
-        headers = {
+        adapter_headers = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": "openminion.modules.llm/provider_adapters",
         }
         api_key = _resolve_api_key(config, self.name, required=False)
         if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+            adapter_headers["Authorization"] = f"Bearer {api_key}"
+        headers = _merge_config_headers(
+            adapter_headers,
+            _resolve_config_headers(config),
+        )
 
         attempt = 0
         last_error: LLMCtlError | None = None
