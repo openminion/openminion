@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- The `--demo` help text and the getting-started guide now describe what the
+  flag does: on a bare `openminion` launch it skips the setup checks and starts
+  the interactive session; subcommands such as `run` ignore it and keep the
+  configured provider. Runtime behaviour is unchanged (Refs #968).
+
 - Security repair children no longer advertise nested delegation or ask for an
   approval that cannot permit it. Repair parents also reject non-code-bearing
   delegation before approval. Child scope comes from the current canonical lease;
