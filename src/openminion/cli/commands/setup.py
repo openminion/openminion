@@ -680,6 +680,13 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     setup = subparsers.add_parser(
         "setup",
         help="Interactive first-run setup and validation",
+        description=(
+            "Write and validate a provider configuration. Unless --config, "
+            "--home-root or OPENMINION_HOME is set, the working directory serves "
+            "as the home root, so the config usually goes to "
+            "./.openminion/agents.json there. Pass root options before 'setup'; "
+            "see docs/getting-started.md#first-run."
+        ),
     )
     setup.add_argument(
         "--no-chat",

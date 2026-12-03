@@ -16,6 +16,11 @@ This file tracks package-facing release notes for `openminion`.
   security-repair child scope. Cleanup removes only its own matching binding,
   preserving a newer child's binding (Refs #868).
 
+- Setup guidance and `openminion setup --help` now state that the `setup`
+  subcommand falls back to the working directory for its configuration, while
+  a bare launch uses the user home, and list the settings that select another
+  target. Path precedence is unchanged (Refs #976).
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records

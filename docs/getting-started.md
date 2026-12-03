@@ -21,7 +21,9 @@ The first bare launch enters setup only when no configuration resolves; an
 existing config is reused and setup is skipped. Setup needs an interactive
 terminal, and without one the command exits with its remediation line instead of
 prompting. On the default root it writes `~/.openminion/agents.json`;
-`--home-root` or `--config` changes that canonical path. After writing, the
+`--home-root` or `--config` changes that canonical path. The `openminion setup`
+subcommand writes to the working directory by default; see
+[First run](#first-run). After writing, the
 setup doctor must pass, and the provider connection check is optional. Declining
 that check still enters the interactive CLI with the connection untested. A
 requested check that fails, cancellation, or `--no-chat` prevents entry;
@@ -102,6 +104,30 @@ List this workspace using the file tools.
 ```
 
 A later bare launch reuses the same config and opens the terminal directly.
+
+The `openminion setup` subcommand, interactive or with `--provider`, writes to
+the working directory by default, not to the user home:
+
+| Invocation | Config written |
+| --- | --- |
+| `openminion setup ...` | `./.openminion/agents.json` in the working directory |
+| `openminion --home-root <dir> setup ...` or `OPENMINION_HOME=<dir>` | `<dir>/.openminion/agents.json`; the flag wins when both are set |
+| `openminion --config <file> setup ...` | `<file>`, a relative path resolving from the working directory; used whatever the home settings are |
+
+`--home-root` and `--config` are root options and go before `setup`. Without
+`--config`, `OPENMINION_CONFIG_ROOT` replaces the `.openminion` directory in
+the first two rows, a relative value resolving from the home root. Inside an
+OpenMinion source workspace (a directory holding `openminion/` and
+`test-configs/`) the workspace root is the home root instead of the working
+directory.
+
+A bare launch without these settings reads `~/.openminion/agents.json`, not a
+config in the working directory. To have setup and later launches use the same
+file, pass the same `--config <file>` to both.
+
+Setup prints `Configuration saved at <path>` for the file it wrote. On an
+existing file it adds or updates the agent it configures and, without
+`--add-model`, makes it the default agent; other agents and settings are kept.
 
 Direct `openminion mcp ...` commands use `./.openminion/agents.json` when
 `--config` is omitted, matching the Python SDK's project-scoped default. Pass
@@ -394,6 +420,10 @@ openminion setup \
   --agent minimax-m27 \
   --no-focus
 ```
+
+Without a root option or environment setting this writes
+`./.openminion/agents.json` in the working directory; see
+[First run](#first-run) for the other targets.
 
 Inside the interactive CLI, `/model` shows only models configured for the
 active agent. A connection is the service and credential/endpoint route, while
