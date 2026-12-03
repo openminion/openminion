@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,7 +13,7 @@ from .checkpoints import load_latest_project_checkpoint
 from .turn import project_workspace
 
 from openminion.modules.task.autonomy import now_ms
-from openminion.modules.task.runtime.lifecycle import TaskManager
+from openminion.modules.task.runtime.lifecycle import TaskLifecycleRecord, TaskManager
 
 from .constants import REPOSITORY_LIFECYCLE_PAYLOAD_KEY, SECURITY_REPAIR_DELEGATE_MODES
 from .models import (
@@ -87,17 +88,55 @@ def code_bearing_project_inputs(
 
 
 def security_repair_delegation_modes(
-    manager: TaskManager | None, *, task_id: str | None, agent_id: str
+    manager: TaskManager | None,
+    *,
+    task_id: str | None,
+    agent_id: str,
+    child_binding: str | None = None,
 ) -> tuple[str, ...] | None:
+    binding = json.loads(child_binding) if child_binding else None
+    if binding is not None:
+        task_id = binding["task_id"]
     if manager is None or not task_id:
         return None
     task = manager.get_task(task_id)
-    if task is None or task.agent_id != agent_id:
+    if task is None:
         return None
     latest = manager.get_latest_checkpoint(task_id)
     if latest is None or "security_repair" not in latest[1].get("payload", {}):
         return None
+    if binding is not None:
+        return (
+            ()
+            if security_repair_child_matches(
+                task, latest[1]["checkpoint_id"], agent_id, binding
+            )
+            else None
+        )
+    if task.agent_id != agent_id:
+        return None
     return SECURITY_REPAIR_DELEGATE_MODES
+
+
+def security_repair_child_matches(
+    task: TaskLifecycleRecord,
+    checkpoint_id: str,
+    agent_id: str,
+    binding: Mapping[str, str],
+) -> bool:
+    active = task.metadata.get("security_repair_child")
+    return (
+        isinstance(active, dict)
+        and binding
+        == {
+            "task_id": task.task_id,
+            "binding_id": active["binding_id"],
+            "parent_agent_id": active["parent_agent_id"],
+            "target_agent_id": active["target_agent_id"],
+        }
+        and active["checkpoint_id"] == checkpoint_id
+        and active["target_agent_id"] == agent_id
+    )
 
 
 @contextmanager
