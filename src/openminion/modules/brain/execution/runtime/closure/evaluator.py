@@ -29,7 +29,10 @@ from ....runtime.verification.probe import (
     evaluate_verification,
 )
 from ....schemas import ActionResult, WorkingState, new_uuid
-from ....schemas.closure import ClosureJudgment
+from ....schemas.closure import (
+    ClosureJudgment,
+    validate_closure_judgment_with_optional_critique,
+)
 from ... import closure as closure_api
 from ...closure.checks import (
     _can_continue_for_freshness,
@@ -220,6 +223,23 @@ def _missing_llm_or_context_judgment(
     )
 
 
+class _ClosureJudgmentSchemaCarrier:
+    """Producer-owned schema boundary carrying critique rejection outside model JSON."""
+
+    __name__ = ClosureJudgment.__name__
+
+    def __init__(self) -> None:
+        self.critique_rejection: str | None = None
+
+    def model_json_schema(self) -> dict[str, Any]:
+        return ClosureJudgment.model_json_schema()
+
+    def validate_python(self, payload: Any) -> ClosureJudgment:
+        judgment, rejection = validate_closure_judgment_with_optional_critique(payload)
+        self.critique_rejection = rejection
+        return judgment
+
+
 def _run_closure_judge(
     runner: "BrainRunner",
     *,
@@ -248,6 +268,7 @@ def _run_closure_judge(
                 "completion_reason": completion_reason,
             },
         )
+    schema_carrier = _ClosureJudgmentSchemaCarrier()
     try:
         raw = closure_api.call_structured_with_retry(
             runner.llm_api,
@@ -268,7 +289,7 @@ def _run_closure_judge(
                 ),
                 logger=logger,
             ),
-            schema=ClosureJudgment,
+            schema=schema_carrier,
         )
     except RuntimeError as exc:
         logger.emit(
@@ -284,7 +305,19 @@ def _run_closure_judge(
     state.llm_calls_used += 1
     if isinstance(raw, dict):
         _runner_delegate("_debit_tokens", runner, state, raw, logger)
-    return _normalize_closure_judgment(raw)
+    judgment, norm_rejection = _normalize_closure_judgment_with_rejection(raw)
+    rejection = schema_carrier.critique_rejection or norm_rejection
+    if rejection:
+        logger.emit(
+            "brain.closure_gate.critique_rejected",
+            {
+                "llm_call_id": context.llm_call_id,
+                "errors": rejection,
+            },
+            trace_id=state.trace_id,
+            status="warning",
+        )
+    return judgment
 
 
 def _build_closure_hints(
@@ -391,7 +424,9 @@ def _validate_closure_memory_use_refs(
             raise ValueError("judge memory use producer does not match closure call")
 
 
-def _normalize_closure_judgment(raw: Any) -> ClosureJudgment:
+def _normalize_closure_judgment_with_rejection(
+    raw: Any,
+) -> tuple[ClosureJudgment, str | None]:
     if not isinstance(raw, dict):
         raise TypeError("judge output must be an object")
     if "satisfied" not in raw or "next_action" not in raw:
@@ -420,7 +455,7 @@ def _normalize_closure_judgment(raw: Any) -> ClosureJudgment:
     normalized = dict(raw)
     normalized["reason"] = reason
     normalized["final_answer"] = normalized_final_answer
-    return ClosureJudgment.model_validate(normalized)
+    return validate_closure_judgment_with_optional_critique(normalized)
 
 
 def _apply_closure_guards(
