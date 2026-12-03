@@ -293,6 +293,48 @@ class TestSQLiteRecords(unittest.TestCase):
             )
         self.assertEqual({rid: self.store.get(rid) for rid in ids}, records)
 
+    def test_supersession_refuses_deleted_or_invalidated_records(self):
+        from dataclasses import asdict
+
+        from openminion.modules.memory.errors import InvalidArgumentError
+
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        past = (
+            datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+        ).isoformat()
+        actions = {
+            "delete": lambda rid: self.store.delete(rid),
+            "invalidate": lambda rid: self.store.invalidate(
+                rid, valid_to=past, reason="test"
+            ),
+        }
+        for action, apply in actions.items():
+            for side in ("source", "target"):
+                with self.subTest(action=action, side=side):
+                    old_id, new_id = f"{action}-{side}-old", f"{action}-{side}-new"
+                    for rid in (old_id, new_id):
+                        self.store.put(
+                            MemoryRecord(
+                                id=rid,
+                                scope="agent:main",
+                                type="fact",
+                                content=f"content {rid}",
+                                key=f"k_{rid}",
+                                created_at=now,
+                                updated_at=now,
+                            )
+                        )
+                    apply(old_id if side == "source" else new_id)
+                    before = [asdict(self.store.get(rid)) for rid in (old_id, new_id)]
+
+                    with self.assertRaises(InvalidArgumentError):
+                        self.store.supersede_by_contradiction(old_id, new_id)
+
+                    self.assertEqual(
+                        [asdict(self.store.get(rid)) for rid in (old_id, new_id)],
+                        before,
+                    )
+
     def test_supersede_by_contradiction_moves_artifact_edges(self):
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         old_record = MemoryRecord(
