@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from openminion.modules.task.project.constants import SECURITY_REPAIR_DELEGATE_MODES
+from openminion.modules.task.project.policy import security_repair_child_matches
 
 from openminion.modules.tool import (
     DEFAULT_POLICY,
@@ -184,16 +185,9 @@ def _apply_security_repair_policy(
     if binding is not None:
         active = task.metadata.get("security_repair_child")
         if (
-            not isinstance(active, dict)
-            or binding
-            != {
-                "task_id": task_id,
-                "binding_id": active["binding_id"],
-                "parent_agent_id": active["parent_agent_id"],
-                "target_agent_id": active["target_agent_id"],
-            }
-            or active["checkpoint_id"] != checkpoint.checkpoint_id
-            or active["target_agent_id"] != agent_id
+            not security_repair_child_matches(
+                task, checkpoint.checkpoint_id, agent_id, binding
+            )
             or Path(active["workspace"]).resolve() != workspace.resolve()
         ):
             raise ValueError("Security repair child binding does not match its owner")
