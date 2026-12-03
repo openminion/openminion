@@ -6,28 +6,48 @@ from collections.abc import Awaitable, Coroutine
 from contextvars import ContextVar, copy_context
 from threading import Event
 from time import monotonic
-from typing import Any, TypeVar
+from typing import Any, Self, TypeVar
 
 _T = TypeVar("_T")
 
 
-class TurnCancelledError(RuntimeError):
-    """A turn was cancelled through its cancel_event.
+class TurnIdentityMixin:
+    """Carries the gateway-resolved identity of the admitted turn.
 
-    ``session_id`` and ``thread_id`` are the identity the gateway resolved for
-    this admission, or ``None`` when cancellation arrived before routing.
+    ``session_id`` and ``thread_id`` are the identity the gateway routing
+    owner resolved for this admission, or ``None`` when the error was raised
+    before routing. Session history is never consulted for them.
     """
 
     def __init__(
         self,
-        message: str = "Turn cancelled.",
+        message: str = "",
         *,
         session_id: str | None = None,
         thread_id: str | None = None,
     ) -> None:
-        super().__init__(message)
+        # The mixin only ever sits on Exception subclasses; object.__init__
+        # is what the type checker sees here.
+        super().__init__(message)  # type: ignore[call-arg]
         self.session_id = session_id
         self.thread_id = thread_id
+
+    @classmethod
+    def for_timeout(cls, exc: BaseException, timeout_seconds: float) -> Self:
+        """Build a timeout error carrying the identity recorded on ``exc``."""
+        return cls(
+            f"Turn execution timed out after {timeout_seconds:.2f} seconds.",
+            session_id=getattr(exc, "session_id", None),
+            thread_id=getattr(exc, "thread_id", None),
+        )
+
+
+class TurnCancelledError(TurnIdentityMixin, RuntimeError):
+    """A turn was cancelled through its cancel_event."""
+
+
+class TurnDeadlineError(TurnIdentityMixin, TimeoutError):
+    """A turn exceeded its deadline inside ``await_with_cancel``."""
 
 
 _turn_cancellations: ContextVar[tuple[Event, ...]] = ContextVar(
@@ -84,6 +104,7 @@ async def _await_cancellable(
             if cancel_event is not None and cancel_event.is_set():
                 identity = _turn_identity.get() or {}
                 raise TurnCancelledError(
+                    "Turn cancelled.",
                     session_id=identity.get("session_id"),
                     thread_id=identity.get("thread_id"),
                 )
@@ -113,9 +134,23 @@ async def await_with_cancel(
     try:
         async with asyncio.timeout(timeout_s):
             return await _await_cancellable(awaitable, cancel_event)
+    except TimeoutError as exc:
+        if isinstance(exc, TurnDeadlineError):
+            raise
+        identity = _turn_identity.get() or {}
+        raise TurnDeadlineError(
+            str(exc) or "Turn deadline elapsed.",
+            session_id=identity.get("session_id"),
+            thread_id=identity.get("thread_id"),
+        ) from exc
     except asyncio.CancelledError:
         if monotonic() >= deadline:
-            raise TimeoutError("Turn deadline elapsed.") from None
+            identity = _turn_identity.get() or {}
+            raise TurnDeadlineError(
+                "Turn deadline elapsed.",
+                session_id=identity.get("session_id"),
+                thread_id=identity.get("thread_id"),
+            ) from None
         raise
     finally:
         stopped.set()
@@ -147,6 +182,8 @@ def run_async_compat(coro: Coroutine[Any, Any, _T]) -> _T:
 
 __all__ = [
     "TurnCancelledError",
+    "TurnDeadlineError",
+    "TurnIdentityMixin",
     "await_with_cancel",
     "is_turn_deadline_elapsed",
     "raise_if_cancelled",

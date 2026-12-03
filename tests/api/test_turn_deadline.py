@@ -165,6 +165,81 @@ def _thread_of(runtime, session_id: str, body: str) -> str:
     return next(m.thread_id for m in messages if m.body == body)
 
 
+def test_sdk_timeout_error_carries_the_admitted_session_and_thread(local_sdk):
+    runtime, _requests, state, _responded, _root = local_sdk
+    state["delay"] = True
+    agent = Agent(runtime=runtime, session_id="timeout-session")
+    with pytest.raises(TurnTimeoutError) as excinfo:
+        agent.run("hello", timeout_seconds=1)
+    err = excinfo.value
+    assert isinstance(err, RuntimeError)
+    assert err.session_id == "timeout-session"
+    # The routing owner resolved this admission to the thread it persisted.
+    assert err.thread_id == _thread_of(runtime, "timeout-session", "hello")
+
+
+def test_sdk_timeout_error_carries_an_explicit_thread(local_sdk):
+    runtime, _requests, state, _responded, _root = local_sdk
+    state["delay"] = True
+    agent = Agent(runtime=runtime, session_id="timeout-explicit-session")
+    with pytest.raises(TurnTimeoutError) as excinfo:
+        agent.run("hello", thread_id="explicit-thread-1", timeout_seconds=1)
+    err = excinfo.value
+    assert err.session_id == "timeout-explicit-session"
+    assert err.thread_id == "explicit-thread-1"
+
+
+def test_sdk_timeout_before_routing_keeps_identity_unknown(local_sdk, monkeypatch):
+    runtime, _requests, _state, _responded, _root = local_sdk
+    agent = Agent(runtime=runtime, session_id="timeout-history-session")
+    agent.run("earlier turn", timeout_seconds=30)
+    earlier = _thread_of(runtime, "timeout-history-session", "earlier turn")
+
+    from openminion.services.gateway.turn import flow_routing
+
+    def stalled_decision(**_kwargs):
+        sleep(2)
+        raise TimeoutError("routing stalled")
+
+    monkeypatch.setattr(
+        flow_routing, "resolve_thread_routing_decision", stalled_decision
+    )
+    with pytest.raises(TurnTimeoutError) as excinfo:
+        agent.run("never routed", timeout_seconds=1)
+    err = excinfo.value
+    # The turn was never routed, so the identity is explicitly unknown; the
+    # earlier thread in the same session is history, not this admission.
+    assert err.session_id is None
+    assert err.thread_id is None
+    assert err.thread_id != earlier
+
+
+def test_sdk_timeout_error_ignores_concurrent_messages_in_the_session(local_sdk):
+    runtime, _requests, state, _responded, _root = local_sdk
+    state["delay"] = True
+    Timer(
+        0.3,
+        lambda: runtime.sessions.append_message(
+            session_id="busy-timeout-session",
+            thread_id="other-thread",
+            role="inbound",
+            body="concurrent message",
+            metadata={},
+            participant_id="someone-else",
+            participant_type="user",
+            display_name="someone-else",
+        ),
+    ).start()
+    with pytest.raises(TurnTimeoutError) as excinfo:
+        Agent(runtime=runtime, session_id="busy-timeout-session").run(
+            "mine", timeout_seconds=1
+        )
+    err = excinfo.value
+    assert err.session_id == "busy-timeout-session"
+    assert err.thread_id == _thread_of(runtime, "busy-timeout-session", "mine")
+    assert err.thread_id != "other-thread"
+
+
 def test_sdk_cancel_error_carries_the_admitted_session_and_thread(local_sdk):
     runtime, _requests, state, _responded, _root = local_sdk
     state["delay"] = True

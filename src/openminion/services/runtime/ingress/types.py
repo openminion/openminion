@@ -7,6 +7,7 @@ from collections.abc import Iterator, Mapping
 
 from openminion.base.config import RunProfileOverrides
 from openminion.modules.runtime.contracts import TurnChunk, TurnResponse
+from openminion.modules.runtime.sync import TurnIdentityMixin
 from openminion.services.runtime.manager import TurnRequest
 from openminion.services.runtime.manager import TurnHandle as ManagerTurnHandle
 from openminion.modules.telemetry.usage import RunStats
@@ -16,8 +17,9 @@ class TurnRequestError(RuntimeError):
     """Raised when a turn request is invalid."""
 
 
-class TurnTimeoutError(RuntimeError):
-    """Raised when turn execution exceeds timeout."""
+# The ratchet config follows no imports, so the mixin base resolves to Any.
+class TurnTimeoutError(TurnIdentityMixin, RuntimeError):  # type: ignore[misc]
+    """Raised when a turn exceeds its deadline, carrying the admitted identity."""
 
 
 @dataclass(frozen=True)
