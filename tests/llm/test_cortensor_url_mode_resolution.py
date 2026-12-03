@@ -7,21 +7,7 @@ import pytest
 
 from openminion.modules.llm.providers.cortensor.adapter import CortensorProvider
 from openminion.modules.llm.schemas import LLMRequest
-
-
-class _FakeHTTPResponse:
-    def __init__(self, payload: dict[str, object]) -> None:
-        self._body = json.dumps(payload).encode("utf-8")
-
-    def read(self) -> bytes:
-        return self._body
-
-    def __enter__(self) -> _FakeHTTPResponse:
-        return self
-
-    def __exit__(self, exc_type, exc, tb) -> bool:
-        del exc_type, exc, tb
-        return False
+from tests.llm.test_providers_ir_regression import _FakeHTTPResponse, _URL_OPEN
 
 
 @pytest.mark.parametrize(
@@ -139,7 +125,7 @@ def test_cortensor_provider_captures_exact_url_and_route(
         == expected_route
     )
 
-    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+    with patch(_URL_OPEN, side_effect=fake_urlopen):
         response = provider.complete(request, config)
 
     assert response.ok is True
