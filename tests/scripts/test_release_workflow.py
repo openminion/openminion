@@ -73,14 +73,9 @@ def test_one_time_recovery_keeps_tagged_source_and_full_gates(tmp_path):
     assert "19ec40cdaf11871d01e99fa677cbf27225f16a37" in RELEASE_WORKFLOW
     assert 'test "$status" = 404' in RELEASE_WORKFLOW
     assert "RECOVERY_TAG: v${{ steps.route.outputs.version }}" in RELEASE_WORKFLOW
-    assert "steps.recovery.outputs.source_ref || github.sha" in RELEASE_WORKFLOW
-    assert "source_ref=19ec40cdaf11871d01e99fa677cbf27225f16a37" in RELEASE_WORKFLOW
-    assert (
-        RELEASE_WORKFLOW.count(
-            "ref: ${{ needs.validate-release-request.outputs.source_ref }}"
-        )
-        == 3
-    )
+    assert "source_ref" not in RELEASE_WORKFLOW
+    assert RELEASE_WORKFLOW.count("ref: ${{ github.sha }}") == 3
+    assert RELEASE_WORKFLOW.count("ref: 19ec40cdaf11871d01e99fa677cbf27225f16a37") == 3
     assert (
         "needs: [validate-release-request, release-prerequisites]" in RELEASE_WORKFLOW
     )
