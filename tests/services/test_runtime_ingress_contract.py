@@ -14,6 +14,7 @@ from openminion.base.config import (
     UnknownProfileError,
     resolve_agent_config,
 )
+from openminion.modules.runtime.sandboxes.security_lab import coerce_security_lab_config
 from openminion.modules.session.capture import capture_is_excluded
 from openminion.services.gateway.turn.runtime import _extract_ephemeral_prompt_metadata
 from openminion.services.stats import RunStats
@@ -28,6 +29,7 @@ from openminion.services.runtime.ingress.requests import (
     build_manager_turn_request,
     runtime_turn_request_from_manager_request,
 )
+from openminion.services.runtime.ingress.execution import _enforce_security_lab_route
 from tests._csc_fixtures import _csc_install_default_agent
 
 
@@ -408,6 +410,138 @@ def test_runtime_turn_request_rejects_unknown_profile_in_single_agent_mode() -> 
                 "session_id": "session-identity",
             },
             request_id="req-identity",
+        )
+
+
+def _shape_both(runtime: _RuntimeStub, agent_id: str | None):
+    payload = {"message": "hi there", "session_id": "session-profile-key"}
+    if agent_id:
+        payload["agent_id"] = agent_id
+    direct = runtime_turn_request_from_payload(runtime=runtime, payload=payload)
+    managed = runtime_turn_request_from_manager_request(
+        runtime=runtime,
+        request=build_manager_turn_request(payload, default_agent_id="main"),
+    )
+    return direct, managed
+
+
+@pytest.mark.parametrize("display_name", ["main", "Release Bot"])
+@pytest.mark.parametrize("agent_id", [None, "main"])
+def test_runtime_turn_request_identifies_the_profile_by_its_key(
+    agent_id, display_name
+) -> None:
+    runtime = _RuntimeStub()
+    runtime.config.agents["main"].name = display_name
+
+    for request in _shape_both(runtime, agent_id):
+        assert request.agent_id == "main"
+        assert request.profile_agent_id == "main"
+        assert request.timeout_seconds > 0
+
+
+def _neighbor_runtime() -> _RuntimeStub:
+    # "main" is displayed as "helper", the name of the other catalog key.
+    runtime = _RuntimeStub()
+    _csc_install_default_agent(runtime.config, name="helper", provider="echo")
+    runtime.config.agents["main"] = AgentProfileConfig(
+        name="helper", provider="echo", default_channel="console"
+    )
+    runtime.config.agents["helper"].name = "Helper Bot"
+    runtime.config.default_agent = "main"
+    return runtime
+
+
+def test_runtime_turn_request_display_name_never_selects_a_neighbor_profile() -> None:
+    runtime = _neighbor_runtime()
+
+    for request in _shape_both(runtime, None):
+        assert request.profile_agent_id == "main"
+    for request in _shape_both(runtime, "helper"):
+        assert request.profile_agent_id == "helper"
+
+
+def _bind_security_lab(runtime: _RuntimeStub, agent_identity_id: str) -> None:
+    runtime.config.runtime.security_lab = coerce_security_lab_config(
+        {
+            "daemon_socket": "unix:///var/run/docker.sock",
+            "target_container": "security-target",
+            "worker_image": "worker@sha256:" + "a" * 64,
+            "executable_allowlist": ["curl"],
+            "worker_uid": 10001,
+            "worker_gid": 10001,
+            "agent_identity_id": agent_identity_id,
+            "command_timeout_seconds": 30,
+            "max_output_bytes": 4096,
+            "cpu_limit": 0.5,
+            "memory_bytes": 67_108_864,
+            "pids_limit": 32,
+            "label": "Local security lab",
+        }
+    )
+
+
+def _lab_session_runtime(runtime: _RuntimeStub, owner: str) -> SimpleNamespace:
+    session = SimpleNamespace(
+        session_key=f"agent:{owner}|channel:cli|target:tui", owner_agent_id=owner
+    )
+    return SimpleNamespace(
+        config=runtime.config,
+        sessions=SimpleNamespace(
+            get_session=lambda _session_id: session,
+            list_participants=lambda _session_id: [],
+        ),
+    )
+
+
+@pytest.mark.parametrize("display_name", ["main", "Release Bot"])
+@pytest.mark.parametrize("agent_id", [None, "main"])
+def test_security_lab_identity_follows_the_profile_key(agent_id, display_name) -> None:
+    runtime = _RuntimeStub()
+    runtime.config.agents["main"].name = display_name
+    _bind_security_lab(runtime, "main")
+    lab_session = _lab_session_runtime(runtime, owner="main")
+
+    for request in _shape_both(runtime, agent_id):
+        assert request.inbound_metadata["lab_required"] == "true"
+        _enforce_security_lab_route(
+            runtime=lab_session,
+            request=request,
+            routed_agents=("main",),
+            routing_mode="addressed",
+        )
+        with pytest.raises(TurnRequestError, match="exact-agent non-room"):
+            _enforce_security_lab_route(
+                runtime=lab_session,
+                request=request,
+                routed_agents=("main", "other"),
+                routing_mode="broadcast",
+            )
+
+
+def test_security_lab_bound_to_a_key_ignores_a_neighbor_display_name() -> None:
+    runtime = _neighbor_runtime()
+    _bind_security_lab(runtime, "helper")
+    lab_session = _lab_session_runtime(runtime, owner="helper")
+
+    for request in _shape_both(runtime, None):
+        assert "lab_required" not in (request.inbound_metadata or {})
+        _enforce_security_lab_route(
+            runtime=lab_session,
+            request=request,
+            routed_agents=("main", "other"),
+            routing_mode="broadcast",
+        )
+    for request in _shape_both(runtime, "helper"):
+        assert request.inbound_metadata["lab_required"] == "true"
+
+
+def test_runtime_turn_request_rejects_a_display_name_as_agent_id() -> None:
+    runtime = _RuntimeStub()
+    runtime.config.agents["main"].name = "Release Bot"
+    with pytest.raises(UnknownProfileError):
+        runtime_turn_request_from_payload(
+            runtime=runtime,
+            payload={"message": "hi there", "agent_id": "Release Bot"},
         )
 
 

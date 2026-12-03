@@ -330,3 +330,41 @@ def test_build_runtime_config_rejects_model_override_for_echo_provider() -> None
 def test_resolve_default_agent_id_returns_sole_entry() -> None:
     config = OpenMinionConfig.from_dict({"agents": {"alpha": {"provider": "echo"}}})
     assert resolve_default_agent_id(config) == "alpha"
+
+
+def _named_profiles(main_name: str) -> OpenMinionConfig:
+    return OpenMinionConfig.from_dict(
+        {
+            "default_agent": "main",
+            "agents": {
+                "main": {"name": main_name, "provider": "echo"},
+                "helper": {"name": "Helper Bot", "provider": "echo"},
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize("main_name", ["main", "Release Bot", "helper"])
+@pytest.mark.parametrize("agent_id", [None, "main"])
+def test_build_runtime_config_applies_overrides_to_the_selected_key(
+    agent_id, main_name
+) -> None:
+    config = _named_profiles(main_name)
+    overrides = RunProfileOverrides(system_prompt="Stay concise.")
+
+    effective = build_runtime_config(config, agent_id=agent_id, overrides=overrides)
+
+    assert effective.agents["main"].system_prompt == "Stay concise."
+    assert effective.agents["main"].name == main_name
+    assert effective.agents["helper"] == config.agents["helper"]
+
+
+def test_build_runtime_config_explicit_neighbor_keeps_the_default_profile() -> None:
+    config = _named_profiles("helper")
+    overrides = RunProfileOverrides(system_prompt="Stay concise.")
+
+    effective = build_runtime_config(config, agent_id="helper", overrides=overrides)
+
+    assert effective.agents["helper"].system_prompt == "Stay concise."
+    assert effective.agents["helper"].name == "Helper Bot"
+    assert effective.agents["main"] == config.agents["main"]

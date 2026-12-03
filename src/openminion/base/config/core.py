@@ -454,7 +454,7 @@ def resolve_agent_identity(
     requested_agent_id = (agent_id or "").strip()
     profile = resolve_agent_config(config, requested_agent_id or None)
     return AgentIdentityResolution(
-        public_agent_id=requested_agent_id or profile.name,
+        public_agent_id=requested_agent_id or resolve_default_agent_id(config),
         profile=profile,
     )
 

@@ -35,7 +35,7 @@ config/usage_display.py	10	1	5	2
 config/runtime/capability.py	386	11	45	4
 config/runtime/capability_resolution.py	194	6	64	5
 config/runtime/identity.py	100	3	45	7
-config/runtime/profile.py	388	14	97	4
+config/runtime/profile.py	388	14	96	4
 config/runtime/profile_overrides.py	172	9	33	2
 config/runtime/reasoning.py	113	4	34	6
 config/runtime/telemetry.py	19	0	0	0

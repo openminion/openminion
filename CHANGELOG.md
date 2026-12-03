@@ -7,6 +7,19 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Agent profiles whose `name` differs from their key in `agents` are selected
+  by that key. `resolve_agent_identity` returns the selected key as
+  `public_agent_id` for both the default and an explicit selection. Direct and
+  managed ingress use that key for `profile_agent_id`, timeout and provider
+  selection, and security-lab metadata. Gateway routing resolves its agent
+  service by key, and `build_runtime_config` applies run overrides to the
+  selected key when no `agent_id` is given. `name` remains the reply prefix.
+  Unknown keys, and display names passed as `agent_id`, are still refused.
+  Known limitation: agent-service and gateway caches, session participants and
+  memory scope still use `name`. As a result, two keys with the same display
+  name share one agent service. For a profile whose `name` differs from its
+  key, a second turn in the same session is refused (Refs #922).
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records

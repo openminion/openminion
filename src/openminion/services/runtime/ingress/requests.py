@@ -100,17 +100,17 @@ def runtime_turn_request_from_payload(
         payload=payload,
         default_seconds=int(runtime.config.runtime.chat_turn_timeout_seconds),
         config=runtime.config,
-        agent_id=agent_profile.name,
+        agent_id=agent_resolution.public_agent_id,
         run_profile_overrides=effective_run_profile_overrides,
     )
     inbound_metadata = _security_lab_inbound_metadata(
         runtime=runtime,
-        agent_id=agent_profile.name,
+        agent_id=agent_resolution.public_agent_id,
         inbound_metadata=_direct_inbound_metadata(runtime=runtime, payload=payload),
     )
     return RuntimeTurnRequest(
         agent_id=agent_resolution.public_agent_id,
-        profile_agent_id=agent_profile.name,
+        profile_agent_id=agent_resolution.public_agent_id,
         message=message,
         image_refs=image_refs,
         channel=str(payload.get("channel", "")).strip()
@@ -204,12 +204,12 @@ def runtime_turn_request_from_manager_request(
         timeout_payload["timeout_seconds"] = meta.get("timeout_seconds")
     inbound_metadata = _security_lab_inbound_metadata(
         runtime=runtime,
-        agent_id=agent_profile.name,
+        agent_id=agent_resolution.public_agent_id,
         inbound_metadata=_managed_inbound_metadata(runtime=runtime, meta=meta),
     )
     return RuntimeTurnRequest(
         agent_id=agent_resolution.public_agent_id,
-        profile_agent_id=agent_profile.name,
+        profile_agent_id=agent_resolution.public_agent_id,
         message=str(request.input_text or "").strip(),
         image_refs=parse_image_refs(request.image_refs),
         channel=str(meta.get("channel", "")).strip() or agent_profile.default_channel,
@@ -218,7 +218,7 @@ def runtime_turn_request_from_manager_request(
             payload=timeout_payload,
             default_seconds=int(runtime.config.runtime.chat_turn_timeout_seconds),
             config=runtime.config,
-            agent_id=agent_profile.name,
+            agent_id=agent_resolution.public_agent_id,
             run_profile_overrides=effective_run_profile_overrides,
         ),
         session_id=str(request.session_id or "").strip() or None,
