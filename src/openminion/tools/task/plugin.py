@@ -363,6 +363,7 @@ def _h_task_schedule(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any
     origin = _origin_delivery_context(ctx)
     agent_id = _agent_id_from_context(ctx)
     manager = _resolve_task_manager(ctx)
+    scheduler_control = manager.scheduler_control_status()
     from openminion.tools.security.schedule import configured_admission
 
     scan_admission = configured_admission(agent_id=agent_id, ctx=ctx)
@@ -395,14 +396,14 @@ def _h_task_schedule(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any
             )
 
     scheduler = resolve_scheduler_readiness(ctx.scheduler_readiness)
-    scheduler_note = (
-        "Task scheduled. The OpenMinion daemon scheduler is ready."
-        if scheduler["state"] == "ready"
-        else (
+    scheduler_note = "Task scheduled. The OpenMinion daemon scheduler is ready."
+    if scheduler["state"] != "ready":
+        scheduler_note = (
             "Task scheduled. Runs will only execute while the OpenMinion daemon "
             "is running. Start it with: openminion daemon start"
         )
-    )
+    if scheduler_control["paused"]:
+        scheduler_note = "Task scheduled. Dispatch is paused; resume it to run tasks."
 
     return {
         "ok": True,
