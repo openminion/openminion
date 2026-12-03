@@ -245,6 +245,54 @@ class TestSQLiteRecords(unittest.TestCase):
             self.artifactctl.active_refs,
         )
 
+    def test_resuperseding_a_superseded_record_raises_invalid_argument(self):
+        from openminion.modules.memory.errors import InvalidArgumentError
+
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        for rid in ("r-old", "r-new", "r-newer"):
+            self.store.put(
+                MemoryRecord(
+                    id=rid,
+                    scope="agent:main",
+                    type="fact",
+                    content=f"content {rid}",
+                    key=f"k_{rid}",
+                    created_at=now,
+                    updated_at=now,
+                    evidence_refs=[_artifact_ref(_VALID_REF_A)],
+                )
+            )
+        self.store.supersede_by_contradiction("r-old", "r-new")
+        ids = ("r-old", "r-new", "r-newer")
+        records = {rid: self.store.get(rid) for rid in ids}
+        refs = (list(self.artifactctl.calls), set(self.artifactctl.active_refs))
+
+        # The failed calls must raise the public error type, not a raw
+        # sqlite3.IntegrityError from the key-copy UPDATE, and leave the
+        # records, the supersession link and the artifact edges untouched.
+        with self.assertRaisesRegex(InvalidArgumentError, "records are stale"):
+            self.store.supersede_by_contradiction("r-old", "r-newer")
+        with self.assertRaisesRegex(InvalidArgumentError, "records are stale"):
+            self.store.supersede_by_contradiction("r-newer", "r-old")
+
+        self.assertEqual({rid: self.store.get(rid) for rid in ids}, records)
+        self.assertEqual(records["r-old"].superseded_by_id, "r-new")
+        self.assertEqual(records["r-new"].supersedes_id, "r-old")
+        self.assertIsNone(records["r-newer"].supersedes_id)
+        self.assertEqual((self.artifactctl.calls, self.artifactctl.active_refs), refs)
+
+        # Neighbors on the expected_scope path: an exact replay is still
+        # idempotent and a stale pair keeps the consolidation error.
+        replay = self.store._supersede_consolidation_hint(
+            "r-old", "r-new", expected_scope="agent:main"
+        )
+        self.assertEqual(replay.id, "r-new")
+        with self.assertRaisesRegex(InvalidArgumentError, "consolidation"):
+            self.store._supersede_consolidation_hint(
+                "r-old", "r-newer", expected_scope="agent:main"
+            )
+        self.assertEqual({rid: self.store.get(rid) for rid in ids}, records)
+
     def test_supersede_by_contradiction_moves_artifact_edges(self):
         now = datetime.datetime.now(datetime.timezone.utc).isoformat()
         old_record = MemoryRecord(
