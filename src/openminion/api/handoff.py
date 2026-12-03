@@ -303,7 +303,7 @@ def subagent(
         model=model,
         tools=tools,
         name=name,
-        agent_id=getattr(parent, "agent_id", None),
+        agent_id=parent.agent_id,
         delegated_memory_request=memory,
     )
     child.subagent_context = SubagentRunContext(
@@ -414,4 +414,3 @@ def _bounded_timeout_seconds(
     if remaining <= 0:
         raise ValueError("deadline_iso has elapsed")
     return remaining if timeout_seconds is None else min(timeout_seconds, remaining)
-    

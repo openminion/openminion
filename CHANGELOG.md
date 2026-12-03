@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Preserve `parent.agent_id` when constructing a child agent with `subagent(...)`
+  so inherited profile routing, `agent_id=None` defaults, and runtime payloads
+  stay aligned with the parent `Agent` (PR #972).
+
 - Preserve concurrently committed task metadata when entering and leaving a
   security-repair child scope. Cleanup removes only its own matching binding,
   preserving a newer child's binding (Refs #868).
