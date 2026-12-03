@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `CortensorProvider` URL and API mode resolution now matches `/chat/completions`
+  before `/completions` (after stripping trailing slashes) when `api_mode` is
+  omitted or `auto`, preventing `/v1/chat/completions` from being misclassified
+  as completion mode or mangled to `/v1/chat/chat/completions`. Explicit
+  `openai_chat` and `cortensor_completion` modes override sibling endpoint
+  suffixes symmetrically while preserving `/api/v1` to `/api/v2` normalization
+  (Refs #967).
+
 - Security repair children no longer advertise nested delegation or ask for an
   approval that cannot permit it. Repair parents also reject non-code-bearing
   delegation before approval. Child scope comes from the current canonical lease;
