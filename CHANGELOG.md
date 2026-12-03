@@ -9,9 +9,10 @@ This file tracks package-facing release notes for `openminion`.
 
 - A session created by its first user message now receives a deterministic
   title from that message: whitespace-normalized, bounded to 80 characters,
-  with `New session` as the empty fallback. The title is stored in the session
-  metadata and title column, so `sessions list` and `/sessions` show it
-  without `/rename`; an existing title is never overwritten (Refs #937).
+  with `New session` as the empty fallback. The title is written to the
+  session store's metadata and title column only while neither is set, so
+  explicit titles and concurrently committed metadata are preserved
+  (Refs #937).
 
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
