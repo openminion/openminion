@@ -12,6 +12,10 @@ This file tracks package-facing release notes for `openminion`.
   delegation before approval. Child scope comes from the current canonical lease;
   dispatch and replay retain their existing restrictions.
 
+- Preserve concurrently committed task metadata when entering and leaving a
+  security-repair child scope. Cleanup removes only its own matching binding,
+  preserving a newer child's binding (Refs #868).
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records

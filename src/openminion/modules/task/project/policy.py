@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
-from typing import cast
+from typing import Any, cast
 
 from pydantic import ValidationError
 from openminion.modules.tool.errors import ToolRuntimeError
@@ -149,7 +149,6 @@ def security_repair_child_scope(
     *,
     readonly: bool = False,
 ) -> Iterator[dict[str, str]]:
-    task = manager.get_task(task_id)
     latest = manager.get_latest_checkpoint(task_id)
     checkpoint = ProjectCheckpoint.model_validate(latest[1])
     binding_id = uuid4().hex
@@ -161,17 +160,20 @@ def security_repair_child_scope(
         "workspace": str(workspace.resolve()),
         "readonly": readonly,
     }
-    manager.update_task_metadata(
-        task_id=task_id, metadata={**task.metadata, "security_repair_child": active}
+    manager.mutate_task_metadata(
+        task_id=task_id,
+        mutate=lambda metadata: {**metadata, "security_repair_child": active},
     )
+
+    def clear_binding(metadata: dict[str, Any]) -> dict[str, Any]:
+        if metadata.get("security_repair_child") == active:
+            metadata.pop("security_repair_child")
+        return metadata
+
     try:
         yield {"task_id": task_id, "binding_id": binding_id}
     finally:
-        task = manager.get_task(task_id)
-        metadata = dict(task.metadata)
-        if metadata.get("security_repair_child") == active:
-            metadata.pop("security_repair_child")
-            manager.update_task_metadata(task_id=task_id, metadata=metadata)
+        manager.mutate_task_metadata(task_id=task_id, mutate=clear_binding)
 
 
 def _repository_decision_approved(
