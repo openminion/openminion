@@ -54,24 +54,6 @@ def _resolve_continuation_source(
     last: bool,
     target_session_id: str,
 ) -> tuple[str, str] | None:
-    if source_session_id and last:
-        print(
-            "openminion sessions continue: source session and --last are mutually exclusive",
-            file=sys.stderr,
-        )
-        return None
-    if not source_session_id and not last:
-        print(
-            "openminion sessions continue: a source session or --last is required",
-            file=sys.stderr,
-        )
-        return None
-    if source_session_id and not agent_id:
-        print(
-            "openminion sessions continue: --agent is required with a source session",
-            file=sys.stderr,
-        )
-        return None
     if last:
         rows = store.list_sessions(
             filters={"status": "active"},
@@ -122,8 +104,8 @@ def run_sessions_continue(args) -> int:
         or (source_session_id and not agent_id)
     ):
         print(
-            "openminion sessions continue: source session and --agent are required "
-            "unless --last is used",
+            "openminion sessions continue: pass a source session with --agent, "
+            "or use --last without a source session",
             file=sys.stderr,
         )
         return 2
@@ -664,7 +646,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
 
     sessions_continue_cmd = sessions_subcommands.add_parser(
         "continue",
-        help="Continue explicit source-session state into an empty target",
+        help="Continue a session's state into an empty target",
     )
     sessions_continue_cmd.add_argument(
         "source_session_id",
@@ -685,7 +667,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     sessions_continue_cmd.add_argument(
         "--agent",
         default="",
-        help="Target agent id; inferred from the active session when omitted",
+        help="Target agent id; required with a source, inferred with --last",
     )
     sessions_continue_cmd.add_argument(
         "--dry-run",

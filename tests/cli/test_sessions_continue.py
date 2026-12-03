@@ -110,20 +110,108 @@ def test_parser_accepts_last_without_source() -> None:
     assert args.agent == ""
 
 
-def test_parser_accepts_source_and_last() -> None:
-    from openminion.cli.parser.base import build_parser
-
-    args = build_parser().parse_args(["sessions", "continue", "source", "--last"])
-    assert args.last is True
-    assert args.source_session_id == "source"
+def _seed_with_target(store: SQLiteSessionStore) -> None:
+    _seed(store)
+    store.create_session(session_id="target", initial_agent_id="agent-a")
 
 
-def test_parser_accepts_neither_and_handler_rejects() -> None:
-    from openminion.cli.parser.base import build_parser
+def _tracked_runtime(monkeypatch, store: SQLiteSessionStore) -> list[bool]:
+    bootstraps: list[bool] = []
 
-    args = build_parser().parse_args(["sessions", "continue"])
-    assert args.last is False
-    assert args.source_session_id == ""
+    def _from_config_path(*args, **kwargs):
+        bootstraps.append(True)
+        return _Runtime(store)
+
+    monkeypatch.setattr(
+        "openminion.cli.commands.sessions.APIRuntime.from_config_path",
+        _from_config_path,
+    )
+    return bootstraps
+
+
+def _snapshot(store: SQLiteSessionStore) -> tuple[list[dict], dict[str, list[dict]]]:
+    return (
+        store.list_sessions(),
+        {
+            session_id: store.get_events(session_id)
+            for session_id in ("source", "target")
+        },
+    )
+
+
+def _assert_unchanged(
+    store: SQLiteSessionStore, snapshot: tuple[list[dict], dict[str, list[dict]]]
+) -> None:
+    sessions, events = snapshot
+    assert store.list_sessions() == sessions
+    assert {
+        session_id: store.get_events(session_id) for session_id in ("source", "target")
+    } == events
+
+
+def test_source_plus_last_rejected_before_bootstrap(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    store = SQLiteSessionStore(tmp_path / "sessions.db")
+    _seed_with_target(store)
+    snapshot = _snapshot(store)
+    bootstraps = _tracked_runtime(monkeypatch, store)
+
+    assert run_sessions_continue(_args(source_session_id="source", last=True)) == 2
+
+    assert bootstraps == []
+    _assert_unchanged(store, snapshot)
+    assert "pass a source session with --agent" in capsys.readouterr().err
+
+
+def test_neither_source_nor_last_rejected_before_bootstrap(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    store = SQLiteSessionStore(tmp_path / "sessions.db")
+    _seed_with_target(store)
+    snapshot = _snapshot(store)
+    bootstraps = _tracked_runtime(monkeypatch, store)
+
+    assert run_sessions_continue(_args(source_session_id="", agent="", last=False)) == 2
+
+    assert bootstraps == []
+    _assert_unchanged(store, snapshot)
+    assert "or use --last without a source session" in capsys.readouterr().err
+
+
+def test_explicit_source_without_agent_rejected_before_bootstrap(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    store = SQLiteSessionStore(tmp_path / "sessions.db")
+    _seed_with_target(store)
+    snapshot = _snapshot(store)
+    bootstraps = _tracked_runtime(monkeypatch, store)
+
+    assert (
+        run_sessions_continue(_args(source_session_id="source", agent="", last=False))
+        == 2
+    )
+
+    assert bootstraps == []
+    _assert_unchanged(store, snapshot)
+    assert "pass a source session with --agent" in capsys.readouterr().err
+
+
+def test_same_target_rejected_without_writes(monkeypatch, tmp_path, capsys) -> None:
+    store = SQLiteSessionStore(tmp_path / "sessions.db")
+    _seed_with_target(store)
+    snapshot = _snapshot(store)
+    _tracked_runtime(monkeypatch, store)
+
+    assert (
+        run_sessions_continue(
+            _args(source_session_id="source", target_session="source")
+        )
+        == 2
+    )
+
+    _assert_unchanged(store, snapshot)
+    assert "target session must differ from source" in capsys.readouterr().err
 
 
 class _LastStore:
@@ -273,3 +361,43 @@ def test_last_sqlite_picks_most_recent(monkeypatch, tmp_path, capsys) -> None:
 
     output = capsys.readouterr().out
     assert '"source_session_id": "newer"' in output
+
+
+def test_last_sqlite_filters_explicit_agent_and_skips_archived(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    store = SQLiteSessionStore(tmp_path / "sessions.db")
+    for session_id in ("agent-a-older", "agent-a-middle", "agent-a-archived"):
+        store.create_session(session_id=session_id, initial_agent_id="agent-a")
+        store.put_working_state(
+            session_id,
+            state_inline={"session_work_summary": f"Summary for {session_id}."},
+        )
+    store.archive_session("agent-a-archived")
+    store.create_session(session_id="agent-b-newest", initial_agent_id="agent-b")
+    store.put_working_state(
+        "agent-b-newest",
+        state_inline={"session_work_summary": "Newest overall."},
+    )
+    runtime = _Runtime(store)
+    monkeypatch.setattr(
+        "openminion.cli.commands.sessions.APIRuntime.from_config_path",
+        lambda *args, **kwargs: runtime,
+    )
+
+    assert (
+        run_sessions_continue(
+            _args(
+                source_session_id="",
+                agent="agent-a",
+                last=True,
+                dry_run=True,
+                output_json=True,
+            )
+        )
+        == 0
+    )
+
+    output = capsys.readouterr().out
+    assert '"source_session_id": "agent-a-middle"' in output
+    assert '"target_agent_id": "agent-a"' in output

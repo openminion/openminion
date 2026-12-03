@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-02
+Last updated: 2026-12-03
 
 This file tracks package-facing release notes for `openminion`.
 
