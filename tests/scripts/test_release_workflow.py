@@ -80,7 +80,9 @@ def test_one_time_recovery_keeps_tagged_source_and_full_gates(tmp_path):
         )
         == 3
     )
-    assert "needs: [validate-release-request, release-prerequisites]" in RELEASE_WORKFLOW
+    assert (
+        "needs: [validate-release-request, release-prerequisites]" in RELEASE_WORKFLOW
+    )
     assert "needs: [validate-release-request, build]" in RELEASE_WORKFLOW
 
     version_owner = tmp_path / "src/openminion/base"
