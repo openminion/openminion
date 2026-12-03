@@ -264,6 +264,14 @@ store a pasted key locally only after a hidden prompt, warning, and confirmation
 On POSIX systems, setup-owned config directories are tightened to owner-only
 `0700`, and setup-created config files are owner-only `0600`.
 
+A provider section may also carry a `headers` mapping of custom request
+headers. OpenMinion validates the mapping when the configuration loads and
+sends it with provider requests. Header names must be valid HTTP field names,
+values must be strings without line breaks, and names must be unique ignoring
+case. Adapter-owned headers, such as `Authorization` and `Content-Type`, stay
+authoritative: a configured header that collides with one of them, ignoring
+case, is not sent. Header values are never echoed in validation errors.
+
 The setup catalog is runtime-owned, so use the CLI instead of a copied provider
 table when choosing or integrating a provider:
 

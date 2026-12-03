@@ -4,7 +4,7 @@ from typing import Any, Literal, Optional
 from urllib.parse import urlparse
 from collections.abc import Mapping
 
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from openminion.base.config import OpenMinionConfig
 from openminion.base.config.core import resolve_default_agent_id
@@ -140,6 +140,61 @@ class AgentProfile(BaseModel):
     logging: ProfileLogging = Field(default_factory=ProfileLogging)
 
 
+_HEADER_NAME_ALLOWED = frozenset(
+    "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+)
+
+
+def validate_provider_headers(value: Any) -> dict[str, str]:
+    """Validate provider header mappings without echoing header values."""
+
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise LLMCtlError(
+            "INVALID_ARGUMENT",
+            "provider headers must be an object of header names to values",
+        )
+    validated: dict[str, str] = {}
+    seen: set[str] = set()
+    for raw_name, raw_value in value.items():
+        if not isinstance(raw_name, str):
+            raise LLMCtlError(
+                "INVALID_ARGUMENT",
+                "provider header names must be strings",
+            )
+        name = raw_name.strip()
+        if not name or not set(name) <= _HEADER_NAME_ALLOWED:
+            raise LLMCtlError(
+                "INVALID_ARGUMENT",
+                f"provider header name is not a valid HTTP field name: {name}",
+                {"header": name},
+            )
+        if not isinstance(raw_value, str):
+            raise LLMCtlError(
+                "INVALID_ARGUMENT",
+                "provider header values must be strings",
+                {"header": name},
+            )
+        header_value = raw_value.strip()
+        if "\r" in header_value or "\n" in header_value:
+            raise LLMCtlError(
+                "INVALID_ARGUMENT",
+                "provider header values must not contain line breaks",
+                {"header": name},
+            )
+        lowered = name.lower()
+        if lowered in seen:
+            raise LLMCtlError(
+                "INVALID_ARGUMENT",
+                "provider header names must be unique ignoring case",
+                {"header": name},
+            )
+        seen.add(lowered)
+        validated[name] = header_value
+    return validated
+
+
 class ProviderConfig(BaseModel):
     model_config = ConfigDict(extra="allow")
 
@@ -150,6 +205,11 @@ class ProviderConfig(BaseModel):
     headers: dict[str, str] = Field(default_factory=dict)
     provider_identity: Optional[ProviderIdentityConfig] = None
     cost_hint: Optional["ProviderCostHint"] = None
+
+    @field_validator("headers", mode="before")
+    @classmethod
+    def _validate_headers(cls, value: Any) -> dict[str, str]:
+        return validate_provider_headers(value)
 
 
 class ProviderCostHint(BaseModel):

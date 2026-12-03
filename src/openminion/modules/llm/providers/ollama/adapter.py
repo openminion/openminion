@@ -18,6 +18,8 @@ from ..behavior import resolve_behavior_profile
 from ..contract import PROVIDER_INTERFACE_VERSION
 from ..message_payloads import (
     _extract_message_text,
+    _merge_config_headers,
+    _resolve_config_headers,
     _extract_ollama_thinking_blocks,
     _sanitize_visible_assistant_text,
     _coerce_tool_calls,
@@ -281,9 +283,13 @@ class OllamaProvider:
         if request.stop:
             payload["options"]["stop"] = request.stop
 
-        headers = {"Content-Type": "application/json"}
+        adapter_headers = {"Content-Type": "application/json"}
         if api_key:
-            headers["Authorization"] = f"Bearer {api_key}"
+            adapter_headers["Authorization"] = f"Bearer {api_key}"
+        headers = _merge_config_headers(
+            adapter_headers,
+            _resolve_config_headers(config),
+        )
 
         response_payload = _http_json_post(
             url=f"{base_url}/api/chat",

@@ -7,6 +7,17 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Provider sections in the root configuration now accept a `headers` mapping
+  of custom request headers, and the mapping reaches the provider request.
+  Header names and values are validated when the configuration loads: names
+  must be valid HTTP field names, values must be strings without line
+  breaks, and names must be unique ignoring case. Adapter-owned headers such
+  as `Authorization` and `Content-Type` stay authoritative, so a configured
+  header that collides with one of them, ignoring case, is not sent. Header
+  values are never echoed in validation errors. The LLMCTL provider config
+  already owned the `headers` field; this wires the root configuration path
+  to that owner instead of adding a second header owner (Refs #912).
+
 - Security repair children no longer advertise nested delegation or ask for an
   approval that cannot permit it. Repair parents also reject non-code-bearing
   delegation before approval. Child scope comes from the current canonical lease;
