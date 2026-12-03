@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Human tool output now prints `openminion tools schema <tool>` when a call
+  fails argument validation: `tools run` on stderr, the interactive tool row
+  and its saved-tool-result rows, and the text output of `run`. The
+  model-facing error carries no shell command; the exact model-facing tool name
+  is preserved; policy, timeout and authentication failures get no schema hint
+  (Refs #979).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

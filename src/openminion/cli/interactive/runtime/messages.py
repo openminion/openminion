@@ -735,6 +735,23 @@ class RuntimeMessageMixin:
             else payload.get("returncode")
         )
         content_type = self._infer_content_type(content)
+        data = payload.get("data")
+        error_details = data.get("error_details") if isinstance(data, Mapping) else None
+        reason_code = str(
+            payload.get("reason_code")
+            or (data.get("reason_code") if isinstance(data, Mapping) else "")
+            or (
+                error_details.get("reason_code")
+                if isinstance(error_details, Mapping)
+                else ""
+            )
+            or ""
+        ).strip()
+        model_tool_name = str(
+            payload.get("model_tool_name")
+            or (data.get("model_tool_name") if isinstance(data, Mapping) else "")
+            or ""
+        ).strip()
         return ToolEvent(
             tool_name=tool_name,
             args=args,
@@ -746,7 +763,8 @@ class RuntimeMessageMixin:
             full_content=full_content,
             call_id=str(payload.get("call_id") or payload.get("id") or "").strip(),
             state=str(payload.get("state", "") or "").strip(),
-            model_tool_name=str(payload.get("model_tool_name", "") or "").strip(),
+            reason_code=reason_code,
+            model_tool_name=model_tool_name,
             runtime_tool_name=str(payload.get("runtime_tool_name", "") or "").strip(),
             runtime_binding_id=str(payload.get("runtime_binding_id", "") or "").strip(),
             runtime_fallback_used=bool(payload.get("runtime_fallback_used", False)),

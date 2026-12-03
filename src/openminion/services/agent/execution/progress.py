@@ -70,6 +70,7 @@ def _completed_event(
         ),
         "fallback_index": int(getattr(result, "fallback_index", 0) or 0),
         "state": str(getattr(result, "state", "ok") or "ok"),
+        "reason_code": str(result_data.get("reason_code", "") or ""),
     }
 
 
