@@ -215,6 +215,7 @@ def _evaluate_policy_decision(
             getattr(runner, "task_manager", None),
             task_id=state.resume_task_id_hint,
             agent_id=state.agent_id,
+            child_binding=state.module_state.get("security_repair_binding"),
         )
         unsupported_mode = (
             modes is not None and command.args.get("mode", "sync") not in modes

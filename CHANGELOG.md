@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Security repair children no longer advertise nested delegation or ask for an
+  approval that cannot permit it. Child scope comes from the current canonical
+  lease; dispatch and replay retain their existing restrictions.
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
