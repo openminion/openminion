@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion.tools.blockchain` now exposes `REGISTRAR` lazily via
+  `__getattr__` so `sessctl` (`openminion.modules.session.cli`) and session
+  retention/purge work without optional `web3` installed, while preserving
+  existing registrar discovery and explicit `ModuleNotFoundError` when
+  `REGISTRAR` is accessed without `web3` (Refs #966).
+
 - Security repair children no longer advertise nested delegation or ask for an
   approval that cannot permit it. Repair parents also reject non-code-bearing
   delegation before approval. Child scope comes from the current canonical lease;

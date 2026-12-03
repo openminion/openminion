@@ -12,7 +12,3 @@ def __getattr__(name: str) -> Any:
         globals()["REGISTRAR"] = REGISTRAR
         return REGISTRAR
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted([*globals().keys(), *__all__])

@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-import json
 import os
 import subprocess
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 from openminion.base.config.runtime.tools import (
     BlockchainToolRuntimeConfig,
@@ -60,7 +59,6 @@ except SystemExit as exc:
 
 
 def test_sessctl_list_and_retention_purge_succeed_without_web3(tmp_path: Path) -> None:
-    db_path = tmp_path / "sessions.db"
     proc = _run_without_web3(
         f"""
 from datetime import datetime, timedelta, timezone
@@ -147,20 +145,7 @@ else:
     assert "RAISED_MODULE_NOT_FOUND" in proc.stdout
 
 
-def test_blockchain_registrar_discovery_works_when_web3_available(
-    monkeypatch, tmp_path: Path
-) -> None:
-    if "web3" not in sys.modules:
-        try:
-            import web3  # noqa: F401
-        except ModuleNotFoundError:
-            fake_web3 = ModuleType("web3")
-            fake_web3.Web3 = type("Web3", (), {})
-            fake_exceptions = ModuleType("web3.exceptions")
-            fake_exceptions.Web3Exception = Exception
-            monkeypatch.setitem(sys.modules, "web3", fake_web3)
-            monkeypatch.setitem(sys.modules, "web3.exceptions", fake_exceptions)
-
+def test_blockchain_registrar_discovery_with_real_extra(tmp_path: Path) -> None:
     import openminion.tools.blockchain as blockchain_pkg
 
     registrar = blockchain_pkg.REGISTRAR
