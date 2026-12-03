@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from http import HTTPStatus
-from threading import Event
+from threading import Event, RLock
 from types import SimpleNamespace
 from typing import Any
 
 from openminion.api.operations import turn_control as turn_control_operations
 from openminion.api.routes.contracts import APIRouteContext
 from openminion.api.routes.turn_control import handle_request
+from openminion.modules.runtime.live_turn_control import is_terminal_trace
 from openminion.services.runtime import (
     AgentRuntimeManager,
     TurnRequest,
@@ -54,14 +56,12 @@ class _Sessions:
 class _Manager:
     def __init__(self) -> None:
         self.handles: dict[str, _Handle] = {}
-        self.terminal_traces: set[str] = set()
+        self._terminal_traces: OrderedDict[str, None] = OrderedDict()
+        self._lock = RLock()
         self.active = True
 
     def get_turn_handle(self, trace_id: str) -> _Handle | None:
         return self.handles.get(trace_id)
-
-    def is_terminal_trace(self, trace_id: str) -> bool:
-        return str(trace_id or "").strip() in self.terminal_traces
 
     def get_active_turn_handle(
         self, *, trace_id: str, session_id: str, agent_id: str
@@ -129,7 +129,7 @@ def _call(
 def _finish(runtime: _Runtime, handle: _Handle) -> None:
     handle.terminal.set()
     runtime.runtime_manager.handles.pop(handle.trace_id)
-    runtime.runtime_manager.terminal_traces.add(handle.trace_id)
+    runtime.runtime_manager._terminal_traces[handle.trace_id] = None
 
 
 def test_state_reports_queued_and_running_admission_and_pause_resume() -> None:
@@ -298,15 +298,15 @@ def test_terminal_identity_is_bounded_membership_not_handle_history() -> None:
                 )
             )
             handle.result(timeout_s=3)
-        assert manager.is_terminal_trace("bounded-69") is True
-        assert manager.is_terminal_trace("bounded-0") is False
+        assert is_terminal_trace(manager, "bounded-69") is True
+        assert is_terminal_trace(manager, "bounded-0") is False
         assert manager.get_turn_handle("bounded-69") is None
     finally:
         manager.shutdown()
 
     disposed = AgentRuntimeManager(turn_executor=execute)
     try:
-        assert disposed.is_terminal_trace("bounded-69") is False
+        assert is_terminal_trace(disposed, "bounded-69") is False
     finally:
         disposed.shutdown()
 

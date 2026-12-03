@@ -19,6 +19,7 @@ from openminion.modules.runtime.live_turn_control import (
     LiveTurnControl,
     LiveTurnControlError,
     control_for_handle,
+    is_terminal_trace,
 )
 
 _ERROR_STATUS = {
@@ -41,7 +42,7 @@ def _resolve(
 
 
 def _released_control_result(*, manager: Any, path: str, trace_id: str) -> RouteResult:
-    if cast(Any, manager).is_terminal_trace(trace_id):
+    if is_terminal_trace(manager, trace_id):
         return error_route_result(
             HTTPStatus.CONFLICT,
             code="turn_terminal",

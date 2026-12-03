@@ -118,7 +118,6 @@ class _AgentInstance:
 
 class AgentRuntimeManager:
     contract_version = RUNTIME_INTERFACE_VERSION
-    is_terminal_trace = live_turn_control.is_terminal_trace
 
     def __init__(
         self,
@@ -148,6 +147,7 @@ class AgentRuntimeManager:
         self._lock = RLock()
         self._instances: OrderedDict[str, _AgentInstance] = OrderedDict()
         self._traces: dict[str, TurnHandle] = {}
+        self._terminal_traces: OrderedDict[str, None] = OrderedDict()
         self._limiter = _ConcurrencyLimiter(self._max_global_concurrency)
         self._stop_event = Event()
         self._started = False
