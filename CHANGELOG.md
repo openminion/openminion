@@ -7,6 +7,15 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `Agent` temporary tool registration now reuses an already-registered `ToolSpec`
+  when it comes from the same `@openminion.tool` declaration (for example when a
+  parent agent and its same-thread `Handoff` or `subagent` share a decorated tool
+  on one `APIRuntime`, or when the tool was pre-registered on `APIRuntime.tools`),
+  preserving temporary prompt visibility and policy risk scoping during the run
+  without unregistering the outer registration on exit. Distinct tools colliding on
+  the same runtime name still raise `ToolRuntimeError` and roll back newly added
+  registrations.
+
 - Security repair children no longer advertise nested delegation or ask for an
   approval that cannot permit it. Repair parents also reject non-code-bearing
   delegation before approval. Child scope comes from the current canonical lease;
