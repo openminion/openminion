@@ -3,7 +3,7 @@ from typing import Any, assert_type
 
 from pydantic import BaseModel
 
-from openminion import Agent, AgentRunResult
+from openminion import Agent, AgentOutputValidationError, AgentRunResult
 from openminion.api import RuntimeTurnHandle, TurnChunk, TurnResponse
 
 
@@ -37,6 +37,13 @@ assert_type(
     plain.run("yes", thread_id=structured_result.thread_id).thread_id, str | None
 )
 assert_type(plain.run_stream("yes", thread_id="thread-1").output, str)
+
+
+def inspect_output_validation_error(error: AgentOutputValidationError) -> None:
+    assert_type(error.id, str | None)
+    assert_type(error.metadata, dict[str, Any] | None)
+    assert_type(error.stats, dict[str, Any] | None)
+    assert_type(error.thread_id, str | None)
 
 
 def inspect_submitted_turn(handle: RuntimeTurnHandle) -> None:
