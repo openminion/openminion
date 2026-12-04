@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Preserve valid `ClosureJudgment` verdicts when only the optional advisory
+  `post_completion_critique` fails validation: discard the invalid critique to
+  `None`, emit `brain.closure_gate.critique_rejected` with value-free error
+  categories, and keep strict verdict, runtime-field, single-call and
+  fail-closed validation unchanged (Refs #925).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
