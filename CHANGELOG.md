@@ -1,12 +1,16 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-03
+Last updated: 2026-12-04
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Ollama setup can optionally list installed models from the chosen endpoint;
+  manual model entry remains available. Readiness reports a configured Ollama
+  provider as `unverified`, and setup provider JSON includes `api_format`
+  (Refs #995).
 - The model support matrix replaces its two OpenRouter Gemini 2.5 diagnostic
   targets, whose catalog entries listed no active endpoints: target ids
   `openrouter-gemini-2-5-flash` and `openrouter-gemini-2-5-pro` become
