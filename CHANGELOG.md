@@ -12,6 +12,16 @@ This file tracks package-facing release notes for `openminion`.
   provider as `unverified`, and setup provider JSON includes `api_format`
   (Refs #995).
 
+- The model support matrix replaces its two OpenRouter Gemini 2.5 diagnostic
+  targets, whose catalog entries listed no active endpoints: target ids
+  `openrouter-gemini-2-5-flash` and `openrouter-gemini-2-5-pro` become
+  `openrouter-gemini-3-8-flash` (`google/gemini-3.8-flash`) and
+  `openrouter-gemini-4-neon` (`google/gemini-4-neon`), with config filenames
+  `per-agent-openrouter-gemini-3-8-flash.json` and
+  `per-agent-openrouter-gemini-4-neon.json`. Their `goal_tier` stays
+  `SupportTier.SECONDARY` as a support target, not a completed certification;
+  no live provider run backs the new models.
+
 - `openminion sessions continue --last` continues the most recent active
   session. `--agent` is optional and inferred from the session's
   `active_agent_id` when omitted; the explicit source path, `--target-session`,
