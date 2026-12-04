@@ -708,7 +708,9 @@ class ConfigCommandTests(unittest.TestCase):
 
         with mock.patch(
             "openminion.modules.llm.providers.ollama.adapter._http_json_get",
-            return_value={"models": [{"name": "first:latest"}, {"name": "second:latest"}]},
+            return_value={
+                "models": [{"name": "first:latest"}, {"name": "second:latest"}]
+            },
         ) as request:
             names = OllamaProvider().discover_models("http://127.0.0.1:11434/")
 

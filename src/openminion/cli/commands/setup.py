@@ -192,7 +192,9 @@ def _prompt_model(preset: ProviderSetupPreset, *, base_url: str = "") -> str:
         try:
             installed = OllamaProvider().discover_models(base_url)
         except (LLMCtlError, OSError, RuntimeError, ValueError):
-            print("Could not list installed models from Ollama; enter a model id instead.")
+            print(
+                "Could not list installed models from Ollama; enter a model id instead."
+            )
         else:
             if installed:
                 options = {
