@@ -46,6 +46,12 @@ This file tracks package-facing release notes for `openminion`.
   new thread; pending-approval and replay handling on the resumed thread are
   unchanged (Refs #941).
 
+- Guard process-owned non-UTF-8 interactive CLI TTYs with temporary
+  `errors="replace"` across parse, bare interactive, handler, and error-exit
+  paths while preserving strict pipes, embedded calls, explicit operator
+  encoding via `EnvironmentConfig`, and strict preflight `ensure_ascii=True`
+  JSON/JSONL fallback without retry writes (Refs #940).
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records

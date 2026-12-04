@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -262,62 +262,69 @@ def main(argv: Sequence[str] | None = None, *, owns_process: bool = False) -> in
     handling and cleanup are never taken over.
     """
     parser = build_parser()
-    args = parser.parse_args(argv)
-    if getattr(args, "command", None) and getattr(args, "add_dir", None):
-        parser.error("--add-dir is only valid with a bare interactive launch")
-    if bool(getattr(args, "allow_unsandboxed_exec", False)):
-        from openminion.services.runtime.env import apply_runtime_environment
-        from openminion.tools.exec.constants import EXEC_ENABLE_HOST_EXEC_ENV
+    early_machine_output = _argv_requests_machine_output(argv)
+    early_env_config = EnvironmentConfig.from_sources()
+    with _process_terminal_output_boundary(
+        owns_process=owns_process,
+        machine_output=early_machine_output,
+        env_config=early_env_config,
+    ):
+        args = parser.parse_args(argv)
+        if getattr(args, "command", None) and getattr(args, "add_dir", None):
+            parser.error("--add-dir is only valid with a bare interactive launch")
+        if bool(getattr(args, "allow_unsandboxed_exec", False)):
+            from openminion.services.runtime.env import apply_runtime_environment
+            from openminion.tools.exec.constants import EXEC_ENABLE_HOST_EXEC_ENV
 
-        apply_runtime_environment(
-            {EXEC_ENABLE_HOST_EXEC_ENV: "1"},
-            overwrite=True,
-        )
-    env_config = EnvironmentConfig.from_sources()
-    (
-        home_root,
-        data_root,
-        _generated_root,
-        effective_home_root,
-        effective_data_root,
-    ) = _prepare_runtime_roots(args, env_config)
-
-    handler = getattr(args, "handler", None)
-    if handler is None:
-        return _run_no_handler(
-            args,
-            parser,
+            apply_runtime_environment(
+                {EXEC_ENABLE_HOST_EXEC_ENV: "1"},
+                overwrite=True,
+            )
+        env_config = EnvironmentConfig.from_sources()
+        (
             home_root,
             data_root,
+            _generated_root,
             effective_home_root,
             effective_data_root,
-        )
+        ) = _prepare_runtime_roots(args, env_config)
 
-    try:
-        with _cancel_on_signal(
-            owns_process and getattr(args, "command", None) == "run"
-        ):
-            if getattr(args, "needs_app", False):
-                from openminion.api.runtime import APIRuntime
+        handler = getattr(args, "handler", None)
+        if handler is None:
+            return _run_no_handler(
+                args,
+                parser,
+                home_root,
+                data_root,
+                effective_home_root,
+                effective_data_root,
+            )
 
-                app = APIRuntime.from_config_path(
-                    args.config,
-                    home_root=home_root or None,
-                    data_root=data_root or None,
-                    run_profile_overrides=run_profile_overrides_from_mapping(
-                        vars(args)
-                    ),
-                )
-                return int(handler(args, app) or 0)
-            return int(handler(args) or 0)
-    except (ConfigError, RuntimeError, KeyError) as exc:
-        parser.exit(status=2, message=f"openminion: {exc}\n")
-        return 2
-    except KeyboardInterrupt:
-        print("openminion: cancelled", file=sys.stderr)
-        return 130
-    except _TERMINAL_CLI_ERRORS as exc:
-        return _unexpected_error_exit(args, exc)
+        try:
+            with _cancel_on_signal(
+                owns_process and getattr(args, "command", None) == "run"
+            ):
+                if getattr(args, "needs_app", False):
+                    from openminion.api.runtime import APIRuntime
+
+                    app = APIRuntime.from_config_path(
+                        args.config,
+                        home_root=home_root or None,
+                        data_root=data_root or None,
+                        run_profile_overrides=run_profile_overrides_from_mapping(
+                            vars(args)
+                        ),
+                    )
+                    return int(handler(args, app) or 0)
+                return int(handler(args) or 0)
+        except (ConfigError, RuntimeError, KeyError) as exc:
+            parser.exit(status=2, message=f"openminion: {exc}\n")
+            return 2
+        except KeyboardInterrupt:
+            print("openminion: cancelled", file=sys.stderr)
+            return 130
+        except _TERMINAL_CLI_ERRORS as exc:
+            return _unexpected_error_exit(args, exc)
 
 
 _ABORT_EXIT_CODES: dict[int, int] = {signal.SIGINT: 130, signal.SIGTERM: 143}
@@ -343,6 +350,74 @@ def _abort_on_signal(signum: int, _frame: object | None = None) -> None:
         print(message, file=sys.stderr, flush=True)
     finally:
         os._exit(code)
+
+
+def _argv_requests_machine_output(argv: Sequence[str] | None) -> bool:
+    tokens = sys.argv[1:] if argv is None else list(argv)
+    for token in tokens:
+        if token == "--":
+            break
+        if token in {"--json", "--jsonl"} or token.startswith(("--json=", "--jsonl=")):
+            return True
+    return False
+
+
+def _has_explicit_operator_encoding(env_config: EnvironmentConfig) -> bool:
+    # Respect explicit operator encoding settings; PYTHONUTF8=0 disables UTF-8.
+    if env_config.has("PYTHONIOENCODING"):
+        return True
+    raw_utf8 = env_config.get("PYTHONUTF8", "").strip()
+    return bool(raw_utf8 and raw_utf8 != "0")
+
+
+@contextmanager
+def _process_terminal_output_boundary(
+    *,
+    owns_process: bool,
+    machine_output: bool,
+    env_config: EnvironmentConfig,
+) -> Iterator[None]:
+    """Relax strict non-UTF-8 interactive TTYs only for process-owned human output."""
+    if (
+        not owns_process
+        or machine_output
+        or _has_explicit_operator_encoding(env_config)
+    ):
+        yield
+        return
+
+    reconfigured: list[Callable[..., Any]] = []
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        is_tty = False
+        try:
+            is_tty = bool(getattr(stream, "isatty", lambda: False)())
+        except (OSError, ValueError):
+            is_tty = False
+        if not is_tty:
+            continue
+        reconfigure: Callable[..., Any] | None = getattr(stream, "reconfigure", None)
+        encoding = str(getattr(stream, "encoding", "") or "").lower().replace("_", "-")
+        if (
+            callable(reconfigure)
+            and encoding
+            and not (encoding.startswith("utf-") or encoding == "utf8")
+            and getattr(stream, "errors", None) == "strict"
+        ):
+            try:
+                reconfigure(errors="replace")
+                reconfigured.append(reconfigure)
+            except (AttributeError, OSError, ValueError):
+                continue
+    try:
+        yield
+    finally:
+        for restore_reconfigure in reversed(reconfigured):
+            try:
+                restore_reconfigure(errors="strict")
+            except (AttributeError, OSError, ValueError):
+                continue
 
 
 @contextmanager
@@ -399,7 +474,9 @@ def _unexpected_error_exit(args: object, exc: BaseException) -> int:
     detail = str(exc).strip()
     message = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
     one_line = " ".join(message.splitlines())
-    if bool(getattr(args, "json", False)):
+    is_json = bool(getattr(args, "json", False))
+    is_jsonl = bool(getattr(args, "jsonl", False))
+    if is_json or is_jsonl:
         print_json_payload(
             {
                 "ok": False,
@@ -408,7 +485,8 @@ def _unexpected_error_exit(args: object, exc: BaseException) -> int:
                     "message": message,
                     "hint": "rerun with --verbosity verbose for a traceback",
                 },
-            }
+            },
+            indent=None if (is_jsonl and not is_json) else 2,
         )
     else:
         # The plain renderer is one physical line; JSON keeps the message verbatim.
