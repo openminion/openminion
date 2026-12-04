@@ -55,7 +55,7 @@ class _JudgeClient:
         return _submit_output_response(self.arguments)
 
 
-def _evaluate_closure(tmp: Path, client: _JudgeClient) -> ClosureJudgment:
+def _build_closure_runner(tmp: Path, client: Any) -> tuple[BrainRunner, Any]:
     session = LocalSessionStore(tmp / "sessions")
     runner = BrainRunner(
         profile=AgentProfile(
@@ -88,6 +88,12 @@ def _evaluate_closure(tmp: Path, client: _JudgeClient) -> ClosureJudgment:
     )
     state = runner._load_or_init_state("closure-verdict")
     state.goal = "Check order A-104"
+    return runner, state
+
+
+def _call_closure_gate(
+    runner: BrainRunner, state: Any, logger: Any = None
+) -> ClosureJudgment:
     return runner._evaluate_turn_closure(
         state=state,
         action_result=ActionResult(
@@ -96,9 +102,14 @@ def _evaluate_closure(tmp: Path, client: _JudgeClient) -> ClosureJudgment:
             summary=_GROUNDED_ANSWER,
             outputs={},
         ),
-        logger=MagicMock(),
+        logger=logger or MagicMock(),
         completion_reason="act_adaptive_final_text",
     )
+
+
+def _evaluate_closure(tmp: Path, client: Any, logger: Any = None) -> ClosureJudgment:
+    runner, state = _build_closure_runner(tmp, client)
+    return _call_closure_gate(runner, state, logger)
 
 
 @pytest.mark.parametrize(
@@ -235,3 +246,112 @@ def test_closure_preserves_complete_model_verdict(
     assert payload["verification"]["signal"] == "unavailable"
     assert payload["review"]["severity"] == "unavailable"
     assert ClosureJudgment.model_validate(payload) == judgment
+
+
+def test_closure_judge_registers_its_call_before_building_context() -> None:
+    logger = MagicMock()
+    client = _JudgeClient(
+        {
+            "satisfied": True,
+            "reason": "model verdict",
+            "next_action": "close",
+            "final_answer": _GROUNDED_ANSWER,
+        }
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        _evaluate_closure(Path(tmp), client, logger)
+
+    events = [call.args[0] for call in logger.emit.call_args_list]
+    assert "context.manifest.created" in events
+    assert "context.manifest.validation_failed" not in events
+
+
+class _RaisingClient:
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+
+    def call(self, req: LLMRequest) -> LLMResponse:
+        raise self.exc
+
+
+def _spy_call_lifecycle(runner: BrainRunner, records: list[tuple[str, str]]) -> None:
+    started, completed = runner._track_call_started, runner._track_call_completed
+
+    def on_started(llm_call_id: str, *args: Any) -> None:
+        records.append(("started", llm_call_id))
+        started(llm_call_id, *args)
+
+    def on_completed(llm_call_id: str) -> None:
+        records.append(("completed", llm_call_id))
+        completed(llm_call_id)
+
+    runner._track_call_started = on_started
+    runner._track_call_completed = on_completed
+
+
+def _fail_context_build(*args: Any, **kwargs: Any) -> Any:
+    raise RuntimeError("context build failed")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["success", "context_build_failure", "provider_failure", "cancellation"],
+)
+def test_closure_judge_call_lifecycle_is_recorded_once_and_cleaned_up(
+    case: str,
+) -> None:
+    records: list[tuple[str, str]] = []
+    logger = MagicMock()
+    client: Any = _JudgeClient(
+        {
+            "satisfied": True,
+            "reason": "ok",
+            "next_action": "close",
+            "final_answer": _GROUNDED_ANSWER,
+        }
+    )
+    if case == "provider_failure":
+        client = _RaisingClient(RuntimeError("provider down"))
+    elif case == "cancellation":
+        client = _RaisingClient(KeyboardInterrupt())
+
+    with tempfile.TemporaryDirectory() as tmp:
+        runner, state = _build_closure_runner(Path(tmp), client)
+        _spy_call_lifecycle(runner, records)
+        if case == "context_build_failure":
+            runner._build_context = _fail_context_build
+
+        if case == "success":
+            judgment = _call_closure_gate(runner, state, logger)
+            assert judgment.satisfied is True
+            assert state.llm_calls_used == 1
+        elif case == "cancellation":
+            with pytest.raises(KeyboardInterrupt):
+                _call_closure_gate(runner, state, logger)
+            assert state.llm_calls_used == 0
+        else:
+            expected_msg = (
+                "context build failed"
+                if case == "context_build_failure"
+                else "provider down"
+            )
+            with pytest.raises(RuntimeError, match=expected_msg):
+                _call_closure_gate(runner, state, logger)
+            assert state.llm_calls_used == 0
+
+    events = [call.args[0] for call in logger.emit.call_args_list]
+    if case == "success":
+        assert "context.manifest.created" in events
+        assert "context.manifest.validation_failed" not in events
+    elif case == "cancellation":
+        assert "brain.closure_gate.failed" not in events
+    else:
+        assert "brain.closure_gate.failed" in events
+
+    judge_ids = {call_id for kind, call_id in records if kind == "started"}
+    assert len(judge_ids) == 1
+    (call_id,) = judge_ids
+    assert records.count(("started", call_id)) == 1
+    assert records.count(("completed", call_id)) == 1
+    assert call_id not in runner._call_order_tracker
