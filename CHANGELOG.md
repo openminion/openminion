@@ -12,6 +12,12 @@ This file tracks package-facing release notes for `openminion`.
   provider as `unverified`, and setup provider JSON includes `api_format`
   (Refs #995).
 
+- Document offline echo/mock tool execution in `API_COMPATIBILITY.md`: the
+  explicit `tool <name> <json-args>` command form, JSON-object arguments,
+  non-object `{"value": ...}` wrapping, and that `forced_tools` does not
+  guarantee a natural-language request executes a tool under the mock
+  brain. Runtime behavior is unchanged (Refs #934).
+
 - `openminion sessions continue --last` continues the most recent active
   session. `--agent` is optional and inferred from the session's
   `active_agent_id` when omitted; the explicit source path, `--target-session`,

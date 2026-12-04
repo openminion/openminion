@@ -130,6 +130,38 @@ except ProviderError as error:
     print(error.code, error.message)
 ```
 
+### Offline echo/mock tool execution
+
+The supported offline configuration is the echo provider (for example
+`openminion config init --provider echo`), which runs the local mock brain
+instead of calling a model. It verifies local configuration, storage,
+session, and tool plumbing; it does not infer tool arguments from
+natural-language prose.
+
+For deterministic offline tool execution, send an explicit tool command as
+the turn input:
+
+```text
+tool lookup_order {"order_id": "A-104"}
+```
+
+The form is `tool <name> <json-args>`. The payload after the tool name is
+parsed as JSON: a JSON object becomes the argument mapping (use the tool's
+real argument names, as above), and any non-object payload — a JSON scalar
+or plain text — is wrapped as `{"value": ...}`, which only satisfies tools
+that declare a `value` argument. The named tool must be available to the
+turn, and normal policy and approval handling still apply. A
+`plan tool <name> <json-args>` input wraps the same command in a one-step
+plan.
+
+`forced_tools` requests exact tools for the turn; it is not a guarantee
+that an arbitrary natural-language request executes a tool under the mock
+brain. The mock does read the `forced_tools` hint when routing a decision,
+and a turn with a single available tool has its own branch, but argument
+values are not guessed from prose. When an offline test needs a specific
+tool call with specific arguments, use the explicit tool-command form
+above.
+
 ### Turn deadlines and approval decisions (0.1.5)
 
 `TurnTimeoutError` is the existing turn-deadline exception, now exported from
