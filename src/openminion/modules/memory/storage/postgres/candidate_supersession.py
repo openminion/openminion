@@ -461,17 +461,20 @@ def supersede_by_contradiction(
                     and not new_record.is_invalidated_at()
                 ):
                     return new_record
-                if (
-                    old_record.is_deleted
-                    or new_record.is_deleted
-                    or old_record.superseded_by_id is not None
-                    or new_record.superseded_by_id is not None
-                    or old_record.is_invalidated_at()
-                    or new_record.is_invalidated_at()
-                ):
-                    raise InvalidArgumentError(
-                        "consolidation supersession records are stale or outside the target scope"
-                    )
+            if (
+                old_record.is_deleted
+                or new_record.is_deleted
+                or old_record.superseded_by_id is not None
+                or new_record.superseded_by_id is not None
+                or old_record.is_invalidated_at()
+                or new_record.is_invalidated_at()
+            ):
+                raise InvalidArgumentError(
+                    "consolidation supersession records are stale or outside the target scope"
+                    if expected_scope is not None
+                    else "supersession records are stale: already superseded, "
+                    "deleted, or invalidated"
+                )
             store._apply_supersession(
                 conn,
                 old_record_id=old_record_id,
