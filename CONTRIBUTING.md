@@ -106,7 +106,9 @@ work, and keep historical validation clearly labelled after a rebase. Reviewers
 apply the same bar to everyone and independently verify peer suggestions.
 Do not approve or merge with an unresolved, substantiated quality finding.
 
-1. Follow existing style and project conventions.
+1. Follow the [owner's naming and layout conventions](CODE_QUALITY.md#4-keep-names-and-layout-honest)
+   for every identifier, including local variables, parameters, functions,
+   classes, and tests. Verified deviations must be corrected before merge.
 2. Keep PRs small and reviewable.
 3. Include validation commands and results in the PR description.
 4. Use a short, descriptive PR title in the form `<type>(<scope>): <summary>`.
