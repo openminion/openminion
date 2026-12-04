@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Document that `output_type` validation in `Agent.run()`/`run_stream()` can
+  raise `AgentOutputValidationError` after the turn has run, and that tool
+  side effects earlier in the turn are not rolled back by that error.
+  Runtime behavior is unchanged (Refs #933).
+
 - `openminion sessions continue --last` continues the most recent active
   session. `--agent` is optional and inferred from the session's
   `active_agent_id` when omitted; the explicit source path, `--target-session`,

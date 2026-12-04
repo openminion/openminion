@@ -86,6 +86,17 @@ canonical result ID plus copied metadata and stats. Structured Pydantic output
 should be exact JSON; during `0.1.x`, one schema-valid JSON object wrapped in
 provider prose remains accepted for compatibility.
 
+When an `output_type` is set, `Agent.run()` and `Agent.run_stream()` validate
+the reply after the turn has already run. A reply that cannot be coerced into
+`output_type` raises `AgentOutputValidationError` (exported from `openminion`
+and `openminion.api`, with the raw reply on `raw_text`). Tool calls earlier in
+the same turn may already have executed, and the validation error does not
+roll back their side effects; callers that need a side-effect-free retry
+should separate gathering from structured drafting. Provider failure is
+reported before structured-output validation (see Provider failures below).
+`examples/sdk/error_handling.py` shows the catch pattern alongside
+`ProviderError` and `TurnTimeoutError`.
+
 Unreleased: `Agent.run()` and `Agent.run_stream()` also accept an optional
 keyword-only `thread_id`. A non-blank value is sent as the turn's
 `inbound_metadata["thread_id"]`, so the runtime resumes that thread, for
