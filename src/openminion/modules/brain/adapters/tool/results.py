@@ -156,17 +156,6 @@ def _tool_allowlist_error(tool_name: str) -> dict[str, Any]:
     )
 
 
-def _attach_data_reason_code(error: dict[str, Any], data: Any) -> None:
-    if not isinstance(data, Mapping):
-        return
-    reason_code = data.get("reason_code")
-    if not isinstance(reason_code, str) or not reason_code.strip():
-        return
-    details = error.setdefault("details", {})
-    if isinstance(details, dict):
-        details.setdefault("reason_code", reason_code.strip())
-
-
 def run_tool_spec(
     *,
     spec: ToolSpec,
@@ -249,7 +238,10 @@ def run_tool_spec(
             error = {"code": "EXEC_ERROR", "message": str(raw_error).strip()}
         else:
             error = {"code": "EXEC_ERROR", "message": summary}
-        _attach_data_reason_code(error, data)
+        if isinstance(data, Mapping) and isinstance(data.get("reason_code"), str):
+            error.setdefault("details", {}).setdefault(
+                "reason_code", data["reason_code"].strip()
+            )
         result["error"] = error
     succeeded = status in {
         BRAIN_ACTION_STATUS_SUCCESS,
