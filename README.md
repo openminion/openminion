@@ -205,8 +205,13 @@ Select Full access through `/permissions` and reuse the same session, or pass
 [Getting Started](docs/getting-started.md#persistent-action-policy-defaults).
 
 When setup finishes and the interactive CLI opens, ask: `List this workspace
-using the file tools.` The default config is saved at
+using the file tools.` Setup started by a bare launch saves the config at
 `~/.openminion/agents.json`, so the next bare launch reuses it.
+
+The `openminion setup` subcommand instead falls back to the working directory
+and writes `./.openminion/agents.json` there. To have setup and later launches
+use the same file, pass the same `--config <file>` to both. Other targets are
+listed in [Getting Started](docs/getting-started.md#first-run).
 
 Direct `openminion mcp ...` commands use `./.openminion/agents.json` when
 `--config` is omitted, matching the Python SDK's project-scoped default. Pass

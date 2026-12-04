@@ -40,6 +40,11 @@ This file tracks package-facing release notes for `openminion`.
   modified durable rows. The `expected_scope` replay and its consolidation error
   are unchanged, and the Postgres store is not covered by this change (Refs #950).
 
+- Setup guidance and `openminion setup --help` now state that the `setup`
+  subcommand falls back to the working directory for its configuration, while
+  a bare launch uses the user home, and list the settings that select another
+  target. Path precedence is unchanged (Refs #976).
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
