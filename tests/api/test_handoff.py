@@ -827,6 +827,56 @@ def test_shared_runtime_handoff_registration_is_bounded(tmp_path, threaded, unwi
         policy.close()
 
 
+def test_subagent_inherits_parent_agent_id_for_distinct_profiles_and_default_parent() -> (
+    None
+):
+    runtime = _FakeRuntime()
+    parent_a = Agent(
+        runtime=runtime,
+        name="coordinator_a",
+        agent_id="triage-cortensor-portal",
+    )
+    parent_b = Agent(
+        runtime=runtime,
+        name="coordinator_b",
+        agent_id="security-researcher",
+    )
+    default_parent = Agent(runtime=runtime, name="default_coordinator")
+
+    child_a = subagent(parent_a, name="planner_a", instructions="Plan A.")
+    child_b = subagent(parent_b, name="planner_b", instructions="Plan B.")
+    default_child = subagent(default_parent, name="planner_default")
+
+    assert child_a.agent_id == "triage-cortensor-portal"
+    assert child_b.agent_id == "security-researcher"
+    assert default_child.agent_id is None
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+def test_subagent_propagates_inherited_agent_id_in_run_and_run_stream_payloads(
+    method: str,
+) -> None:
+    runtime = _FakeRuntime("child reply")
+    parent = Agent(
+        runtime=runtime,
+        name="coordinator",
+        agent_id="triage-cortensor-portal",
+    )
+    child = subagent(parent, name="repro_planner", instructions="Plan repro steps.")
+
+    result = getattr(child, method)("Inspect issue 410")
+    assert result.text == "child reply"
+    assert runtime.last_payload is not None
+    assert runtime.last_payload["agent_id"] == "triage-cortensor-portal"
+    assert runtime.last_payload["message"] == "Inspect issue 410"
+    assert runtime.last_trusted_subagent_context is not None
+    assert runtime.last_trusted_subagent_context.child_agent_id == "repro_planner"
+
+    default_parent = Agent(runtime=runtime, name="default_coordinator")
+    default_child = subagent(default_parent, name="default_planner")
+    getattr(default_child, method)("Inspect default")
+    assert runtime.last_payload is not None
+    assert "agent_id" not in runtime.last_payload
 @pytest.mark.parametrize("unwind", [None, RuntimeError])
 def test_shared_runtime_handoff_and_subagent_can_share_parent_decorated_tool(
     tmp_path, unwind
