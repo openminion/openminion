@@ -209,6 +209,11 @@ This file tracks package-facing release notes for `openminion`.
   legacy hash-only, malformed, root-changed, or version-changed cache entries instead
   of returning empty or stale-root symbol maps (Refs #825).
 
+- Preserve accepted Pydantic argument contracts through SDK tool
+  sanitizing and execution. Alias-only inputs remain usable; recursive checks
+  follow only fields and nested values present in the actual `model_dump()`
+  output, so excluded fields do not discard unrelated transformed values.
+  Transformed values are retained without an extra validation pass (Refs #454).
 
 ## Current package line - 2026-11-21
 
