@@ -293,11 +293,9 @@ def test_security_repair_dispatch_restricts_bypass_and_replay(
 
 
 def test_security_repair_allowed_tools_are_registered(repair_runtime):
-    from openminion.modules.brain.adapters.tool.policy_context import (
-        _SECURITY_REPAIR_TOOLS,
-    )
+    from openminion.modules.task.project.constants import SECURITY_REPAIR_TOOLS
 
-    for name in _SECURITY_REPAIR_TOOLS:
+    for name in SECURITY_REPAIR_TOOLS:
         assert repair_runtime.adapter.registry.get(name).name == name
 
 
@@ -1147,7 +1145,7 @@ def test_repair_child_scope_matches_dispatch_lease(repair_runtime, case):
     import json
     from openminion.modules.task.project.policy import (
         security_repair_child_scope,
-        security_repair_delegation_modes,
+        security_repair_tool_names,
     )
 
     manager = repair_runtime.manager
@@ -1172,7 +1170,7 @@ def test_repair_child_scope_matches_dispatch_lease(repair_runtime, case):
                 metadata.pop("security_repair_child")
             manager.update_task_metadata(task_id="repair-task", metadata=metadata)
         serialized = json.dumps(binding)
-        modes = security_repair_delegation_modes(
+        tools = security_repair_tool_names(
             manager, task_id=None, agent_id=agent_id, child_binding=serialized
         )
         result = child.execute(
@@ -1185,10 +1183,12 @@ def test_repair_child_scope_matches_dispatch_lease(repair_runtime, case):
             session_id="child-session",
             trace_id="child-turn",
         )
-    assert modes == (() if case == "valid" else None)
     if case == "valid":
+        assert "file.read" in tools
+        assert "task.delegate" not in tools
         assert result["status"] == "success", result
     else:
+        assert tools is None
         assert result["error"]["code"] == "POLICY_DENIED", result
 
 
@@ -1285,3 +1285,116 @@ def test_security_repair_scope_binding_and_cleanup(repair_runtime, readonly, fai
             if fails:
                 raise failure
     assert manager.get_task("repair-task").metadata == initial
+
+
+@pytest.mark.parametrize("scope", ["generic", "parent", "child", "readonly_child"])
+@pytest.mark.parametrize("tool_name", ["agent", "exec.run", "file.write"])
+@pytest.mark.parametrize("replay", [False, True])
+def test_security_repair_command_scope_precedes_approval(
+    repair_runtime, tmp_path, scope, tool_name, replay
+):
+    import json
+    from contextlib import ExitStack
+    from unittest.mock import Mock
+
+    from openminion.modules.brain.adapters.policy import LocalPolicyAdapter
+    from openminion.modules.brain.schemas import AgentCommand, ToolCommand
+    from openminion.modules.brain.tools.executor import RunnerCommandExecutor
+    from openminion.modules.brain.tools.schema import runtime_tool_scope
+    from openminion.modules.policy.adapters.brain import PolicyCtlBrainAdapter
+    from openminion.modules.task.project.policy import security_repair_child_scope
+    from tests.brain.test_unified_turn_entry import _build_runner, _state
+
+    child = scope in {"child", "readonly_child"}
+    state = _state("scope-approval")
+    state.agent_id = "child" if child else "parent"
+    state.resume_task_id_hint = "repair-task" if scope == "parent" else None
+    state.permission_mode = "ask"
+    runner = _build_runner(tmp_path, llm_api=SimpleNamespace())
+    runner.task_manager = repair_runtime.manager
+    runner.tool_api = repair_runtime.adapter
+    runner.tool_api.agent_id = state.agent_id
+    if tool_name == "agent":
+        command = AgentCommand(
+            title="Direct delegate",
+            target_agent_id="other",
+            method="delegate",
+            risk_level="high",
+        )
+    else:
+        command = ToolCommand(
+            title=tool_name,
+            tool_name=tool_name,
+            risk_level="high",
+            args={"command": "touch forbidden"}
+            if tool_name == "exec.run"
+            else {
+                "path": "app.py",
+                "content": "VALUE = 1\n",
+            },
+        )
+    if replay:
+        command.inputs.update(
+            confirmation_source="policy_replay",
+            confirmation_grant_id="local-confirmation-test",
+        )
+        state.local_confirmation_command_ids.append(command.command_id)
+        state.pending_confirmation_command = command
+    permitted = scope == "generic" or (scope == "child" and tool_name == "file.write")
+    with ExitStack() as stack:
+        if child:
+            binding = stack.enter_context(
+                security_repair_child_scope(
+                    repair_runtime.manager,
+                    "repair-task",
+                    "parent",
+                    "child",
+                    repair_runtime.repository,
+                    readonly=scope == "readonly_child",
+                )
+            )
+            state.module_state["security_repair_binding"] = json.dumps(
+                {
+                    **binding,
+                    "parent_agent_id": "parent",
+                    "target_agent_id": "child",
+                }
+            )
+        if tool_name == "agent":
+            runner.policy_api = LocalPolicyAdapter()
+        else:
+            runner.policy_api = PolicyCtlBrainAdapter.with_sqlite(
+                tmp_path / "approval.db",
+                tool_registry=runner.tool_api.registry,
+            )
+            stack.callback(runner.policy_api.close)
+        approved = (
+            RunnerCommandExecutor(runner)
+            .execute_command(
+                state=state,
+                command=command,
+                logger=Mock(),
+                approve_only=True,
+            )
+            .approved_command
+        )
+        if permitted:
+            if replay:
+                assert approved is command
+            else:
+                assert approved.title == "Policy confirmation required"
+        else:
+            assert approved.disposition == "policy_denied"
+            assert state.pending_confirmation_command is None
+            assert state.pending_policy_approval_id is None
+            state.permission_mode = "bypass"
+            result, job = runner._act(state=state, command=command, logger=Mock())
+            assert job is None
+            assert result.error.code == "POLICY_DENIED"
+        if tool_name != "agent":
+            names = collect_runtime_tool_names(
+                runner, metadata=runtime_tool_scope(state)
+            )
+            assert (tool_name in names) is permitted
+        assert not (repair_runtime.repository / "forbidden").exists()
+        assert (repair_runtime.repository / "app.py").read_text() == "VALUE = 0\n"
