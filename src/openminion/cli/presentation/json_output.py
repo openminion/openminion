@@ -13,7 +13,7 @@ def print_json_payload(
     stream: TextIO | None = None,
 ) -> None:
     target = sys.stdout if stream is None else stream
-    target.write(
+    line = (
         json.dumps(
             payload,
             indent=indent,
@@ -21,5 +21,24 @@ def print_json_payload(
             default=default,
             ensure_ascii=ensure_ascii,
         )
+        + "\n"
     )
-    target.write("\n")
+    if not ensure_ascii:
+        # Check representability strictly before the single write so lossy stream
+        # policies (replace/ignore) cannot corrupt JSON and no partial write is retried.
+        target_encoding = str(getattr(target, "encoding", "") or "").strip()
+        if target_encoding:
+            try:
+                line.encode(target_encoding, errors="strict")
+            except (UnicodeEncodeError, LookupError):
+                line = (
+                    json.dumps(
+                        payload,
+                        indent=indent,
+                        sort_keys=sort_keys,
+                        default=default,
+                        ensure_ascii=True,
+                    )
+                    + "\n"
+                )
+    target.write(line)
