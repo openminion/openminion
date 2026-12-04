@@ -462,6 +462,79 @@ def test_agent_shared_runtime_reuse_keeps_pre_existing_profiles() -> None:
     assert registry.exposure_service.profile(profile.profile_id) == profile
 
 
+def test_agent_reuses_pre_registered_same_decorated_tool_without_unregistering(
+    tmp_path,
+) -> None:
+    from openminion.modules.policy.runtime.service import PolicyCtl
+    from openminion.modules.tool.errors import ToolRuntimeError
+    from openminion.modules.tool.framework import build_registrar
+    from openminion.modules.tool.schema_service import ToolSchemaService
+
+    registry = ToolRegistry()
+    policy = PolicyCtl.with_sqlite(tmp_path / "policy.db")
+
+    @tool(dangerous=True)
+    def add(left: int, right: int) -> int:
+        """Add two integers."""
+
+        return left + right
+
+    @tool(name="other")
+    def pre_existing_other(left: int, right: int) -> int:
+        return left
+
+    @tool(name="other")
+    def clashing_other(left: int, right: int) -> int:
+        return right
+
+    try:
+        build_registrar(add.tool_family_spec()).register(registry)
+        build_registrar(pre_existing_other.tool_family_spec()).register(registry)
+        borrowed = registry.get("add")
+        assert borrowed.prompt_visible_runtime_name is False
+        profiles_before = _profile_ids(registry)
+        risks_before = dict(policy._risk_registry)
+        seen: dict[str, Any] = {}
+
+        class _InspectingRuntime(_FakeRuntime):
+            def __init__(self) -> None:
+                super().__init__(tools=registry)
+                self.action_policy = policy
+
+            def run_turn(self, *, payload, progress_callback=None, **kwargs):
+                seen["schema_names"] = {
+                    item["name"]
+                    for item in ToolSchemaService().collect_execution_tool_schemas(
+                        registry=registry
+                    )
+                }
+                seen["risk_class"] = policy._risk_registry["add"].risk_class
+                return super().run_turn(
+                    payload=payload, progress_callback=progress_callback, **kwargs
+                )
+
+        runtime = _InspectingRuntime()
+        Agent(tools=[add, add], runtime=runtime).run("go")
+
+        assert "add" in seen["schema_names"]
+        assert seen["risk_class"] == "destructive"
+        assert runtime.tool_result == 5
+        assert registry.get("add") is borrowed
+        assert borrowed.prompt_visible_runtime_name is False
+        assert _profile_ids(registry) == profiles_before
+        assert policy._risk_registry == risks_before
+
+        with pytest.raises(ToolRuntimeError, match="already registered: other"):
+            Agent(tools=[add, clashing_other], runtime=runtime).run("go")
+
+        assert registry.get("add") is borrowed
+        assert borrowed.prompt_visible_runtime_name is False
+        assert _profile_ids(registry) == profiles_before
+        assert policy._risk_registry == risks_before
+    finally:
+        policy.close()
+
+
 def test_agent_rolls_back_profiles_when_registration_fails() -> None:
     from openminion.modules.tool.errors import ToolRuntimeError
 
