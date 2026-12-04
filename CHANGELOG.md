@@ -1,11 +1,16 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-03
+Last updated: 2026-12-04
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- Ollama setup can optionally list installed models from the chosen endpoint;
+  manual model entry remains available. Readiness reports a configured Ollama
+  provider as `unverified`, and setup provider JSON includes `api_format`
+  (Refs #995).
 
 - `@tool` now rejects variadic parameters (`*args`/`**kwargs`) at decoration
   time with a `TypeError` naming them, instead of silently omitting them from
