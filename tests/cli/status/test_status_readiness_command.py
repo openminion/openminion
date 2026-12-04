@@ -109,6 +109,24 @@ def test_status_readiness_labels_demo_as_demo_not_provider_ready(
     assert "real provider" in checks["provider"]["safe_next_action"]
 
 
+def test_status_readiness_reports_configured_ollama_as_unverified(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path = tmp_path / "config.json"
+    config = OpenMinionConfig()
+    _csc_install_default_agent(config, provider="ollama")
+    config.storage.path = str(tmp_path / "state" / "openminion.db")
+    save_config(config, str(config_path))
+
+    assert run_status(_args(config_path=config_path, as_json=True)) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    checks = {item["id"]: item for item in payload["checks"]}
+    assert payload["overall"] == "degraded"
+    assert checks["provider"]["status"] == "unverified"
+    assert "did not verify" in checks["provider"]["message"]
+
+
 def _args(*, config_path: Path, as_json: bool) -> Namespace:
     return Namespace(
         config=str(config_path),
