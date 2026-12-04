@@ -8,6 +8,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from pydantic import ValidationError
 
 from openminion.modules.brain.adapters.a2a import LocalA2AAdapter
 from openminion.modules.brain.adapters.context import LocalContextAdapter
@@ -353,42 +354,66 @@ def test_model_cannot_author_the_critique_rejection_fact(critique_mode: str) -> 
 
 
 @pytest.mark.parametrize(
-    "arguments",
+    ("arguments", "expected_field"),
     [
-        {
-            "reason": "no verdict",
-            "final_answer": _GROUNDED_ANSWER,
-            "post_completion_critique": {
-                **_VALID_CRITIQUE,
-                "next_time_action": "x" * 121,
+        (
+            {
+                "reason": "no verdict",
+                "final_answer": _GROUNDED_ANSWER,
+                "post_completion_critique": {
+                    **_VALID_CRITIQUE,
+                    "next_time_action": "x" * 121,
+                },
             },
-        },
-        _verdict(
-            satisfied="maybe",
-            post_completion_critique={**_VALID_CRITIQUE, "next_time_action": "x" * 121},
+            "satisfied",
         ),
-        _verdict(next_action="finish", post_completion_critique=_VALID_CRITIQUE),
-        _verdict(
-            memory_use_refs=[{"record_id": "m1", "producer_kind": "user"}],
-            post_completion_critique={**_VALID_CRITIQUE, "next_time_action": "x" * 121},
+        (
+            _verdict(
+                satisfied="maybe",
+                post_completion_critique={
+                    **_VALID_CRITIQUE,
+                    "next_time_action": "x" * 121,
+                },
+            ),
+            "satisfied",
+        ),
+        (
+            _verdict(next_action="finish", post_completion_critique=_VALID_CRITIQUE),
+            "next_action",
+        ),
+        (
+            _verdict(
+                memory_use_refs=[{"record_id": "m1", "producer_kind": "user"}],
+                post_completion_critique={
+                    **_VALID_CRITIQUE,
+                    "next_time_action": "x" * 121,
+                },
+            ),
+            "memory_use_refs",
         ),
     ],
 )
 def test_invalid_or_missing_verdict_still_fails_closed(
     arguments: dict[str, Any],
+    expected_field: str,
 ) -> None:
     from openminion.modules.brain.schemas.closure import (
         validate_closure_judgment_with_optional_critique,
     )
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError) as exc_info:
         validate_closure_judgment_with_optional_critique(arguments)
+    assert expected_field in {
+        err["loc"][0] for err in exc_info.value.errors() if err.get("loc")
+    }
 
     logger = MagicMock()
     client = _JudgeClient(arguments)
-    with tempfile.TemporaryDirectory() as tmp:
-        with pytest.raises(RuntimeError):
-            _evaluate_closure(Path(tmp), client, logger)
+    with (
+        tempfile.TemporaryDirectory() as tmp,
+        pytest.raises(RuntimeError, match="LLM did not return structured output"),
+    ):
+        _evaluate_closure(Path(tmp), client, logger)
 
     assert len(client.requests) == 1
     assert _emitted(logger, "brain.closure_gate.critique_rejected") == []

@@ -305,8 +305,8 @@ def _run_closure_judge(
     state.llm_calls_used += 1
     if isinstance(raw, dict):
         _runner_delegate("_debit_tokens", runner, state, raw, logger)
-    judgment, norm_rejection = _normalize_closure_judgment_with_rejection(raw)
-    rejection = schema_carrier.critique_rejection or norm_rejection
+    judgment, normalization_rejection = _normalize_closure_judgment_with_rejection(raw)
+    rejection = schema_carrier.critique_rejection or normalization_rejection
     if rejection:
         logger.emit(
             "brain.closure_gate.critique_rejected",
