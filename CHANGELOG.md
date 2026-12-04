@@ -49,6 +49,12 @@ This file tracks package-facing release notes for `openminion`.
   modified durable rows. The `expected_scope` replay and its consolidation error
   are unchanged, and the Postgres store is not covered by this change (Refs #950).
 
+- `Agent.run` and `Agent.run_stream` accept `resume=True` to continue the
+  session's latest resolved thread, parity with CLI `run --resume`. An
+  explicit `thread_id` still takes precedence and a plain run still starts a
+  new thread; pending-approval and replay handling on the resumed thread are
+  unchanged (Refs #941).
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records

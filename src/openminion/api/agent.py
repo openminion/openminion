@@ -163,12 +163,17 @@ class Agent(Generic[InputT, OutputT]):
         session_id: str | None = None,
         timeout_seconds: float | None = None,
         thread_id: str | None = None,
+        resume: bool = False,
     ) -> dict[str, Any]:
         inbound_metadata = {CALLER_HANDLES_DELIVERY_METADATA_KEY: "true"}
         requested_thread_id = (thread_id or "").strip()
         if requested_thread_id:
             # The runtime's explicit-thread routing resumes this thread.
             inbound_metadata["thread_id"] = requested_thread_id
+        if resume:
+            # Parity with CLI `run --resume`: ask the gateway's routing to
+            # resume the session's latest resolved thread.
+            inbound_metadata["resume"] = "true"
         payload: dict[str, Any] = {
             "message": message,
             "session_id": (session_id or "").strip() or self.session_id,
@@ -316,6 +321,7 @@ class Agent(Generic[InputT, OutputT]):
         approval_callback: _ApprovalCallback | None = None,
         cancel_event: Event | None = None,
         thread_id: str | None = None,
+        resume: bool = False,
     ) -> AgentRunResult[OutputT]:
         runtime = self._ensure_runtime()
         payload = self._build_payload(
@@ -323,6 +329,7 @@ class Agent(Generic[InputT, OutputT]):
             session_id=session_id,
             timeout_seconds=timeout_seconds,
             thread_id=thread_id,
+            resume=resume,
         )
         run_context = None
         delegated_grant_id = None
@@ -381,6 +388,16 @@ class Agent(Generic[InputT, OutputT]):
             finally:
                 if delegated_grant_id is not None:
                     runtime.action_policy.revoke_grant(delegated_grant_id)
+        return self._to_run_result(raw)
+
+    def _to_run_result(self, raw: Any) -> AgentRunResult[OutputT]:
+        """Convert one canonical run payload into the public run result.
+
+        Owns the result-side contract of a finished turn: body and facts
+        validation, output coercion, and the final identity fields. Keeping
+        this conversion in one owner lets ``run``/``run_stream`` share it
+        verbatim and keeps the run loop itself to admission and polling.
+        """
         if not isinstance(raw, dict) or "body" not in raw:
             raise RuntimeError("APIRuntime.run_turn() returned no canonical body")
         reply_text = str(raw["body"] or "")
@@ -412,7 +429,14 @@ class Agent(Generic[InputT, OutputT]):
         timeout_seconds: float | None = None,
         approval_callback: _ApprovalCallback | None = None,
         cancel_event: Event | None = None,
+        resume: bool = False,
     ) -> AgentRunResult[OutputT]:
+        """Run one turn.
+
+        Pass ``resume=True`` to continue the session's latest resolved
+        thread without tracking its ``thread_id`` yourself (parity with
+        CLI ``run --resume``). An explicit ``thread_id`` always wins.
+        """
         return self._run_once(
             message,
             session_id=session_id,
@@ -420,6 +444,7 @@ class Agent(Generic[InputT, OutputT]):
             timeout_seconds=timeout_seconds,
             approval_callback=approval_callback,
             cancel_event=cancel_event,
+            resume=resume,
         )
 
     def run_stream(
@@ -432,8 +457,12 @@ class Agent(Generic[InputT, OutputT]):
         timeout_seconds: float | None = None,
         approval_callback: _ApprovalCallback | None = None,
         cancel_event: Event | None = None,
+        resume: bool = False,
     ) -> AgentRunResult[OutputT]:
-        """Run one turn while forwarding progress events to ``on_delta``."""
+        """Run one turn while forwarding progress events to ``on_delta``.
+
+        ``resume=True`` behaves like in :meth:`run` (CLI ``--resume`` parity).
+        """
         return self._run_once(
             message,
             session_id=session_id,
@@ -442,6 +471,7 @@ class Agent(Generic[InputT, OutputT]):
             timeout_seconds=timeout_seconds,
             approval_callback=approval_callback,
             cancel_event=cancel_event,
+            resume=resume,
         )
 
     def close(self) -> None:
