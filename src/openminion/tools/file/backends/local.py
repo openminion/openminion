@@ -102,9 +102,9 @@ def _translate_char_class(body: str) -> str:
     or descending range (``z-a``) never matches instead of raising. An empty
     negated body matches any non-separator; an empty plain body never matches.
     """
-    stuff = body
-    if "-" not in stuff:
-        stuff = stuff.replace("\\", r"\\")
+    translated_body = body
+    if "-" not in translated_body:
+        translated_body = translated_body.replace("\\", r"\\")
     else:
         chunks: list[str] = []
         i = 0
@@ -126,20 +126,22 @@ def _translate_char_class(body: str) -> str:
             if chunks[k - 1][-1] > chunks[k][0]:
                 chunks[k - 1] = chunks[k - 1][:-1] + chunks[k][1:]
                 del chunks[k]
-        stuff = "-".join(s.replace("\\", r"\\").replace("-", r"\-") for s in chunks)
-    stuff = re.sub(r"([&~|])", r"\\\1", stuff)
+        translated_body = "-".join(
+            s.replace("\\", r"\\").replace("-", r"\-") for s in chunks
+        )
+    translated_body = re.sub(r"([&~|])", r"\\\1", translated_body)
 
-    if not stuff:
+    if not translated_body:
         return "(?!)"
-    if stuff == "!":
+    if translated_body == "!":
         return "[^/]"
-    if stuff[0] == "!":
+    if translated_body[0] == "!":
         # The negation must not consume the path separator, or `a[!x]b` would
         # match `a/b`; fnmatch has no separator concept, a path matcher does.
-        stuff = "^/" + _escape_class_lead(stuff[1:])
-    elif stuff[0] in ("^", "["):
-        stuff = "\\" + stuff
-    class_body = "[" + stuff + "]"
+        translated_body = "^/" + _escape_class_lead(translated_body[1:])
+    elif translated_body[0] in ("^", "["):
+        translated_body = "\\" + translated_body
+    class_body = "[" + translated_body + "]"
     # A positive class can still cover the separator through a range such as
     # `[.-0]`, which would let one component pattern match across directories.
     if re.fullmatch(class_body, "/"):

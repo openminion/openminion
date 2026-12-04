@@ -1,11 +1,16 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-03
+Last updated: 2026-12-04
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- Ollama setup can optionally list installed models from the chosen endpoint;
+  manual model entry remains available. Readiness reports a configured Ollama
+  provider as `unverified`, and setup provider JSON includes `api_format`
+  (Refs #995).
 
 - Document offline echo/mock tool execution in `API_COMPATIBILITY.md`: the
   explicit `tool <name> <json-args>` command form, JSON-object arguments,
