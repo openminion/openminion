@@ -16,6 +16,15 @@ This file tracks package-facing release notes for `openminion`.
   security-repair child scope. Cleanup removes only its own matching binding,
   preserving a newer child's binding (Refs #868).
 
+- The SQLite memory store's `supersede_by_contradiction` now checks stale state
+  once for the public path and the `expected_scope` path. Re-superseding an
+  already-superseded record raises `InvalidArgumentError` instead of a raw
+  `sqlite3.IntegrityError`. The public path also now refuses a deleted or
+  invalidated source or target with `InvalidArgumentError` and leaves the records
+  unchanged; before this change those four cases returned the new record and
+  modified durable rows. The `expected_scope` replay and its consolidation error
+  are unchanged, and the Postgres store is not covered by this change (Refs #950).
+
 ## Current package line - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
