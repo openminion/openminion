@@ -12,6 +12,15 @@ This file tracks package-facing release notes for `openminion`.
   provider as `unverified`, and setup provider JSON includes `api_format`
   (Refs #995).
 
+- `@tool` now rejects variadic parameters (`*args`/`**kwargs`) at decoration
+  time with a `TypeError` naming them, instead of silently omitting them from
+  the generated args model and dispatching the function without them. Declare
+  explicit parameters instead; a wrapper without `functools.wraps` exposes
+  only its variadic signature and is rejected the same way. Explicit
+  `ToolDecl` args models, wrapped explicit signatures, positional-only
+  binding, `Annotated`/`Field` defaults, and alias-or-name validation are
+  unchanged (Refs #931).
+
 - `openminion sessions continue --last` continues the most recent active
   session. `--agent` is optional and inferred from the session's
   `active_agent_id` when omitted; the explicit source path, `--target-session`,
