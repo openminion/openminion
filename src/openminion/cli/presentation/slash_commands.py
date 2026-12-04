@@ -37,6 +37,11 @@ SLASH_COMMANDS: tuple[SlashCommandMetadata, ...] = (
         "/sessions", "List sessions", ("/sessions", "/session"), aliases=("/session",)
     ),
     SlashCommandMetadata(
+        "/timeline",
+        "Show a compact timeline for a session",
+        ("/timeline", "/timeline <session-id>"),
+    ),
+    SlashCommandMetadata(
         "/room",
         "Create or open a collaboration room",
         ("/room", "/room create", "/room open"),
@@ -299,6 +304,18 @@ SLASH_COMMANDS: tuple[SlashCommandMetadata, ...] = (
     ),
     SlashCommandMetadata(
         "/expand", "Expand one truncated tool block", ("/expand [block-number]",)
+    ),
+    SlashCommandMetadata(
+        "/image",
+        "Select images for the next message",
+        (
+            "/image",
+            "/image add PATH",
+            "/image remove NUMBER",
+            "/image mode native CONNECTION MODEL",
+            "/image mode separate CONNECTION MODEL [describe|text]",
+            "/image mode off",
+        ),
     ),
     SlashCommandMetadata("/export", "Show the transcript export command", ("/export",)),
     SlashCommandMetadata(

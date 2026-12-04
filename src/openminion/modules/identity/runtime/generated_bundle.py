@@ -9,6 +9,7 @@ from openminion.modules.identity.runtime.lockfile import (
     IdentityLockManifestEntry,
     IdentityLockfile,
     compute_tree_sha256,
+    read_identity_lockfile,
     write_identity_lockfile,
 )
 from openminion.modules.identity.runtime.md_generator import (
@@ -43,13 +44,28 @@ def materialize_generated_identity_bundle(
     tracked_paths.append(GENERATED_IDENTITY_README_NAME)
 
     entries = _build_manifest_for_paths(root=root, relative_paths=tracked_paths)
+    tree_sha256 = compute_tree_sha256(entries)
+    lockfile_path = root / IDENTITY_LOCKFILE_NAME
+    current = None
+    if not lockfile_path.is_symlink():
+        try:
+            current = read_identity_lockfile(lockfile_path)
+        except (OSError, ValueError):
+            current = None
+    if (
+        current is not None
+        and current.generated_from_profile_version == profile_version
+        and current.files == entries
+        and current.tree_sha256 == tree_sha256
+    ):
+        return
     lockfile = IdentityLockfile(
         generated_from_profile_version=profile_version,
         generated_at=datetime.now(timezone.utc).isoformat(),
         files=entries,
-        tree_sha256=compute_tree_sha256(entries),
+        tree_sha256=tree_sha256,
     )
-    write_identity_lockfile(root / IDENTITY_LOCKFILE_NAME, lockfile)
+    write_identity_lockfile(lockfile_path, lockfile)
 
 
 def render_generated_identity_readme(*, agent_id: str) -> str:

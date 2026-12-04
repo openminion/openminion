@@ -74,15 +74,15 @@ def run_handoff(
 
 
 def _print_handoff(result: AgentRunResult[str]) -> int:
-    if result.metadata.get("respond_kind") == "policy_confirmation_prompt":
-        print("paused: the policy asks the operator before the handoff runs.")
-        print("The text below is that operator prompt, not the researcher's answer:")
+    if result.metadata.get("respond_kind") != "policy_confirmation_prompt":
         print(result.text)
-        print("This script ends here. An application that keeps its Agent open")
-        print("answers the same prompt on the waiting thread, for example")
-        print(f'agent.run("yes", thread_id={result.thread_id!r}).')
         return 0
+    print("paused: the policy asks the operator before the handoff runs.")
+    print("The text below is that operator prompt, not the researcher's answer:")
     print(result.text)
+    print("This script ends here. An application that keeps its Agent open")
+    print("answers the same prompt on the waiting thread, for example")
+    print(f'agent.run("yes", thread_id={result.thread_id!r}).')
     return 0
 
 
@@ -104,7 +104,8 @@ def main() -> int:
     args = parser.parse_args()
 
     if args.mode == "handoff":
-        return _print_handoff(run_handoff(args.prompt, args.agent, args.approval))
+        result = run_handoff(args.prompt, args.agent, args.approval)
+        return _print_handoff(result)
     print(run_subagent(args.prompt, args.agent))
     return 0
 

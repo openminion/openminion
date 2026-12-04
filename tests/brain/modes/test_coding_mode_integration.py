@@ -484,7 +484,7 @@ def _registered_coding_runtime(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         coding_runtime,
         "collect_runtime_tool_schemas",
-        lambda _runner: _coding_runtime_schemas(),
+        lambda _runner, *, metadata=None: _coding_runtime_schemas(),
     )
 
 
@@ -3685,7 +3685,6 @@ def test_project_confirmation_replay_preserves_context_in_provider_request(
         _apply_pending_confirmation_metadata_for_replay,
     )
     from openminion.modules.llm.providers.base import ProviderResponse
-    from openminion.services.agent.service import AgentService
     from openminion.services.brain.client import OpenMinionLLMClient
     from openminion.tools.agent.plugin import TaskDelegateArgs
     from openminion.tools.file.plugin import FileFindArgs
@@ -3695,7 +3694,7 @@ def test_project_confirmation_replay_preserves_context_in_provider_request(
     monkeypatch.setattr(
         coding_runtime,
         "collect_runtime_tool_schemas",
-        lambda _: [
+        lambda _, *, metadata=None: [
             {**item, "parameters": schema} if item["name"] == tool_name else item
             for item in _coding_runtime_schemas()
         ],
@@ -3723,7 +3722,9 @@ def test_project_confirmation_replay_preserves_context_in_provider_request(
     payloads = []
 
     async def record(request):
-        payloads.append(AgentService._provider_request_to_llm_payload(None, request))
+        from openminion.modules.llm.client_call import provider_request_payload
+
+        payloads.append(provider_request_payload(request))
         return ProviderResponse(text="Awaiting the next project step.")
 
     client = OpenMinionLLMClient(

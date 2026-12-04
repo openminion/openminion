@@ -56,6 +56,59 @@ permissions, data integrity, compatibility, persistence, replay, resource
 cleanup and observable failures. Fewer lines are not an improvement if they
 remove one of those guarantees or make the flow harder to understand.
 
+### Required self-review before submission
+
+Before opening a PR for review, and after each revision, complete a minimum
+usable code sweep of the changed files. This is required for contributors,
+maintainers and agents alike. A draft may expose an unresolved question; mark
+it clearly instead of presenting the work as ready. Review quality is judged
+by the problem solved, preserved contracts and evidence, not PR volume or LOC.
+
+1. **Confirm the need and owner.** State the supported failure or requested
+   behavior, trace the actual caller to its existing owner, and separate the
+   intended change from behavior that must stay unchanged. Resolve changes to
+   public contracts, defaults, permissions or model-owned decisions with the
+   maintainer before implementing a different policy.
+2. **Read every changed file in context.** Review the complete final diff and
+   each new delta, including source, tests, scripts and documentation. Apply
+   the minimum usable code rule above to every added abstraction, dependency,
+   mode, fallback, retry and repeated check. Remove speculative structure and
+   redundant commentary; retain necessary boundaries and rationale. Do not
+   split a function or add a wrapper merely to evade a size ceiling.
+   Check every changed identifier against the [owner's naming conventions](#4-keep-names-and-layout-honest),
+   including variables, parameters and test fixtures, and cite the owner
+   examples used when naming or structure is disputed.
+3. **Prove the affected path.** For a behavior fix, exercise the actual caller
+   and failure boundary, with a positive case, the reported failure and relevant
+   unchanged neighbors. Show that the regression control detects the old
+   defect, or explain why a direct before/after run is unavailable. Reuse
+   existing fixtures and controls; do not build a test framework for one case.
+   Include permissions, isolation, persistence/rollback, replay, cancellation
+   and cleanup where affected, including callers outside the owner's folder.
+4. **Check the deliverable.** Run the applicable gates below. Keep assertions
+   and quality limits intact; retries, new skips/xfails and raised ceilings do
+   not resolve failures. Check public commands and behavior claims against
+   source. Put new release notes under Unreleased, preserve existing history,
+   and use non-closing issue references when published acceptance is pending.
+5. **Record a short, verifiable result.** In the PR, identify the reviewed head
+   and base, changed files or coherent file groups, caller/contract evidence,
+   and anything deliberately deferred. Explain why any non-obvious new layer
+   or defense remains. List exact validation results and checks not run;
+   distinguish local, hosted, installed-package and live-provider evidence.
+   A small PR needs only a few concrete bullets, not another report framework.
+
+A normal feature or fix reviews its changed files and affected callers; it
+must not claim a repository-wide cleanup. Broad cleanup claims additionally
+require the [live inventory and per-file ledger](#8-for-broad-cleanup-work-start-from-the-live-file-list).
+After a rebase or revision, update the description and review the new delta;
+label earlier runs with their original revisions rather than calling them
+current validation. Request review only when remaining gaps are explicit.
+
+Contributor self-review and peer endorsements are inputs to maintainer review,
+not approval or proof that a finding is resolved. Reviewers independently check
+the source and evidence. Neither checked boxes nor green CI waive a concrete
+quality or behavior finding.
+
 ## 2. Code should explain itself
 
 Write code so names, types, and structure do most of the explaining.
@@ -111,7 +164,32 @@ Prefer:
 
 ## 4. Keep names and layout honest
 
-Names should match what the code actually owns.
+Use the established project vocabulary and conventions for variables,
+parameters, attributes, functions, methods, classes, types, constants, modules,
+files, folders, fixtures, and tests. Personal preferences do not establish a
+new convention. Read the canonical owner guidance and representative current
+definitions and callers before choosing a name.
+
+Match the owner's terminology, spelling, casing, singular/plural meaning,
+units, and public/private treatment. Python uses `snake_case` for variables,
+parameters, functions and methods, `PascalCase` for classes, and
+`UPPER_SNAKE_CASE` for constants, subject to the actual framework or external
+contract. Do not invent synonyms, abbreviations, prefixes, or suffixes for an
+already named concept. Name genuinely new concepts precisely within the same
+conventions. Canonical guidance takes precedence over incidental legacy code;
+resolve conflicting owner examples before spreading the inconsistency.
+
+Reviewers must identify the exact identifier, governing convention or owner
+example, and correction. A verified mismatch blocks approval and merge, even
+for a local variable. CI and peer endorsements do not waive naming, structure,
+formatting, comment, or docstring requirements. Apply this bar equally to
+contributors, maintainers, and agents; do not substitute a word blacklist or
+subjective preference for owner evidence.
+
+Before correcting an existing name, trace keyword arguments, imports,
+registries, reflection, serialization, and persistence as applicable. Preserve
+public and external names until a compatibility migration is explicitly
+accepted. Naming cleanup must not silently change behavior.
 
 Rules:
 
@@ -289,6 +367,10 @@ resolved or obsolete candidates, and open only bounded follow-up work backed
 by current caller or failure evidence. Do not reopen obsolete PRs, repeat
 closed audits, duplicate issues or take over an active contributor's branch.
 An old PR review is not proof that today's surviving code was checked.
+Include identifier and convention review in that current-source check. Correct
+verified surviving deviations through a new bounded, validated PR; retain the
+original commits and historical validation. Closed-unmerged code needs proof
+that an equivalent implementation survives before assigning a correction.
 
 ### Brain and core behavior
 
@@ -300,3 +382,9 @@ difference and the neighboring unchanged behavior with focused positive and
 negative controls, including permission, replay and cancellation paths where
 affected. Block merge when the behavioral impact is unresolved. Structural
 validators and green tests support this review; they do not replace it.
+
+Brain/core fixes require explicitly accepted scope and design before approval
+or merge. Follow the existing owner's architecture, control/data flow patterns,
+names, formatting, and concise commentary. A bug report or successful test does
+not authorize a redesign, a personal convention, or a change to model/runtime
+decision ownership. Resolve every substantiated deviation before merging.

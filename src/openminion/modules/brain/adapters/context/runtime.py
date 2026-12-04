@@ -1,4 +1,5 @@
 from typing import Any, cast
+from openminion.modules.brain.adapters.tool.runtime import current_repository_root
 
 from openminion.modules.brain.interfaces import (
     ContextAPI,
@@ -130,9 +131,11 @@ class ContextCtlAdapter(ContextAPI):
         req = BuildPackRequest(
             session_id=session_id,
             agent_id=agent_id,
+            repository_root=current_repository_root(),
             purpose=purpose_name,
             mode_name=mode_name,
             query=user_query,
+            image_input=hints.get("image_input"),
             continuity_query=str(hints.get("continuity_query") or "").strip(),
             constraints=BuildConstraints.model_validate(hints) if hints else None,
             budgets_override=budgets_override,
@@ -142,6 +145,7 @@ class ContextCtlAdapter(ContextAPI):
             live_state_overlay=live_state_overlay,
             phase_hints=phase_hints,
             gateway_system_context=gateway_system_context,
+            gateway_memory_spans=hints.get("gateway_memory_spans", []),
             self_awareness=_dict_hint(hints, "self_awareness"),
         )
         pack = self.service.build_pack(req)

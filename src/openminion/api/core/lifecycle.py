@@ -61,6 +61,7 @@ def initialize_runtime_components(
         ops_service=getattr(runtime, "ops_service", None),
         telemetry_service=getattr(runtime, "telemetry_service", None),
         llm_runtime=getattr(runtime, "llm_runtime", None),
+        audit_log=getattr(runtime, "durable_audit_log", None),
     )
 
 
@@ -102,6 +103,7 @@ def close_unregistered_runtime_components(runtime: object) -> None:
         ops_service=getattr(runtime, "ops_service", None),
         telemetry_service=getattr(runtime, "telemetry_service", None),
         llm_runtime=getattr(runtime, "llm_runtime", None),
+        audit_log=getattr(runtime, "durable_audit_log", None),
     )
 
 
@@ -135,6 +137,7 @@ def close_runtime_infrastructure(
         ops_service=infrastructure.get("ops_service"),
         telemetry_service=infrastructure.get("telemetry_service"),
         llm_runtime=infrastructure.get("llm_runtime"),
+        audit_log=infrastructure.get("audit_log"),
     )
 
 
@@ -156,6 +159,7 @@ def close_runtime_components(
     agent_services: object | None = None,
     gateways: object | None = None,
     llm_runtime: object | None = None,
+    audit_log: object | None = None,
 ) -> None:
     _call(channel_supervisor, "stop")
     if isinstance(gateways, dict):
@@ -177,5 +181,6 @@ def close_runtime_components(
     _call(authored_tools, "close")
     _call(ops_service, "close")
     _call(getattr(tools, "mcp_manager", None), "close")
+    _call(audit_log, "close")
     _call(runtime_storage, "close")
     _call(telemetry_service, "close_sync")

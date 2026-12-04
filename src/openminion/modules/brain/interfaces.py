@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
+    from openminion.modules.artifact.models import ImageInputContext
+    from openminion.modules.llm.schemas import LLMRequest, LLMResponse
     from openminion.modules.skill.learning.runtime import WorkflowObservationResult
 
 from pydantic import BaseModel
@@ -165,6 +168,16 @@ class ContextAPI(Protocol):
 class LLMAPI(Protocol):
     contract_version: str
 
+    def read_images(
+        self,
+        record: ImageInputContext,
+        *,
+        question: str,
+        max_output_tokens: int,
+        on_response: Callable[[LLMResponse], None],
+        before_request: Callable[[LLMRequest], LLMRequest],
+    ) -> LLMResponse: ...
+
     def estimate_tokens(self, *, model: str, context: dict[str, Any]) -> int: ...
 
     def call_structured(
@@ -174,6 +187,7 @@ class LLMAPI(Protocol):
         purpose: str,
         context: dict[str, Any],
         schema: type[BaseModel],
+        on_response: Callable[[LLMResponse], None] | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -273,6 +287,8 @@ class SkillAPI(Protocol):
         self,
         agent_id: str,
         status_filter: list[str] | str | None = None,
+        *,
+        repository_root: str | None = None,
     ) -> list[dict[str, Any]]: ...
 
     def match(
@@ -282,6 +298,8 @@ class SkillAPI(Protocol):
         agent_id: str,
         k: int = 3,
         status_filter: list[str] | str | None = None,
+        *,
+        repository_root: str | None = None,
     ) -> list[Any]: ...
 
     def get_recipe(
@@ -290,6 +308,15 @@ class SkillAPI(Protocol):
         version_hash: str | None = None,
     ) -> Any | None: ...
 
+    def get_runtime_skill(
+        self,
+        skill_id: str,
+        version_hash: str | None = None,
+        *,
+        agent_id: str,
+        repository_root: str | None = None,
+    ) -> Any: ...
+
     def get_workflow(
         self,
         workflow_id: str,
@@ -297,6 +324,7 @@ class SkillAPI(Protocol):
         agent_id: str | None = None,
         status_filter: list[str] | str | None = None,
         scope: str | None = None,
+        repository_root: str | None = None,
     ) -> Any: ...
 
     def log_run(
@@ -316,6 +344,9 @@ class SkillAPI(Protocol):
         version_hash: str | None = None,
         purpose: str = "plan",
         max_tokens: int = 500,
+        *,
+        agent_id: str | None = None,
+        repository_root: str | None = None,
     ) -> tuple[str, str]: ...
 
 

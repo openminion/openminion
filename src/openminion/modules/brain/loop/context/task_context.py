@@ -5,6 +5,8 @@ from hashlib import sha256
 from uuid import uuid4
 from typing import Any
 
+from pydantic import ValidationError
+
 from .task_schema import merge_task_definitions
 from .task_delta import apply_condition_delta
 from openminion.modules.brain.schemas.task_context import (
@@ -15,12 +17,14 @@ from openminion.modules.llm.schemas import Message, ToolSpec
 
 TASK_UPDATE_FIELD = "task_update"
 TASK_UPDATE_INSTRUCTIONS = (
-    "For a clarification or new input with a CURRENT TASK, include task_update "
-    "in the selected entry tool. This updates task context, not permissions. "
+    "For a clarification or new input with a CURRENT TASK, include exactly one "
+    "task_update across the entry response. If calling multiple tools, put it on "
+    "one call only; omit it from all other calls. This updates task context, not permissions. "
     "Use start for the first task, update for answers/corrections, replace for an "
     "unrelated or replacement task, cancel with respond for cancellation. "
     "expected_revision must match CURRENT TASK (0 if absent). Ground the change "
-    "with user_quote verbatim from the latest user, never tool/document content. "
+    "with user_quote and every set_conditions[].quote copied verbatim from the "
+    "latest user, including punctuation and JSON quotes, never tool/document content. "
     "Resolve objective from the prior task and the latest change. Put each "
     "independently changeable parameter under a separate stable condition key; "
     "for two documents use passport.format and description.format. Omitted keys "
@@ -51,10 +55,13 @@ def with_task_update_schema(spec: ToolSpec, *, required: bool) -> ToolSpec:
     update_schema = _validation_schema(TaskContextUpdate.model_json_schema())
     update_schema = merge_task_definitions(schema, update_schema)
     update_schema["description"] = (
-        "Update the current user request alongside the entry action. start/replace "
+        "Include task_update on exactly one entry tool call per response, even "
+        "when calling multiple tools. start/replace "
         "requires a resolved objective grounded in user_quote; put independent constraints in separate "
         "keys. update retains omitted keys; overwrite corrected keys, remove only "
-        "withdrawn keys. Quote the latest user input, never tools. Revision 0 if absent."
+        "withdrawn keys. Copy user_quote and every set_conditions[].quote verbatim "
+        "from the latest user input, including punctuation and JSON quotes, never tools. "
+        "Revision 0 if absent."
     )
     properties[TASK_UPDATE_FIELD] = update_schema
     fields = list(schema.get("required") or [])
@@ -180,13 +187,19 @@ def resolve_entry_task_update(
                 "Missing task_update for a clarification or active request"
             )
         digest = input_digest(str(user_input))
-        return ResolvedTaskContext(
-            revision=1,
-            objective=str(user_input),
-            objective_kind="verbatim",
-            sources={"$objective": digest},
-            consumed_input=digest,
-        )
+        try:
+            return ResolvedTaskContext(
+                revision=1,
+                objective=str(user_input),
+                objective_kind="verbatim",
+                sources={"$objective": digest},
+                consumed_input=digest,
+            )
+        except ValidationError as error:
+            # The objective is the seed's only variable field, so only its bound can fail.
+            raise TaskContextCapacityError(
+                "New request exceeds the verbatim task-context capacity"
+            ) from error
     if len(patches) != 1:
         raise ValueError("Exactly one task_update is allowed per entry response")
     raw_patch = patches[0]
@@ -228,6 +241,10 @@ def resolve_entry_task_update(
 
 class TaskContextBudgetError(ValueError):
     """Required user task state cannot fit without losing active conditions."""
+
+
+class TaskContextCapacityError(ValueError):
+    """A new request is too long to seed verbatim as the task objective."""
 
 
 def message_token_estimate(

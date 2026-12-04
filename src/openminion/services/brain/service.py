@@ -268,6 +268,7 @@ class BrainBridgeService(BrainBridgeTurnMixin, AgentService):
         runtime_memory_assembly: Any | None = None,
         sandbox_runner: Any | None = None,
         security_lab_runner: Any | None = None,
+        audit_log: Any | None = None,
     ) -> None:
         super().__init__(
             config=config,
@@ -296,6 +297,7 @@ class BrainBridgeService(BrainBridgeTurnMixin, AgentService):
             sandbox_runner=sandbox_runner,
             security_lab_runner=security_lab_runner,
         )
+        self._audit_log = audit_log
         self._init_bridge_telemetry(config=config, telemetryctl=telemetryctl)
         self._context = BrainBridgeContext(
             home_paths=self._home_paths,
@@ -304,6 +306,18 @@ class BrainBridgeService(BrainBridgeTurnMixin, AgentService):
             telemetryctl=self._telemetryctl,
             mode=self.mode,
         )
+
+        from openminion.modules.artifact.config import (
+            from_base_config as image_artifact_config,
+        )
+
+        self._image_artifact_config = image_artifact_config(
+            base_config=self._config,
+            home_root=self._context.home_paths.home_root,
+            data_root=self._context.home_paths.data_root,
+        )
+        if self._llm_runtime is not None:
+            self._llm_runtime.client.image_resolver = self._resolve_image_request
 
     def _init_bridge_state(
         self,

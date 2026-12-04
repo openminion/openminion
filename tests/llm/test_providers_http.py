@@ -88,6 +88,36 @@ class ProviderHTTPTests(unittest.TestCase):
         self.assertTrue(response.ok)
         self.assertIn("hi", response.output_text)
 
+    def test_openai_max_tokens_precedence(self) -> None:
+        def fake_post(**kwargs):
+            captured.update(kwargs)
+            return {"choices": [{"message": {"content": "ok"}}]}
+
+        base_request = LLMRequest(messages=[Message(role="user", content="hello")])
+        cases = (
+            (base_request, {"api_key": "test-key", "max_tokens": 2000}, 2000),
+            (
+                base_request.model_copy(update={"max_output_tokens": 123}),
+                {"api_key": "test-key", "max_tokens": 2000},
+                123,
+            ),
+            (base_request, {"api_key": "test-key"}, None),
+        )
+        for request, config, expected in cases:
+            captured: dict[str, Any] = {}
+            with (
+                self.subTest(expected=expected),
+                patch(
+                    "openminion.modules.llm.providers.openai.adapter._http_json_post",
+                    side_effect=fake_post,
+                ),
+            ):
+                OpenAIProvider().complete(request, config)
+
+            payload = captured["payload"]
+            self.assertEqual(payload.get("max_tokens"), expected)
+            self.assertEqual("max_tokens" in payload, expected is not None)
+
     def test_openai_parses_native_tool_calls(self) -> None:
         provider = OpenAIProvider()
         request = LLMRequest.model_validate(
@@ -185,6 +215,99 @@ class ProviderHTTPTests(unittest.TestCase):
             response.thinking[0]["content"]
             == "I should inspect the weather tool first."
         )
+
+    def test_minimax_preserves_and_replays_reasoning_content(self) -> None:
+        provider = OpenAIProvider()
+        request = LLMRequest.model_validate(
+            {
+                "model": "MiniMax-M3.1-Flash",
+                "messages": [{"role": "user", "content": "use the weather tool"}],
+                "tools": [
+                    {
+                        "name": "weather",
+                        "description": "Read the weather",
+                        "input_schema": {"type": "object"},
+                    }
+                ],
+            }
+        )
+        payload = {
+            "model": "MiniMax-M3.1-Flash",
+            "choices": [
+                {
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "content": "",
+                        "reasoning_content": "I should inspect the weather.",
+                        "tool_calls": [
+                            {
+                                "id": "call-1",
+                                "type": "function",
+                                "function": {
+                                    "name": "weather",
+                                    "arguments": "{}",
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+        }
+
+        with patch(
+            "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+            return_value=_FakeHTTPResponse(payload),
+        ):
+            response = provider.complete(
+                request,
+                {"api_key": "test-key", "base_url": "https://api.minimax.io/v1"},
+            )
+
+        assert response.thinking[0]["content"] == "I should inspect the weather."
+        assistant = response.assistant_messages[0]
+        assert assistant.meta["reasoning_content"] == "I should inspect the weather."
+
+        replay_request = request.model_copy(
+            update={
+                "messages": [
+                    *request.messages,
+                    assistant,
+                    Message(
+                        role="tool",
+                        content='{"temperature": 72}',
+                        tool_call_id="call-1",
+                        tool_status="success",
+                    ),
+                ]
+            }
+        )
+        captured: dict[str, object] = {}
+
+        def fake_post(**kwargs):
+            captured.update(kwargs)
+            return {
+                "model": "MiniMax-M3.1-Flash",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": "Done"},
+                    }
+                ],
+            }
+
+        with patch(
+            "openminion.modules.llm.providers.openai.adapter._http_json_post",
+            side_effect=fake_post,
+        ):
+            provider.complete(
+                replay_request,
+                {"api_key": "test-key", "base_url": "https://api.minimax.io/v1"},
+            )
+
+        sent_assistant = captured["payload"]["messages"][-2]
+        assert sent_assistant["reasoning_content"] == "I should inspect the weather."
+        assert sent_assistant["tool_calls"][0]["id"] == "call-1"
+        assert captured["payload"]["messages"][-1]["tool_call_id"] == "call-1"
 
     def test_openai_preserves_inline_think_blocks_from_openai_compatible_content(
         self,
@@ -3344,3 +3467,133 @@ class ProviderHTTPTests(unittest.TestCase):
             response.telemetry.get("normalization", {}).get("tool_call_source"),
             "native",
         )
+
+    def test_cortensor_completion_mode_fallback_tool_calls_by_strategy(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        payload = {
+            "model": "gpt-oss-20b",
+            "choices": [
+                {
+                    "text": json.dumps(
+                        {
+                            "tool_calls": [
+                                {
+                                    "name": "weather",
+                                    "arguments": {"location": "Tokyo"},
+                                }
+                            ]
+                        }
+                    ),
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+
+        def _fake_urlopen(http_request, timeout=None):
+            del timeout, http_request
+            return _FakeHTTPResponse(payload)
+
+        cases = (
+            (
+                "hybrid",
+                "hybrid",
+                [{"name": "weather", "description": "test tool"}],
+                "check Tokyo weather",
+            ),
+            (
+                "native",
+                "native",
+                [{"name": "weather", "description": "test tool"}],
+                "check Tokyo weather",
+            ),
+            ("no_tools", "hybrid", None, "show json example"),
+        )
+        for case_name, strategy, tools, prompt in cases:
+            with self.subTest(case=case_name):
+                request_data: dict[str, Any] = {
+                    "messages": [{"role": "user", "content": prompt}],
+                }
+                if tools is not None:
+                    request_data["tools"] = tools
+                request = LLMRequest.model_validate(request_data)
+                with patch(
+                    "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+                    side_effect=_fake_urlopen,
+                ):
+                    response = provider.complete(
+                        request,
+                        {
+                            "model": "gpt-oss-20b",
+                            "base_url": "https://router.example/api/v2/completions",
+                            "api_mode": "cortensor_completion",
+                            "session_id": 35,
+                            "tool_call_strategy": strategy,
+                        },
+                    )
+                self.assertTrue(response.ok)
+                normalization = response.telemetry.get("normalization", {})
+                if case_name == "hybrid":
+                    self.assertEqual(len(response.tool_calls), 1)
+                    self.assertEqual(response.tool_calls[0].name, "weather")
+                    self.assertEqual(
+                        response.tool_calls[0].arguments, {"location": "Tokyo"}
+                    )
+                    self.assertEqual(
+                        normalization.get("tool_call_source"), "choice.text"
+                    )
+                elif case_name == "native":
+                    self.assertEqual(response.tool_calls, [])
+                    self.assertIn(
+                        "choice.text",
+                        normalization.get("tool_call_skipped_fallback_sources", []),
+                    )
+                else:
+                    self.assertEqual(response.tool_calls, [])
+
+    def test_cortensor_openai_chat_mode_passes_http_client_when_reuse_enabled(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        request = LLMRequest.model_validate(
+            {
+                "messages": [{"role": "user", "content": "hello"}],
+            }
+        )
+        captured_clients: list[Any] = []
+
+        def _fake_http_json_post(**kwargs: Any) -> dict[str, Any]:
+            captured_clients.append(kwargs.get("http_client"))
+            return {
+                "model": "gpt-oss-20b",
+                "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            }
+
+        with patch(
+            "openminion.modules.llm.providers.cortensor.adapter._http_json_post",
+            side_effect=_fake_http_json_post,
+        ):
+            enabled_response = provider.complete(
+                request,
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "http://localhost:8080/api/v2/chat/completions",
+                    "api_mode": "openai_chat",
+                    "http_connection_reuse_enabled": True,
+                },
+            )
+            disabled_response = provider.complete(
+                request,
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "http://localhost:8080/api/v2/chat/completions",
+                    "api_mode": "openai_chat",
+                    "http_connection_reuse_enabled": False,
+                },
+            )
+
+        self.assertTrue(enabled_response.ok)
+        self.assertTrue(disabled_response.ok)
+        self.assertIs(captured_clients[0], provider._http_client)
+        self.assertIsNone(captured_clients[1])

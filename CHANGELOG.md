@@ -1,11 +1,459 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-11-09
+Last updated: 2026-12-03
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- `openminion sessions continue --last` continues the most recent active
+  session. `--agent` is optional and inferred from the session's
+  `active_agent_id` when omitted; the explicit source path, `--target-session`,
+  `--dry-run` and the continuation service are unchanged (Refs #947).
+
+- `Agent` temporary tool registration now reuses an already-registered `ToolSpec`
+  when it comes from the same `@openminion.tool` declaration (for example when a
+  parent agent and its same-thread `Handoff` or `subagent` share a decorated tool
+  on one `APIRuntime`, or when the tool was pre-registered on `APIRuntime.tools`),
+  preserving temporary prompt visibility and policy risk scoping during the run
+  without unregistering the outer registration on exit. Distinct tools colliding on
+  the same runtime name still raise `ToolRuntimeError` and roll back newly added
+  registrations.
+
+- Security repairs advertise tools permitted for the parent or current child and
+  reject unsupported calls before approval, including direct agent commands and
+  confirmation replay. Readonly children cannot write or delegate; scoped
+  implementation writes and generic delegation retain their existing permissions.
+  Dispatch keeps its workspace, baseline and path checks.
+
+- Preserve concurrently committed task metadata when entering and leaving a
+  security-repair child scope. Cleanup removes only its own matching binding,
+  preserving a newer child's binding (Refs #868).
+
+- The SQLite memory store's `supersede_by_contradiction` now checks stale state
+  once for the public path and the `expected_scope` path. Re-superseding an
+  already-superseded record raises `InvalidArgumentError` instead of a raw
+  `sqlite3.IntegrityError`. The public path also now refuses a deleted or
+  invalidated source or target with `InvalidArgumentError` and leaves the records
+  unchanged; before this change those four cases returned the new record and
+  modified durable rows. The `expected_scope` replay and its consolidation error
+  are unchanged, and the Postgres store is not covered by this change (Refs #950).
+
+- `Agent.run` and `Agent.run_stream` accept `resume=True` to continue the
+  session's latest resolved thread, parity with CLI `run --resume`. An
+  explicit `thread_id` still takes precedence and a plain run still starts a
+  new thread; pending-approval and replay handling on the resumed thread are
+  unchanged (Refs #941).
+
+## Current package line - 2026-12-02
+
+- The runtime manager kill switch persists typed `intervention_issued` records
+  through the existing controlplane `cp_audit_events` store via a durable
+  `AuditLog` adapter: one event per active trace plus one aggregate event for
+  every kill, including when no traces are active. The brain `SafetyService.kill`
+  persists one session/trace event, marked aggregate only when no session is
+  supplied. Both writes are attempted best-effort: ordinary sink failures are
+  logged and, for the manager, surfaced as a bounded runtime event without
+  blocking the kill. Cancellation and other control-flow exceptions propagate
+  only after kill state and cleanup complete. Records carry actor, target,
+  trace/session, policy, redaction and immutable facts (Refs #913).
+
+- Add `memctl consolidate --session-id ... --agent-id ... --target-scope agent:<agent-id>`
+  to run one manual memory-consolidation cycle through the existing coordinator,
+  eligibility checker, extraction, merge and write owners. It reports the
+  eligibility reason and its manual-only gating contract, `--force` bypasses the
+  manual idle/rate-limit thresholds and says so, and `--json` emits the typed
+  cycle facts. No live rate-limit probe is supplied, each invocation uses a fresh
+  in-memory state, and the manual marker is not durable, so repeated runs re-read
+  the store, concurrent runs are not serialized end to end, and the scheduled
+  `task.consolidate_memory` maintenance path is unchanged (Refs #915).
+
+- Fail closed when the adaptive closure judge raises: the turn is marked `unverified`
+  and stopped with `act_closure_unverified` instead of completing without a verdict;
+  blocked outcomes keep their blocked result. The reason is a bounded structured code
+  and exception type, not raw provider text. Inspect the closure judge before retrying
+  because earlier tool side effects may exist (Refs #905).
+
+- Remove `pyodide` from the selectable sandbox registry and from the
+  `modules/runtime/sandboxes` and `services/runtime/sandboxes` package exports.
+  `build_sandbox_adapter("pyodide")` now rejects it as an unknown sandbox. The explicit
+  `modules.runtime.sandboxes.pyodide` adapter remains available for callers that
+  intentionally accept its trust boundary; it runs Deno with `--allow-all`, is not an
+  isolation sandbox, and must only receive trusted source. This change does not certify
+  the remaining providers and does not make the explicit adapter safe for untrusted
+  source (Refs #907).
+
+- The runtime approval producer now writes bounded canonical
+  `approval.requested` and `approval.resolved` session events with `agent_id`,
+  `live`, and a deterministic `approval:<id>:<phase>` key, while readers keep
+  accepting legacy rows without that key. `GET /v1/approvals/pending?session_id=...`
+  reads the configured session store, lists unresolved and non-expired requests
+  with their live status, and reports `complete=false` instead of silently
+  truncating a large approval history. `POST /v1/approvals/resume` records a
+  durable-only decision after a restart with `live=false`; that record creates
+  no grant, runs no tool, and does not resume the turn (Refs #910).
+
+- Add `openminion sessions timeline <session-id>` (alias `openminion session timeline`)
+  and the `/timeline` slash command: a compact chronology built from the
+  configured session store's messages, recorded tool results in the outbound
+  message transcript (tool name, reported outcome, and an optional bounded
+  error code; tool data, content, and error text are not included), approval
+  prompts, agent switches, and recorded outcome and observation events, with
+  `--limit` (default 500, maximum 5000) and `--json`; empty sessions exit 0
+  (Refs #891).
+
+- `CortensorProvider` now honors `tool_call_strategy` for fallback tool-call parsing
+  when tools are declared (`supports_fallback_tool_calling(tool_call_strategy)`) instead
+  of hardcoding `fallback_enabled=False`, and forwards
+  `http_client_for_config(self._http_client, config)` in `openai_chat` mode so pooled
+  HTTP connection reuse matches completion mode while preserving native tool-call
+  precedence and `native`/no-tools behavior (Refs #862).
+
+- Respect directory boundaries in `find`/`search` file globs: a single `*` no longer
+  crosses a separator, `**` recurses to any depth, character classes and ranges match like
+  `fnmatch` without matching `/`, and hidden, pruning and limit behaviour is unchanged
+  (Refs #492).
+
+- `openminion time <subcommand>` now works for all nine registered operations
+  (`time.now`, `time.in_zone`, `time.convert`, `time.parse_iso`, `time.diff`,
+  `time.format`, `time.start_of_day`, `time.end_of_day`, `time.next_cron`) on the
+  default daemon route. One declaration in the `time` manifest drives both the direct
+  tool schema lookup and the runtime-direct exposure mapping, so each name returns its
+  own live parameters and executes under the existing `time` exposure boundary. An
+  explicitly requested declared command that is not registered is refused instead of
+  falling back to another candidate. The model-facing `time` tool remains `time.now`,
+  no profiles or model-facing `time.*` aliases are added, and the schema route stays
+  session-blind while inproc activations stay process-local (Refs #751).
+
+- `SQLiteSessionStore(":memory:")` and `PostgresSessionStore(":memory:")` now remove
+  only the temporary storage directory they created on `close()` (idempotently across
+  repeated calls) and clean up owned resources (`_owned_temp_root`, owned default
+  `artifactctl`, and owned SQLite `record_store`) when construction fails at any stage,
+  without masking `close()` or initialization exceptions or deleting caller-supplied
+  paths (Refs #857).
+
+- A new request that is too long to seed verbatim as the task objective (over the
+  12,000-character `TASK_CONTEXT_MAX_CHARS` bound, with no model-supplied
+  `task_update`) now gets its own clarify decision instead of the generic
+  `invalid_task_context_update` restate question: reason code
+  `task_context_capacity_exceeded`, a `brain.task_context.rejected` event with that
+  reason, and a question that states the request's length and the task-context limit
+  for a verbatim seed. The bound, the task state left by the rejection and every other
+  task-update validation reason are unchanged; nothing is truncated. Carrying the
+  reason to response metadata and handling it before SDK output coercion are separate,
+  held work (Refs #804).
+
+- Security repair projects expose only their admitted delegation modes and reject
+  unsupported delegation modes before requesting approval. Generic delegation and
+  execution-time permission checks remain unchanged. Denied calls retain their
+  acknowledgement message without becoming pending approvals or replay commands.
+- `AgentProfileConfig.default_channel` and `_parse_agent_profiles` now default to
+  `"console"` when the `default_channel` key is omitted (matching `openminion config init`
+  so programmatic `APIRuntime.from_config(...)` turns succeed without specifying
+  `default_channel`), while preserving explicitly supplied values (including empty or
+  non-string inputs) unchanged (Refs #864).
+
+- `_permission_finding` in `openminion doctor` and `run_security_validate` now skips
+  POSIX `stat.S_IWOTH` world-writable warnings on Windows (`os.name == "nt"`), reporting
+  an informational finding that Windows POSIX mode bits are not assessed and that this
+  check does not inspect or verify Windows ACL safety, while preserving missing-path and
+  POSIX world-writable diagnostics unchanged (Refs #863).
+
+- `import_omx` and `export_omx` now confine table payload paths inside `omx_dir`
+  (normalizing Windows separators while rejecting `..` escapes, absolute paths, and
+  external symlinks), prepare quoted table/column SQL identifiers (`_quote_ident`),
+  JSON object rows, verified `row_count` parity, and homogeneous row column sets in a
+  single pre-write pass before destructive `DELETE`/insert work, refuse caller-owned
+  active `target_record_store` transactions before writes while wrapping owned
+  `target_record_store` imports in `record_store.transaction()`, refuse foreign-owned
+  SQLite `application_id` targets for both owned and `module_application_id=0` bundles
+  before writes while preserving `application_id` and `user_version` pragmas on fresh
+  targets, and mark `RehydrateReport(success=False, error=...)` when post-import SQLite
+  `run_verification` reports fatal findings (Refs #827).
+
+- The ordinary brain tool caller now awaits an async `@tool` handler: `run_tool_spec`
+  runs a returned coroutine through the existing `run_async_compat` bridge instead of
+  shaping it as data, so the body executes once, the synchronous path and argument order
+  are untouched, `ToolRuntimeError` and the `EXEC_ERROR`/event mapping are unchanged, and
+  turn cancellation or an inherited turn deadline interrupt the await rather than only
+  being checked before it. The shared execution-path fix is separate and already
+  released; this closes the caller it did not cover (Refs #612).
+
+- Scheduled local source findings can enter an explicitly approved, isolated
+  repair project through the four `--security-*` launch arguments. Canonical
+  review evidence, exact writable files, a failing baseline and independent child
+  review bind the candidate; separate operator application and a fresh source
+  follow-up remain required for resolution.
+
+- Project-scoped skills can be bound to an explicit local repository at ingest.
+  Admitted skills appear in that repository's runtime catalog and Focus details,
+  with the same scope boundary on selection and resource reads. Discovery remains
+  read-only, approval stays explicit, and cross-owner skill IDs are rejected.
+
+- The PostgreSQL pool options are emitted as the factory's own `pool_size` and
+  `pool_max_overflow`, so `storage.postgres_pool_min` / `postgres_pool_max` reach the pool
+  instead of being silently dropped, with the 5 retained / 15 total default preserved
+  (Refs #667).
+
+- `RepoMapCache.refresh` now preserves `root`-relative symbol paths across nested
+  subdirectories via `AstRepoMapBuilder.parse_file` (falling back to a single
+  `builder.parse(root)` pass for protocol-only `RepoMapBuilder` implementations),
+  binds cached symbol reuse to the `root` that produced those relative paths across
+  both in-memory refreshes and `save_to` / `load_from` round-trips, and re-parses
+  legacy hash-only, malformed, root-changed, or version-changed cache entries instead
+  of returning empty or stale-root symbol maps (Refs #825).
+
+
+## Current package line - 2026-11-21
+
+- The file family gains `file.mkdir` and `file.copy`: `file.mkdir` creates a
+  directory (missing parents only with `parents`) and reports whether it created it,
+  and `file.copy` copies one file's contents to a destination path, creating its
+  parents as `file.write` does and refusing an existing destination unless `overwrite`
+  is set. Both are write-scoped, blocked under read-only mode, resolved through the
+  existing workspace containment, and rejected by the memory backend. (Refs #813)
+
+
+- `purge_soft_deleted` (`run_gc` / `memctl gc`) now reuses the canonical SQLite
+  (`expiry_clause` + `expiry_bind_params`) and PostgreSQL (`EXPIRY_CLAUSE`) instant
+  predicates (`NOT <expiry_clause>`) instead of comparing `expires_at < now` as text,
+  so future negative-offset expiries and calendar-/clock-invalid or non-expiry values
+  are preserved while expired positive-offset, `Z`-suffixed, naive-UTC, and
+  exact-boundary instants are physically purged on both backends without altering
+  supersession protection or candidate/artifact-edge cleanup (Refs #824).
+
+- The context manifest and the `context.manifest.created` payload now carry the context-budget stage's identity
+  outcome as counts, `identity_budget = {truncated, cap_tokens, used_tokens}` (that stage's own estimates for the
+  rendered identity, including caller `instructions`; never the text, and not the earlier renderer or the final
+  request). Older manifests leave the fields `None` and still emit `identity_budget: {}`, so an unmeasured identity
+  is not reported as untruncated. No budget, cap or permission behaviour changes. (Refs #811)
+
+- The shared `PromptBlockKind` literal now includes `self_awareness` and `memory`,
+  `segments_to_messages` merges `cache_invalidation_refs` across combined system
+  segments in a bucket, and brain runtime context assembly forwards `self_awareness`
+  hints to the context service without dropping them, so rendered `self_awareness`
+  and `memory` system segments pass LLM request adaptation and `Agent.run` before
+  the final user `turn_input` while keeping bucket ordering, roles, cache/provenance
+  metadata, secret redaction, and budget caps intact (Refs #483).
+
+- `memctl` now derives the default configuration when the implicit default
+  `memory.yaml` is absent, instead of failing with `FileNotFoundError` on a fresh
+  home where nothing has created the file. The derivation covers the CLI's own
+  default invocation only: it does not open or imply any other configured runtime
+  memory store. An explicit path or `MEMCTL_CONFIG` naming a missing file still
+  fails, and a present file is parsed exactly as before (Refs #805).
+
+- PostgreSQL runtime and in-place module schema ownership checks now verify base-schema
+  storage engine tables (`core_events`, `core_sidecar_rows`, `sidecar_ingest_log`) before
+  any DDL runs, refusing foreign or unowned base-schema engine tables without adding
+  columns, and concurrent first-start `CREATE SCHEMA` collisions (`pg_namespace_nspname_index`
+  `UniqueViolation` or `DuplicateSchema`) now roll back and report `"Nothing was written"` —
+  raising `SchemaOwnershipError` during runtime module-schema creation and returning a failed
+  `MigrationReport` (`rolled_back=True`) from `MigrationRunner` — while preserving existing
+  schema histories, no-adoption/no-repair behavior, and later-start recovery (Refs #446).
+
+
+- Memory retrieval honours `expires_at`: search, listing and entity lookups skip expired
+  records instead of serving them until someone runs `memory gc`, on both SQLite and
+  PostgreSQL. Expiry is compared as an instant, so a stored offset does not by itself change
+  readability, and stored values are read exactly as the caller supplied them (Refs #677).
+
+
+- A tool result that the policy/budget producers stamped with an explicit denial fact
+  (`denial_source` `policy`/`budget`, `blocked_kind` `policy_denied`/`approval_required`) now records
+  `state="denied"`; each fact is read and compared on its own, so a non-string value falls back to
+  `error` instead of raising, and the legacy reason-code/error-code branches are unchanged (Refs #639).
+
+- `KubernetesTransport.run` now validates the closed exec stream's terminal `returncode`
+  at the result-read boundary and raises a chained `RuntimeError` when the status frame
+  is missing or malformed instead of inventing exit code `0` or letting `WSClient`
+  parsing errors (`TypeError`, `KeyError`, `IndexError`, `ValueError`, `yaml.YAMLError`)
+  escape an active `OpsService` attempt unfinished (`remote_outcome="unknown"`).
+  (Refs #654)
+
+- `SsmTransport.run` now validates AWS `send_command` `CommandId`, documented
+  `get_command_invocation` `Status` / `StatusDetails` values, and integer terminal
+  `ResponseCode` facts at the transport boundary — preserving real `ResponseCode=-1`
+  sentinels on `Cancelled`/`Cancelling`/`TimedOut` (`remote_outcome="unknown"`),
+  routing missing/malformed payloads plus contradictory (`Success` with non-zero code,
+  `Failed` with `ResponseCode=0`) or unobserved (`Failed` with `ResponseCode=-1`, such
+  as `StatusDetails="Undeliverable"` or `"Terminated"`) outcomes through the `RuntimeError`
+  unknown-outcome boundary instead of fabricating exit codes or leaving dispatched
+  `OpsService` attempts unfinished, and normalizing `None` output streams to `""`.
+  (Refs #823)
+
+
+- The turn's tool-result projection now records a security event only for a real policy decision:
+  it keeps the producer's `blocked_kind`/`denial_source`, recognises the concrete legacy decision
+  codes (`require_approval`, `confirm_required`, `approval_denied`, `policy_denied`,
+  `tool_exposure_denied`; `approval_denied` keeps the `policy_denied` event it already had) and
+  records nothing for an ordinary tool failure — including a
+  `tool_budget`-prefixed code, which keeps its budget metadata but no longer implies a denial
+  (Refs #478).
+
+- `/model setup` now includes the redacted connection review summary inside the
+  `Save and use this connection now?` overlay prompt instead of buffering it into the
+  post-command slash console, so Connection, API format, Model, Base URL, Credential,
+  Config, and the unchanged current-agent-default notice are visible before confirmation
+  or cancellation (Refs #707).
+
+
+- Cached reads inside one adaptive loop are now dropped when a tool call could have changed the tree: a known
+  file writer invalidates by path containment (a cached read of `.` or `src` covers the files below it, and a
+  failed or timed-out write still counts, because a write can fail after touching the file), any other tool has
+  unknown reach and clears the cache, and only a pre-dispatch denial (`blocked`, `needs_user`) leaves it intact.
+  Paths are read from the tool schemas' own keys (`path`, `file_path`, `filename`, `destination`, `target`).
+  (Refs #783)
+
+- `BlobStoreFS._resolve_path` now resolves digest strings via `_owned_payload_paths`, so
+  `exists`, `open`, `stat`, `verify`, and `path_for` ignore unrelated shard files that
+  merely share a digest prefix (such as `<digest>backup` or `<digest>-backup`) both
+  before and after `delete`, while preserving legacy owned siblings, caller-owned
+  `BlobRef` paths, shard-local lookup/deletion, and first-write metadata idempotency.
+  (Refs #484)
+
+- `prepare_transaction` and `send_transaction` now validate `eth.get_transaction_count(sender, "pending")`
+  at the chain-read boundary (`_pending_nonce`) so boolean, floating-point, `null`, negative,
+  or non-integer RPC nonce observations fail immediately with structured `RPC_UNAVAILABLE`
+  (`{"operation": "chain_read"}`) before gas estimation, simulation, or transaction submission,
+  while preserving valid zero and positive Web3 integer nonces, canonical decimal serialization,
+  persisted preparation digests, and one-time send authorization. (Refs #663)
+
+- The freshness classifier is skipped only for the explicit `tool <name>` request form. Verb phrasing — including
+  `use the time tool to get now`, which previously took the shortcut — is classified again, because punctuation or a
+  dotted token cannot distinguish a real invocation from prose such as `use file.read documentation to explain its
+  latest behavior`. (Refs #784)
+
+- Interrupted or timed-out turns now close unresolved canonical `tool.call.requested` events
+  in that turn scope with bounded `tool.call.blocked` records (`TURN_TIMEOUT` or
+  `TURN_INTERRUPTED`) while preserving the original failure, existing telemetry/research
+  lifecycle cleanup, concurrent terminal winners, structural-only redaction, and late-worker
+  cancellation checks so later runs on the session do not fail `validate_tool_transcript`;
+  when transcript recovery itself hits a SQLite, PostgreSQL/SQLAlchemy, or session-storage
+  error, it records bounded `error_type` and `closed` diagnostics without copying raw
+  exception text or replacing an active turn failure. (Refs #797)
+
+- `diff_session_branches` now hashes session-independent structural projections via
+  `_stable_ref` (`summary_short`, `summary_long`, `base_ref`, `delta_refs` for `summary`
+  and `state_ref`, `state_inline` for `working_state`) instead of `session_id`, version,
+  or row timestamps, `carry_forward_branch_fields` preserves `base_ref`, `delta_refs`,
+  child-local summary refresh semantics (`based_on_seq=0`), and `state_inline=None` while
+  rejecting empty or non-sequence `fields` inputs with
+  `SessionBranchCarryForwardDeniedError` before child creation, and both entrypoints
+  raise `SessionBranchError` when a referenced session does not exist (Refs #826).
+
+- The agent loop's stall rule now counts consecutive failures: a productive batch clears
+  the no-progress counter, so two intermittent failures spread across a turn no longer end it
+  while work is still getting done (Refs #679).
+
+- Provider retries now respect a `Retry-After` hint (seconds or HTTP-date) on retryable
+  errors. A route is retried only after its hinted delay, and only when the turn has a
+  deadline with enough time left; otherwise the route's error is returned without
+  waiting, so an eligible configured fallback can run. The rule covers the inner retries
+  and the agent's entry retry loop, which no longer resends to a route before its hint.
+  Missing, malformed, zero or past hints keep the existing backoff, and attempt limits are
+  unchanged (Refs #717).
+
+- `action_result_to_tool_message` now attaches bounded `truncation` metadata (`field_count`,
+  capped per-field `kept`/`total` bounds across string, sequence, mapping and depth limits, plus
+  canonical CAS `artifact_refs` or `file_module` `path` reference hints when present on the
+  result) to serialized tool messages whenever compaction truncates `summary`, `outputs`,
+  `error.message` or `error.details`. Untruncated ordinary, error, approval and file-path
+  screenshot payloads remain unchanged; truncated error or approval payloads record the same
+  bounded `truncation` facts while keeping `tool_status` and `tool_error` intact; browser
+  screenshots keep their separate `ImageContentPart` vision attachment path; and any attached
+  `artifact_refs` or `path` values are reference hints only rather than a guarantee of later
+  retrieval. (Refs #790)
+
+- `enforce_url_policy` and `CoreHttpFetchProvider` redirect resolution (`join_redirect_url`)
+  now reject embedded whitespace or ASCII control characters, malformed bracketed IPv6 URLs,
+  non-numeric or out-of-range TCP ports, and port `0` with `INVALID_URL` before SSRF DNS
+  resolution or `urllib.request` connection setup, while preserving outer whitespace
+  trimming, percent-encoded paths, empty trailing port colons, valid ports `1..65535`, and
+  existing SSRF checks (Refs #821).
+
+- `AgentOutputValidationError` now reports why a recovered JSON object failed: when a reply
+  wraps a JSON object in prose and that object fails schema validation, the error carries that
+  object's `ValidationError` (for example the missing field) instead of the raw text's
+  `json_invalid` error. Non-JSON replies keep their parse error, and `raw_text` is unchanged
+  (Refs #803).
+
+
+## Current package line - 2026-11-17
+
+- The Playwright browser provider now creates its artifact directories (downloads,
+  screenshots, PDFs, traces) on the first `instance_start` instead of at construction,
+  so unused browser artifact directory creation no longer blocks runtime startup;
+  errors creating the required directories still surface on instance start, before
+  the browser launches, with the existing paths and containment check unchanged.
+  (Refs #769)
+
+- A turn whose accepted answer was truncated or filtered now reports the provider's
+  termination (`finish_reason: length`, `content_filter`, …) instead of an unconditional
+  `stop`, and keeps `stop` when the answer was replaced (Refs #602).
+
+
+- `openminion config diff <file>` shows what importing that file would change: per-leaf added, removed and changed values for the merge mode (or `--replace` for `config import --force`), with `--json` and exit code 1 when the config would differ, and no write in any case. The comparison is of the config the parser resolves (stored file plus environment overrides); credential values and URL passwords are redacted, so a secret-only change is reported without its value. (Refs #767)
+
+- Bare `openminion replay`, with no subcommand, now exits 2 with a usage line naming
+  `replay_command` instead of raising `AttributeError: 'Namespace' object has no attribute
+  'task_db'` from the group handler; the group requires one of `checkpoints`, `replay`,
+  `compare`, `rewind` or `branch`, and every existing subcommand invocation is unchanged.
+  (Refs #752)
+
+- `resolve_database_path` now treats a literal empty `storage.path` (`""`) like an
+  omitted value (`<data_root>/state/openminion.db`) instead of resolving to the
+  `data_root` directory and failing SQLite bootstrap, while keeping filenames
+  containing whitespace, explicit relative/absolute/`Path` values, and data-root
+  containment unchanged (Refs #766).
+
+- Configuration compatibility guidance now identifies accepted but inert
+  `self_improvement.max_applied_notes` and `self_improvement.min_token_overlap`
+  settings, explains the effective six-note context limit, and recommends leaving
+  both settings unset (Refs #779).
+
+## Current package line - 2026-11-15
+
+- MiniMax's OpenAI-compatible profile now targets MiniMax-M3.1-Flash and preserves
+  `reasoning_content` across provider normalization, tool rounds, and recovered tool
+  calls without changing reasoning behavior for other providers.
+
+- OpenAI-compatible providers now honor the configured maximum output-token cap while
+  preserving explicit per-request limits, so deployments can bound generated output
+  without overriding a caller's narrower request.
+
+- Brain finalization continues through the existing answer and quality-ratchet owners.
+  The experimental terminal read-result shortcut was removed after its frozen live
+  candidate failed the exact-output acceptance check.
+
+- `_tool_result_from_payload` now normalizes Pydantic `BaseModel` values across direct
+  results, nested collections, and `error.details` payloads with `model_dump(mode="json")`
+  so `ToolExecutionBatch.to_metadata_payload()` and tool-result summaries emit JSON
+  without altering tool-envelope fields or ordinary mapping-key serialization.
+
+- The README's Python `Agent` snippet now declares `lookup_order` as
+  `@tool(min_scope="READ_ONLY", idempotent=True)`, matching
+  `examples/sdk/tool_agent.py`: the bare `@tool` was classified as a write with
+  unknown reversibility, so under the default action policy the snippet ended at
+  a confirmation prompt instead of the answer. The `tool()` docstring and
+  `docs/runtime-surfaces.md` now describe how `min_scope`, `idempotent` and
+  `dangerous` map to approval; `tags` and `capabilities` do not declare risk.
+  Policy behavior is unchanged (Refs #745).
+
+- `docs/turn-budgets.md` now documents automatic fact extraction: the supported
+  top-level `brain.auto_fact_extraction` switch and its six defaults, model
+  selection from the effective agent profile, the auxiliary structured call it
+  adds when it runs, and the conditions that skip it. It also notes that an
+  `auto_fact_extraction` key under `agents.<id>` currently has no effect.
+  Behavior is unchanged (Refs #746).
+
+## Current package line - 2026-11-13
+
+- `examples/sdk/delegation.py --mode handoff --approval deny` now reports a denial only
+  when the run actually ended at the handoff confirmation; an ordinary answer with no
+  confirmation is printed unchanged, and the pause guidance is no longer shown after a
+  denial. Pause, allow_once and the approval callback are unchanged (Refs #526).
 
 - `build_delegate_tool` now dumps Pydantic `BaseModel` outputs from `Handoff` target
   agents with `model_dump(mode="json")` so delegated structured results serialize cleanly

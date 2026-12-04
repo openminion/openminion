@@ -10,6 +10,7 @@ from openminion.base.config import AgentProfileConfig, ConfigManager, OpenMinion
 from openminion.base.config.core import resolve_default_agent_id
 from openminion.base.config.env import EnvironmentConfig
 from openminion.modules.artifact.refs import create_default_artifactctl
+from openminion.services.brain.factory.adapter import create_safety_api
 from openminion.services.runtime.plugins import PluginManifest, PluginRegistry
 from openminion.services.runtime.a2a_delegate import A2aRuntimeDelegateAdapter
 from openminion.modules.storage.runtime.idempotency_store import IdempotencyStore
@@ -678,12 +679,14 @@ def build_brain_runner_bundle(service: Any) -> Any:
             OpenMinionLLMClient(
                 runtime_provider,
                 invoke_provider_request=service._invoke_provider_request,
+                read_images=service._read_images,
                 runtime_tools=runtime_tool_specs,
                 telemetryctl=service._telemetryctl,
                 home_root=service._context.home_paths.home_root,
             )
         )
     artifact_config = service._get_manager_config("artifact")
+
     session_api = bridge_module.create_session_api(
         mode=service.mode,
         db_path=service.db_path,
@@ -750,7 +753,7 @@ def build_brain_runner_bundle(service: Any) -> Any:
         tool_registry=service._tools,
         tool_resources=getattr(runtime_handle, "tool_resources", {}),
     )
-    safety_api = bridge_module.create_safety_api(mode=service.mode)
+    safety_api = create_safety_api(mode=service.mode, audit_log=service._audit_log)
     skill_api = bridge_module.create_skill_api(
         mode=service.mode,
         db_dir=db_dir,
@@ -944,6 +947,7 @@ def build_agent_runtime_service(
     runtime_memory_assembly: Any | None = None,
     sandbox_runner: Any | None = None,
     security_lab_runner: Any | None = None,
+    audit_log: Any | None = None,
 ) -> tuple[object, str, str]:
     from openminion.modules.brain.paths import resolve_brain_sessions_db_path
 
@@ -988,6 +992,7 @@ def build_agent_runtime_service(
             runtime_memory_assembly=runtime_memory_assembly,
             sandbox_runner=sandbox_runner,
             security_lab_runner=security_lab_runner,
+            audit_log=audit_log,
         ),
         "brain",
         fallback_reason,

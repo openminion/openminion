@@ -3,14 +3,12 @@
 from openminion.modules.runtime.sandboxes import (
     E2BSandboxAdapter,
     ModalSandboxAdapter,
-    PyodideSandboxAdapter,
     SandboxAdapter,
 )
 
 _REGISTRY = {
     "e2b": E2BSandboxAdapter,
     "modal": ModalSandboxAdapter,
-    "pyodide": PyodideSandboxAdapter,
 }
 
 
