@@ -1,3 +1,5 @@
+<!-- PR title: <type>(<scope>): <short descriptive summary>. Use the type of the landed change. -->
+
 - Describe the supported problem, its impact and the resulting behavior.
 - Link related reports with non-closing references where release verification remains open.
 

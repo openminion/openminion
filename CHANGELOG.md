@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-02
+Last updated: 2026-12-03
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -9,16 +9,38 @@ This file tracks package-facing release notes for `openminion`.
 
 - Preserve `parent.agent_id` when constructing a child agent with `subagent(...)`
   so inherited profile routing, `agent_id=None` defaults, and runtime payloads
-  stay aligned with the parent `Agent` (PR #949).
-  
+  stay aligned with the parent `Agent` (Refs #949).
 - Security repair children no longer advertise nested delegation or ask for an
   approval that cannot permit it. Repair parents also reject non-code-bearing
   delegation before approval. Child scope comes from the current canonical lease;
   dispatch and replay retain their existing restrictions.
+- `Agent` temporary tool registration now reuses an already-registered `ToolSpec`
+  when it comes from the same `@openminion.tool` declaration (for example when a
+  parent agent and its same-thread `Handoff` or `subagent` share a decorated tool
+  on one `APIRuntime`, or when the tool was pre-registered on `APIRuntime.tools`),
+  preserving temporary prompt visibility and policy risk scoping during the run
+  without unregistering the outer registration on exit. Distinct tools colliding on
+  the same runtime name still raise `ToolRuntimeError` and roll back newly added
+  registrations.
+
+- Security repairs advertise tools permitted for the parent or current child and
+  reject unsupported calls before approval, including direct agent commands and
+  confirmation replay. Readonly children cannot write or delegate; scoped
+  implementation writes and generic delegation retain their existing permissions.
+  Dispatch keeps its workspace, baseline and path checks.
 
 - Preserve concurrently committed task metadata when entering and leaving a
   security-repair child scope. Cleanup removes only its own matching binding,
   preserving a newer child's binding (Refs #868).
+
+- The SQLite memory store's `supersede_by_contradiction` now checks stale state
+  once for the public path and the `expected_scope` path. Re-superseding an
+  already-superseded record raises `InvalidArgumentError` instead of a raw
+  `sqlite3.IntegrityError`. The public path also now refuses a deleted or
+  invalidated source or target with `InvalidArgumentError` and leaves the records
+  unchanged; before this change those four cases returned the new record and
+  modified durable rows. The `expected_scope` replay and its consolidation error
+  are unchanged, and the Postgres store is not covered by this change (Refs #950).
 
 ## Current package line - 2026-12-02
 

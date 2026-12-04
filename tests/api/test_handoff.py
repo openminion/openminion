@@ -877,3 +877,61 @@ def test_subagent_propagates_inherited_agent_id_in_run_and_run_stream_payloads(
     getattr(default_child, method)("Inspect default")
     assert runtime.last_payload is not None
     assert "agent_id" not in runtime.last_payload
+@pytest.mark.parametrize("unwind", [None, RuntimeError])
+def test_shared_runtime_handoff_and_subagent_can_share_parent_decorated_tool(
+    tmp_path, unwind
+) -> None:
+    registry = ToolRegistry()
+    policy = PolicyCtl.with_sqlite(tmp_path / "policy.db")
+    profiles_before = registry.exposure_service.profiles
+    risks_before = dict(policy._risk_registry)
+
+    @tool(dangerous=True)
+    def shared_tool(message: str) -> str:
+        return f"shared:{message}"
+
+    class Runtime(_FakeRuntime):
+        def run_turn(self, *, payload, **_kwargs):
+            if payload["session_id"] == child.session_id:
+                assert {"shared_tool", "transfer_to_child"} <= set(registry.list())
+                assert registry.policy_for("shared_tool").risk == "high"
+                assert (
+                    registry.get("shared_tool").handler({"message": "child"}, None)
+                    == "shared:child"
+                )
+                if unwind is not None:
+                    raise unwind("child unwound")
+                return {"body": "child reply"}
+
+            handler = registry.get("transfer_to_child").handler
+            if unwind is None:
+                result = handler({"message": "from parent"}, None)
+                assert result["content"] == "child reply"
+            else:
+                with pytest.raises(unwind, match="child unwound"):
+                    handler({"message": "from parent"}, None)
+            assert set(registry.list()) == {"shared_tool", "transfer_to_child"}
+            assert registry.policy_for("shared_tool").risk == "high"
+            assert (
+                registry.get("shared_tool").handler({"message": "parent"}, None)
+                == "shared:parent"
+            )
+            return {"body": "parent reply"}
+
+    try:
+        runtime = Runtime(tools=registry, action_policy=policy)
+        root = Agent(runtime=runtime, name="parent", tools=[shared_tool])
+        child = subagent(root, name="child", tools=[shared_tool])
+        parent = Agent(
+            runtime=runtime,
+            name="parent",
+            tools=[shared_tool],
+            handoffs=[Handoff(target=child)],
+        )
+
+        assert parent.run("start").text == "parent reply"
+        assert set(registry.list()) == set()
+        assert registry.exposure_service.profiles == profiles_before
+        assert policy._risk_registry == risks_before
+    finally:
+        policy.close()
