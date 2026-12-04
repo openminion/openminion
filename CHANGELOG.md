@@ -1,16 +1,17 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-02
+Last updated: 2026-12-03
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Security repair children no longer advertise nested delegation or ask for an
-  approval that cannot permit it. Repair parents also reject non-code-bearing
-  delegation before approval. Child scope comes from the current canonical lease;
-  dispatch and replay retain their existing restrictions.
+- Security repairs advertise tools permitted for the parent or current child and
+  reject unsupported calls before approval, including direct agent commands and
+  confirmation replay. Readonly children cannot write or delegate; scoped
+  implementation writes and generic delegation retain their existing permissions.
+  Dispatch keeps its workspace, baseline and path checks.
 
 - Preserve concurrently committed task metadata when entering and leaving a
   security-repair child scope. Cleanup removes only its own matching binding,
