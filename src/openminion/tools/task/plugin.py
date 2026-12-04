@@ -82,6 +82,7 @@ from .scheduled_task.runtime import (
 )
 from .scheduled_task.views import (
     _latest_run_fields,
+    _scheduler_note,
     _task_list_payload,
     _task_show_payload,
 )
@@ -396,14 +397,9 @@ def _h_task_schedule(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any
             )
 
     scheduler = resolve_scheduler_readiness(ctx.scheduler_readiness)
-    scheduler_note = "Task scheduled. The OpenMinion daemon scheduler is ready."
-    if scheduler["state"] != "ready":
-        scheduler_note = (
-            "Task scheduled. Runs will only execute while the OpenMinion daemon "
-            "is running. Start it with: openminion daemon start"
-        )
-    if scheduler_control["paused"]:
-        scheduler_note = "Task scheduled. Dispatch is paused; resume it to run tasks."
+    scheduler_note = _scheduler_note(
+        "Task", paused=scheduler_control["paused"], state=scheduler["state"]
+    )
 
     return {
         "ok": True,
@@ -441,6 +437,7 @@ def _h_task_watch(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]:
             details={"field": "write_authorized"},
         )
     manager = _resolve_task_manager(ctx)
+    scheduler_control = manager.scheduler_control_status()
     agent_id = _agent_id_from_context(ctx)
     origin = _origin_delivery_context(ctx)
     allowed_tools = watch_profile_tools(ctx=ctx, validated=validated)
@@ -507,9 +504,10 @@ def _h_task_watch(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]:
         "checks_completed": 0,
         "watch_session_id": watch_session_id,
         "next_due_at": job.get("next_due_at"),
-        "scheduler_note": (
-            "Watch scheduled. Checks run only while the openminion daemon is running. "
-            "Start it with: openminion daemon start"
+        "scheduler_note": _scheduler_note(
+            "Watch",
+            paused=scheduler_control["paused"],
+            state=resolve_scheduler_readiness(ctx.scheduler_readiness)["state"],
         ),
     }
 
@@ -557,6 +555,7 @@ def _h_task_consolidate_memory(
 ) -> dict[str, Any]:
     validated = TaskConsolidateMemoryArgs.model_validate(args)
     manager = _resolve_task_manager(ctx)
+    scheduler_control = manager.scheduler_control_status()
     agent_id = _agent_id_from_context(ctx)
     interval_hours = int(validated.interval_hours)
     batch_limit = int(validated.batch_limit)
@@ -612,9 +611,10 @@ def _h_task_consolidate_memory(
         "target_scope": target_scope,
         "consolidation_session_id": session_id,
         "next_due_at": job.get("next_due_at"),
-        "scheduler_note": (
-            "Memory consolidation scheduled. Runs execute only while the openminion daemon "
-            "is running. Start it with: openminion daemon start"
+        "scheduler_note": _scheduler_note(
+            "Memory consolidation",
+            paused=scheduler_control["paused"],
+            state=resolve_scheduler_readiness(ctx.scheduler_readiness)["state"],
         ),
     }
 

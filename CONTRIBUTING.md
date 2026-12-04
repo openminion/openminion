@@ -109,8 +109,10 @@ Do not approve or merge with an unresolved, substantiated quality finding.
 1. Follow existing style and project conventions.
 2. Keep PRs small and reviewable.
 3. Include validation commands and results in the PR description.
-4. Prefer a short GitHub-native PR title plus a flat bullet summary of what the
-   commit set landed.
+4. Use a short, descriptive PR title in the form `<type>(<scope>): <summary>`.
+   Choose the type that describes the landed change, not a final formatting or
+   test-only commit. Use `feat`, `fix`, `docs`, `refactor`, `test`, `chore`,
+   `style`, or `build`; include a scope by default in this repo.
 5. Keep PR descriptions easy to scan and easy to copy: short title, flat
    line-item bullets, and a plain `Validation` section with exact
    commands/results.
@@ -149,7 +151,7 @@ Commit message guidance:
 
 Preferred PR shape:
 
-`Add workspace persistence mode`
+`feat(workspace): add workspace persistence mode`
 
 - add ...
 - align ...
