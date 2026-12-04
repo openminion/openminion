@@ -62,7 +62,9 @@ def test_runtime_tool_schema_annotations_are_unchanged():
     }
     spec = ToolSpec(name="runtime", description="Test", input_schema=original)
     before = deepcopy(spec.input_schema)
-    result = with_task_update_schema(spec, required=True).input_schema
+    result = with_task_update_schema(
+        spec, required=True, answers_question=False
+    ).input_schema
     assert spec.input_schema == before
     assert result["title"] == before["title"]
     assert result["properties"]["title"] == before["properties"]["title"]

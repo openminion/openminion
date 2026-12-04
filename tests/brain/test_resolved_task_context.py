@@ -53,7 +53,9 @@ def h(tmp_path):
 
 
 def test_entry_schema_has_valid_resolvable_task_delta():
-    schema = with_task_update_schema(clarify_tool_spec(), required=True).input_schema
+    schema = with_task_update_schema(
+        clarify_tool_spec(), required=True, answers_question=False
+    ).input_schema
     Draft202012Validator.check_schema(schema)
     value = dict(
         question="Filename?",
@@ -586,6 +588,91 @@ def test_reserved_runtime_argument_conflict_stops_without_mutating_schema(curren
     )
     assert specs == [] and error.reason_code == "task_context_schema_conflict"
     assert spec.model_dump() == before
+
+
+def _entry_schema(task, pending):
+    from openminion.modules.brain.loop.context.task_entry import entry_task_tool_specs
+
+    state = SimpleNamespace(
+        resolved_task_context=task, pending_llm_clarify_context=pending
+    )
+    specs, error = entry_task_tool_specs(
+        [clarify_tool_spec()], state, has_new_input=True
+    )
+    assert error is None
+    return specs[0].input_schema
+
+
+@pytest.mark.parametrize("has_task", [False, True], ids=["start", "update"])
+def test_question_quote_is_not_offered_without_a_pending_clarification(
+    current, has_task
+):
+    schema = _entry_schema(current if has_task else None, None)
+    assert "question_quote" not in schema["$defs"]["TaskCondition"]["properties"]
+    update = delta(
+        1 if has_task else 0,
+        "Compare BETA; yes",
+        operation="update" if has_task else "start",
+        objective=None if has_task else "Compare BETA",
+        conditions=[("width", "yes")],
+    )
+    update["set_conditions"][0]["question_quote"] = "Width 120 cm?"
+    # The offered schema no longer accepts it, and the validator still refuses it.
+    assert list(
+        Draft202012Validator(schema).iter_errors(
+            {"question": "q", "task_update": update}
+        )
+    )
+    with pytest.raises(ValueError, match="pending clarification"):
+        updated_task_context(
+            current if has_task else None, update, user_input="Compare BETA; yes"
+        )
+
+
+def test_pending_clarification_offers_question_quote_and_accepts_exact_match(current):
+    question = "Width 120 cm?"
+    schema = _entry_schema(current, SimpleNamespace(clarify_question=question))
+    assert "question_quote" in schema["$defs"]["TaskCondition"]["properties"]
+    update = delta(1, "yes", conditions=[("width", "yes")])
+    update["set_conditions"][0]["question_quote"] = question
+    Draft202012Validator(schema).validate({"question": "q", "task_update": update})
+    updated = updated_task_context(
+        current, update, user_input="yes", clarification_question=question
+    )
+    assert updated.condition_questions == {"width": question}
+
+
+def test_pending_clarification_still_refuses_a_mismatched_quote(current):
+    schema = _entry_schema(current, SimpleNamespace(clarify_question="Use EUR?"))
+    assert "question_quote" in schema["$defs"]["TaskCondition"]["properties"]
+    update = delta(1, "yes", conditions=[("currency", "yes")])
+    update["set_conditions"][0]["question_quote"] = "Use USD?"
+    with pytest.raises(ValueError, match="pending clarification"):
+        updated_task_context(
+            current, update, user_input="yes", clarification_question="Use EUR?"
+        )
+
+
+@pytest.mark.parametrize("pending", [None, "Width 120 cm?"], ids=["idle", "pending"])
+@pytest.mark.parametrize("operation", ["replace", "cancel"])
+def test_replace_and_cancel_do_not_depend_on_question_quote(
+    current, pending, operation
+):
+    schema = _entry_schema(
+        current, SimpleNamespace(clarify_question=pending) if pending else None
+    )
+    text = "Start over"
+    update = delta(
+        1, text, operation=operation, objective=text if operation == "replace" else None
+    )
+    Draft202012Validator(schema).validate({"question": "q", "task_update": update})
+    updated = updated_task_context(
+        current, update, user_input=text, clarification_question=pending or ""
+    )
+    if operation == "cancel":
+        assert updated is None
+    else:
+        assert updated.objective == text and updated.condition_questions == {}
 
 
 def test_malformed_model_sidecar_is_rejected_as_a_decision_not_an_exception(current):

@@ -34,7 +34,9 @@ def task():
 
 
 def test_condition_quotes_preserve_json_punctuation():
-    spec = with_task_update_schema(build_tool_request_spec(), required=False)
+    spec = with_task_update_schema(
+        build_tool_request_spec(), required=False, answers_question=False
+    )
     description = spec.input_schema["properties"]["task_update"]["description"]
     for instructions in (TASK_UPDATE_INSTRUCTIONS, description):
         assert "user_quote and every set_conditions[].quote" in instructions
@@ -159,7 +161,9 @@ def test_task_definitions_preserve_runtime_refs_and_validate_both_payloads(occup
     }
     spec = ToolSpec(name="runtime", input_schema=original)
     before = deepcopy(spec.input_schema)
-    schema = with_task_update_schema(spec, required=True).input_schema
+    schema = with_task_update_schema(
+        spec, required=True, answers_question=False
+    ).input_schema
     Draft202012Validator.check_schema(schema)
     validator = Draft202012Validator(schema)
     value = {
