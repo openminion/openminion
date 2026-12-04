@@ -12,6 +12,12 @@ This file tracks package-facing release notes for `openminion`.
   provider as `unverified`, and setup provider JSON includes `api_format`
   (Refs #995).
 
+- Document the established `session_id` blank semantics in
+  `API_COMPATIBILITY.md`: `None` generates (constructor, exposed as
+  `agent.session_id`) or inherits (per-run), explicit values are trimmed,
+  and an explicitly blank value behaves like `None` on both surfaces.
+  Runtime behavior is unchanged (Refs #930).
+
 - `openminion sessions continue --last` continues the most recent active
   session. `--agent` is optional and inferred from the session's
   `active_agent_id` when omitted; the explicit source path, `--target-session`,
