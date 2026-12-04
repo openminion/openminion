@@ -502,13 +502,14 @@ Before substantial code changes, read:
 
 Preferred PR shape:
 
-1. short, GitHub-native title,
+1. short, descriptive `<type>(<scope>): <summary>` title using the type that
+   describes the landed change,
 2. flat line-item bullets that summarize what changed,
 3. plain `Validation` label followed by exact command bullets.
 
 Example:
 
-`Add package-local workspace sync helpers`
+`feat(workspace): add package-local workspace sync helpers`
 
 - add typed workspace sync planning
 - add explicit apply/status helpers
