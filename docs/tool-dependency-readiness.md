@@ -23,6 +23,12 @@ The local API exposes the same current facts through
 `openminion tools list` and `GET /v1/tools` include only static dependency IDs
 and do not run version probes.
 
+`openminion tools list --verbose` also prints each tool's `risk`, `idempotent`,
+`dangerous` and `sandbox_kind` metadata. `risk` comes from the policy owner;
+`idempotent` and `dangerous` are declared tool facts and read as unknown when no
+runtime binding resolves. The JSON inventory carries the same fields, and
+`sandbox_kind` stays empty unless the tool declares one.
+
 Readiness has three states:
 
 - `ready`: the configured executable resolved and its bounded version check
