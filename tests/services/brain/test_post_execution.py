@@ -15,6 +15,10 @@ from openminion.modules.brain.loop.context.pending_turn import (
     PENDING_TURN_CONTEXT_MAX_STALE_TURNS,
 )
 from openminion.modules.brain.schemas import BudgetCounters, ToolCommand, WorkingState
+from openminion.modules.brain.adapters.tool.runtime import (
+    ToolAdapter,
+    current_repository_root,
+)
 from openminion.modules.tool import ToolRegistry, ToolSpec
 from openminion.modules.tool.diagnostics.events import structural_tool_result
 from openminion.modules.storage.runtime.migrations import migrate_database
@@ -26,6 +30,7 @@ from openminion.services.agent.constants import PRIOR_TURN_CONTEXT_CHAR_LIMIT
 from openminion.services.brain.post_execution import BrainBridgeTurnMixin
 from openminion.services.security.policy import SecurityPolicyEngine
 from openminion.services.brain.post_execution.context import (
+    _attach_watch_resume_context,
     _recalled_memory_count_from_runner,
 )
 from openminion.modules.brain.loop.services import turn_tool_allowlist
@@ -36,11 +41,32 @@ from tests._csc_fixtures import _csc_install_default_agent
 
 
 class DummyBridge(BrainBridgeTurnMixin):
-    pass
+    _runtime_handle = None
 
 
 class _NoArgs(BaseModel):
     pass
+
+
+def test_watch_resume_context_attaches_atomic_previous_observation() -> None:
+    state_inline: dict[str, object] = {}
+
+    _attach_watch_resume_context(
+        state_inline=state_inline,
+        inbound_metadata={
+            "watch_job": "true",
+            "watch_alert_condition": "status changes",
+            "watch_previous_summary": "status was ready",
+            "watch_previous_condition_met": "false",
+        },
+        cron_job_id="job-watch",
+    )
+
+    subscription = state_inline["module_state"]["watch_subscription"]
+    assert subscription["previous_observation"] == {
+        "summary": "status was ready",
+        "condition_met": False,
+    }
 
 
 def test_tool_policy_adapter_includes_configured_internal_actor_scopes() -> None:
@@ -348,11 +374,40 @@ def test_resolve_turn_session_ids_defaults_to_runtime_session() -> None:
     assert brain_session_id == "s1"
 
 
-def test_run_turn_accepts_and_forwards_approval_callback() -> None:
+@pytest.mark.parametrize("binding", ["repository", "non_git", "missing"])
+def test_run_turn_accepts_and_forwards_approval_callback(tmp_path, binding) -> None:
     bridge = DummyBridge()
     bridge._logger = SimpleNamespace(info=lambda *args, **kwargs: None)  # type: ignore[attr-defined]
-    message = Message(channel="console", target="focus", body="hello")
-    runner = SimpleNamespace()
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    if binding == "repository":
+        (trusted / ".git").mkdir()
+    forged = tmp_path / "forged"
+    forged.mkdir()
+    (forged / ".git").mkdir()
+    message = Message(
+        channel="console",
+        target="focus",
+        body="hello",
+        metadata={
+            "session_id": "runtime-session",
+            "workspace_root": str(forged),
+        },
+    )
+
+    def get_session(session_id):
+        assert session_id == "runtime-session"
+        return (
+            SimpleNamespace(metadata={"repository_root": str(trusted)})
+            if binding != "missing"
+            else None
+        )
+
+    bridge._runtime_handle = SimpleNamespace(
+        sessions=SimpleNamespace(get_session=get_session)
+    )
+    adapter = ToolAdapter(workspace_root=forged, artifactctl=SimpleNamespace())
+    runner = SimpleNamespace(tool_api=adapter)
     approval_callback = object()
     captured: dict[str, object] = {}
 
@@ -361,6 +416,7 @@ def test_run_turn_accepts_and_forwards_approval_callback() -> None:
 
     def _execute_turn(**kwargs):
         captured["approval_callback"] = kwargs.get("approval_callback")
+        captured["repository_root"] = current_repository_root()
         return SimpleNamespace(message="done")
 
     async def _postprocess_turn(**_kwargs):
@@ -378,7 +434,12 @@ def test_run_turn_accepts_and_forwards_approval_callback() -> None:
     )
 
     assert captured["approval_callback"] is approval_callback
+    assert captured["repository_root"] == (
+        str(trusted) if binding == "repository" else None
+    )
+    assert current_repository_root() is None
     assert response.text == "done"
+    adapter.close()
 
 
 def test_execute_turn_forwards_explicit_runtime_conversation_id() -> None:
@@ -1273,6 +1334,39 @@ def test_prepare_turn_injects_runtime_memory_context_for_in_process_bridge() -> 
     assert "prior_context_policy:" not in captured["system_prompt"]
     assert "scoped-agent@example.com" in gateway_captured["context"]
     assert "scoped-agent@example.com" in runner._pending_gateway_system_context
+
+
+def test_runtime_memory_spans_follow_gateway_prefix_and_clear_with_empty_memory():
+    bridge = DummyBridge()
+    bridge._runtime_system_prompt = lambda **_: "system"
+    bridge._prepare_runtime_system_prompt = lambda **_: "system"
+    bridge._collect_system_history_context = lambda **_: "prefix"
+    runner = SimpleNamespace(
+        memory_api=_DummyMemoryApi(
+            "record text",
+            meta={
+                "memory_context_spans": json.dumps(
+                    [{"record_id": "record-id", "start": 0, "end": 11}]
+                )
+            },
+        )
+    )
+    args = dict(
+        runner=runner,
+        session_id="session",
+        history=[],
+        message=Message(channel="console", target="user", body="recall"),
+    )
+    _, context = bridge._prepare_runtime_contexts(**args)
+    assert context == "prefix\n\nrecord text"
+    assert runner._pending_gateway_memory_spans == [
+        {"record_id": "record-id", "start": 8, "end": 19}
+    ]
+    runner.memory_api = None
+    bridge._collect_system_history_context = lambda **_: ""
+    _, context = bridge._prepare_runtime_contexts(**args)
+    assert context == runner._pending_gateway_system_context == ""
+    assert runner._pending_gateway_memory_spans == []
 
 
 def test_prepare_turn_adds_descriptive_prior_context_grounding_when_flagged() -> None:
@@ -3045,7 +3139,12 @@ def test_postprocess_turn_attaches_tool_and_security_metadata() -> None:
     )
     action_result = SimpleNamespace(
         status="error",
-        outputs={"error": "tool_budget_cost_exceeded"},
+        outputs={
+            "error": "tool_budget_cost_exceeded",
+            "error_code": "tool_budget_cost_exceeded",
+            "denial_source": "budget",
+            "blocked_kind": "policy_denied",
+        },
         summary="budget denied",
         error=action_error,
         command_id="cmd-1",

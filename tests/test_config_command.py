@@ -486,8 +486,9 @@ class ConfigCommandTests(unittest.TestCase):
                 "builtins.input",
                 side_effect=[
                     "5",
-                    "qwen2.5:14b",
                     "http://localhost:11434",
+                    "n",
+                    "qwen2.5:14b",
                     "y",
                     "n",
                 ],
@@ -575,7 +576,7 @@ class ConfigCommandTests(unittest.TestCase):
 
             with mock.patch(
                 "builtins.input",
-                side_effect=["9", "5", "", "", "y", "n"],
+                side_effect=["9", "5", "", "n", "", "y", "n"],
             ):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
@@ -677,16 +678,62 @@ class ConfigCommandTests(unittest.TestCase):
             self.assertNotIn("Cloud (openai)", buf.getvalue())
             self.assertNotIn("Demo Mode", buf.getvalue())
 
-    def test_setup_wizard_shows_multiple_recommended_models(self) -> None:
-        with mock.patch("builtins.input", side_effect=["2"]):
+    def test_setup_wizard_uses_current_minimax_model(self) -> None:
+        with mock.patch("builtins.input", return_value="") as prompt:
             buf = io.StringIO()
             with redirect_stdout(buf):
                 model = setup_command._prompt_model(get_setup_preset("minimax"))
 
-        self.assertEqual(model, "MiniMax-M2.7-highspeed")
-        output = buf.getvalue()
-        self.assertIn("MiniMax-M2.7 (recommended)", output)
-        self.assertIn("MiniMax-M2.7-highspeed (recommended)", output)
+        self.assertEqual(model, "MiniMax-M3.1-Flash")
+        self.assertIn("Model [MiniMax-M3.1-Flash]", prompt.call_args.args[0])
+
+    def test_ollama_model_discovery_is_opt_in_and_uses_selected_endpoint(self) -> None:
+        with (
+            mock.patch("builtins.input", side_effect=["y", "2"]),
+            mock.patch(
+                "openminion.modules.llm.providers.ollama.adapter.OllamaProvider.discover_models",
+                return_value=["first:latest", "second:latest"],
+            ) as discover,
+            redirect_stdout(io.StringIO()),
+        ):
+            model = setup_command._prompt_model(
+                get_setup_preset("ollama"), base_url="http://127.0.0.1:11434"
+            )
+
+        self.assertEqual(model, "second:latest")
+        discover.assert_called_once_with("http://127.0.0.1:11434")
+
+    def test_ollama_model_discovery_reads_installed_names(self) -> None:
+        from openminion.modules.llm.providers.ollama.adapter import OllamaProvider
+
+        with mock.patch(
+            "openminion.modules.llm.providers.ollama.adapter._http_json_get",
+            return_value={
+                "models": [{"name": "first:latest"}, {"name": "second:latest"}]
+            },
+        ) as request:
+            names = OllamaProvider().discover_models("http://127.0.0.1:11434/")
+
+        self.assertEqual(names, ["first:latest", "second:latest"])
+        self.assertEqual(
+            request.call_args.kwargs["url"], "http://127.0.0.1:11434/api/tags"
+        )
+
+    def test_ollama_model_discovery_failure_keeps_manual_choice(self) -> None:
+        with (
+            mock.patch("builtins.input", side_effect=["y", "my-model:latest"]),
+            mock.patch(
+                "openminion.modules.llm.providers.ollama.adapter.OllamaProvider.discover_models",
+                side_effect=OSError("endpoint unavailable"),
+            ),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            model = setup_command._prompt_model(
+                get_setup_preset("ollama"), base_url="http://127.0.0.1:1"
+            )
+
+        self.assertEqual(model, "my-model:latest")
+        self.assertIn("Could not list installed models", output.getvalue())
 
     def test_setup_wizard_secondary_provider_menu_has_back_and_cancel(self) -> None:
         with mock.patch("builtins.input", side_effect=["6", "b", "6", "c"]):
@@ -872,6 +919,7 @@ class ConfigCommandTests(unittest.TestCase):
                     {
                         "id": preset.preset_id,
                         "label": preset.display_label,
+                        "api_format": preset.api_format_id,
                         "credential_env": preset.credential_env or None,
                         "requires_credential": preset.requires_credential,
                         "base_url": preset.default_base_url or None,
@@ -886,7 +934,7 @@ class ConfigCommandTests(unittest.TestCase):
         )
         self.assertEqual(
             minimax["recommended_models"],
-            ["MiniMax-M2.7", "MiniMax-M2.7-highspeed"],
+            ["MiniMax-M3.1-Flash"],
         )
         ollama = next(
             provider for provider in payload["providers"] if provider["id"] == "ollama"
@@ -1087,8 +1135,9 @@ class ConfigCommandTests(unittest.TestCase):
                     "builtins.input",
                     side_effect=[
                         "5",
-                        "qwen2.5:14b",
                         "http://localhost:11434",
+                        "n",
+                        "qwen2.5:14b",
                         "y",
                         "y",
                     ],
@@ -1303,6 +1352,7 @@ def test_portable_export_preserves_settings_and_redacts_header_credentials():
     config.providers.anthropic.max_tokens = 777
     config.providers.openai.api_key_env = "MY_CUSTOM_OPENAI_KEY"
     config.providers.openai.api_key = "synthetic-provider-secret"
+    config.providers.openai.max_tokens = 2000
     config.runtime.ipc_token = "synthetic-ipc-secret"
     config.runtime.telemetry_exporter.headers = {
         "Authorization": "Bearer synthetic-header-secret",
@@ -1316,6 +1366,7 @@ def test_portable_export_preserves_settings_and_redacts_header_credentials():
     assert restored.runtime.session_context_token_budget == 12345
     assert restored.providers.anthropic.max_tokens == 777
     assert restored.providers.openai.api_key_env == "MY_CUSTOM_OPENAI_KEY"
+    assert restored.providers.openai.max_tokens == 2000
     assert restored.runtime.telemetry_exporter.headers == {"Accept": "application/json"}
     assert restored.runtime.env == {"SAFE_VAR": "kept"}
     assert "synthetic-provider-secret" in json.dumps(

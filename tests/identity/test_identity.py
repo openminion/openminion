@@ -33,8 +33,13 @@ class _SkillClient:
         purpose: str,
         max_tokens: int,
         mode_name: str | None = None,
+        *,
+        agent_id: str,
+        repository_root: str | None = None,
     ) -> tuple[str, str]:
         del version_hash, mode_name
+        assert agent_id
+        assert repository_root is None
         self.calls.append(
             {
                 "skill_id": skill_id,
@@ -56,6 +61,9 @@ class _PrioritySkillClient(_SkillClient):
         purpose: str,
         max_tokens: int,
         mode_name: str | None = None,
+        *,
+        agent_id: str,
+        repository_root: str | None = None,
     ) -> tuple[str, str]:
         text, version = super().render_snippet(
             skill_id,
@@ -63,6 +71,8 @@ class _PrioritySkillClient(_SkillClient):
             purpose,
             max_tokens,
             mode_name,
+            agent_id=agent_id,
+            repository_root=repository_root,
         )
         if skill_id == "git-workflow":
             return (f"{text} " + ("overflow " * 80), version)
@@ -533,6 +543,18 @@ tool_posture:
     if first_row is None:  # pragma: no cover
         raise AssertionError("expected profile after first load")
 
+    lock_path = agent_root / ".identity-lock.json"
+    first_lock = lock_path.read_bytes()
+    first_lock_mtime = lock_path.stat().st_mtime_ns
+
+    time.sleep(0.01)
+    loaded_clean = identity.load_profiles_from_path(
+        profile_path, skip_unchanged=True, identity_root=tmp_path
+    )
+    assert loaded_clean == []
+    assert lock_path.read_bytes() == first_lock
+    assert lock_path.stat().st_mtime_ns == first_lock_mtime
+
     (agent_root / "AGENT.md").write_text("drifted agent doc\n", encoding="utf-8")
     (agent_root / "README.md").unlink()
 
@@ -600,6 +622,64 @@ profiles:
     assert child.role.mission == "Child mission"
     assert child.role.responsibilities == ["Plan work"]
     assert child.tool_posture.sandbox_root == "~/workspace"
+    identity.close()
+
+
+@pytest.mark.parametrize(
+    "profiles_yaml",
+    [
+        "profiles:\n  - agent_id: valid\n  - invalid-entry",
+        "profiles:\n  valid:\n    role: invalid-entry",
+        "profiles: invalid-entry",
+    ],
+)
+def test_multi_profile_yaml_rejects_malformed_entries_atomically(
+    tmp_path: Path, profiles_yaml: str
+) -> None:
+    profile_path = tmp_path / "profiles.yaml"
+    profile_path.write_text(profiles_yaml, encoding="utf-8")
+    identity = IdentityCtl(store=InMemoryIdentityStore())
+    identity.upsert_profile(_profile("stored-agent"))
+
+    with pytest.raises(ValueError, match=str(profile_path)):
+        identity.load_profiles_from_path(profile_path)
+
+    assert identity.get_profile("stored-agent") is not None
+    assert identity.get_profile("valid") is None
+    identity.close()
+
+
+def test_profile_batch_rejects_duplicate_agent_ids_atomically(tmp_path: Path) -> None:
+    for directory in ("first", "second"):
+        profile_path = tmp_path / f"{directory}.yaml"
+        profile_path.write_text(
+            """
+agent_id: duplicate-agent
+display_name: Duplicate Agent
+profile_revision: 1
+role:
+  mission: "Duplicate mission"
+personality:
+  tone: "direct"
+risk:
+  risk_level: medium
+tool_posture:
+  tool_use: restricted
+            """.strip(),
+            encoding="utf-8",
+        )
+    identity = IdentityCtl(store=InMemoryIdentityStore())
+    identity.upsert_profile(_profile("stored-agent"))
+
+    with pytest.raises(ValueError) as exc:
+        identity.load_profiles_from_path(tmp_path)
+
+    message = str(exc.value)
+    assert "duplicate agent_id 'duplicate-agent'" in message
+    assert str(tmp_path / "first.yaml") in message
+    assert str(tmp_path / "second.yaml") in message
+    assert identity.get_profile("stored-agent") is not None
+    assert identity.get_profile("duplicate-agent") is None
     identity.close()
 
 

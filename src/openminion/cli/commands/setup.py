@@ -30,6 +30,7 @@ from openminion.modules.llm.setup_catalog import (
     list_setup_presets,
     more_screen_presets,
 )
+from openminion.modules.llm.errors import LLMCtlError
 from openminion.services.bootstrap.provider_setup import (
     ProviderSetupError,
     ProviderSetupRequest,
@@ -111,7 +112,6 @@ def _run_wizard(
     if preset is None:
         config, saved_path = _run_import_wizard(args, roots=roots)
         return config, saved_path, None
-    model = _prompt_model(preset)
     if preset.is_local:
         base_url = _prompt_text(
             "Ollama base URL",
@@ -121,6 +121,7 @@ def _run_wizard(
         base_url = _prompt_required_text("Base URL")
     else:
         base_url = ""
+    model = _prompt_model(preset, base_url=base_url)
     result = _build_interactive_setup(
         args,
         roots=roots,
@@ -182,7 +183,32 @@ def _prompt_setup_preset() -> ProviderSetupPreset | None:
         return get_setup_preset(more_selection.value)
 
 
-def _prompt_model(preset: ProviderSetupPreset) -> str:
+def _prompt_model(preset: ProviderSetupPreset, *, base_url: str = "") -> str:
+    if preset.preset_id == "ollama" and _prompt_confirm(
+        "List installed Ollama models from this endpoint?", default=False
+    ):
+        from openminion.modules.llm.providers.ollama.adapter import OllamaProvider
+
+        try:
+            installed = OllamaProvider().discover_models(base_url)
+        except (LLMCtlError, OSError, RuntimeError, ValueError):
+            print(
+                "Could not list installed models from Ollama; enter a model id instead."
+            )
+        else:
+            if installed:
+                options = {
+                    str(index): SetupSelection(label=name, value=name)
+                    for index, name in enumerate(installed[:20], start=1)
+                }
+                options["c"] = SetupSelection(
+                    label="Enter another model id", value="custom"
+                )
+                choice = _prompt_choice("Choose an installed model:", options)
+                if choice.value != "custom":
+                    return choice.value
+            else:
+                print("No installed models found; enter a model id instead.")
     if preset.discovery_posture == "manual":
         return _prompt_required_text("Model id")
     if len(preset.recommended_models) > 1:
@@ -285,6 +311,13 @@ def _build_interactive_setup(
             env=env_snapshot,
             add_model=bool(getattr(args, "add_model", False)),
             connection_id=str(getattr(args, "connection", "") or ""),
+            supports_images=bool(getattr(args, "supports_images", False)),
+            image_mode=str(getattr(args, "image_mode", "") or ""),
+            image_reader_connection=str(
+                getattr(args, "image_reader_connection", "") or ""
+            ),
+            image_reader_model=str(getattr(args, "image_reader_model", "") or ""),
+            image_purpose=str(getattr(args, "image_purpose", "describe")),
         )
     )
 
@@ -333,6 +366,13 @@ def _build_non_interactive_setup(
                 env=resolve_environment_config().snapshot(),
                 add_model=bool(getattr(args, "add_model", False)),
                 connection_id=str(getattr(args, "connection", "") or ""),
+                supports_images=bool(getattr(args, "supports_images", False)),
+                image_mode=str(getattr(args, "image_mode", "") or ""),
+                image_reader_connection=str(
+                    getattr(args, "image_reader_connection", "") or ""
+                ),
+                image_reader_model=str(getattr(args, "image_reader_model", "") or ""),
+                image_purpose=str(getattr(args, "image_purpose", "describe")),
             )
         )
     except SetupCatalogError as exc:
@@ -356,6 +396,16 @@ def _print_preview(result: ProviderSetupResult) -> None:
         print(f"  base URL: {preview.base_url}")
     if preview.shared_adapter_isolated:
         print("  repair: existing agents remain unchanged")
+    profile = result.config.agents[preview.agent_id]
+    policy = profile.image_input
+    print(f"  image input: {policy.mode if policy else 'disabled'}")
+    if policy and policy.mode == "separate":
+        print(
+            f"  image reader: {policy.connection_id}/{policy.model} ({policy.purpose})"
+        )
+    connection = profile.model_connections.get(result.preset.preset_id, {})
+    if connection.get("image_input", {}).get(preview.model) == "supported":
+        print("  image capability: declared, not provider-verified")
     _print_capability_note(result.preset)
 
 
@@ -407,6 +457,7 @@ def _provider_listing_payload() -> dict[str, Any]:
             {
                 "id": preset.preset_id,
                 "label": preset.display_label,
+                "api_format": preset.api_format_id,
                 "credential_env": preset.credential_env or None,
                 "requires_credential": preset.requires_credential,
                 "base_url": preset.default_base_url or None,
@@ -710,5 +761,29 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--check-provider",
         action="store_true",
         help="Authorize one bounded provider validation request after setup",
+    )
+    setup.add_argument(
+        "--supports-images",
+        action="store_true",
+        help="Declare image support for the selected model (not a live verification)",
+    )
+    setup.add_argument(
+        "--image-mode",
+        choices=("native", "separate", "off"),
+        help="Use the chat model or a separate model to read images",
+    )
+    setup.add_argument(
+        "--image-reader-connection",
+        default="",
+        help="Existing image reader connection id",
+    )
+    setup.add_argument(
+        "--image-reader-model", default="", help="Exact image reader model id"
+    )
+    setup.add_argument(
+        "--image-purpose",
+        choices=("describe", "text"),
+        default="describe",
+        help="Separate reader: visual context or text extraction",
     )
     setup.set_defaults(handler=run_setup, needs_app=False)

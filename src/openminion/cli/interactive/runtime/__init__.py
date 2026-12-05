@@ -28,6 +28,7 @@ from openminion.modules.telemetry.events.catalog import (
 from openminion.base.config.settings import SettingsResolver
 from openminion.modules.brain.tools.lifecycle import register_settings_lifecycle_hooks
 from openminion.modules.storage import is_room_session_key
+from openminion.modules.runtime.project_instructions import resolve_repository_root
 from .agent_sidebar import build_agent_sidebar_items, build_session_sidebar_item
 from .controls import RuntimeControlsMixin
 from .delegation import RuntimeDelegationMixin
@@ -140,19 +141,15 @@ class OpenMinionRuntime(
                 target=self._target,
                 session_id=normalized_session_id,
             )
-            self._session_id = session.id
-            self._sync_conversation_id()
-            self.restore_session_model_selection(session)
-            self.restore_session_permission_posture(session)
-            self._restore_token_usage_accounting()
+            self.bind_session(session.id)
         elif self._prompt_on_resume:
             self._ensure_agent_resolved()
             if normalized_session_id:
-                self._resolve_startup_session(normalized_session_id)
+                self.bind_session(normalized_session_id)
             else:
                 self._refresh_pending_candidate()
         elif normalized_session_id:
-            self._resolve_startup_session(normalized_session_id)
+            self.bind_session(normalized_session_id)
 
     def _select_channel_profile(self) -> object | None:
         config = getattr(self._rt, "config", None)
@@ -306,6 +303,28 @@ class OpenMinionRuntime(
         for record in records:
             messages.extend(self._record_to_chat_messages(record))
         return messages
+
+    def list_session_messages(self, session_id: str, *, limit: int = 500) -> list[Any]:
+        return cast(
+            "list[Any]",
+            self._rt.sessions.list_recent_messages(
+                session_id=session_id,
+                limit=limit,
+            ),
+        )
+
+    def list_session_events(self, session_id: str, *, limit: int = 500) -> list[Any]:
+        return cast(
+            "list[Any]",
+            self._rt.sessions.list_events(
+                session_id=session_id,
+                limit=limit,
+                newest_first=True,
+            ),
+        )
+
+    def session_exists(self, session_id: str) -> bool:
+        return self._rt.sessions.get_session(session_id) is not None
 
     def list_sessions(self, *, scope: str = "all") -> list[SidebarItem]:
         sessions = self._rt.sessions.list_sessions(limit=self._history_limit)
@@ -477,34 +496,12 @@ class OpenMinionRuntime(
                 channel=self._channel,
                 target=self._target,
             )
-            self._session_id = session.id
-            self._sync_conversation_id()
-            self.restore_session_model_selection(session)
-            self.restore_session_permission_posture(session)
-            self._restore_token_usage_accounting()
+            self.bind_session(session.id)
 
     def new_session(self) -> str:
         return self.create_new_session()
 
     def bind_session(self, session_id: str) -> None:
-        self._ensure_agent_resolved()
-        normalized_session_id = str(session_id or "").strip()
-        if not normalized_session_id:
-            raise ValueError("session_id is required")
-        record = self._rt.sessions.resolve_session(
-            agent_id=self.agent_id,
-            channel=self._channel,
-            target=self._target,
-            session_id=normalized_session_id,
-        )
-        self._session_id = record.id
-        self._sync_conversation_id()
-        self.restore_session_model_selection(record)
-        self.restore_session_permission_posture(record)
-        self._project_context_pending = False
-        self._restore_token_usage_accounting()
-
-    def _resolve_startup_session(self, session_id: str) -> None:
         self._ensure_agent_resolved()
         normalized_session_id = str(session_id or "").strip()
         if not normalized_session_id:
@@ -602,7 +599,11 @@ class OpenMinionRuntime(
         inbound_metadata: dict[str, str] | None = None,
         approval_callback: ApprovalCallback | None = None,
         request_id: str | None = None,
+        image_paths: list[str] | None = None,
     ) -> AsyncIterator[str]:
+        from openminion.cli.transport.images import prepare_image_refs
+
+        image_refs = prepare_image_refs(self, image_paths or [])
         timer = phase_timing.ChatPhaseTimer(cold_start=False)
         turn_id = str(request_id or "").strip() or uuid4().hex
         with phase_timing.use_chat_phase_timer(timer):
@@ -613,6 +614,7 @@ class OpenMinionRuntime(
                     inbound_metadata=inbound_metadata,
                     approval_callback=approval_callback,
                     request_id=turn_id,
+                    image_refs=image_refs,
                 ):
                     if str(chunk or ""):
                         phase_timing.mark_active_chat_first_text()
@@ -725,6 +727,7 @@ class OpenMinionRuntime(
         inbound_metadata: dict[str, str] | None,
         approval_callback: ApprovalCallback | None,
         request_id: str | None,
+        image_refs: tuple[str, ...] = (),
     ) -> tuple[dict[str, Any], Callable[..., Any] | None, Callable[..., Any]]:
         kwargs: dict[str, Any] = {
             "channel": self._channel,
@@ -732,6 +735,8 @@ class OpenMinionRuntime(
             "body": text,
             "session_id": self.session_id,
         }
+        if image_refs:
+            kwargs["image_refs"] = image_refs
         stream_handler = getattr(self._gateway, "handle_message_streaming", None)
         if not callable(stream_handler):
             stream_handler = None
@@ -766,6 +771,7 @@ class OpenMinionRuntime(
         inbound_metadata: dict[str, str] | None = None,
         approval_callback: ApprovalCallback | None = None,
         request_id: str | None = None,
+        image_refs: tuple[str, ...] = (),
     ) -> AsyncIterator[str]:
         self._ensure_agent_resolved()
         if not self.is_bound:
@@ -778,6 +784,7 @@ class OpenMinionRuntime(
             inbound_metadata=inbound_metadata,
             approval_callback=policy_approval_callback,
             request_id=request_id,
+            image_refs=image_refs,
         )
         if stream_handler is not None:
             final_text = ""
@@ -964,7 +971,7 @@ class OpenMinionRuntime(
         self._gateway = self._rt.resolve_gateway(self._agent_id)
 
     def _session_metadata_patch(self) -> dict[str, Any]:
-        patch: dict[str, Any] = {}
+        patch: dict[str, Any] = {"repository_root": ""}
         if self.security_lab_required:
             patch.update(
                 lab_required="true",
@@ -972,6 +979,7 @@ class OpenMinionRuntime(
                 cwd="/workspace",
             )
         elif self._working_dir:
+            patch["repository_root"] = resolve_repository_root(self._working_dir) or ""
             patch["working_dir"] = self._working_dir
             patch["workspace_root"] = self._working_dir
             patch["cwd"] = self._working_dir

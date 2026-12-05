@@ -14,6 +14,10 @@ from openminion.modules.brain.act_profiles import fixed_act_profile_from_profile
 from openminion.modules.memory.runtime.consolidation import (
     collect_memory_consolidation_candidates,
 )
+from openminion.modules.memory.surfacing.evidence import (
+    MemoryContextSpan,
+    parse_memory_context_spans,
+)
 from openminion.base.config.core import resolve_default_agent_id
 from openminion.services.agent import _history_role, _resolve_system_prompt
 from openminion.services.agent.constants import PRIOR_TURN_CONTEXT_CHAR_LIMIT
@@ -73,7 +77,6 @@ def _inject_gateway_system_context(
     ctx = str(gateway_system_context or "").strip()
     if not ctx:
         return
-    # PIDF: route gateway_system_context through the typed boundary owner.
     _pidf_emit_boundary_event(
         "gateway_system_context",
         ctx,
@@ -86,6 +89,9 @@ def _inject_gateway_system_context(
     if state_inline is None:
         return
     state_inline["gateway_system_context"] = ctx
+    state_inline.setdefault(STATE_KEY_MODULE_STATE, {})["gateway_memory"] = {
+        "spans": runner._pending_gateway_memory_spans
+    }
     self._write_working_state_inline(
         runner=runner,
         session_id=session_id,
@@ -94,21 +100,12 @@ def _inject_gateway_system_context(
 
 
 def _history_has_memory_context(*, history: list[Message]) -> bool:
-    for item in history:
-        metadata = getattr(item, "metadata", {}) or {}
-        if str(metadata.get("memory_scope", "") or "").strip():
-            return True
-        if (
-            str(metadata.get("context_memory_merged", "") or "").strip().lower()
-            == "true"
-        ):
-            return True
-        if (
-            str(metadata.get("context_memory_dynamic", "") or "").strip().lower()
-            == "true"
-        ):
-            return True
-    return False
+    return any(
+        _metadata_text(item.metadata, "memory_scope")
+        or _metadata_bool(item.metadata, "context_memory_merged")
+        or _metadata_bool(item.metadata, "context_memory_dynamic")
+        for item in history
+    )
 
 
 def _build_runtime_memory_context(
@@ -119,51 +116,26 @@ def _build_runtime_memory_context(
     user_message: str,
     history: list[Message],
 ) -> str:
-    if _history_has_memory_context(history=history):
-        try:
-            runner._pending_memory_context_meta = {}
-        except Exception:  # noqa: BLE001
-            pass
-        return ""
+    runner._pending_memory_context_meta = {}
     memory_api = getattr(runner, "memory_api", None)
-    if memory_api is None:
-        try:
-            runner._pending_memory_context_meta = {}
-        except Exception:  # noqa: BLE001
-            pass
+    if memory_api is None or _history_has_memory_context(history=history):
         return ""
     try:
-        build_context_with_meta = getattr(
-            memory_api, "build_context_with_metadata", None
-        )
-        if callable(build_context_with_meta):
-            context, meta = build_context_with_meta(
+        build_with_meta = getattr(memory_api, "build_context_with_metadata", None)
+        if callable(build_with_meta):
+            context, meta = build_with_meta(
                 session_id=session_id,
                 user_message=user_message,
             )
         else:
-            build_context = getattr(memory_api, "build_context", None)
-            if not callable(build_context):
-                try:
-                    runner._pending_memory_context_meta = {}
-                except Exception:  # noqa: BLE001
-                    pass
-                return ""
-            context = build_context(
+            context = memory_api.build_context(
                 session_id=session_id,
                 user_message=user_message,
             )
             meta = {}
     except Exception:  # noqa: BLE001
-        try:
-            runner._pending_memory_context_meta = {}
-        except Exception:  # noqa: BLE001
-            pass
         return ""
-    try:
-        runner._pending_memory_context_meta = dict(meta or {})
-    except Exception:  # noqa: BLE001
-        pass
+    runner._pending_memory_context_meta = dict(meta or {})
     return str(context or "").strip()
 
 
@@ -174,11 +146,9 @@ def _inject_resume_task_hints(
     session_id: str,
     inbound_metadata: dict[str, str],
 ) -> None:
-    task_id = str(inbound_metadata.get("linked_task_id", "") or "").strip()
-    project_act_profile = str(
-        inbound_metadata.get("project_act_profile", "") or ""
-    ).strip()
-    cron_job_id = str(inbound_metadata.get("cron_job_id", "") or "").strip()
+    task_id = _metadata_text(inbound_metadata, "linked_task_id")
+    project_act_profile = _metadata_text(inbound_metadata, "project_act_profile")
+    cron_job_id = _metadata_text(inbound_metadata, "cron_job_id")
     has_watch_context = _metadata_bool(inbound_metadata, "watch_job")
     has_consolidation_context = _metadata_bool(
         inbound_metadata, "memory_consolidation_job"
@@ -242,6 +212,10 @@ def _metadata_bool(metadata: dict[str, str], key: str) -> bool:
     return str(metadata.get(key, "") or "").strip().lower() == "true"
 
 
+def _metadata_text(metadata: dict[str, str], key: str) -> str:
+    return str(metadata.get(key, "") or "").strip()
+
+
 def _module_state(state_inline: dict[str, Any]) -> dict[str, Any]:
     module_state = state_inline.get(STATE_KEY_MODULE_STATE)
     return module_state if isinstance(module_state, dict) else {}
@@ -254,32 +228,34 @@ def _attach_watch_resume_context(
     cron_job_id: str,
 ) -> None:
     module_state = _module_state(state_inline)
-    raw_tools = str(inbound_metadata.get("watch_allowed_tools", "") or "").strip()
-    watch_turn_kind = (
-        str(inbound_metadata.get("watch_turn_kind", "") or "").strip()
-        or WATCH_TURN_KIND_CHECK
-    )
-    module_state["watch_subscription"] = {
+    raw_tools = _metadata_text(inbound_metadata, "watch_allowed_tools")
+    watch_turn_kind = _metadata_text(inbound_metadata, "watch_turn_kind")
+    write_scope = _metadata_text(inbound_metadata, "watch_write_authorization_scope")
+    subscription = {
         "enabled": True,
-        "turn_kind": watch_turn_kind,
-        "description": str(inbound_metadata.get("watch_description", "") or "").strip(),
-        "alert_condition": str(
-            inbound_metadata.get("watch_alert_condition", "") or ""
-        ).strip(),
-        "profile_id": str(inbound_metadata.get("watch_profile_id", "") or "").strip(),
-        "target_id": str(inbound_metadata.get("watch_target_id", "") or "").strip(),
+        "turn_kind": watch_turn_kind or WATCH_TURN_KIND_CHECK,
+        "description": _metadata_text(inbound_metadata, "watch_description"),
+        "alert_condition": _metadata_text(inbound_metadata, "watch_alert_condition"),
+        "profile_id": _metadata_text(inbound_metadata, "watch_profile_id"),
+        "target_id": _metadata_text(inbound_metadata, "watch_target_id"),
         "allowed_tools": [
             item.strip() for item in raw_tools.split(",") if item.strip()
         ],
         "max_iterations": int(inbound_metadata.get("watch_max_iterations", 3) or 3),
         "timeout_seconds": int(inbound_metadata.get("watch_timeout_seconds", 60) or 60),
         "write_authorized": _metadata_bool(inbound_metadata, "watch_write_authorized"),
-        "write_authorization_scope": str(
-            inbound_metadata.get("watch_write_authorization_scope", "") or ""
-        ).strip(),
+        "write_authorization_scope": write_scope,
         "cron_job_id": cron_job_id,
-        "cron_run_id": str(inbound_metadata.get("cron_run_id", "") or "").strip(),
+        "cron_run_id": _metadata_text(inbound_metadata, "cron_run_id"),
     }
+    if "watch_previous_condition_met" in inbound_metadata:
+        subscription["previous_observation"] = {
+            "summary": _metadata_text(inbound_metadata, "watch_previous_summary"),
+            "condition_met": _metadata_bool(
+                inbound_metadata, "watch_previous_condition_met"
+            ),
+        }
+    module_state["watch_subscription"] = subscription
     state_inline[STATE_KEY_MODULE_STATE] = module_state
 
 
@@ -336,6 +312,12 @@ def _attach_delegation_resume_context(
         ).split(",")
         if item.strip()
     ]
+    if "security_repair_binding" in inbound_metadata:
+        module_state["security_repair_binding"] = inbound_metadata[
+            "security_repair_binding"
+        ]
+    else:
+        module_state.pop("security_repair_binding", None)
     module_state["delegation"] = {
         "enabled": True,
         "parent_context": {
@@ -629,7 +611,9 @@ def _recalled_memory_count_from_runner(
     return len(refs) if isinstance(refs, list) else 0
 
 
-def _collect_system_history_context(*, history: list[Message]) -> str:
+def _collect_system_history_context(
+    *, history: list[Message], spans: list[MemoryContextSpan] | None = None
+) -> str:
     chunks: list[str] = []
     seen: set[str] = set()
     for item in history:
@@ -637,11 +621,16 @@ def _collect_system_history_context(*, history: list[Message]) -> str:
         if role != "system":
             continue
         text = str(getattr(item, "body", "") or "").strip()
-        if not text:
-            continue
-        if text in seen:
+        if not text or text in seen:
             continue
         seen.add(text)
+        if spans is not None:
+            offset = len("\n\n".join(chunks)) + (2 if chunks else 0)
+            spans.extend(
+                parse_memory_context_spans(
+                    item.metadata, context_length=len(text), offset=offset
+                )
+            )
         chunks.append(text)
     return "\n\n".join(chunks).strip()
 

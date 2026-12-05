@@ -486,8 +486,9 @@ def test_local_setup_is_keyless_and_cancellable(
         env=_environment(home_root=home_root, data_root=data_root),
     ) as session:
         _reply(session, "Choose your model provider:", "5")
-        _reply(session, "Model \\[")
         _reply(session, "Ollama base URL")
+        _reply(session, "List installed Ollama models", "n")
+        _reply(session, "Model \\[")
         _reply(session, r"Save this configuration\? \[Y/n\]:", "n")
         transcript = session.wait_for_after(
             "Setup cancelled; configuration not written.",
@@ -580,7 +581,7 @@ def test_hosted_more_menu_back_and_cancel_stays_readable_at_80_columns(
     write_transcript(artifact_root(tmp_path), "onboarding-more-back-cancel", transcript)
 
 
-def test_hosted_minimax_setup_lists_all_recommended_models(
+def test_hosted_minimax_setup_uses_current_recommended_model(
     tmp_path: Path,
     python_bin: Path,
     openminion_root: Path,
@@ -606,7 +607,7 @@ def test_hosted_minimax_setup_lists_all_recommended_models(
         ),
     ) as session:
         _reply(session, "Choose your model provider:", "4")
-        _reply(session, "Choose a recommended model", "2")
+        _reply(session, r"Model \[MiniMax-M3\.1-Flash\]:")
         _reply(session, r"Save this configuration\? \[Y/n\]:")
         _reply(
             session,
@@ -621,10 +622,8 @@ def test_hosted_minimax_setup_lists_all_recommended_models(
 
     payload = json.loads(config_path.read_text(encoding="utf-8"))
     assert payload["agents"]["openminion"]["provider"] == "openai"
-    assert payload["providers"]["openai"]["model"] == "MiniMax-M2.7-highspeed"
-    assert "MiniMax-M2.7 (recommended)" in transcript
-    assert "MiniMax-M2.7-highspeed (recommended)" in transcript
-    assert "model: MiniMax-M2.7-highspeed [recommended]" in transcript
+    assert payload["providers"]["openai"]["model"] == "MiniMax-M3.1-Flash"
+    assert "model: MiniMax-M3.1-Flash [recommended]" in transcript
     assert fixture_key not in transcript
     assert fixture_key not in config_path.read_text(encoding="utf-8")
     _assert_owner_only(config_path)
@@ -652,8 +651,9 @@ def test_local_ollama_check_failure_does_not_claim_readiness(
         env=_environment(home_root=home_root, data_root=data_root),
     ) as session:
         _reply(session, "Choose your model provider:", "5")
-        _reply(session, "Model \\[")
         _reply(session, "Ollama base URL", "http://127.0.0.1:1")
+        _reply(session, "List installed Ollama models", "n")
+        _reply(session, "Model \\[")
         _reply(session, r"Save this configuration\? \[Y/n\]:")
         _reply(session, r"Test Ollama now\? \[Y/n\]:", "y")
         transcript = session.wait_for_after(
@@ -696,8 +696,9 @@ def test_local_ollama_check_can_be_declined_after_config_is_saved(
         env=_environment(home_root=home_root, data_root=data_root),
     ) as session:
         _reply(session, "Choose your model provider:", "5")
-        _reply(session, "Model \\[")
         _reply(session, "Ollama base URL")
+        _reply(session, "List installed Ollama models", "n")
+        _reply(session, "Model \\[")
         _reply(session, r"Save this configuration\? \[Y/n\]:")
         _reply(session, r"Test Ollama now\? \[Y/n\]:", "n")
         transcript = session.wait_for_after(
@@ -745,12 +746,13 @@ def test_local_ollama_check_can_verify_against_fixture_server(
             ),
         ) as session:
             _reply(session, "Choose your model provider:", "5")
+            _reply(session, "Ollama base URL", base_url)
+            _reply(session, "List installed Ollama models", "n")
             _reply(
                 session,
                 "Model \\[",
                 "qwen2.5:14b",
             )
-            _reply(session, "Ollama base URL", base_url)
             _reply(session, r"Save this configuration\? \[Y/n\]:")
             _reply(session, r"Test Ollama now\? \[Y/n\]:", "y")
             session.wait_for_after("Entering OpenMinion", offset=0, timeout=120)
@@ -893,8 +895,9 @@ def test_setup_cancellation_after_write_preserves_saved_truth(
         env=_environment(home_root=home_root, data_root=data_root),
     ) as session:
         _reply(session, "Choose your model provider:", "5")
-        _reply(session, "Model \\[")
         _reply(session, "Ollama base URL")
+        _reply(session, "List installed Ollama models", "n")
+        _reply(session, "Model \\[")
         _reply(session, r"Save this configuration\? \[Y/n\]:")
         session.wait_for_after(
             r"Test Ollama now\? \[Y/n\]:",
@@ -964,7 +967,7 @@ def test_setup_repairs_shared_adapter_without_changing_existing_agent(
         ),
     ) as session:
         _reply(session, "Choose your model provider:", "4")
-        _reply(session, "Choose a recommended model", "1")
+        _reply(session, r"Model \[MiniMax-M3\.1-Flash\]:")
         _reply(session, r"Save this configuration\? \[Y/n\]:")
         _reply(
             session,
@@ -982,7 +985,7 @@ def test_setup_repairs_shared_adapter_without_changing_existing_agent(
     assert payload["providers"]["openai"]["model"] == "gpt-4.1-mini"
     assert (
         payload["agents"]["minimax-agent"]["provider_config_overrides"]["model"]
-        == "MiniMax-M2.7"
+        == "MiniMax-M3.1-Flash"
     )
     assert "repair: existing agents remain unchanged" in transcript
     assert "provider: MiniMax" in transcript
@@ -1028,7 +1031,7 @@ def test_provider_listing_is_width_safe(
     assert "API format: openai-compatible" in transcript
     assert "Credential: MINIMAX_API_KEY" in transcript
     assert "Endpoint: https://api.minimax.io/v1" in transcript
-    assert "Recommended models: MiniMax-M2.7" in transcript
+    assert "Recommended models: MiniMax-M3.1-Flash" in transcript
     write_transcript(
         artifact_root(tmp_path),
         f"onboarding-provider-list-{cols}",

@@ -32,6 +32,46 @@ def test_observer_skips_testpypi_tags_before_publication_approval():
         )
 
 
+def test_one_time_source_recovery_still_requires_protected_dispatch_and_producer_wheel():
+    workflow = (
+        Path(__file__).resolve().parents[2] / ".github/workflows/runtime-manifests.yml"
+    ).read_text()
+    for marker in (
+        "recover_source_run:",
+        "needs.validate-dispatch.result == 'success'",
+        "source recovery requires only a positive producer run ID",
+        "run-id: ${{ inputs.recover_source_run || github.event.workflow_run.id }}",
+        "--producer-wheel",
+        "environment: runtime-publication",
+    ):
+        assert marker in workflow
+
+    commit = "19ec40cdaf11871d01e99fa677cbf27225f16a37"
+    recovery_tag = "v" + ".".join(("0", "1", "25"))
+    environment = {
+        "protection_rules": [{"type": "required_reviewers", "reviewers": [{"id": 1}]}],
+        "deployment_branch_policy": {"protected_branches": True},
+    }
+    run = {
+        "path": ".github/workflows/release.yml",
+        "event": "workflow_dispatch",
+        "conclusion": "success",
+        "head_repository": {"full_name": "openminion/openminion"},
+        "head_sha": "b" * 40,
+        "head_branch": "main",
+        "run_attempt": 1,
+    }
+    jobs = [
+        {"name": "Publish to PyPI (final release tags, gated)", "conclusion": "success"}
+    ]
+    verify_producer(environment, run, jobs, commit, commit, recovery_tag, 1)
+    with pytest.raises(ValueError, match="untrusted"):
+        verify_producer(environment, run, jobs, commit, commit, "v0.1.26", 1)
+    run["head_branch"] = "dev"
+    with pytest.raises(ValueError, match="untrusted"):
+        verify_producer(environment, run, jobs, commit, commit, recovery_tag, 1)
+
+
 def test_final_release_requests_exact_development_and_signed_runtime_builds():
     workflow = (
         Path(__file__).resolve().parents[2]

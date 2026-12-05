@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import closing
+import sqlite3
 import sys
 from typing import Any
 
@@ -10,6 +11,11 @@ from openminion.base.config import resolve_agent_config
 from openminion.cli.config import load_cli_manager_from_args
 from openminion.cli.parser.flags import add_json_output_flag
 from openminion.cli.presentation.json_output import print_json_payload
+from openminion.cli.presentation.session_timeline import (
+    build_timeline,
+    render_timeline,
+    timeline_payload,
+)
 from openminion.modules.artifact.config import from_base_config
 from openminion.modules.artifact.control import ArtifactCtl
 from openminion.modules.session.schemas import ContinuationError
@@ -40,15 +46,66 @@ def _session_turn_usage_display(args: Any, agent_id: str) -> str:
     return str(resolve_agent_config(config, agent_id).turn_usage_display)
 
 
+def _resolve_continuation_source(
+    store: Any,
+    *,
+    source_session_id: str,
+    agent_id: str,
+    last: bool,
+    target_session_id: str,
+) -> tuple[str, str] | None:
+    if last:
+        rows = store.list_sessions(
+            filters={"status": "active"},
+            limit=1,
+            agent_id=agent_id or None,
+        )
+        if not rows:
+            print(
+                "openminion sessions continue: no active sessions found",
+                file=sys.stderr,
+            )
+            return None
+        row = rows[0]
+        source_session_id = str(row.get("session_id", "") or "").strip()
+        if not source_session_id:
+            print(
+                "openminion sessions continue: active session has no session_id",
+                file=sys.stderr,
+            )
+            return None
+        if not agent_id:
+            agent_id = str(row.get("active_agent_id", "") or "").strip()
+            if not agent_id:
+                print(
+                    "openminion sessions continue: active session has no active agent; pass --agent",
+                    file=sys.stderr,
+                )
+                return None
+    if target_session_id and target_session_id == source_session_id:
+        print(
+            "openminion sessions continue: target session must differ from source",
+            file=sys.stderr,
+        )
+        return None
+    return source_session_id, agent_id
+
+
 def run_sessions_continue(args) -> int:
     source_session_id = str(getattr(args, "source_session_id", "") or "").strip()
     target_session_id = str(getattr(args, "target_session", "") or "").strip()
     agent_id = str(getattr(args, "agent", "") or "").strip()
+    last = bool(getattr(args, "last", False))
     dry_run = bool(getattr(args, "dry_run", False))
     output_json = bool(getattr(args, "output_json", False))
-    if not source_session_id or not agent_id:
+    if (
+        (source_session_id and last)
+        or (not source_session_id and not last)
+        or (source_session_id and not agent_id)
+    ):
         print(
-            "openminion sessions continue: source session and --agent are required",
+            "openminion sessions continue: pass a source session with --agent, "
+            "or use --last without a source session",
             file=sys.stderr,
         )
         return 2
@@ -64,6 +121,16 @@ def run_sessions_continue(args) -> int:
 
         store = resolve_session_continuation_store(runtime)
         owned_store = getattr(runtime, "session_continuation_store", None) is None
+        resolved = _resolve_continuation_source(
+            store,
+            source_session_id=source_session_id,
+            agent_id=agent_id,
+            last=last,
+            target_session_id=target_session_id,
+        )
+        if resolved is None:
+            return 2
+        source_session_id, agent_id = resolved
         service = SessionContinuationService(
             store,
             telemetry_sink=continuation_telemetry_sink(
@@ -239,6 +306,9 @@ def run_sessions_delete(args) -> int:
 
     try:
         with closing(runtime), ArtifactCtl(artifact_config) as artifactctl:
+            session = runtime.sessions.get_session(session_id)
+            if session is not None:
+                artifactctl.revoke_session_images(session.image_scope)
             deleted = bool(runtime.sessions.delete_session(session_id))
             artifactctl.ref_remove_owner("session", session_id)
     except Exception as exc:
@@ -331,6 +401,62 @@ def run_sessions_show(args) -> int:
         )
         if context["summary_short"]:
             print(f"Summary: {context['summary_short']}")
+    return 0
+
+
+_TIMELINE_ERRORS = (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError)
+
+
+def run_sessions_timeline(args: Any) -> int:
+    session_id = str(getattr(args, "session_id", "") or "").strip()
+    if not session_id:
+        print("openminion sessions timeline: missing session id", file=sys.stderr)
+        return 2
+
+    limit = min(5000, max(1, int(getattr(args, "limit", 500))))
+    output_json = bool(getattr(args, "output_json", False))
+
+    try:
+        runtime = _load_session_storage(args)
+    except _TIMELINE_ERRORS as exc:
+        print(f"openminion sessions timeline: {exc}", file=sys.stderr)
+        return 1
+
+    try:
+        if runtime.sessions.get_session(session_id) is None:
+            print(
+                f"openminion sessions timeline: unknown session {session_id!r}",
+                file=sys.stderr,
+            )
+            return 1
+        entries = build_timeline(
+            messages=runtime.sessions.list_recent_messages(
+                session_id=session_id,
+                limit=limit,
+            ),
+            events=runtime.sessions.list_events(
+                session_id=session_id,
+                limit=limit,
+                newest_first=True,
+            ),
+        )
+    except _TIMELINE_ERRORS as exc:
+        print(
+            f"openminion sessions timeline: could not read timeline: {exc}",
+            file=sys.stderr,
+        )
+        return 1
+    finally:
+        runtime.close()
+
+    total = len(entries)
+    latest = entries[-limit:]
+    if output_json:
+        print_json_payload(
+            timeline_payload(session_id=session_id, entries=latest, total=total)
+        )
+    else:
+        print(render_timeline(session_id=session_id, entries=latest, total=total))
     return 0
 
 
@@ -459,9 +585,30 @@ def _register_lifecycle_commands(sessions_subcommands: Any) -> None:
     )
 
 
+def _register_timeline_command(sessions_subcommands: Any) -> None:
+    timeline = sessions_subcommands.add_parser(
+        "timeline", help="Show a compact event timeline for a session"
+    )
+    timeline.add_argument("session_id", help="Session id to inspect")
+    timeline.add_argument(
+        "--limit",
+        type=int,
+        default=500,
+        help="Show at most N recent messages and events (default 500, max 5000)",
+    )
+    add_json_output_flag(
+        timeline,
+        dest="output_json",
+        help_text="Emit timeline JSON",
+    )
+    timeline.set_defaults(handler=run_sessions_timeline, needs_app=False)
+
+
 def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     sessions_cmd = subparsers.add_parser(
-        "sessions", help="Session browser and management"
+        "sessions",
+        aliases=("session",),
+        help="Session browser and management",
     )
     sessions_subcommands = sessions_cmd.add_subparsers(
         dest="sessions_command", required=True
@@ -483,6 +630,7 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         sessions_list_cmd, dest="output_json", help_text="Emit JSON array"
     )
     sessions_list_cmd.set_defaults(handler=run_sessions_list, needs_app=False)
+    _register_timeline_command(sessions_subcommands)
     _register_lifecycle_commands(sessions_subcommands)
 
     sessions_delete_cmd = sessions_subcommands.add_parser(
@@ -498,9 +646,19 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
 
     sessions_continue_cmd = sessions_subcommands.add_parser(
         "continue",
-        help="Continue explicit source-session state into an empty target",
+        help="Continue a session's state into an empty target",
     )
-    sessions_continue_cmd.add_argument("source_session_id", help="Source session id")
+    sessions_continue_cmd.add_argument(
+        "source_session_id",
+        nargs="?",
+        default="",
+        help="Source session id (omit with --last)",
+    )
+    sessions_continue_cmd.add_argument(
+        "--last",
+        action="store_true",
+        help="Continue the most recent active session",
+    )
     sessions_continue_cmd.add_argument(
         "--target-session",
         default=None,
@@ -508,8 +666,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     sessions_continue_cmd.add_argument(
         "--agent",
-        required=True,
-        help="Target agent id; must match the source agent in v1",
+        default="",
+        help="Target agent id; required with a source, inferred with --last",
     )
     sessions_continue_cmd.add_argument(
         "--dry-run",

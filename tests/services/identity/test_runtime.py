@@ -1855,6 +1855,35 @@ class IdentityRuntimeInjectionTests(unittest.TestCase):
                 service._identityctl.get_profile("invalid")
             )
 
+    def test_sync_startup_yaml_profiles_validates_before_missing_source_removal(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "identity-root"
+            source = root / "openminion" / "profile.yaml"
+            _write_profile_yaml(source, mission="Stored canonical mission.")
+            invalid = root / "invalid" / "profile.yaml"
+            invalid.parent.mkdir(parents=True)
+            invalid.write_text("role: [invalid", encoding="utf-8")
+            config = OpenMinionConfig()
+            _csc_install_default_agent(config)  # type: ignore[attr-defined]
+            config.identity.root = str(root)
+            service = self._build_service_without_identity_init(config=config)
+            service._identityctl = IdentityCtl(  # noqa: SLF001
+                store=SQLiteIdentityStore(sqlite_path=str(Path(tmp) / "identity.db"))
+            )
+            service._identityctl.load_profiles_from_path(source)  # noqa: SLF001
+            source.unlink()
+
+            with self.assertRaises(ValueError):
+                service._sync_startup_yaml_profiles()  # noqa: SLF001
+
+            stored = service._identityctl.get_profile("openminion")  # noqa: SLF001
+            self.assertIsNotNone(stored)
+            if stored is None:  # pragma: no cover
+                self.fail("expected stored profile")
+            self.assertEqual(stored.role.mission, "Stored canonical mission.")
+
     def test_sync_startup_yaml_profiles_removes_missing_current_canonical_source(
         self,
     ) -> None:
@@ -1949,6 +1978,28 @@ class IdentityRuntimeInjectionTests(unittest.TestCase):
             if second_row is None:  # pragma: no cover
                 self.fail("expected profile after second startup sync")
             self.assertEqual(second_row.updated_at, first_row.updated_at)
+
+    def test_refresh_identity_runtime_state_clears_removed_profile_state(self) -> None:
+        config = OpenMinionConfig()
+        _csc_install_default_agent(config)  # type: ignore[attr-defined]
+        service = self._build_service_without_identity_init(config=config)
+        service._identityctl = IdentityCtl(  # noqa: SLF001
+            store=SQLiteIdentityStore(sqlite_path=":memory:")
+        )
+        service._identity_tool_filter = {"allowed_tools": ["file.read"]}  # noqa: SLF001
+        service._last_identity_snippet = SimpleNamespace(text="stale")  # noqa: SLF001
+        service._identity_llm_policy_ref = "llm_policy:stale"  # noqa: SLF001
+        service._identity_llm_policy_ref_enforced = True  # noqa: SLF001
+        security_policy = Mock()
+        service._security_policy = security_policy  # noqa: SLF001
+
+        service._refresh_identity_runtime_state()  # noqa: SLF001
+
+        self.assertIsNone(service._identity_tool_filter)  # noqa: SLF001
+        self.assertIsNone(service._last_identity_snippet)  # noqa: SLF001
+        self.assertEqual(service._identity_llm_policy_ref, "")  # noqa: SLF001
+        self.assertFalse(service._identity_llm_policy_ref_enforced)  # noqa: SLF001
+        security_policy.update_identity_constraints.assert_called_once_with([])
 
     def test_resolve_identity_db_path_defaults_to_runtime_identity_db_name(
         self,

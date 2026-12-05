@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from openminion.modules.artifact.models import ImageInputContext
+
+
 from threading import Lock
 from typing import Any, Callable, Literal, Mapping
 
@@ -139,6 +142,7 @@ class BrainRunner:
         self._lgmh_hydrated_sessions: set[str] = set()
         self._pending_run_trigger: str | None = None
         self._pending_gateway_system_context: str | None = None
+        self._pending_gateway_memory_spans: list[dict[str, Any]] = []
         self._trace_id = trace_id or new_uuid()
         self._call_order_tracker: dict[str, dict[str, Any]] = {}
         self._progress_callback: Callable[[PhaseStatus], None] | None = None
@@ -528,6 +532,7 @@ class BrainRunner:
         trigger: str = "user_input",
         runtime_session_id: str | None = None,
         runtime_conversation_id: str | None = None,
+        image_input: ImageInputContext | None = None,
         root_turn_id: str | None = None,
         capture_event_id: str | None = None,
         capture_id: str | None = None,
@@ -575,6 +580,7 @@ class BrainRunner:
                 trigger=trigger,
                 capture_identity=identity,
                 runtime_conversation_id=runtime_conversation_id,
+                image_input=image_input,
             )
             self._emit_brain_operation(
                 session_id=session_id,
@@ -624,6 +630,7 @@ class BrainRunner:
         capability_category: str | None = None,
         capture_identity: CaptureIdentity | None = None,
         runtime_conversation_id: str | None = None,
+        image_input: ImageInputContext | None = None,
         progress_callback: Callable[[PhaseStatus], None] | None = None,
     ) -> StepOutput:
         previous_callback = self._progress_callback
@@ -662,6 +669,7 @@ class BrainRunner:
                     capability_category=capability_category,
                     capture_identity=identity,
                     runtime_conversation_id=runtime_conversation_id,
+                    image_input=image_input,
                 )
             if not run_owns_turn_outcome:
                 turn_id = (

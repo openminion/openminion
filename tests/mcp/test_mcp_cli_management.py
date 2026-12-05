@@ -160,21 +160,76 @@ def test_mcp_import_read_decode_error(tmp_path: Path, capsys) -> None:
 
 
 def test_mcp_import_failure_leaves_existing_config_unchanged(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openminion.cli.commands import mcp as mcp_commands
+
+    writable_calls: list[object] = []
+
+    def _unexpected_writable_manager(args):
+        writable_calls.append(args)
+        raise AssertionError("_load_writable_config_manager should not be called")
+
+    monkeypatch.setattr(
+        mcp_commands, "_load_writable_config_manager", _unexpected_writable_manager
+    )
+
+    config = tmp_path / "openminion.json"
+    config_bytes = b'{"version": 1, "runtime": {"mcp_servers": []}}\n'
+    config.write_bytes(config_bytes)
+
+    missing = tmp_path / "missing.json"
+    bad_utf8 = tmp_path / "bad_utf8.json"
+    bad_utf8.write_bytes(b"\x80abc")
+    broken = tmp_path / "broken.json"
+    broken.write_text('{"mcpServers": {', encoding="utf-8")
+
+    for source, expected_code in (
+        (missing, "SOURCE_NOT_FOUND"),
+        (bad_utf8, "SOURCE_READ_ERROR"),
+        (broken, "INVALID_SOURCE"),
+    ):
+        assert (
+            run_mcp(_args("import", config=str(config), source=str(source), write=True))
+            == 1
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["ok"] is False
+        assert payload["error"]["code"] == expected_code
+        assert config.read_bytes() == config_bytes
+        assert writable_calls == []
+
+
+def test_mcp_import_cli_main_preserves_read_parse_and_semantic_boundaries(
     tmp_path: Path, capsys
 ) -> None:
-    config = tmp_path / "openminion.json"
-    config_content = '{"version": 1, "runtime": {"mcp_servers": []}}\n'
-    config.write_text(config_content, encoding="utf-8")
-    missing = tmp_path / "missing.json"
+    from openminion.cli.main import main as cli_main
 
-    assert (
-        run_mcp(_args("import", config=str(config), source=str(missing), write=True))
-        == 1
-    )
-    payload = json.loads(capsys.readouterr().out)
+    missing = tmp_path / "missing.json"
+    assert cli_main(["mcp", "import", "--from", str(missing)]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    payload = json.loads(captured.out)
     assert payload["ok"] is False
     assert payload["error"]["code"] == "SOURCE_NOT_FOUND"
-    assert config.read_text(encoding="utf-8") == config_content
+
+    list_payload = tmp_path / "list.json"
+    list_payload.write_text("[]", encoding="utf-8")
+    with pytest.raises(SystemExit) as list_exc:
+        cli_main(["mcp", "import", "--from", str(list_payload)])
+    assert list_exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip()
+
+    bad_servers = tmp_path / "bad_servers.json"
+    bad_servers.write_text('{"mcpServers": "not-an-object"}', encoding="utf-8")
+    with pytest.raises(SystemExit) as servers_exc:
+        cli_main(["mcp", "import", "--from", str(bad_servers)])
+    assert servers_exc.value.code == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.strip()
 
 
 def test_mcp_list_and_validate_config(tmp_path: Path, capsys) -> None:

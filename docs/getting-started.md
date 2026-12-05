@@ -1,12 +1,41 @@
 # OpenMinion Getting Started
 
 Status: active
-Last updated: 2026-09-06
+Last updated: 2026-11-21
 
-Purpose: give contributors and automation authors a package-local bootstrap and
-execution summary for work inside the `openminion` repo.
+Purpose: give users a working install and give contributors a package-local
+bootstrap and execution summary for work inside the `openminion` repo.
 
-## Fast bootstrap
+## Quickstart for users
+
+An installed package needs no manually managed virtualenv and no checkout:
+`pipx` and `uv tool install` each place OpenMinion in an isolated environment of
+their own. Run commands from the workspace you intend to work in.
+
+```bash
+pipx install openminion        # or: uv tool install openminion
+openminion
+```
+
+The first bare launch enters setup only when no configuration resolves; an
+existing config is reused and setup is skipped. Setup needs an interactive
+terminal, and without one the command exits with its remediation line instead of
+prompting. On the default root it writes `~/.openminion/agents.json`;
+`--home-root` or `--config` changes that canonical path. After writing, the
+setup doctor must pass, and the provider connection check is optional. Declining
+that check still enters the interactive CLI with the connection untested. A
+requested check that fails, cancellation, or `--no-chat` prevents entry;
+cancelling exits 130. To upgrade later, use whichever tool installed it:
+
+```bash
+pipx upgrade openminion        # or: uv tool upgrade openminion
+```
+
+Everything below this point describes working inside a checkout. Skip to
+[First run](#first-run) for the installed-package guidance, which does not
+require any of it.
+
+## Fast bootstrap (contributors)
 
 ```bash
 python3.11 -m venv .venv
@@ -246,7 +275,7 @@ openminion setup --list-providers
 openminion setup --list-providers --json
 ```
 
-The JSON form reports each provider's ID, label, credential environment
+The JSON form reports each provider's ID, label, API format, credential environment
 variable, credential requirement, default base URL, and ordered recommended
 models. Listing providers does not make a provider request.
 
@@ -282,6 +311,10 @@ openminion setup --provider cortensor-router --agent cortensor-router --no-focus
 
 The local `ollama` preset needs no credential and defaults to the local Ollama
 endpoint.
+After choosing the endpoint, setup can optionally list installed models from
+Ollama. Declining or failing that check leaves manual model entry available.
+`openminion status readiness` reports the configured Ollama path as
+`unverified`; a saved config does not prove that the server or model responds.
 
 `/v1/models` is useful for diagnostics, but it does not prove inference
 readiness. Add `--check-provider` only when a quota-consuming text request is
@@ -344,8 +377,14 @@ Append, external effects and partial readbacks do not receive this recovery.
 File tools preserve newline bytes outside edited spans and reject invalid UTF-8
 content before modifying a file. `file.read_range` counts the actual file and
 rejects a start beyond EOF. `file.search` supports search-root-relative globs
-and marks incomplete results as truncated. `file.trash` uses the native trash
-facility through Send2Trash and never substitutes permanent deletion. Native
+and marks incomplete results as truncated. `file.mkdir` creates one directory, and
+creates missing parents only when `parents` is set; `file.copy` copies one file's
+contents to a new path and refuses an existing destination unless `overwrite` is set,
+with the refusal enforced when the destination is created. Both resolve through the
+shared path policy before the backend, so a symlinked source is followed to its
+target; neither tool adds a separate symlink policy.
+`file.trash` uses the native trash facility through Send2Trash and never substitutes
+permanent deletion. Native
 file/directory recovery is verified on macOS; Windows and Linux recovery still
 require platform-specific qualification. The memory backend rejects trash
 without removing content because it has no recoverable trash facility.
@@ -467,13 +506,14 @@ Before substantial code changes, read:
 
 Preferred PR shape:
 
-1. short, GitHub-native title,
+1. short, descriptive `<type>(<scope>): <summary>` title using the type that
+   describes the landed change,
 2. flat line-item bullets that summarize what changed,
 3. plain `Validation` label followed by exact command bullets.
 
 Example:
 
-`Add package-local workspace sync helpers`
+`feat(workspace): add package-local workspace sync helpers`
 
 - add typed workspace sync planning
 - add explicit apply/status helpers

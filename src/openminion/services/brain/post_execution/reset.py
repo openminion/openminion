@@ -20,7 +20,10 @@ from openminion.modules.brain.runner.tick.context import (
 from openminion.modules.brain.schemas import WorkingState
 
 from .contracts import _MissionResetPreview, _TurnResetPreservation
-from openminion.modules.brain.constants import STATE_KEY_TASK_BACKED_RESUME
+from openminion.modules.brain.constants import (
+    STATE_KEY_MODULE_STATE,
+    STATE_KEY_TASK_BACKED_RESUME,
+)
 
 BRAIN_BRIDGE_CONFIRMATION_RESET_PRESERVED_EVENT = (
     "brain.bridge.confirmation_reset_preserved"
@@ -317,6 +320,7 @@ def _base_turn_reset_state(
     updated["recent_artifacts"] = []
     updated["reflection_backlog"] = []
     updated["gateway_system_context"] = ""
+    updated.setdefault(STATE_KEY_MODULE_STATE, {}).pop("gateway_memory", None)
     updated["resume_task_id_hint"] = None
     updated["resume_cron_job_id_hint"] = None
     updated["memory_candidates"] = []
@@ -693,8 +697,9 @@ def _reset_state_for_new_input(
     session_id: str,
     user_input: str,
     inbound_metadata: dict[str, Any] | None = None,
+    has_images: bool = False,
 ) -> None:
-    if not user_input.strip():
+    if not user_input.strip() and not has_images:
         return
     state_inline = self._latest_working_state_inline(
         runner=runner,
