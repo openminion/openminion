@@ -35,6 +35,11 @@ def is_turn_deadline_elapsed() -> bool:
     return deadline is not None and monotonic() >= deadline
 
 
+def current_turn_cancel_events() -> tuple[Event, ...]:
+    """Return the cancellation events that bound the inherited turn."""
+    return _turn_cancellations.get()
+
+
 def raise_if_cancelled() -> None:
     """Stop work inherited from a cancelled turn, including nested SDK calls."""
     if (
@@ -110,6 +115,7 @@ def run_async_compat(coro: Coroutine[Any, Any, _T]) -> _T:
 
 __all__ = [
     "await_with_cancel",
+    "current_turn_cancel_events",
     "is_turn_deadline_elapsed",
     "raise_if_cancelled",
     "remaining_turn_timeout",

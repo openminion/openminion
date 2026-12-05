@@ -12,7 +12,7 @@ from openminion.modules.brain.diagnostics.status import (
     phase_status_from_runtime,
     phase_status_payload,
 )
-from openminion.modules.runtime import audit as runtime_audit
+from openminion.modules.runtime import audit as runtime_audit, live_turn_control
 from openminion.base.runtime.constants import (
     RUNTIME_TURN_STATUS_CANCELLED,
     RUNTIME_TURN_STATUS_COMPLETED,
@@ -147,6 +147,7 @@ class AgentRuntimeManager:
         self._lock = RLock()
         self._instances: OrderedDict[str, _AgentInstance] = OrderedDict()
         self._traces: dict[str, TurnHandle] = {}
+        self._terminal_traces: OrderedDict[str, None] = OrderedDict()
         self._limiter = _ConcurrencyLimiter(self._max_global_concurrency)
         self._stop_event = Event()
         self._started = False
@@ -761,7 +762,7 @@ class AgentRuntimeManager:
             instance.last_used_at = _utc_now_iso()
             if instance.agent_id in self._instances:
                 self._instances.move_to_end(instance.agent_id)
-            self._traces.pop(request.trace_id, None)
+            live_turn_control.record_terminal_trace(self, request.trace_id)
         self._emit(
             f"runtime.turn.{status}",
             {
