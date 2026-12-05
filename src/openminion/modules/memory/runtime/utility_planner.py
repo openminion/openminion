@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from openminion.base.memory_scope import session_scope
 from openminion.modules.memory.constants import (
     MEMORY_UTILITY_DISPOSITION_NEEDS_MORE_EVIDENCE,
     MEMORY_UTILITY_DISPOSITION_REVIEW_ARCHIVE,
@@ -108,7 +109,7 @@ def stage_utility_plan(plan: UtilityPlan, service: Any) -> UtilityPlan:
     staged_items: list[UtilityPlanItem] = []
     for item in plan.items:
         candidate_id = service.stage_candidate(
-            scope=f"session:{plan.source_run_id}",
+            scope=session_scope(plan.source_run_id),
             record_type="fact",
             title=f"Memory utility review: {item.case_id}",
             content={

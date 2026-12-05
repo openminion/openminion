@@ -3,6 +3,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Mapping
 
+from openminion.base.memory_scope import session_scope
 from openminion.api.core.lifecycle import close_runtime_session
 from openminion.base.config import RunProfileOverrides
 from openminion.base.config.action_policy import (
@@ -681,7 +682,7 @@ class RuntimeControlsMixin:
     def _memory_report_scopes(self) -> list[str]:
         scopes: list[str] = []
         if self.is_bound and self.session_id:
-            scopes.append(f"session:{self.session_id}")
+            scopes.append(session_scope(self.session_id))
         agent_id = str(getattr(self, "agent_id", "") or "").strip()
         if agent_id:
             scopes.append(f"agent:{agent_id}")

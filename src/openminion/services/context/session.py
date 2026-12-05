@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, List
 from uuid import uuid4
 
+from openminion.base.memory_scope import session_scope
 from openminion.base.config import OpenMinionConfig
 from openminion.base.types import Message
 from openminion.modules.context.budget import (
@@ -850,7 +851,7 @@ def _ingest_compacted_messages(
                     source_type="episode",
                     source_ref=source_ref,
                     text=text,
-                    scope=f"session:{session_id}",
+                    scope=session_scope(session_id),
                     tags=["session", "compact", "turn-pair"],
                     created_at=created_at,
                 )
@@ -872,7 +873,7 @@ def _ingest_compacted_messages(
                     source_type="episode",
                     source_ref=source_ref,
                     text=text,
-                    scope=f"session:{session_id}",
+                    scope=session_scope(session_id),
                     tags=["session", "compact"],
                     created_at=msg.created_at,
                 )
