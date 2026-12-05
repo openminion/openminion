@@ -767,6 +767,7 @@ class BrainRunner:
         duration_ms: int | None = None,
         ok: bool | None = None,
         content: str = "",
+        reason_code: str = "",
     ) -> None:
         """Emit tool progress event helper."""
         callback = self._progress_callback
@@ -795,6 +796,7 @@ class BrainRunner:
             payload["ok"] = ok_value
             payload["state"] = "ok" if ok_value else "error"
             payload["content"] = str(content or "")
+            payload["reason_code"] = str(reason_code or "").strip()
             if duration_ms is not None:
                 try:
                     payload["duration_ms"] = int(duration_ms)

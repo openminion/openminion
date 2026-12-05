@@ -899,6 +899,8 @@ def finalize_tool_result(
         provider="tool",
         tool_name=prepared_dispatch.tool_name,
     )
+    error_details = normalized.error.details if normalized.error is not None else {}
+    is_success = normalized.status == BRAIN_ACTION_STATUS_SUCCESS
     if job is None:
         logger.emit(
             "tool.completed",
@@ -910,9 +912,7 @@ def finalize_tool_result(
             trace_id=state.trace_id,
             artifact_refs=[a.ref for a in normalized.artifact_refs],
             memory_refs=normalized.memory_refs,
-            status="ok"
-            if normalized.status == BRAIN_ACTION_STATUS_SUCCESS
-            else "error",
+            status="ok" if is_success else "error",
             error=normalized.error.model_dump(mode="json")
             if normalized.error
             else None,
@@ -926,8 +926,9 @@ def finalize_tool_result(
                     args=prepared_dispatch.validated_args,
                     call_id=prepared_dispatch.command_id,
                     duration_ms=raw_result.timing.get("duration_ms"),
-                    ok=(normalized.status == BRAIN_ACTION_STATUS_SUCCESS),
+                    ok=is_success,
                     content=normalized.summary,
+                    reason_code=str((error_details or {}).get("reason_code") or ""),
                 )
             except Exception:
                 pass
@@ -943,7 +944,6 @@ def finalize_tool_result(
             action_result=normalized,
             command=prepared_dispatch.original_command,
         )
-    error_details = normalized.error.details if normalized.error is not None else {}
     confirmation_preview = error_details.get("preview")
     return CommandExecutionOutcome(
         approved_command=prepared_dispatch.approved_command,
