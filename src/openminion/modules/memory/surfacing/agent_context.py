@@ -4,6 +4,7 @@ import json
 import logging
 from typing import Any, Callable, Mapping
 
+from openminion.base.memory_scope import session_scope as _session_scope
 from openminion.base.time import utc_now_iso
 from openminion.modules.memory import default_provenance_recorder
 from openminion.modules.memory.contracts.provenance import (
@@ -234,7 +235,7 @@ class ContextBuildersMixin:
     def _memory_records_for_context(
         self, *, session_id: str, query_text: str, first_turn: bool
     ) -> tuple[list[Any], list[Any], list[Any], list[Any]]:
-        session_scope = f"session:{session_id}"
+        session_scope = _session_scope(session_id)
         long_term_scopes = self.context_scopes()
         query_options = {"query": query_text, "limit": 20}
         agent_records = (

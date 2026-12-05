@@ -17,6 +17,7 @@ from .records import (
     _decision_card_content,
     _post_completion_critique_content,
 )
+from openminion.base.memory_scope import session_scope
 from openminion.modules.memory.runtime.scope import (
     emit_write_decision,
 )
@@ -101,7 +102,7 @@ def write_decision_memory(
     route = str(content.get("route_chosen", "") or "").strip() or "unknown"
     try:
         kwargs = {
-            "scope": f"session:{session_id}",
+            "scope": session_scope(session_id),
             "record_type": "decision",
             "title": f"Decision: {route}",
             "content": content,

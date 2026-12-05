@@ -7,6 +7,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
+from openminion.base.memory_scope import session_scope
 from openminion.modules.brain.interfaces import BRAIN_ADAPTER_INTERFACE_VERSION
 from openminion.modules.memory.models import (
     ArtifactRef,
@@ -302,7 +303,7 @@ class MemctlAdapter:
     def _normalize_scope(self, scope: str) -> str:
         if _SCOPE_PATTERN.match(str(scope or "")):
             return str(scope)
-        return f"session:{scope}"
+        return session_scope(scope)
 
     def _build_artifact_refs(
         self, evidence_refs: list[str] | None
@@ -389,7 +390,7 @@ class MemctlAdapter:
         filters: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         del filters
-        scopes = [f"session:{session_id}", f"agent:{agent_id}"]
+        scopes = [session_scope(session_id), f"agent:{agent_id}"]
         rows = self._search_records(
             query=query,
             scopes=scopes,
@@ -419,7 +420,7 @@ class MemctlAdapter:
         mode_name: str | None = None,
     ) -> list[dict[str, Any]]:
         del mode_name
-        scopes = [f"session:{session_id}", f"agent:{agent_id}"]
+        scopes = [session_scope(session_id), f"agent:{agent_id}"]
         rows = self._search_records(
             query=query,
             scopes=scopes,
@@ -500,7 +501,7 @@ class MemctlAdapter:
         )
         if not facts:
             fallback = self._list_records(
-                scopes=[f"session:{session_id}", f"agent:{self._agent_id}"],
+                scopes=[session_scope(session_id), f"agent:{self._agent_id}"],
                 types=["fact"],
                 limit=max(1, int(limit)),
             )
@@ -640,7 +641,7 @@ class MemctlAdapter:
             if not text:
                 continue
             self.put_record(
-                scope=f"session:{session_id}",
+                scope=session_scope(session_id),
                 record_type="fact",
                 title=text[:80],
                 content={"text": text},
