@@ -521,11 +521,15 @@ def _sync_sqlite_omx_pragmas(
         return
     if expected_app_id > 0 and current_app_id == 0:
         conn.execute(f"PRAGMA application_id={expected_app_id}")
-    source_uv = int(manifest.source.user_version)
-    uv_row = conn.execute("PRAGMA user_version").fetchone()
-    current_uv = int(uv_row[0]) if uv_row and uv_row[0] is not None else 0
-    if source_uv > 0 and current_uv == 0:
-        conn.execute(f"PRAGMA user_version={source_uv}")
+    source_user_version = int(manifest.source.user_version)
+    user_version_row = conn.execute("PRAGMA user_version").fetchone()
+    current_user_version = (
+        int(user_version_row[0])
+        if user_version_row and user_version_row[0] is not None
+        else 0
+    )
+    if source_user_version > 0 and current_user_version == 0:
+        conn.execute(f"PRAGMA user_version={source_user_version}")
 
 
 def _import_via_record_store(
