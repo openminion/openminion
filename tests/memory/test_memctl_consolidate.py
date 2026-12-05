@@ -830,3 +830,67 @@ def test_admitted_run_builds_and_closes_the_model_handle_once(
     assert result.exit_code == 0, result.output
     assert client.calls == 1
     assert client.closed == 1
+
+
+def _refresh_candidate_while_building_the_model(
+    monkeypatch: pytest.MonkeyPatch,
+    db_path: Path,
+    candidate_id: str,
+    decisions: list[dict[str, str]],
+) -> _MergeClient:
+    """Make the preflight-admitted candidate recent during handle construction."""
+    client = _MergeClient(decisions)
+    handle = RuntimeLLMHandle(name="openai", model="test-primary", client=client)
+
+    def build(_config: Any, _logger: Any) -> RuntimeLLMHandle:
+        _reset_candidate(db_path, _candidate(candidate_id, age_hours=0.0))
+        return handle
+
+    monkeypatch.setattr(llm_factory, "build_runtime_llm_handle", build)
+    return client
+
+
+def test_force_still_bypasses_a_gate_that_appears_after_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [_candidate("cand-1")])
+    client = _refresh_candidate_while_building_the_model(
+        monkeypatch,
+        db_path,
+        "cand-1",
+        [{"candidate_id": "cand-1", "action": "promote", "reasoning": "durable"}],
+    )
+
+    result = _consolidate(*_base_args(db_path), "--force", "--json")
+
+    assert result.exit_code == 0, _rendered(result)
+    payload = json.loads(result.stdout)
+    assert payload["reason_code"] == "OK"
+    assert payload["gate_bypassed_reason"] == "IDLE_GATE_NOT_MET"
+    assert client.calls == 1
+    assert client.closed == 1
+    assert _candidate_status(db_path, "cand-1") == "promoted"
+
+
+def test_without_force_a_gate_that_appears_after_preflight_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "memory.db"
+    _seed(db_path, [_candidate("cand-1")])
+    client = _refresh_candidate_while_building_the_model(
+        monkeypatch,
+        db_path,
+        "cand-1",
+        [{"candidate_id": "cand-1", "action": "promote", "reasoning": "durable"}],
+    )
+
+    result = _consolidate(*_base_args(db_path), "--json")
+
+    assert result.exit_code == 1, _rendered(result)
+    payload = json.loads(result.stdout)
+    assert payload["reason_code"] == "IDLE_GATE_NOT_MET"
+    assert payload["gate_bypassed_reason"] is None
+    assert client.calls == 0
+    assert client.closed == 1
+    assert _candidate_status(db_path, "cand-1") == "proposed"

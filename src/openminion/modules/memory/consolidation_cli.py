@@ -166,6 +166,14 @@ def _render_human(facts: dict[str, Any]) -> None:
         typer.echo("  manual marker: not recorded; maintenance/cron path unchanged")
 
 
+def _forced_config(cycle_config: ConsolidationConfig) -> ConsolidationConfig:
+    return replace(
+        cycle_config,
+        idle_seconds_before_eligible=0,
+        min_rate_limit_remaining_percent=0,
+    )
+
+
 def _admit_manual_run(
     service: Any,
     state: SimpleNamespace,
@@ -173,11 +181,10 @@ def _admit_manual_run(
     *,
     force: bool,
 ) -> tuple[EligibilityResult, ConsolidationConfig, str | None]:
-    """Decide whether this manual run has work, before any model is built.
+    """Return the preflight decision; no model handle exists at this point.
 
-    Uses the same eligibility checker as `run_consolidation_cycle`. `--force`
-    re-checks with only the manual idle/rate-limit thresholds cleared, exactly
-    as the cycle is then run.
+    The cycle re-checks eligibility when it runs, so this decision only says
+    whether a model is needed, never that the cycle will be admitted.
     """
     from openminion.modules.memory.runtime.consolidation.eligibility import (
         ConsolidationEligibilityChecker,
@@ -198,11 +205,7 @@ def _admit_manual_run(
         return decision, cycle_config, None
     if str(decision.reason_code) not in _FORCEABLE_GATES:
         return decision, cycle_config, None
-    forced_config = replace(
-        cycle_config,
-        idle_seconds_before_eligible=0,
-        min_rate_limit_remaining_percent=0,
-    )
+    forced_config = _forced_config(cycle_config)
     forced = checker.is_eligible(
         session_id=state.session_id,
         agent_id=state.agent_id,
@@ -260,7 +263,6 @@ def _execute_manual(
         _abort_command(f"consolidation cycle failed: {exc}", 1)
 
     if not decision.is_eligible:
-        # Nothing was admitted, so no model client is built or required.
         result = CycleResult(
             applied=False,
             reason_code=decision.reason_code,
@@ -287,14 +289,12 @@ def _execute_manual(
         base_config=base_config,
         selected_model=selected_model,
         run_config=run_config,
-        facts={
-            "session_id": session,
-            "agent_id": agent,
-            "target_scope": scope,
-            "turn_id": turn,
-            "force": force,
-            "gate_bypassed_reason": gate_bypassed_reason,
-        },
+        session_id=session,
+        agent_id=agent,
+        target_scope=scope,
+        turn_id=turn,
+        force=force,
+        gate_bypassed_reason=gate_bypassed_reason,
     )
 
 
@@ -305,9 +305,13 @@ def _run_admitted_cycle(
     base_config: Any,
     selected_model: str | None,
     run_config: ConsolidationConfig,
-    facts: dict[str, Any],
+    session_id: str,
+    agent_id: str,
+    target_scope: str,
+    turn_id: str,
+    force: bool,
+    gate_bypassed_reason: str | None,
 ) -> tuple[dict[str, Any], int]:
-    """Build the model handle for admitted work, run the cycle, then close it."""
     from openminion.modules.memory.runtime.consolidation.coordinator import (
         run_consolidation_cycle,
     )
@@ -334,16 +338,44 @@ def _run_admitted_cycle(
                 working_state=state,
                 primary_model_handle=handle,
                 config=run_config,
-                target_scope=facts["target_scope"],
-                turn_id=facts["turn_id"],
+                target_scope=target_scope,
+                turn_id=turn_id,
             )
+            # The candidate can change after the preflight admitted it; --force
+            # applies to the cycle's own admission, as it did before preflight.
+            if (
+                force
+                and gate_bypassed_reason is None
+                and str(result.reason_code) in _FORCEABLE_GATES
+            ):
+                gate_bypassed_reason = str(result.reason_code)
+                result = run_consolidation_cycle(
+                    service,
+                    working_state=state,
+                    primary_model_handle=handle,
+                    config=_forced_config(run_config),
+                    target_scope=target_scope,
+                    turn_id=turn_id,
+                )
         except StoreReadError as exc:
             _abort_command(f"memory store read failed [{exc.code}]: {exc}", 1)
         except _COMMAND_ERRORS as exc:
             _abort_command(f"consolidation cycle failed: {exc}", 1)
 
         code = 0 if str(result.reason_code) in {"OK", "ALREADY_CONSOLIDATED"} else 1
-        return _cycle_facts(result, model_name=model_name, **facts), code
+        return (
+            _cycle_facts(
+                result,
+                session_id=session_id,
+                agent_id=agent_id,
+                target_scope=target_scope,
+                turn_id=turn_id,
+                model_name=model_name,
+                force=force,
+                gate_bypassed_reason=gate_bypassed_reason,
+            ),
+            code,
+        )
     finally:
         if handle is not None:
             handle.close()
