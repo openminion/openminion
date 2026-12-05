@@ -84,9 +84,22 @@ class SessctlAdapter:
             return "retry"
         return None
 
-    def _ensure_session_exists(self, session_id: str) -> None:
-        if self.store.get_session(session_id) is None:
-            self.store.create_session(session_id=session_id)
+    @staticmethod
+    def _title_from_message(content: str) -> str:
+        text = " ".join(str(content or "").split())
+        return text[:80].rstrip() or "New session"
+
+    def _ensure_session_exists(self, session_id: str, *, title: str = "") -> None:
+        existing = self.store.get_session(session_id)
+        if existing is None:
+            self.store.create_session(
+                session_id=session_id,
+                title=title or None,
+                meta={"name": title} if title else None,
+            )
+            return
+        if title:
+            self.store.set_title_if_absent(session_id, title)
 
     def _emit_event_side_effects(
         self,
@@ -133,7 +146,9 @@ class SessctlAdapter:
         meta: dict[str, Any] | None = None,
     ) -> str:
         raise_if_cancelled()
-        self._ensure_session_exists(session_id)
+        normalized_role = str(role or "").strip().lower()
+        title = self._title_from_message(content) if normalized_role == "user" else ""
+        self._ensure_session_exists(session_id, title=title)
         turn_id = self.store.append_turn(
             session_id=session_id,
             role=role,

@@ -641,6 +641,9 @@ class SQLiteSessionStore(SessionStore):
     def set_status(self, session_id: str, status: str) -> None:
         self._session_helper.set_status(session_id, status)
 
+    def set_title_if_absent(self, session_id: str, title: str) -> None:
+        self._session_helper.set_title_if_absent(session_id, title)
+
     def update_session_status(self, session_id: str, status: str) -> None:
         self._session_helper.update_session_status(session_id, status)
 
