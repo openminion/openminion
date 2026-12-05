@@ -15,15 +15,15 @@ _TOOL_ARG_VALIDATION_FAILED: Final = "tool_arg_validation_failed"
 def format_schema_hint(reason_code: object, tool_name: object) -> str | None:
     """Return the schema command for an argument-validation failure, or None.
 
-    The tool identifier is preserved exactly and shell-quoted; non-printable
-    characters are removed so the hint stays on one line. A blank name yields
-    no hint.
+    The identifier is preserved exactly and shell-quoted. A blank name, a name
+    with surrounding whitespace, or a name with non-printable characters yields
+    no hint, because the one-line command would name a different tool.
     """
     if str(reason_code or "").strip() != _TOOL_ARG_VALIDATION_FAILED:
         return None
-    name = "".join(
-        character for character in str(tool_name or "") if character.isprintable()
-    ).strip()
-    if not name:
+    name = str(tool_name or "")
+    if not name or name != name.strip():
+        return None
+    if any(not character.isprintable() for character in name):
         return None
     return f"openminion tools schema {shlex.quote(name)}"
