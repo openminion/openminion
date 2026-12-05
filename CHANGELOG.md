@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion mcp import --from <path>` now returns structured JSON error responses
+  (`SOURCE_NOT_FOUND`, `SOURCE_READ_ERROR`, `INVALID_SOURCE`) when the source file is
+  missing, unreadable, or malformed JSON, preventing internal errors at the CLI boundary
+  (Refs #754).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
@@ -436,6 +441,7 @@ This file tracks package-facing release notes for `openminion`.
   results, nested collections, and `error.details` payloads with `model_dump(mode="json")`
   so `ToolExecutionBatch.to_metadata_payload()` and tool-result summaries emit JSON
   without altering tool-envelope fields or ordinary mapping-key serialization.
+>>>>>>> origin/dev
 
 - The README's Python `Agent` snippet now declares `lookup_order` as
   `@tool(min_scope="READ_ONLY", idempotent=True)`, matching
