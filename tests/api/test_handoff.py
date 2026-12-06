@@ -877,6 +877,8 @@ def test_subagent_propagates_inherited_agent_id_in_run_and_run_stream_payloads(
     getattr(default_child, method)("Inspect default")
     assert runtime.last_payload is not None
     assert "agent_id" not in runtime.last_payload
+
+
 @pytest.mark.parametrize("unwind", [None, RuntimeError])
 def test_shared_runtime_handoff_and_subagent_can_share_parent_decorated_tool(
     tmp_path, unwind
