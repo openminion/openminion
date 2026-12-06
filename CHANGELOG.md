@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-03
+Last updated: 2026-12-04
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -15,6 +15,16 @@ This file tracks package-facing release notes for `openminion`.
   error refusal if a peer commit introduces a conflict after preflight. This is preflight
   conflict detection only and does not add a multi-call store transaction or rollback for
   concurrent writers or mid-write storage failures (Refs #873).
+
+- Ollama setup can optionally list installed models from the chosen endpoint;
+  manual model entry remains available. Readiness reports a configured Ollama
+  provider as `unverified`, and setup provider JSON includes `api_format`
+  (Refs #995).
+
+- `openminion sessions continue --last` continues the most recent active
+  session. `--agent` is optional and inferred from the session's
+  `active_agent_id` when omitted; the explicit source path, `--target-session`,
+  `--dry-run` and the continuation service are unchanged (Refs #947).
 
 - `Agent` temporary tool registration now reuses an already-registered `ToolSpec`
   when it comes from the same `@openminion.tool` declaration (for example when a
@@ -43,6 +53,12 @@ This file tracks package-facing release notes for `openminion`.
   unchanged; before this change those four cases returned the new record and
   modified durable rows. The `expected_scope` replay and its consolidation error
   are unchanged, and the Postgres store is not covered by this change (Refs #950).
+
+- `Agent.run` and `Agent.run_stream` accept `resume=True` to continue the
+  session's latest resolved thread, parity with CLI `run --resume`. An
+  explicit `thread_id` still takes precedence and a plain run still starts a
+  new thread; pending-approval and replay handling on the resumed thread are
+  unchanged (Refs #941).
 
 ## Current package line - 2026-12-02
 
