@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-02
+Last updated: 2026-12-04
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -12,14 +12,49 @@ This file tracks package-facing release notes for `openminion`.
   the interactive session; subcommands such as `run` ignore it and keep the
   configured provider. Runtime behaviour is unchanged (Refs #968).
 
-- Security repair children no longer advertise nested delegation or ask for an
-  approval that cannot permit it. Repair parents also reject non-code-bearing
-  delegation before approval. Child scope comes from the current canonical lease;
-  dispatch and replay retain their existing restrictions.
+- Ollama setup can optionally list installed models from the chosen endpoint;
+  manual model entry remains available. Readiness reports a configured Ollama
+  provider as `unverified`, and setup provider JSON includes `api_format`
+  (Refs #995).
+
+- `openminion sessions continue --last` continues the most recent active
+  session. `--agent` is optional and inferred from the session's
+  `active_agent_id` when omitted; the explicit source path, `--target-session`,
+  `--dry-run` and the continuation service are unchanged (Refs #947).
+
+- `Agent` temporary tool registration now reuses an already-registered `ToolSpec`
+  when it comes from the same `@openminion.tool` declaration (for example when a
+  parent agent and its same-thread `Handoff` or `subagent` share a decorated tool
+  on one `APIRuntime`, or when the tool was pre-registered on `APIRuntime.tools`),
+  preserving temporary prompt visibility and policy risk scoping during the run
+  without unregistering the outer registration on exit. Distinct tools colliding on
+  the same runtime name still raise `ToolRuntimeError` and roll back newly added
+  registrations.
+
+- Security repairs advertise tools permitted for the parent or current child and
+  reject unsupported calls before approval, including direct agent commands and
+  confirmation replay. Readonly children cannot write or delegate; scoped
+  implementation writes and generic delegation retain their existing permissions.
+  Dispatch keeps its workspace, baseline and path checks.
 
 - Preserve concurrently committed task metadata when entering and leaving a
   security-repair child scope. Cleanup removes only its own matching binding,
   preserving a newer child's binding (Refs #868).
+
+- The SQLite memory store's `supersede_by_contradiction` now checks stale state
+  once for the public path and the `expected_scope` path. Re-superseding an
+  already-superseded record raises `InvalidArgumentError` instead of a raw
+  `sqlite3.IntegrityError`. The public path also now refuses a deleted or
+  invalidated source or target with `InvalidArgumentError` and leaves the records
+  unchanged; before this change those four cases returned the new record and
+  modified durable rows. The `expected_scope` replay and its consolidation error
+  are unchanged, and the Postgres store is not covered by this change (Refs #950).
+
+- `Agent.run` and `Agent.run_stream` accept `resume=True` to continue the
+  session's latest resolved thread, parity with CLI `run --resume`. An
+  explicit `thread_id` still takes precedence and a plain run still starts a
+  new thread; pending-approval and replay handling on the resumed thread are
+  unchanged (Refs #941).
 
 ## Current package line - 2026-12-02
 

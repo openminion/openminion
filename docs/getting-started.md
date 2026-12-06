@@ -278,7 +278,7 @@ openminion setup --list-providers
 openminion setup --list-providers --json
 ```
 
-The JSON form reports each provider's ID, label, credential environment
+The JSON form reports each provider's ID, label, API format, credential environment
 variable, credential requirement, default base URL, and ordered recommended
 models. Listing providers does not make a provider request.
 
@@ -314,6 +314,10 @@ openminion setup --provider cortensor-router --agent cortensor-router --no-focus
 
 The local `ollama` preset needs no credential and defaults to the local Ollama
 endpoint.
+After choosing the endpoint, setup can optionally list installed models from
+Ollama. Declining or failing that check leaves manual model entry available.
+`openminion status readiness` reports the configured Ollama path as
+`unverified`; a saved config does not prove that the server or model responds.
 
 `/v1/models` is useful for diagnostics, but it does not prove inference
 readiness. Add `--check-provider` only when a quota-consuming text request is
@@ -505,13 +509,14 @@ Before substantial code changes, read:
 
 Preferred PR shape:
 
-1. short, GitHub-native title,
+1. short, descriptive `<type>(<scope>): <summary>` title using the type that
+   describes the landed change,
 2. flat line-item bullets that summarize what changed,
 3. plain `Validation` label followed by exact command bullets.
 
 Example:
 
-`Add package-local workspace sync helpers`
+`feat(workspace): add package-local workspace sync helpers`
 
 - add typed workspace sync planning
 - add explicit apply/status helpers

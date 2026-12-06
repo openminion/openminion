@@ -4,8 +4,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from openminion.modules.task.project.constants import SECURITY_REPAIR_DELEGATE_MODES
-from openminion.modules.task.project.policy import security_repair_child_matches
+from openminion.modules.task.project.constants import (
+    SECURITY_REPAIR_DELEGATE_MODES,
+    SECURITY_REPAIR_WRITE_TOOLS,
+)
+from openminion.modules.task.project.policy import (
+    allowed_security_repair_tools,
+    security_repair_child_matches,
+)
 
 from openminion.modules.tool import (
     DEFAULT_POLICY,
@@ -21,29 +27,6 @@ from openminion.modules.tool.plugin_api import (
 from openminion.modules.tool.adapters import LocalPolicyAdapter
 from openminion.modules.tool.contracts.model_ids import (
     MODEL_TASK_WATCH,
-    MODEL_GIT_STATUS,
-    MODEL_FILE_LIST_DIR,
-    MODEL_FILE_READ,
-    MODEL_FILE_READ_RANGE,
-    MODEL_FILE_FIND,
-    MODEL_FILE_SEARCH,
-    MODEL_FILE_WRITE,
-    MODEL_FILE_EDIT,
-    MODEL_CODE_PATCH,
-    MODEL_CODE_GREP,
-    MODEL_CODE_REPO_MAP,
-    MODEL_CODE_REPO_INDEX,
-    MODEL_CODE_SYMBOL_FIND,
-    MODEL_AGENT_LIST,
-    MODEL_AGENT_GET,
-    MODEL_PLAN_SET,
-    MODEL_PLAN_ADD,
-    MODEL_PLAN_UPDATE,
-    MODEL_PLAN_COMPLETE,
-    MODEL_PLAN_LIST,
-    MODEL_PLAN_CLEAR,
-    MODEL_TASK_SHOW,
-    MODEL_TASK_LIST,
     MODEL_TASK_DELEGATE,
 )
 from openminion.modules.tool.contracts.schemas import Scope, TOOL_ERROR_CONFIRM_REQUIRED
@@ -66,35 +49,6 @@ if TYPE_CHECKING:
 
 _REACTIONS_SET_TOOL_NAME = "reactions.set"
 _REACTIONS_DEFAULT_POLICIES = frozenset({"allow", "deny", "confirm"})
-
-_SECURITY_REPAIR_TOOLS = frozenset(
-    {
-        MODEL_FILE_LIST_DIR,
-        MODEL_FILE_READ,
-        MODEL_FILE_READ_RANGE,
-        MODEL_FILE_FIND,
-        MODEL_FILE_SEARCH,
-        MODEL_FILE_WRITE,
-        MODEL_FILE_EDIT,
-        MODEL_CODE_PATCH,
-        MODEL_CODE_GREP,
-        MODEL_CODE_REPO_MAP,
-        MODEL_CODE_REPO_INDEX,
-        MODEL_CODE_SYMBOL_FIND,
-        MODEL_GIT_STATUS,
-        MODEL_AGENT_LIST,
-        MODEL_AGENT_GET,
-        MODEL_PLAN_SET,
-        MODEL_PLAN_ADD,
-        MODEL_PLAN_UPDATE,
-        MODEL_PLAN_COMPLETE,
-        MODEL_PLAN_LIST,
-        MODEL_PLAN_CLEAR,
-        MODEL_TASK_SHOW,
-        MODEL_TASK_LIST,
-        MODEL_TASK_DELEGATE,
-    }
-)
 
 
 def _prepare_tool_policy(
@@ -197,20 +151,13 @@ def _apply_security_repair_policy(
     ):
         raise ValueError("Security repair project workspace or agent does not match")
     check_security_repair_baseline(checkpoint)
-    if (binding is None or active["readonly"]) and tool_name in {
-        MODEL_FILE_WRITE,
-        MODEL_FILE_EDIT,
-        MODEL_CODE_PATCH,
-    }:
-        raise ToolRuntimeError(
-            "POLICY_DENIED",
-            "Security repair writes require a scoped implementation child",
-        )
-    if tool_name not in _SECURITY_REPAIR_TOOLS or (
+    allowed_tools = allowed_security_repair_tools(
+        child=binding is not None, readonly=binding is None or active["readonly"]
+    )
+    if tool_name not in allowed_tools or (
         tool_name == MODEL_TASK_DELEGATE
         and (
-            binding is not None
-            or args.get("mode", "sync") not in SECURITY_REPAIR_DELEGATE_MODES
+            args.get("mode", "sync") not in SECURITY_REPAIR_DELEGATE_MODES
             or (
                 args.get("mode", "sync") == "sync"
                 and args.get("code_bearing") is not True
@@ -218,7 +165,10 @@ def _apply_security_repair_policy(
         )
     ):
         raise ToolRuntimeError(
-            "POLICY_DENIED", "Tool is outside the approved security repair scope"
+            "POLICY_DENIED",
+            "Security repair writes require a scoped implementation child"
+            if tool_name in SECURITY_REPAIR_WRITE_TOOLS
+            else "Tool is outside the approved security repair scope",
         )
     if binding is None or not active["readonly"]:
         for path in context.write_paths:
