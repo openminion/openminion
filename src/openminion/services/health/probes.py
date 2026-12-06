@@ -33,7 +33,7 @@ def probe_config_exists(config_path: Path) -> ProbeResult:
         id="config.exists",
         status="warn",
         message=f"Config file not found at {config_path}; using defaults",
-        remediation="Run `openminion config init` to create and persist config.",
+        remediation=f"Create a config at {config_path}, or pass the intended `--config` value.",
     )
 
 
@@ -296,7 +296,8 @@ def _build_key_probe(
             status="fail",
             message=f"{display_name} provider is configured but API key is missing",
             remediation=(
-                f"Set `providers.{provider_name}.api_key` in config or export {env_name}."
+                f"Set `providers.{provider_name}.api_key` in the selected config or "
+                f"export {env_name}."
             ),
         )
     return ProbeResult(
