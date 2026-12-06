@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Preserve `parent.agent_id` when constructing a child agent with `subagent(...)`
+  so inherited profile routing, `agent_id=None` defaults, and runtime payloads
+  stay aligned with the parent `Agent` (Refs #949).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
