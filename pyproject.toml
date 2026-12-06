@@ -237,6 +237,7 @@ markers = [
   "telegram_live: hits real api.telegram.org; skipped unless TELEGRAM_BOT_TOKEN + TELEGRAM_LIVE_CHAT_ID set",
   "slack_live: hits real Slack APIs; skipped unless SLACK_BOT_TOKEN + SLACK_APP_TOKEN + SLACK_TEST_CHANNEL set",
   "slow: slower opt-in tests that are skipped from default focused slices",
+  "surface_parity: cross-surface CLI/SDK/HTTP parity harness; runs in its own hosted job",
 ]
 
 # Scoped strict-typing configuration. `make typecheck` runs the whole-tree
