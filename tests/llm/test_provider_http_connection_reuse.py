@@ -31,6 +31,90 @@ def _client_with_transport(handler) -> tuple[ProviderHTTPClient, httpx.Client]:
     return client, httpx_client
 
 
+def test_provider_http_client_falls_back_for_bracketed_ipv6_no_proxy(
+    monkeypatch,
+) -> None:
+    # Regression test: httpx.Client(trust_env=True) raises InvalidURL when
+    # NO_PROXY lists a bracketed IPv6 literal such as "[::1]". The provider
+    # client must still build a usable client instead of failing every call.
+    monkeypatch.setenv(
+        "NO_PROXY", "localhost,127.0.0.1,::1,[::1],198.19.0.1,[fd8b:4f84:7d32:99::1]"
+    )
+    monkeypatch.setenv(
+        "no_proxy", "localhost,127.0.0.1,::1,[::1],198.19.0.1,[fd8b:4f84:7d32:99::1]"
+    )
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+    monkeypatch.delenv("ALL_PROXY", raising=False)
+    monkeypatch.delenv("all_proxy", raising=False)
+
+    client = ProviderHTTPClient()
+    try:
+        httpx_client = client._get_client()
+    finally:
+        client.close()
+
+    assert httpx_client is not None
+    assert httpx_client.trust_env is False
+    mounts = {
+        pattern.pattern: transport
+        for pattern, transport in httpx_client._mounts.items()
+    }
+    assert mounts["all://127.0.0.1"] is None
+    assert mounts["all://localhost"] is None
+    assert mounts["all://[::1]"] is None
+    assert mounts["all://[fd8b:4f84:7d32:99::1]"] is None
+    assert mounts["all://"] is not None
+
+
+def test_provider_http_client_falls_back_without_proxy(monkeypatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "[::1]")
+    monkeypatch.setenv("no_proxy", "[::1]")
+    for name in (
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    client = ProviderHTTPClient()
+    try:
+        httpx_client = client._get_client()
+    finally:
+        client.close()
+
+    assert httpx_client is not None
+    mounts = {
+        pattern.pattern: transport
+        for pattern, transport in httpx_client._mounts.items()
+    }
+    assert mounts["all://[::1]"] is None
+    assert "all://" not in mounts
+
+
+def test_provider_http_client_no_proxy_star_disables_proxy(monkeypatch) -> None:
+    monkeypatch.setenv("NO_PROXY", "*")
+    monkeypatch.setenv("no_proxy", "*")
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy.example:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.example:3128")
+
+    client = ProviderHTTPClient()
+    try:
+        httpx_client = client._get_client()
+    finally:
+        client.close()
+
+    assert httpx_client is not None
+    mounts = {
+        pattern.pattern: transport
+        for pattern, transport in httpx_client._mounts.items()
+    }
+    assert "all://" not in mounts
+
+
 def test_provider_http_client_reuses_one_client_for_json_requests(monkeypatch) -> None:
     requests: list[httpx.Request] = []
     client_configs: list[dict[str, object]] = []
