@@ -4,6 +4,7 @@ import pytest
 
 from openminion.base.config.providers import ProvidersConfig
 from openminion.modules.llm.setup_catalog import (
+    ProviderSetupPreset,
     SetupCatalogError,
     first_screen_presets,
     get_setup_preset,
@@ -70,7 +71,13 @@ def test_setup_catalog_covers_required_provider_matrix() -> None:
     assert portal.recommended_models == ("oss-20b",)
     assert portal.discovery_posture == "recommended_only"
     assert portal.timeout_seconds == 480
-    assert preset_by_id["cortensor-router"].runtime_adapter == "cortensor"
+    assert portal.requires_credential is True
+    router = preset_by_id["cortensor-router"]
+    assert router.runtime_adapter == "cortensor"
+    assert router.credential_env == "CORTENSOR_API_KEY"
+    assert router.is_local is False
+    assert router.credential_optional is True
+    assert router.requires_credential is False
     assert preset_by_id["custom-openai-compatible"].requires_base_url is True
     assert preset_by_id["custom-openai-compatible"].api_format_id == (
         "openai-compatible"
@@ -179,3 +186,28 @@ def test_primary_provider_defaults_match_setup_recommendations() -> None:
         providers.openrouter.model
         == get_setup_preset("openrouter").recommended_models[0]
     )
+
+
+def test_provider_setup_preset_preserves_positional_constructor_order() -> None:
+    preset = ProviderSetupPreset(
+        "fixture-provider",
+        "Fixture Provider",
+        "openai",
+        "OpenAI-compatible",
+        "openai-compatible",
+        "https://fixture.example/v1",
+        "FIXTURE_API_KEY",
+        ("fixture-model",),
+        "manual",
+        False,
+        "https://fixture.example/keys",
+        True,
+        120,
+    )
+
+    assert preset.is_local is False
+    assert preset.setup_help_url == "https://fixture.example/keys"
+    assert preset.requires_base_url is True
+    assert preset.timeout_seconds == 120
+    assert preset.credential_optional is False
+    assert preset.requires_credential is True
