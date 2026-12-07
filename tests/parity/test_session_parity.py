@@ -29,26 +29,14 @@ _DRIVERS: dict[str, type[Any]] = {
 }
 
 
-def _session_labels(values: list[str]) -> dict[str, str]:
-    labels: dict[str, str] = {}
-    for value in values:
-        if value and value not in labels:
-            labels[value] = f"s{len(labels) + 1}"
-    return labels
-
-
 def _normalized(raw: dict[str, Any]) -> dict[str, Any]:
     turns = raw["turns"]
     messages = raw["messages"]
-    labels = _session_labels(
-        [str(turn["session_id"]) for turn in turns]
-        + [str(message["session_id"]) for message in messages]
-    )
     return {
         "turns": [
             {
                 "ok": bool(turn["ok"]),
-                "session_id": labels[str(turn["session_id"])],
+                "session_id": str(turn["session_id"]),
                 "agent": str(turn["agent"]),
                 "run_state": str(turn["run_state"]),
                 "final_text": str(turn["final_text"]),
@@ -57,7 +45,7 @@ def _normalized(raw: dict[str, Any]) -> dict[str, Any]:
         ],
         "messages": [
             {
-                "session_id": labels[str(message["session_id"])],
+                "session_id": str(message["session_id"]),
                 "role": _ROLES[str(message["role"])],
                 "content": str(message["content"]),
             }
@@ -120,29 +108,29 @@ def test_session_state_matches_across_surfaces(tmp_path: Path) -> None:
         "turns": [
             {
                 "ok": True,
-                "session_id": "s1",
+                "session_id": SESSION_ID,
                 "agent": "openminion",
                 "run_state": "completed",
                 "final_text": "openminion: hello",
             },
             {
                 "ok": True,
-                "session_id": "s1",
+                "session_id": SESSION_ID,
                 "agent": "openminion",
                 "run_state": "completed",
                 "final_text": "openminion: hello again",
             },
         ],
         "messages": [
-            {"session_id": "s1", "role": "user", "content": "hello"},
+            {"session_id": SESSION_ID, "role": "user", "content": "hello"},
             {
-                "session_id": "s1",
+                "session_id": SESSION_ID,
                 "role": "assistant",
                 "content": "openminion: hello",
             },
-            {"session_id": "s1", "role": "user", "content": "hello again"},
+            {"session_id": SESSION_ID, "role": "user", "content": "hello again"},
             {
-                "session_id": "s1",
+                "session_id": SESSION_ID,
                 "role": "assistant",
                 "content": "openminion: hello again",
             },
@@ -222,10 +210,3 @@ def test_content_corruption_is_detected() -> None:
         differences = _differences(base, changed)
         assert differences, corrupted
         assert any("messages[0].content" in item for item in differences), corrupted
-
-
-def test_session_labels_use_first_seen_order() -> None:
-    assert _session_labels(["second", "first", "second"]) == {
-        "second": "s1",
-        "first": "s2",
-    }
