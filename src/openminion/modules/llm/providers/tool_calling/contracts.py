@@ -777,6 +777,11 @@ def _resolve_allowed_tool_name(
         return None
 
     def _resolve_candidate(name: str) -> str | None:
+        # An exactly allowed name (for example an SDK ``@tool`` named
+        # ``git_log``) must not be rewritten to a built-in id it merely
+        # normalizes to (``git.log``), which this turn may not expose.
+        if allowed_tool_names is not None and name in allowed_tool_names:
+            return name
         canonical_name = _canonical_model_tool_id(name)
         if canonical_name:
             if allowed_tool_names is None:
