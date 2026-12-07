@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Tool-call resolution keeps an exactly allowed tool name instead of rewriting
+  it to a built-in id it merely normalizes to, so an SDK `@tool` named
+  `git_log`, `memory_search` or `plan_set` is callable; a sanitized built-in
+  name still resolves when only the built-in is allowed (Refs #1035).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
