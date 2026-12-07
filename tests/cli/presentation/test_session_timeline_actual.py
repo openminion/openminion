@@ -23,7 +23,9 @@ from openminion.cli.presentation.session_timeline import (
     render_timeline,
     timeline_payload,
 )
+from openminion.modules.session.approval import append_approval_event
 from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
+from openminion.modules.storage.runtime.context import build_runtime_storage
 from openminion.modules.storage.runtime.session_store import EventRecord
 from tests._csc_fixtures import _csc_install_default_agent
 
@@ -433,3 +435,135 @@ def _event_record(row: dict[str, Any]) -> EventRecord:
         created_at=str(row["timestamp"]),
         canonical_event_id=str(row["event_id"]),
     )
+
+
+def test_actual_durable_approval_store_projects_text_and_json_with_legacy_neighbor(
+    tmp_path: Path,
+) -> None:
+    sentinel = "SYNTHETIC-APPROVAL-PREVIEW-SECRET-991"
+    storage = build_runtime_storage(tmp_path / "state" / "timeline-approvals.db")
+    try:
+        sessions = storage.sessions
+        session = sessions.resolve_session(
+            agent_id="openminion",
+            channel="cli",
+            target="timeline-approvals",
+        )
+        session_id = session.id
+        sessions.append_event(
+            session_id=session_id,
+            event_type="policy_confirmation_prompt",
+            payload={"body": "Legacy policy prompt for write_file?"},
+        )
+        outcomes: tuple[tuple[str, str | None, str, str], ...] = (
+            (
+                "apr-applied",
+                "allow_once",
+                "applied",
+                "approval applied for apply_remediation (allow_once)",
+            ),
+            (
+                "apr-denied",
+                "deny",
+                "denied",
+                "approval denied for apply_remediation (deny)",
+            ),
+            (
+                "apr-expired",
+                None,
+                "expired",
+                "approval expired for apply_remediation",
+            ),
+            (
+                "apr-cancelled",
+                None,
+                "cancelled",
+                "approval cancelled for apply_remediation",
+            ),
+        )
+        for approval_id, decision, outcome, _expected_summary in outcomes:
+            append_approval_event(
+                sessions,
+                session_id=session_id,
+                phase="requested",
+                payload={
+                    "approval_id": approval_id,
+                    "trace_id": f"trace-{approval_id}",
+                    "tool_name": "apply_remediation",
+                    "consent_preview": f"Secret payload {sentinel} ({approval_id})",
+                    "requested_at": "2026-03-22T10:00:00+00:00",
+                    "expires_at": "2026-03-22T10:05:00+00:00",
+                },
+                agent_id="openminion",
+            )
+            append_approval_event(
+                sessions,
+                session_id=session_id,
+                phase="resolved",
+                payload={
+                    "approval_id": approval_id,
+                    "trace_id": f"trace-{approval_id}",
+                    "tool_name": "apply_remediation",
+                    "consent_preview": f"Secret payload {sentinel} ({approval_id})",
+                    "decision": decision,
+                    "outcome": outcome,
+                    "resolved_at": "2026-03-22T10:00:05+00:00",
+                },
+                agent_id="openminion",
+                live=True,
+            )
+        sessions.append_event(
+            session_id=session_id,
+            event_type="session.renamed",
+            payload={"title": "Post-approval review"},
+        )
+        stored_events = sessions.list_events(session_id=session_id, limit=50)
+    finally:
+        storage.close()
+
+    entries = build_timeline(events=stored_events)
+    # 1 legacy prompt + 4 requested + 4 resolved + 1 unrelated event = 10 exact rows.
+    assert len(entries) == 10
+    assert not any(entry.kind == "tool" for entry in entries)
+
+    by_event_id = {entry.event_id: entry for entry in entries}
+    legacy = next(
+        entry for entry in entries if entry.event_type == "policy_confirmation_prompt"
+    )
+    assert legacy.kind == "approval"
+    assert legacy.status == "pending"
+    assert legacy.summary == "Legacy policy prompt for write_file?"
+
+    unrelated = next(
+        entry for entry in entries if entry.event_type == "session.renamed"
+    )
+    assert unrelated.kind == "event"
+    assert unrelated.summary == "session.renamed"
+
+    for approval_id, _decision, outcome, expected_summary in outcomes:
+        req = by_event_id[f"approval:{approval_id}:requested"]
+        res = by_event_id[f"approval:{approval_id}:resolved"]
+        assert req.kind == "approval"
+        assert req.actor == "policy"
+        assert req.status == "pending"
+        assert req.summary == "approval requested for apply_remediation"
+        assert res.kind == "approval"
+        assert res.actor == "policy"
+        assert res.status == outcome
+        assert res.summary == expected_summary
+        assert entries.index(req) < entries.index(res)
+
+    text = render_timeline(session_id=session_id, entries=entries)
+    payload = timeline_payload(session_id=session_id, entries=entries)
+    encoded = json.dumps(payload)
+
+    assert payload["event_count"] == 10
+    assert payload["shown_count"] == 10
+    for rendered in (text, encoded):
+        assert sentinel not in rendered
+        assert "approval requested for apply_remediation" in rendered
+        assert "approval applied for apply_remediation (allow_once)" in rendered
+        assert "approval denied for apply_remediation (deny)" in rendered
+        assert "approval expired for apply_remediation" in rendered
+        assert "approval cancelled for apply_remediation" in rendered
+        assert "Legacy policy prompt for write_file?" in rendered
