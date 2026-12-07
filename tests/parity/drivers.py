@@ -1,10 +1,9 @@
-"""Parity drivers for the cross-surface harness.
+"""Real-surface drivers for the session parity test.
 
 Each driver owns a temporary home and data root and receives the same echo
-provider config content (only the storage path differs so the stores stay
-isolated). CLI runs one ``python -m openminion`` subprocess per command; SDK and
-HTTP stay in-process against the public runtime surfaces. HTTP hosting reuses
-the same handler class the shipped server builds; no production import changes.
+provider config (only the storage path differs so stores stay isolated). CLI
+runs one ``python -m openminion`` subprocess per command; SDK and HTTP stay
+in-process. HTTP uses the shipped server factory on port 0.
 """
 
 from __future__ import annotations
@@ -14,10 +13,9 @@ import os
 import subprocess
 import sys
 import threading
-from dataclasses import dataclass
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
@@ -28,46 +26,10 @@ from openminion.api.server import build_api_server
 from openminion.base.config import OpenMinionConfig, save_config
 from tests._csc_fixtures import _csc_install_default_agent
 
-DEFAULT_CHANNEL = "console"
-_CLI_TIMEOUT_S = 180
-_HTTP_TIMEOUT_S = 180
+_TIMEOUT_S = 180
 
 
-class UnsupportedSurface(RuntimeError):
-    """Raised when a surface does not expose a requested parity fact."""
-
-
-@dataclass(frozen=True)
-class TurnObservation:
-    """One completed run as reported by a surface."""
-
-    ok: bool
-    session_id: str
-    agent: str
-    run_state: str
-    final_text: str
-
-
-@dataclass(frozen=True)
-class MessageObservation:
-    """One persisted session message as reported by a surface."""
-
-    session_id: str
-    role: str
-    content: str
-
-
-@dataclass(frozen=True)
-class SessionSummaryObservation:
-    """Lifecycle summary for one session, where the surface exposes it."""
-
-    session_id: str
-    status: str
-    agent: str
-    message_count: int
-
-
-def _driver_roots(root: Path) -> tuple[Path, Path, Path]:
+def _temporary_roots(root: Path) -> tuple[Path, Path, Path]:
     home_root = root / "home"
     data_root = root / "data"
     home_root.mkdir(parents=True, exist_ok=True)
@@ -83,43 +45,22 @@ def _driver_roots(root: Path) -> tuple[Path, Path, Path]:
     return home_root, data_root, config_path
 
 
-class ParityDriver(Protocol):
-    """One surface driver for the shared parity scenario."""
-
-    name: str
-
-    def __enter__(self) -> "ParityDriver": ...
-
-    def __exit__(self, *_exc_info: object) -> None: ...
-
-    def run_turn(self, prompt: str, *, session_id: str) -> TurnObservation: ...
-
-    def messages(self, session_id: str) -> list[MessageObservation]: ...
-
-    def session_count(self) -> int: ...
-
-    def session_summary(self, session_id: str) -> SessionSummaryObservation: ...
-
-    def config_payload(self) -> dict[str, Any]: ...
-
-
 class _TemporaryDriver:
     """Own one temporary config, home root and data root pair."""
 
     name = ""
 
     def __init__(self, root: Path) -> None:
-        self._home_root, self._data_root, self._config_path = _driver_roots(root)
+        self._home_root, self._data_root, self._config_path = _temporary_roots(root)
 
     def config_payload(self) -> dict[str, Any]:
-        """Return the saved config for the same-content assertion."""
         return cast(
             dict[str, Any], json.loads(self._config_path.read_text(encoding="utf-8"))
         )
 
 
 class CliDriver(_TemporaryDriver):
-    """Drive one temporary CLI install through ``python -m openminion``."""
+    """Drive the CLI through one subprocess per command."""
 
     name = "cli"
 
@@ -134,8 +75,7 @@ class CliDriver(_TemporaryDriver):
         env["OPENMINION_HOME"] = str(self._home_root)
         env["OPENMINION_DATA_ROOT"] = str(self._data_root)
         env["NO_COLOR"] = "1"
-        # The subprocess must import the checkout under test, not whatever
-        # editable install the surrounding environment happens to resolve.
+        # Import the checkout under test, not an ambient editable install.
         repo_src = str(Path(__file__).resolve().parents[2] / "src")
         env["PYTHONPATH"] = os.pathsep.join(
             [repo_src] + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
@@ -152,7 +92,7 @@ class CliDriver(_TemporaryDriver):
             capture_output=True,
             text=True,
             env=env,
-            timeout=_CLI_TIMEOUT_S,
+            timeout=_TIMEOUT_S,
             check=False,
         )
         if completed.returncode != 0:
@@ -162,7 +102,7 @@ class CliDriver(_TemporaryDriver):
             )
         return json.loads(completed.stdout)
 
-    def run_turn(self, prompt: str, *, session_id: str) -> TurnObservation:
+    def run_turn(self, prompt: str, *, session_id: str) -> dict[str, object]:
         payload = self._invoke(
             [
                 "run",
@@ -175,42 +115,41 @@ class CliDriver(_TemporaryDriver):
             ]
         )
         turn = payload["turn"]
-        return TurnObservation(
-            ok=bool(payload.get("ok")),
-            session_id=str(turn.get("session_id", "")),
-            agent=str(turn.get("agent_id", "")),
-            run_state=str(turn.get("run_state", "")),
-            final_text=str(turn.get("body", "")),
-        )
+        return {
+            "ok": bool(payload.get("ok")),
+            "session_id": str(turn.get("session_id", "")),
+            "agent": str(turn.get("agent_id", "")),
+            "run_state": str(turn.get("run_state", "")),
+            "final_text": str(turn.get("body", "")),
+        }
 
-    def messages(self, session_id: str) -> list[MessageObservation]:
-        # CLI has no `sessions messages` verb; its message view is the timeline
-        # summary, which truncates at 160 chars and collapses whitespace. The
-        # parity fixture keeps messages short, so the projection stays exact.
+    def messages(self, session_id: str) -> list[dict[str, object]]:
+        # CLI has no `sessions messages` verb. The timeline entry summary is a
+        # presentation projection: whitespace is collapsed and long text is
+        # truncated, so this state is not the raw persisted content.
         payload = self._invoke(["sessions", "timeline", session_id, "--json"])
-        entries = payload.get("entries") or []
         return [
-            MessageObservation(
-                session_id=str(payload.get("session_id", "")),
-                role=str(entry.get("actor", "")),
-                content=str(entry.get("summary", "")),
-            )
-            for entry in entries
+            {
+                "session_id": str(payload.get("session_id", "")),
+                "role": str(entry.get("actor", "")),
+                "content": str(entry.get("summary", "")),
+            }
+            for entry in payload.get("entries") or []
             if entry.get("kind") == "message"
         ]
 
-    def session_count(self) -> int:
+    def session_ids(self) -> list[str]:
         payload = self._invoke(["sessions", "list", "--json"])
-        return len(payload)
+        return [str(item["id"]) for item in payload]
 
-    def session_summary(self, session_id: str) -> SessionSummaryObservation:
+    def session_summary(self, session_id: str) -> dict[str, object]:
         payload = self._invoke(["sessions", "show", session_id, "--json"])
-        return SessionSummaryObservation(
-            session_id=str(payload.get("id", "")),
-            status=str(payload.get("status", "")),
-            agent=str(payload.get("agent", "")),
-            message_count=int(payload.get("turns", 0)),
-        )
+        return {
+            "status": str(payload.get("status", "")),
+            "agent": str(payload.get("agent", "")),
+            # `turns` is the CLI name for the persisted message count.
+            "message_count": int(payload.get("turns", 0)),
+        }
 
 
 class SdkDriver(_TemporaryDriver):
@@ -240,23 +179,23 @@ class SdkDriver(_TemporaryDriver):
             raise RuntimeError("SDK driver is not started")
         return self._runtime
 
-    def run_turn(self, prompt: str, *, session_id: str) -> TurnObservation:
+    def run_turn(self, prompt: str, *, session_id: str) -> dict[str, object]:
         agent: Agent[str, str] = Agent(runtime=self._require_runtime())
         result: AgentRunResult[str] = agent.run(
             prompt,
             session_id=session_id,
-            timeout_seconds=_CLI_TIMEOUT_S,
+            timeout_seconds=_TIMEOUT_S,
         )
         metadata = dict(result.metadata or {})
-        return TurnObservation(
-            ok=bool(result.text),
-            session_id=str(result.session_id or metadata.get("session_id", "")),
-            agent=str(metadata.get("agent", "")),
-            run_state=str(result.run_state or metadata.get("run_state", "")),
-            final_text=result.text,
-        )
+        return {
+            "ok": bool(result.text),
+            "session_id": str(result.session_id or metadata.get("session_id", "")),
+            "agent": str(metadata.get("agent", "")),
+            "run_state": str(result.run_state or metadata.get("run_state", "")),
+            "final_text": result.text,
+        }
 
-    def messages(self, session_id: str) -> list[MessageObservation]:
+    def messages(self, session_id: str) -> list[dict[str, object]]:
         payload = list_session_messages(
             None,
             session_id=session_id,
@@ -264,29 +203,17 @@ class SdkDriver(_TemporaryDriver):
         )
         session_id_value = str((payload.get("session") or {}).get("id", ""))
         return [
-            MessageObservation(
-                session_id=str(item.get("session_id") or session_id_value),
-                role=str(item.get("role", "")),
-                content=str(item.get("body", "")),
-            )
+            {
+                "session_id": str(item.get("session_id") or session_id_value),
+                "role": str(item.get("role", "")),
+                "content": str(item.get("body", "")),
+            }
             for item in payload.get("messages") or []
         ]
 
-    def session_count(self) -> int:
-        raise UnsupportedSurface(
-            "SDK has no public session list query; only runtime-internal "
-            "runtime.sessions.list_sessions exposes it."
-        )
-
-    def session_summary(self, session_id: str) -> SessionSummaryObservation:
-        raise UnsupportedSurface(
-            "SDK has no public single-session summary query; only the internal "
-            "runtime.sessions store exposes the row."
-        )
-
 
 class HttpDriver(_TemporaryDriver):
-    """Drive the real loopback API server on an ephemeral port."""
+    """Drive the shipped loopback API server on an ephemeral port."""
 
     name = "http"
 
@@ -331,56 +258,44 @@ class HttpDriver(_TemporaryDriver):
             method=method,
         )
         try:
-            with urlopen(request, timeout=_HTTP_TIMEOUT_S) as response:
+            with urlopen(request, timeout=_TIMEOUT_S) as response:
                 return json.loads(response.read())
-        except Exception as exc:  # noqa: BLE001 - propagated with the surface detail
+        except Exception as exc:  # noqa: BLE001 - surface detail is the failure
             raise RuntimeError(f"HTTP {method} {path} failed: {exc}") from exc
 
-    def run_turn(self, prompt: str, *, session_id: str) -> TurnObservation:
+    def run_turn(self, prompt: str, *, session_id: str) -> dict[str, object]:
+        # Default delivery: the unacknowledged-delivery recovery path
+        # (deliver=false) is an intentional contract, not part of this scenario.
         payload = self._request(
             "POST",
             "/v1/turn",
-            # Default delivery keeps the second turn a real turn: with
-            # deliver=false the runtime replays the pending outbound response,
-            # while CLI and SDK execute the second turn (reported as a gap).
             {"message": prompt, "session_id": session_id},
         )
         turn = payload["turn"]
         metadata = dict(turn.get("metadata") or {})
-        return TurnObservation(
-            ok=bool(payload.get("ok")),
-            session_id=str(
+        return {
+            "ok": bool(payload.get("ok")),
+            "session_id": str(
                 (payload.get("meta") or {}).get("session_id")
                 or metadata.get("session_id", "")
             ),
-            agent=str(metadata.get("agent", "")),
-            run_state=str(metadata.get("run_state", "")),
-            final_text=str(turn.get("final_text", "")),
-        )
+            "agent": str(metadata.get("agent", "")),
+            "run_state": str(metadata.get("run_state", "")),
+            "final_text": str(turn.get("final_text", "")),
+        }
 
-    def messages(self, session_id: str) -> list[MessageObservation]:
+    def messages(self, session_id: str) -> list[dict[str, object]]:
+        # Session read routes use the bare /sessions prefix, not /v1/sessions.
         payload = self._request(
             "GET",
             f"/sessions/{quote(session_id, safe='')}/messages",
         )
         session_id_value = str((payload.get("session") or {}).get("id", ""))
         return [
-            MessageObservation(
-                session_id=str(item.get("session_id") or session_id_value),
-                role=str(item.get("role", "")),
-                content=str(item.get("body", "")),
-            )
+            {
+                "session_id": str(item.get("session_id") or session_id_value),
+                "role": str(item.get("role", "")),
+                "content": str(item.get("body", "")),
+            }
             for item in payload.get("messages") or []
         ]
-
-    def session_count(self) -> int:
-        raise UnsupportedSurface(
-            "HTTP has no session list route; only /sessions/{id}/messages, "
-            "/events and /runs are exposed."
-        )
-
-    def session_summary(self, session_id: str) -> SessionSummaryObservation:
-        raise UnsupportedSurface(
-            "HTTP has no single-session summary route; the session object only "
-            "travels inside the messages payload."
-        )

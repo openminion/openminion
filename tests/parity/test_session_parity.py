@@ -1,119 +1,174 @@
-"""Cross-surface parity: the session slice.
+"""Cross-surface session parity.
 
-One shared scenario runs through the CLI, SDK and HTTP drivers and the
-normalized state must match. The negative control proves the comparator
-detects a changed snapshot, so the suite cannot pass by comparing nothing.
+The same two-turn session runs through the CLI, SDK and HTTP drivers. Content is
+compared exactly; only session ids and surface message roles are mapped to the
+shared vocabulary because those are transport fields with a documented meaning.
+The CLI message state is the timeline presentation projection (whitespace
+collapsed, long text truncated), not the raw persisted body.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
-import pytest
+from tests.parity.drivers import CliDriver, HttpDriver, SdkDriver
 
-from tests.parity.drivers import CliDriver, HttpDriver, ParityDriver, SdkDriver
-from tests.parity.normalize import (
-    classify_error_code,
-    content_hash,
-    normalize_role,
-    normalize_session_ids,
-    strip_volatile,
-)
-from tests.parity.scenarios import (
-    SESSION_ID,
-    NormalizedMessage,
-    NormalizedSnapshot,
-    NormalizedTurn,
-    RawSessionSnapshot,
-    collect_session_snapshot,
-    compare_normalized_snapshots,
-    mutate_snapshot,
-    normalize_session_snapshot,
-    unavailable_facts,
-)
-
-pytestmark = [pytest.mark.surface_parity, pytest.mark.timeout(240)]
-
-_DRIVERS: dict[str, Callable[[Path], ParityDriver]] = {
+SESSION_ID = "parity-session"
+PROMPTS = ("hello", "hello again")
+_ROLES = {
+    "inbound": "user",
+    "outbound": "assistant",
+    "user": "user",
+    "assistant": "assistant",
+}
+_DRIVERS: dict[str, type[Any]] = {
     "cli": CliDriver,
     "sdk": SdkDriver,
     "http": HttpDriver,
 }
 
 
-def _collect(
-    root: Path,
-) -> tuple[dict[str, RawSessionSnapshot], dict[str, NormalizedSnapshot]]:
-    raw: dict[str, RawSessionSnapshot] = {}
-    for name, factory in _DRIVERS.items():
-        raw[name] = collect_session_snapshot(factory(root / name))
-    normalized = {
-        name: normalize_session_snapshot(snapshot) for name, snapshot in raw.items()
+def _session_labels(values: list[str]) -> dict[str, str]:
+    labels: dict[str, str] = {}
+    for value in values:
+        if value and value not in labels:
+            labels[value] = f"s{len(labels) + 1}"
+    return labels
+
+
+def _normalized(raw: dict[str, Any]) -> dict[str, Any]:
+    turns = raw["turns"]
+    messages = raw["messages"]
+    labels = _session_labels(
+        [str(turn["session_id"]) for turn in turns]
+        + [str(message["session_id"]) for message in messages]
+    )
+    return {
+        "turns": [
+            {
+                "ok": bool(turn["ok"]),
+                "session_id": labels[str(turn["session_id"])],
+                "agent": str(turn["agent"]),
+                "run_state": str(turn["run_state"]),
+                "final_text": str(turn["final_text"]),
+            }
+            for turn in turns
+        ],
+        "messages": [
+            {
+                "session_id": labels[str(message["session_id"])],
+                "role": _ROLES[str(message["role"])],
+                "content": str(message["content"]),
+            }
+            for message in messages
+        ],
     }
-    return raw, normalized
+
+
+def _collect(factory: type[Any], root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    driver = factory(root)
+    extras: dict[str, Any] = {}
+    with driver:
+        turns = [driver.run_turn(prompt, session_id=SESSION_ID) for prompt in PROMPTS]
+        messages = driver.messages(SESSION_ID)
+        if isinstance(driver, CliDriver):
+            extras = {
+                "session_ids": driver.session_ids(),
+                "summary": driver.session_summary(SESSION_ID),
+            }
+    return {"turns": turns, "messages": messages}, extras
+
+
+def _differences(reference: dict[str, Any], candidate: dict[str, Any]) -> list[str]:
+    differences: list[str] = []
+    for section, fields in (
+        ("turns", ("ok", "session_id", "agent", "run_state", "final_text")),
+        ("messages", ("session_id", "role", "content")),
+    ):
+        expected_items = reference[section]
+        actual_items = candidate[section]
+        if len(expected_items) != len(actual_items):
+            differences.append(
+                f"{section}.length: {len(expected_items)} != {len(actual_items)}"
+            )
+            continue
+        for index, (expected, actual) in enumerate(zip(expected_items, actual_items)):
+            for field in fields:
+                if expected[field] != actual[field]:
+                    differences.append(
+                        f"{section}[{index}].{field}: "
+                        f"{expected[field]!r} != {actual[field]!r}"
+                    )
+    return differences
 
 
 def test_session_state_matches_across_surfaces(tmp_path: Path) -> None:
-    raw, normalized = _collect(tmp_path)
+    raw: dict[str, Any] = {}
+    normalized: dict[str, Any] = {}
+    extras: dict[str, Any] = {}
+    for name, factory in _DRIVERS.items():
+        raw[name], extras[name] = _collect(factory, tmp_path / name)
+        normalized[name] = _normalized(raw[name])
 
-    assert compare_normalized_snapshots(normalized) == []
+    reference = normalized["cli"]
+    for name in ("sdk", "http"):
+        differences = _differences(reference, normalized[name])
+        assert not differences, f"{name} differs from cli: {differences}"
 
-    for name, snapshot in normalized.items():
-        assert [turn.ok for turn in snapshot.turns] == [True, True], name
-        assert {turn.agent for turn in snapshot.turns} == {"openminion"}, name
-        assert {turn.run_state for turn in snapshot.turns} == {"completed"}, name
-        assert {turn.session_id for turn in snapshot.turns} == {"s1"}, name
-        assert [message.role for message in snapshot.messages] == [
-            "user",
-            "assistant",
-            "user",
-            "assistant",
-        ], name
-        expected_hashes = [
-            content_hash("hello"),
-            content_hash("openminion: hello"),
-        ] * 2
-        assert [message.content_hash for message in snapshot.messages] == (
-            expected_hashes
-        ), name
-        assert {message.session_id for message in snapshot.messages} == {"s1"}, name
-        assert all(turn.session_id == SESSION_ID for turn in raw[name].turns), name
-        assert all(
-            message.session_id == SESSION_ID for message in raw[name].messages
-        ), name
-
-    # The list/summary steps are exposed only by the CLI today; the gap is
-    # reported below instead of being compared as if every surface had it.
-    # The empty store is the fresh temp root by construction, with no run
-    # before the scenario starts.
-    assert raw["cli"].session_count == 1
-    cli_summary = raw["cli"].session_summary
-    assert cli_summary is not None
-    assert cli_summary.session_id == SESSION_ID
-    assert cli_summary.status == "active"
-    assert cli_summary.agent == "openminion"
-    assert cli_summary.message_count == 4
-    assert unavailable_facts(normalized) == {
-        "http": ("session_count", "session_summary"),
-        "sdk": ("session_count", "session_summary"),
+    assert reference == {
+        "turns": [
+            {
+                "ok": True,
+                "session_id": "s1",
+                "agent": "openminion",
+                "run_state": "completed",
+                "final_text": "openminion: hello",
+            },
+            {
+                "ok": True,
+                "session_id": "s1",
+                "agent": "openminion",
+                "run_state": "completed",
+                "final_text": "openminion: hello again",
+            },
+        ],
+        "messages": [
+            {"session_id": "s1", "role": "user", "content": "hello"},
+            {
+                "session_id": "s1",
+                "role": "assistant",
+                "content": "openminion: hello",
+            },
+            {"session_id": "s1", "role": "user", "content": "hello again"},
+            {
+                "session_id": "s1",
+                "role": "assistant",
+                "content": "openminion: hello again",
+            },
+        ],
     }
+    for name, state in raw.items():
+        assert [turn["session_id"] for turn in state["turns"]] == [
+            SESSION_ID,
+            SESSION_ID,
+        ], name
+        assert {message["session_id"] for message in state["messages"]} == {
+            SESSION_ID
+        }, name
 
-    # The negative control also mutates the real collected snapshot, proving
-    # the scenario pipeline itself cannot pass by comparing nothing.
-    mutated = dict(normalized)
-    mutated["http"] = mutate_snapshot(
-        normalized["http"], content_hash_override="0" * 64
-    )
-    differences = compare_normalized_snapshots(mutated)
-    assert any(
-        difference.driver == "http" and difference.path == "messages[0].content_hash"
-        for difference in differences
-    )
+    # List and summary are CLI-only surfaces today; issue #1016 records the gap
+    # and no other driver is asked to invent them.
+    assert extras["cli"]["session_ids"] == [SESSION_ID]
+    assert extras["cli"]["summary"] == {
+        "status": "active",
+        "agent": "openminion",
+        "message_count": 4,
+    }
 
 
 def test_drivers_receive_the_same_config_content(tmp_path: Path) -> None:
-    payloads = {}
+    payloads: dict[str, Any] = {}
     for name, factory in _DRIVERS.items():
         payload = factory(tmp_path / name).config_payload()
         payload["storage"]["path"] = "<per-driver-storage>"
@@ -121,69 +176,56 @@ def test_drivers_receive_the_same_config_content(tmp_path: Path) -> None:
     assert payloads["cli"] == payloads["sdk"] == payloads["http"]
 
 
-def test_comparator_detects_a_mutated_snapshot() -> None:
-    reference = NormalizedSnapshot(
-        turns=(
-            NormalizedTurn(
-                ok=True,
-                session_id="s1",
-                agent="openminion",
-                run_state="completed",
-                text_hash=content_hash("openminion: hello"),
-            ),
-        ),
-        messages=(
-            NormalizedMessage(
-                session_id="s1",
-                role="user",
-                content_hash=content_hash("hello"),
-            ),
-        ),
-        session_count=None,
-        session_summary=None,
+def test_content_corruption_is_detected() -> None:
+    original = "Report: /safe/report.txt in 1 seconds at 2026-12-06\n    indented line"
+    base = _normalized(
+        {
+            "turns": [
+                {
+                    "ok": True,
+                    "session_id": SESSION_ID,
+                    "agent": "openminion",
+                    "run_state": "completed",
+                    "final_text": "openminion: hello",
+                }
+            ],
+            "messages": [
+                {"session_id": SESSION_ID, "role": "user", "content": original}
+            ],
+        }
     )
-    mutated = mutate_snapshot(reference, content_hash_override="0" * 64)
+    assert base["messages"][0]["content"] == original
 
-    differences = compare_normalized_snapshots({"cli": reference, "http": mutated})
-
-    assert differences
-    assert {difference.driver for difference in differences} == {"http"}
-    assert any(
-        difference.path == "messages[0].content_hash" for difference in differences
+    corruptions = (
+        original.replace("/safe/report.txt", "/wrong/report.txt"),
+        original.replace("1 seconds", "999 seconds"),
+        original.replace("2026-12-06", "2027-12-06"),
+        original.replace("\n    indented line", "\nindented line"),
     )
+    for corrupted in corruptions:
+        changed = _normalized(
+            {
+                "turns": [
+                    {
+                        "ok": True,
+                        "session_id": SESSION_ID,
+                        "agent": "openminion",
+                        "run_state": "completed",
+                        "final_text": "openminion: hello",
+                    }
+                ],
+                "messages": [
+                    {"session_id": SESSION_ID, "role": "user", "content": corrupted}
+                ],
+            }
+        )
+        differences = _differences(base, changed)
+        assert differences, corrupted
+        assert any("messages[0].content" in item for item in differences), corrupted
 
 
-def test_session_ids_use_first_seen_order() -> None:
-    assert normalize_session_ids(["second", "first", "second"]) == {
+def test_session_labels_use_first_seen_order() -> None:
+    assert _session_labels(["second", "first", "second"]) == {
         "second": "s1",
         "first": "s2",
     }
-
-
-def test_roles_and_error_codes_normalize_semantically() -> None:
-    assert normalize_role("inbound") == "user"
-    assert normalize_role("outbound") == "assistant"
-    assert normalize_role("user") == "user"
-    assert classify_error_code("session_not_found") == "not_found"
-    assert classify_error_code("turn_busy") == "conflict"
-    assert classify_error_code("invalid_request") == "invalid"
-    with pytest.raises(ValueError):
-        normalize_role("system")
-
-
-def test_content_hash_ignores_volatile_values() -> None:
-    volatile = (
-        "failed at /tmp/run/db.sqlite on 127.0.0.1:8123 at "
-        "2026-12-06T16:50:09Z after 120ms id "
-        "0123456789abcdef0123456789abcdef"
-    )
-    stable = strip_volatile(volatile)
-    assert "<path>" in stable
-    assert "8123" not in stable
-    assert "2026-12-06" not in stable
-    assert "120ms" not in stable
-    assert "0123456789abcdef0123456789abcdef" not in stable
-    assert content_hash(volatile) == content_hash(
-        "failed at <path> on 127.0.0.1:<port> at <timestamp> after <duration> id <id>"
-    )
-    assert content_hash("hello") != content_hash("goodbye")
