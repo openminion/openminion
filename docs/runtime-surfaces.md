@@ -52,6 +52,13 @@ Pass `config_path` for a project-owned config and `agent_id` to select a
 configured profile. Agent calls return their result to Python without console
 delivery, and `AgentRunResult.session_id` exposes the resolved continuity key.
 `Agent` also supports `with Agent(...) as agent:` for deterministic cleanup.
+Note that `session_id` scopes storage and lookup; it does not resume a thread.
+A `run()` without `thread_id` always starts a new thread, so a new `Agent`
+pointed at an existing `session_id` cannot continue that session's earlier
+conversation. To continue across processes, persist the earlier result's
+`thread_id` and pass it to the next `run()`, or use the CLI's
+`openminion run --session <id> --resume`, which resumes the session's latest
+thread.
 `tools=None` keeps the configured default tool exposure; `tools=[]` disables
 application and orchestration tools for the turn. Explicit `handoffs` add their
 transfer tools to the list. Forced tool requests do not override an empty
