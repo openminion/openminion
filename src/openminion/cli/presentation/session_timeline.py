@@ -313,32 +313,22 @@ def _approval_event_entry(
     timestamp: str,
     event_id: str,
 ) -> TimelineEntry:
-    """Project canonical durable approval lifecycle facts without raw consent payloads."""
     tool_name = _text(payload.get("tool_name"), limit=64)
     if event_type == APPROVAL_EVENT_REQUESTED:
+        status = "pending"
         summary = (
             f"approval requested for {tool_name}" if tool_name else "approval requested"
         )
-        return TimelineEntry(
-            seq=0,
-            timestamp=timestamp,
-            kind="approval",
-            actor="policy",
-            summary=_text(summary),
-            status="pending",
-            event_type=event_type,
-            event_id=event_id,
-        )
-
-    raw_outcome = _raw(payload.get("outcome")).strip().lower()
-    status = raw_outcome if raw_outcome in APPROVAL_OUTCOMES else "resolved"
-    raw_decision = _raw(payload.get("decision")).strip().lower()
-    decision = raw_decision if raw_decision in APPROVAL_DECISIONS else ""
-    summary = f"approval {status}"
-    if tool_name:
-        summary = f"{summary} for {tool_name}"
-    if decision:
-        summary = f"{summary} ({decision})"
+    else:
+        raw_outcome = _raw(payload.get("outcome")).strip().lower()
+        status = raw_outcome if raw_outcome in APPROVAL_OUTCOMES else "resolved"
+        raw_decision = _raw(payload.get("decision")).strip().lower()
+        decision = raw_decision if raw_decision in APPROVAL_DECISIONS else ""
+        summary = f"approval {status}"
+        if tool_name:
+            summary = f"{summary} for {tool_name}"
+        if decision:
+            summary = f"{summary} ({decision})"
     return TimelineEntry(
         seq=0,
         timestamp=timestamp,

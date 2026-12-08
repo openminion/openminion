@@ -522,7 +522,6 @@ def test_actual_durable_approval_store_projects_text_and_json_with_legacy_neighb
         storage.close()
 
     entries = build_timeline(events=stored_events)
-    # 1 legacy prompt + 4 requested + 4 resolved + 1 unrelated event = 10 exact rows.
     assert len(entries) == 10
     assert not any(entry.kind == "tool" for entry in entries)
 
