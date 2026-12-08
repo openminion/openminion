@@ -1,11 +1,21 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-04
+Last updated: 2026-12-08
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- `MemoryBundle.from_json` and `export_bundle` now validate in-memory bundle
+  JSON payloads and container inputs, raising `InvalidArgumentError` on
+  malformed JSON, non-object roots, non-string `version`, non-list or
+  non-object `items`, non-object `metadata`, and invalid `export_bundle`
+  `items` (outside `list`/`tuple` of `dict` records) or `metadata` inputs.
+  Missing or `null` optional fields and empty-string `version` still default
+  as before, `load_bundle` leaves malformed input files unchanged, and
+  `export_bundle` preserves existing valid-record object identity while
+  copying only the outer list (Refs #1038).
 
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
