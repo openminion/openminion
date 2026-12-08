@@ -1,7 +1,17 @@
 import copy
+import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
+
+from openminion.modules.task.project.constants import (
+    SECURITY_REPAIR_DELEGATE_MODES,
+    SECURITY_REPAIR_WRITE_TOOLS,
+)
+from openminion.modules.task.project.policy import (
+    allowed_security_repair_tools,
+    security_repair_child_matches,
+)
 
 from openminion.modules.tool import (
     DEFAULT_POLICY,
@@ -17,6 +27,7 @@ from openminion.modules.tool.plugin_api import (
 from openminion.modules.tool.adapters import LocalPolicyAdapter
 from openminion.modules.tool.contracts.model_ids import (
     MODEL_TASK_WATCH,
+    MODEL_TASK_DELEGATE,
 )
 from openminion.modules.tool.contracts.schemas import Scope, TOOL_ERROR_CONFIRM_REQUIRED
 from openminion.modules.policy.models import build_policy_facts
@@ -25,9 +36,151 @@ from openminion.modules.brain.adapters.tool.permission_mode import (
 )
 from openminion.tools.exec.command_parser import is_read_only_exec_command
 from openminion.tools.exec.process import resolve_shell_family
+from openminion.modules.task.project.models import ProjectCheckpoint
+from openminion.modules.task.project.verification import check_security_repair_baseline
+from openminion.modules.task.project.models import SecurityRepairContext
+from openminion.modules.tool.errors import ToolRuntimeError
+
+from .workspace_policy import workspace_context_policy
+from .command_metadata import _merge_orchestration_context_metadata
+
+if TYPE_CHECKING:
+    from .execution_context import ToolExecutionContextBuilder
 
 _REACTIONS_SET_TOOL_NAME = "reactions.set"
 _REACTIONS_DEFAULT_POLICIES = frozenset({"allow", "deny", "confirm"})
+
+
+def _prepare_tool_policy(
+    policy: Policy,
+    *,
+    parent: Path,
+    active: Path | None,
+    added_roots: tuple[Path, ...],
+    task_manager: Any,
+    agent_id: str,
+    builder: "ToolExecutionContextBuilder",
+    scan_context: str | None,
+    args: dict[str, Any],
+    requested_workspace: str,
+    spec: Any,
+    runtime_message_ref: Mapping[str, Any] | None,
+    tool_name: str,
+    session_id: str,
+    orchestration_metadata: dict[str, Any],
+    replay_confirmation_metadata: dict[str, str],
+) -> Policy:
+    policy = workspace_context_policy(
+        policy,
+        args=args,
+        parent=parent,
+        requested=requested_workspace,
+        active=active,
+        added_roots=added_roots,
+    )
+    policy = _tool_run_policy(
+        policy,
+        runtime_message_ref=runtime_message_ref,
+        spec=spec if isinstance(spec, ToolSpec) else None,
+        tool_name=tool_name,
+    )
+    policy.raw["agent_id"] = agent_id
+    _merge_orchestration_context_metadata(policy.raw, orchestration_metadata)
+    metadata = cast(dict[str, Any], policy.raw["context_metadata"])
+    metadata.setdefault("agent_id", agent_id)
+    builder.project_security_lab(metadata, session_id)
+    if scan_context is not None:
+        metadata["security_scan_context"] = scan_context
+    metadata.update(replay_confirmation_metadata)
+    workspace = Path(policy.raw.get("workspace_root") or parent).expanduser()
+    try:
+        return _apply_security_repair_policy(
+            policy,
+            task_manager=task_manager,
+            agent_id=agent_id,
+            workspace=workspace,
+            orchestration=orchestration_metadata,
+            tool_name=tool_name,
+            args=args,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ToolRuntimeError("POLICY_DENIED", str(exc)) from exc
+
+
+def _apply_security_repair_policy(
+    policy: Policy,
+    *,
+    task_manager: Any,
+    agent_id: str,
+    workspace: Path,
+    orchestration: Mapping[str, Any],
+    tool_name: str,
+    args: Mapping[str, Any],
+) -> Policy:
+    binding_raw = orchestration.get("security_repair_binding")
+    task_id = str(orchestration.get("project_task_id") or "")
+    binding = json.loads(binding_raw) if binding_raw else None
+    if binding is not None:
+        task_id = binding["task_id"]
+    if not task_id or task_manager is None:
+        if binding is not None:
+            raise ValueError("Security repair child has no project owner")
+        return policy
+    latest = task_manager.get_latest_checkpoint(task_id)
+    if latest is None or "security_repair" not in latest[1].get("payload", {}):
+        if binding is not None:
+            raise ValueError("Security repair child has no canonical repair context")
+        return policy
+    checkpoint = ProjectCheckpoint.model_validate(latest[1])
+    context = SecurityRepairContext.model_validate(
+        checkpoint.payload["security_repair"]
+    )
+    task = task_manager.get_task(task_id)
+    if binding is not None:
+        active = task.metadata.get("security_repair_child")
+        if (
+            not security_repair_child_matches(
+                task, checkpoint.checkpoint_id, agent_id, binding
+            )
+            or Path(active["workspace"]).resolve() != workspace.resolve()
+        ):
+            raise ValueError("Security repair child binding does not match its owner")
+    elif (
+        task.agent_id != agent_id
+        or workspace.resolve() != Path(context.repository).resolve()
+    ):
+        raise ValueError("Security repair project workspace or agent does not match")
+    check_security_repair_baseline(checkpoint)
+    allowed_tools = allowed_security_repair_tools(
+        child=binding is not None, readonly=binding is None or active["readonly"]
+    )
+    if tool_name not in allowed_tools or (
+        tool_name == MODEL_TASK_DELEGATE
+        and (
+            args.get("mode", "sync") not in SECURITY_REPAIR_DELEGATE_MODES
+            or (
+                args.get("mode", "sync") == "sync"
+                and args.get("code_bearing") is not True
+            )
+        )
+    ):
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Security repair writes require a scoped implementation child"
+            if tool_name in SECURITY_REPAIR_WRITE_TOOLS
+            else "Tool is outside the approved security repair scope",
+        )
+    if binding is None or not active["readonly"]:
+        for path in context.write_paths:
+            policy.ensure_path_allowed(
+                str(Path(context.repository) / path), Path(context.repository), "write"
+            )
+    policy = Policy(raw=copy.deepcopy(policy.raw))
+    policy.raw["paths"]["write_allow"] = [
+        str(workspace / path) for path in context.write_paths
+    ]
+    policy.raw["context_metadata"]["security_repair"] = context.model_dump(mode="json")
+    return policy
 
 
 def _coerce_policy(policy: Any) -> Policy:

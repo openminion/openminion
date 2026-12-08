@@ -426,12 +426,14 @@ class SessionStore:
         after_id: int,
         high_water_id: int,
         limit: int = 1000,
+        event_type_prefix: str | None = None,
     ) -> list[EventRecord]:
         return self._lifecycle.list_events_after_id(
             session_id=session_id,
             after_id=after_id,
             high_water_id=high_water_id,
             limit=limit,
+            event_type_prefix=event_type_prefix,
         )
 
     def list_events(

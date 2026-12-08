@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -118,6 +118,71 @@ def _finalization_contract_missing_result(
             "act_finalization_contract_missing",
         ),
     )
+
+
+@dataclass(frozen=True)
+class _ClosureFailure:
+    code: str
+    error_type: str
+
+
+def _mark_closure_unverified(
+    action: ActionResult,
+    failure: _ClosureFailure,
+) -> ActionResult:
+    outputs = dict(action.outputs or {})
+    outputs["closure.verdict"] = "unverified"
+    error = action.error
+    if error is not None:
+        details = dict(error.details or {})
+        details["closure_reason_code"] = failure.code
+        details["closure_error_type"] = failure.error_type
+        error = error.model_copy(update={"details": details})
+    return action.model_copy(
+        update={"outputs": outputs, "error": error},
+        deep=True,
+    )
+
+
+def _closure_unverified_result(
+    ctx: ExecutionContext,
+    *,
+    failure: _ClosureFailure,
+) -> ExecutionResult:
+    message = (
+        f"{_public_act_tag()} closure judgment unavailable; turn marked unverified "
+        "and stopped. Inspect the closure judge before retrying; earlier tool side "
+        "effects may exist."
+    )
+    action = _mark_closure_unverified(
+        _build_error_result(message, "act_closure_unverified"),
+        failure,
+    )
+    return ExecutionResult(
+        status=BRAIN_STATE_ERROR,
+        working_state=ctx.state,
+        message=message,
+        action_result=action,
+    )
+
+
+def _evaluate_closure_or_unverified(
+    ctx: ExecutionContext,
+    *,
+    action_result: ActionResult,
+    completion_reason: str,
+) -> tuple[Any, str] | _ClosureFailure:
+    try:
+        judgment = ctx.evaluate_turn_closure(
+            action_result=action_result,
+            completion_reason=completion_reason,
+        )
+        return judgment, ctx.apply_closure_judgment(judgment=judgment)
+    except Exception as exc:  # noqa: BLE001
+        return _ClosureFailure(
+            code="closure_judge_exception",
+            error_type=type(exc).__name__,
+        )
 
 
 def _closure_final_answer(judgment: Any, disposition: str) -> str:
@@ -276,15 +341,14 @@ class ActLoopFinalizationMixin:
                 details={"reason_code": code},
             ),
         )
-        try:
-            judgment = ctx.evaluate_turn_closure(
-                action_result=blocked_action,
-                completion_reason=code,
-            )
-            disposition = ctx.apply_closure_judgment(judgment=judgment)
-        except Exception:  # noqa: BLE001
-            judgment = None
-            disposition = ""
+        closure = _evaluate_closure_or_unverified(
+            ctx,
+            action_result=blocked_action,
+            completion_reason=code,
+        )
+        if isinstance(closure, _ClosureFailure):
+            return None, _mark_closure_unverified(blocked_action, closure)
+        judgment, disposition = closure
         if (
             judgment is None
             or disposition != BRAIN_DISPOSITION_CLOSE
@@ -586,17 +650,14 @@ class ActLoopFinalizationMixin:
             if loop_outcome.termination_reason == ADAPTIVE_TERM_CONFIDENT_COMPLETE
             else "act_adaptive_final_text"
         )
-        judgment = None
-        disposition = ""
-        try:
-            judgment = ctx.evaluate_turn_closure(
-                action_result=final_action,
-                completion_reason=completion_reason,
-            )
-            disposition = ctx.apply_closure_judgment(judgment=judgment)
-        except Exception:  # noqa: BLE001
-            judgment = None
-            disposition = ""
+        closure = _evaluate_closure_or_unverified(
+            ctx,
+            action_result=final_action,
+            completion_reason=completion_reason,
+        )
+        if isinstance(closure, _ClosureFailure):
+            return _closure_unverified_result(ctx, failure=closure)
+        judgment, disposition = closure
         closure_final_answer = _closure_final_answer(judgment, disposition)
         if (
             requires_typed_finalization

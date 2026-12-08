@@ -381,6 +381,87 @@ def test_daemon_negotiated_approval_emits_stream_and_session_events() -> None:
     assert "provider-call-1" not in repr(session_events)
 
 
+def test_daemon_approval_survives_session_event_failure() -> None:
+    session_events: list[dict[str, object]] = []
+    handle = _handle(trace_id="trace-event-failure")
+
+    def _append_event(**kwargs):  # noqa: ANN003
+        session_events.append(dict(kwargs))
+        raise ValueError("session event store unavailable")
+
+    runtime = SimpleNamespace(
+        runtime_manager=SimpleNamespace(
+            get_turn_handle=lambda trace_id: (
+                handle if trace_id == handle.trace_id else None
+            )
+        ),
+        sessions=SimpleNamespace(append_event=_append_event),
+    )
+    request = TurnRequest(
+        trace_id=handle.trace_id,
+        agent_id="main",
+        session_id=handle.session_id,
+        input_text="run it",
+        stream=True,
+        meta={"approval_transport": "turn_stream"},
+    )
+
+    def _fake_execute_runtime_turn(**kwargs):  # noqa: ANN003
+        approval_callback = kwargs["approval_callback"]
+
+        def _resolve() -> None:
+            for chunk in handle.subscribe(timeout_s=5):
+                if chunk.kind == "approval" and chunk.data["phase"] == "requested":
+                    assert handle.resolve_approval(
+                        approval_id=chunk.data["approval_id"],
+                        decision="allow_once",
+                    )
+                    return
+
+        resolver = Thread(target=_resolve)
+        resolver.start()
+        try:
+            approved = asyncio.run(
+                approval_callback("exec.run", {"command": "pytest"}, "call-1", {})
+            )
+        finally:
+            resolver.join(timeout=5)
+        assert approved is True
+        return SimpleNamespace(
+            body="final",
+            metadata={},
+            stats=RunStats(),
+        )
+
+    with (
+        mock.patch(
+            "openminion.services.runtime.daemon.runtime_turn_request_from_manager_request",
+            return_value=SimpleNamespace(timeout_seconds=2.0),
+        ),
+        mock.patch(
+            "openminion.services.runtime.daemon.execute_runtime_turn",
+            side_effect=_fake_execute_runtime_turn,
+        ),
+        mock.patch(
+            "openminion.services.runtime.daemon.monotonic",
+            side_effect=[100.0, 100.5],
+        ),
+    ):
+        response = execute_turn(
+            runtime=runtime,
+            request=request,
+            emit_chunk=lambda _chunk: None,
+            cancel_event=Event(),
+        )
+
+    assert response.final_text == "final"
+    assert len(session_events) == 2
+    phases = [
+        chunk.data["phase"] for chunk in handle._history if chunk.kind == "approval"
+    ]
+    assert phases == ["requested", "resolved"]
+
+
 def test_daemon_without_negotiation_passes_no_approval_callback() -> None:
     captured: dict[str, object] = {}
     request = TurnRequest("trace", "main", "session", "hello")
