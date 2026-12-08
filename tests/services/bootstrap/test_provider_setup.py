@@ -18,6 +18,7 @@ from openminion.modules.llm.setup_catalog import get_setup_preset, list_setup_pr
 from openminion.services.bootstrap.provider_setup import (
     ProviderSetupConnectionConflict,
     ProviderSetupError,
+    ProviderSetupMissingCredential,
     ProviderSetupRequest,
     atomic_save_setup_config,
     build_provider_setup,
@@ -1038,5 +1039,66 @@ def test_native_setup_rejects_ignored_reader_fields(tmp_path):
                 config_path=str(tmp_path / "agents.json"),
                 image_mode="native",
                 image_reader_model="other",
+            )
+        )
+
+
+def test_cortensor_router_authless_setup_succeeds_without_writing_config(
+    tmp_path: Path,
+) -> None:
+    config_path = tmp_path / ".openminion" / "agents.json"
+    result = build_provider_setup(
+        ProviderSetupRequest(
+            preset_id="cortensor-router",
+            agent_id="router",
+            config_path=str(config_path),
+            home_root=tmp_path,
+            data_root=tmp_path / ".openminion",
+            env={},
+        )
+    )
+
+    payload = result.config.to_dict()
+    assert not config_path.exists()
+    assert payload["providers"]["cortensor"]["api_key_env"] == "CORTENSOR_API_KEY"
+    assert payload["providers"]["cortensor"]["api_key"] == ""
+    assert payload["providers"]["cortensor"]["base_url"] == (
+        "http://127.0.0.1:8080/api/v2/completions"
+    )
+    assert result.preview.credential == "not required"
+
+
+def test_cortensor_router_authenticated_setup_uses_env_credential(
+    tmp_path: Path,
+) -> None:
+    result = build_provider_setup(
+        ProviderSetupRequest(
+            preset_id="cortensor-router",
+            agent_id="router",
+            config_path=str(tmp_path / ".openminion" / "agents.json"),
+            home_root=tmp_path,
+            data_root=tmp_path / ".openminion",
+            env={"CORTENSOR_API_KEY": "router-key"},
+        )
+    )
+
+    payload = result.config.to_dict()
+    assert payload["providers"]["cortensor"]["api_key_env"] == "CORTENSOR_API_KEY"
+    assert payload["providers"]["cortensor"]["api_key"] == ""
+    assert result.preview.credential == "environment variable CORTENSOR_API_KEY"
+
+
+def test_cortensor_portal_still_requires_credential_in_empty_env(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ProviderSetupMissingCredential):
+        build_provider_setup(
+            ProviderSetupRequest(
+                preset_id="cortensor-portal",
+                agent_id="portal",
+                config_path=str(tmp_path / ".openminion" / "agents.json"),
+                home_root=tmp_path,
+                data_root=tmp_path / ".openminion",
+                env={},
             )
         )

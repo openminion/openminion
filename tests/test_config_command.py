@@ -940,6 +940,61 @@ class ConfigCommandTests(unittest.TestCase):
             provider for provider in payload["providers"] if provider["id"] == "ollama"
         )
         self.assertIsNone(ollama["credential_env"])
+        self.assertFalse(ollama["requires_credential"])
+        cortensor_router = next(
+            provider
+            for provider in payload["providers"]
+            if provider["id"] == "cortensor-router"
+        )
+        self.assertEqual(cortensor_router["credential_env"], "CORTENSOR_API_KEY")
+        self.assertFalse(cortensor_router["requires_credential"])
+        cortensor_portal = next(
+            provider
+            for provider in payload["providers"]
+            if provider["id"] == "cortensor-portal"
+        )
+        self.assertEqual(cortensor_portal["credential_env"], "CORTENSOR_API_KEY")
+        self.assertTrue(cortensor_portal["requires_credential"])
+
+    def test_interactive_cortensor_router_preview_reports_credential_not_required(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            config_path = tmp_path / "cfg" / "config.json"
+            more_ids = [
+                preset.preset_id for preset in setup_command.more_screen_presets()
+            ]
+            router_choice = str(more_ids.index("cortensor-router") + 1)
+            args = Namespace(
+                config=str(config_path),
+                home_root=str(tmp_path),
+                data_root=str(tmp_path / ".openminion"),
+                no_chat=True,
+                agent="router-agent",
+            )
+
+            buf = io.StringIO()
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch(
+                    "builtins.input",
+                    side_effect=["6", router_choice, "", "y", "n"],
+                ),
+                mock.patch("openminion.cli.commands.setup.getpass") as secret_prompt,
+                mock.patch(
+                    "openminion.cli.commands.setup._run_setup_doctor",
+                    return_value=0,
+                ),
+                redirect_stdout(buf),
+            ):
+                code = run_setup(args)
+
+            self.assertEqual(code, 0)
+            secret_prompt.assert_not_called()
+            output = buf.getvalue()
+            self.assertIn("Setup preview:", output)
+            self.assertIn("  credential: not required", output)
 
     def test_hosted_provider_check_is_recommended_by_default(self) -> None:
         with (

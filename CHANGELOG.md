@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Allow `cortensor-router` setup without a pre-exported `CORTENSOR_API_KEY`
+  while keeping the preset non-local (`is_local=False`), advertising
+  `requires_credential=false` in setup provider JSON, and reporting
+  `credential: not required` in setup previews when unset; `CORTENSOR_API_KEY`
+  is still referenced when exported and `cortensor-portal` continues to require
+  a credential. Live readiness and completion tool-turn serialization remain
+  unchanged (Refs #1030).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
