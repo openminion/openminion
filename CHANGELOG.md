@@ -12,6 +12,14 @@ This file tracks package-facing release notes for `openminion`.
   the interactive session; subcommands such as `run` ignore it and keep the
   configured provider. Runtime behaviour is unchanged (Refs #968).
 
+- `build_timeline()` in `openminion.cli.presentation.session_timeline` now
+  projects canonical durable `approval.requested` and `approval.resolved` events
+  as `kind="approval"` entries (`actor="policy"`, distinguishing `pending`,
+  `applied`, `denied`, `expired`, and `cancelled` facts with bounded `tool_name`
+  and decision labels while keeping raw `consent_preview` and arguments out of
+  summaries), preserving ordering, canonical event IDs, legacy
+  `policy_confirmation_prompt` rows, and unrelated events (Refs #1029).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
