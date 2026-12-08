@@ -43,7 +43,8 @@ def validate_grant_input(grant: PolicyGrantInput) -> None:
     if grant.duration_type == POLICY_DURATION_SESSION and not grant.session_id:
         raise ValueError("session grants require a non-empty session_id")
     if (
-        requires_once_duration(
+        grant.effect != POLICY_GRANT_EFFECT_DENY
+        and requires_once_duration(
             tool=grant.tool,
             method=grant.method,
             risk_floor=grant.risk_floor,
@@ -144,7 +145,11 @@ def matching_grant_decision(
             or match.grant.duration_type == POLICY_DURATION_ONCE
         ]
     if is_policy_authorization_pair(invocation.tool, invocation.method):
-        matches = [match for match in matches if match.grant.approval_id]
+        matches = [
+            match
+            for match in matches
+            if match.grant.effect == POLICY_GRANT_EFFECT_DENY or match.grant.approval_id
+        ]
     selected = select_grant_match(matches)
     if selected is None:
         return None

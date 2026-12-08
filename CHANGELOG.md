@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `validate_grant_input()` and `matching_grant_decision()` in
+  `openminion.modules.policy.grants` now allow persistent `DENY` grants for
+  one-time-only tools and preserve explicit `DENY` grants without an
+  `approval_id` on policy-authorization tools while keeping one-time approval
+  requirements intact for `ALLOW` grants (Refs #1044).
+
 - `build_timeline()` in `openminion.cli.presentation.session_timeline` now
   projects canonical durable `approval.requested` and `approval.resolved` events
   as `kind="approval"` entries (`actor="policy"`, distinguishing `pending`,
