@@ -11,13 +11,23 @@ import pytest
 from openminion.base.config.base import ConfigError
 from openminion.base.config.parser.action import _build_action_policy_config
 
+from openminion.modules.policy.constants import POLICY_DECISION_DENY
+from openminion.modules.policy.grants import (
+    GrantMatch,
+    matching_grant_decision,
+    validate_grant_input,
+)
 from openminion.modules.policy.models import (
+    InvocationSummary,
     PolicyConfig,
     PolicyControlError,
+    PolicyGrant,
     PolicyGrantInput,
+    RiskSpec,
     stable_invocation_hash,
 )
 from openminion.modules.policy.runtime.service import PolicyCtl
+from openminion.modules.policy.storage import SQLitePolicyStore
 
 
 _OPPC_TAG = "created_from_confirmation:allow_session_exact"
@@ -426,6 +436,166 @@ def test_one_time_families_reject_direct_reusable_grants(
         )
     finally:
         ctl.close()
+
+
+@pytest.mark.parametrize(
+    ("tool", "method"),
+    [
+        ("financial", "transfer"),
+        ("commerce", "place_order"),
+        ("blockchain", "send_transaction"),
+        ("ops.command", "run"),
+    ],
+)
+def test_validate_grant_input_allows_persistent_deny_for_one_time_families(
+    tool: str, method: str
+) -> None:
+    validate_grant_input(
+        PolicyGrantInput(
+            effect="deny",
+            tool=tool,
+            method=method,
+            duration_type="forever",
+        )
+    )
+    with pytest.raises(ValueError, match="allow once"):
+        validate_grant_input(
+            PolicyGrantInput(
+                effect="allow",
+                tool=tool,
+                method=method,
+                duration_type="forever",
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool", "method"),
+    [
+        ("commerce", "place_order"),
+        ("blockchain", "send_transaction"),
+    ],
+)
+def test_matching_grant_decision_preserves_explicit_deny_for_policy_authorization(
+    tmp_path, tool: str, method: str
+) -> None:
+    store = SQLitePolicyStore(tmp_path / f"{tool}-{method}.db")
+    invocation = InvocationSummary(
+        invocation_id="inv-1",
+        tool=tool,
+        method=method,
+        args={},
+        invocation_hash="a" * 64,
+    )
+    risk = RiskSpec(
+        risk_class="financial",
+        side_effects="external_account",
+        reversibility="irreversible",
+        default_confirm=True,
+    )
+    deny_grant = PolicyGrant(
+        grant_id="grant-deny",
+        subject_id="local",
+        effect="deny",
+        tool=tool,
+        method=method,
+        target_json={},
+        duration_type="forever",
+        expires_at=None,
+        session_id=None,
+        invocation_hash=None,
+        max_uses=None,
+        uses_count=0,
+        created_at="2026-12-08T00:00:00+00:00",
+        updated_at="2026-12-08T00:00:00+00:00",
+        revoked_at=None,
+        reason="explicit deny",
+        created_trace_id=None,
+        risk_floor=None,
+        approval_id=None,
+    )
+    allow_grant = PolicyGrant(
+        grant_id="grant-allow",
+        subject_id="local",
+        effect="allow",
+        tool=tool,
+        method=method,
+        target_json={},
+        duration_type="once",
+        expires_at=None,
+        session_id="sess-1",
+        invocation_hash=invocation.invocation_hash,
+        max_uses=1,
+        uses_count=0,
+        created_at="2026-12-08T00:01:00+00:00",
+        updated_at="2026-12-08T00:01:00+00:00",
+        revoked_at=None,
+        reason="approved once",
+        created_trace_id=None,
+        risk_floor=None,
+        approval_id="approval-1",
+    )
+    unapproved_allow = PolicyGrant(
+        grant_id="grant-unapproved-allow",
+        subject_id="local",
+        effect="allow",
+        tool=tool,
+        method=method,
+        target_json={},
+        duration_type="once",
+        expires_at=None,
+        session_id="sess-1",
+        invocation_hash=invocation.invocation_hash,
+        max_uses=1,
+        uses_count=0,
+        created_at="2026-12-08T00:02:00+00:00",
+        updated_at="2026-12-08T00:02:00+00:00",
+        revoked_at=None,
+        reason="missing approval",
+        created_trace_id=None,
+        risk_floor=None,
+        approval_id=None,
+    )
+    try:
+        deny_only = matching_grant_decision(
+            store=store,
+            matches=[GrantMatch(grant=deny_grant, score=14)],
+            invocation=invocation,
+            risk=risk,
+            consume_grants=True,
+        )
+        assert deny_only is not None
+        assert deny_only.decision == POLICY_DECISION_DENY
+        assert deny_only.reason_code == "EXPLICIT_DENY"
+        assert deny_only.matched_grant_id == deny_grant.grant_id
+
+        deny_over_allow = matching_grant_decision(
+            store=store,
+            matches=[
+                GrantMatch(grant=allow_grant, score=14),
+                GrantMatch(grant=deny_grant, score=14),
+            ],
+            invocation=invocation,
+            risk=risk,
+            consume_grants=True,
+        )
+        assert deny_over_allow is not None
+        assert deny_over_allow.decision == POLICY_DECISION_DENY
+        assert deny_over_allow.reason_code == "EXPLICIT_DENY"
+        assert deny_over_allow.matched_grant_id == deny_grant.grant_id
+
+        assert (
+            matching_grant_decision(
+                store=store,
+                matches=[GrantMatch(grant=unapproved_allow, score=14)],
+                invocation=invocation,
+                risk=risk,
+                consume_grants=True,
+            )
+            is None
+        )
+    finally:
+        store.close()
 
 
 def test_public_grant_resolution_binds_session(tmp_path) -> None:
