@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 from openminion.modules.brain.schemas.closure import ClosureJudgment
 from openminion.modules.llm.providers.adapters import OpenRouterProvider
-from openminion.modules.llm.schemas import LLMRequest
+from openminion.modules.llm.schemas import LLMRequest, LLMResponse
 
 
 # Helpers
@@ -391,11 +391,8 @@ class TestOpenRouterFullChainComplete(unittest.TestCase):
         self.assertEqual(captured["json"]["max_tokens"], 333)
 
 
-# submit_output closure adapter tests
-
-
 class TestOpenRouterSubmitOutputClosureAdapter(unittest.TestCase):
-    def _complete_submit_output(self, arguments: dict) -> object:
+    def _complete_submit_output(self, arguments: dict) -> LLMResponse:
         native_tc = [
             {
                 "id": "call_1",
