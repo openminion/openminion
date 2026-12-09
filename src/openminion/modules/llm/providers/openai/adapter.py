@@ -1,6 +1,6 @@
 import json
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from typing import Any
 
 from ...contracts.adapter import (
@@ -40,6 +40,7 @@ from ..message_payloads import (
     _resolve_timeout_seconds,
     _resolve_tool_names,
     _usage_from_openai_like,
+    _with_config_headers,
 )
 from ..tool_choice import should_retry_with_auto_tool_choice
 from ..tool_calling import (
@@ -60,6 +61,18 @@ from .request_compatibility import (
     resolve_openai_request_compat,
     should_retry_tool_transcript_error,
 )
+
+
+def _headers(
+    config: Mapping[str, Any], api_key: str, *, stream: bool = False
+) -> dict[str, str]:
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    if stream:
+        headers["Accept"] = "text/event-stream"
+    return _with_config_headers(config, headers)
 
 
 def _append_retry_system_instruction(
@@ -657,10 +670,7 @@ class OpenAIProvider:
         http_kwargs = {
             "url": f"{base_url}/chat/completions",
             "payload": payload,
-            "headers": {
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-            },
+            "headers": _headers(config, api_key),
             "timeout_seconds": _resolve_timeout_seconds(
                 config, metadata=request.metadata
             ),
@@ -917,11 +927,7 @@ class OpenAIProvider:
             include_tool_contract=stream_contract_enabled,
         )
         _apply_default_max_tokens(payload, config)
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream",
-        }
+        headers = _headers(config, api_key, stream=True)
         timeout_seconds = _resolve_timeout_seconds(config, metadata=request.metadata)
         response_metadata: dict[str, str] = {}
         lines = iter_sse_post_lines(

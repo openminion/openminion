@@ -30,6 +30,7 @@ from ..message_payloads import (
     _resolve_timeout_seconds,
     _resolve_tool_names,
     _usage_from_ollama,
+    _with_config_headers,
 )
 from ..tool_calling import (
     build_openai_tools_payload,
@@ -289,7 +290,7 @@ class OllamaProvider:
         response_payload = _http_json_post(
             url=f"{base_url}/api/chat",
             payload=payload,
-            headers=headers,
+            headers=_with_config_headers(config, headers),
             timeout_seconds=_resolve_timeout_seconds(config, metadata=request.metadata),
             provider_name=self.name,
             trace_metadata=request.metadata,

@@ -264,6 +264,18 @@ store a pasted key locally only after a hidden prompt, warning, and confirmation
 On POSIX systems, setup-owned config directories are tightened to owner-only
 `0700`, and setup-created config files are owner-only `0600`.
 
+A provider section may also carry a `headers` mapping of extra request headers,
+for example `"headers": {"X-Client-Name": "my-app"}` under `providers.openai`.
+OpenMinion checks the mapping exactly as written: names must be HTTP field
+names, values must be printable ASCII strings without leading or trailing
+whitespace, and names must be unique ignoring case. A malformed mapping stops
+the LLM runtime with `INVALID_ARGUMENT` before any request is sent, and the
+error never repeats a header value. Headers the adapter sets itself, such as
+`Authorization`, `x-api-key` and `Content-Type`, win over a configured header
+with the same name. Request traces redact headers whose names look like
+credentials (for example `*-Token`, `*-Key`, `*-Secret`); other header values
+are written to the trace as sent.
+
 The setup catalog is runtime-owned, so use the CLI instead of a copied provider
 table when choosing or integrating a provider:
 

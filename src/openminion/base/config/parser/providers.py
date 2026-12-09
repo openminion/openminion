@@ -1,3 +1,4 @@
+from copy import deepcopy
 from typing import Any
 
 from openminion.base.config.parse import _as_bool, _as_float, _as_int, _as_int_list
@@ -19,6 +20,9 @@ _KIND_BOOL = "bool"
 _KIND_DICT_STR = "dict_str"
 _KIND_INT_LIST = "int_list"
 
+_SHARED_SPECS: dict[str, tuple[str, Any]] = {
+    "http_connection_reuse_enabled": (_KIND_BOOL, True),
+}
 _PROVIDER_SPECS: dict[str, tuple[type[Any], dict[str, tuple[str, Any]]]] = {
     "openai": (
         OpenAIProviderConfig,
@@ -30,7 +34,6 @@ _PROVIDER_SPECS: dict[str, tuple[type[Any], dict[str, tuple[str, Any]]]] = {
             "base_url": (_KIND_STR, "https://api.openai.com/v1"),
             "provider_identity": (_KIND_DICT_STR, {}),
             "timeout_seconds": (_KIND_INT, 60),
-            "http_connection_reuse_enabled": (_KIND_BOOL, True),
             "temperature": (_KIND_FLOAT, 0.2),
             "max_tokens": (_KIND_INT, 0),
             "tool_call_strategy": (_KIND_STR, "hybrid"),
@@ -45,7 +48,6 @@ _PROVIDER_SPECS: dict[str, tuple[type[Any], dict[str, tuple[str, Any]]]] = {
             "api_key_env": (_KIND_STR, "ANTHROPIC_API_KEY"),
             "base_url": (_KIND_STR, "https://api.anthropic.com/v1"),
             "timeout_seconds": (_KIND_INT, 60),
-            "http_connection_reuse_enabled": (_KIND_BOOL, True),
             "temperature": (_KIND_FLOAT, 0.2),
             "max_tokens": (_KIND_INT, 1024),
             "api_version": (_KIND_STR, "2023-06-01"),
@@ -61,7 +63,6 @@ _PROVIDER_SPECS: dict[str, tuple[type[Any], dict[str, tuple[str, Any]]]] = {
             "api_key_env": (_KIND_STR, "OPENROUTER_API_KEY"),
             "base_url": (_KIND_STR, "https://openrouter.ai/api/v1"),
             "timeout_seconds": (_KIND_INT, 60),
-            "http_connection_reuse_enabled": (_KIND_BOOL, True),
             "temperature": (_KIND_FLOAT, 0.2),
             "app_name": (_KIND_STR, "openminion"),
             "app_url": (_KIND_STR, ""),
@@ -77,7 +78,6 @@ _PROVIDER_SPECS: dict[str, tuple[type[Any], dict[str, tuple[str, Any]]]] = {
             "api_key_env": (_KIND_STR, "CEREBRAS_API_KEY"),
             "base_url": (_KIND_STR, "https://api.cerebras.ai/v1"),
             "timeout_seconds": (_KIND_INT, 120),
-            "http_connection_reuse_enabled": (_KIND_BOOL, True),
             "temperature": (_KIND_FLOAT, 0.2),
             "tool_call_strategy": (_KIND_STR, "hybrid"),
         },
@@ -90,7 +90,6 @@ _PROVIDER_SPECS: dict[str, tuple[type[Any], dict[str, tuple[str, Any]]]] = {
             "api_key_env": (_KIND_STR, "GROQ_API_KEY"),
             "base_url": (_KIND_STR, "https://api.groq.com/openai/v1"),
             "timeout_seconds": (_KIND_INT, 120),
-            "http_connection_reuse_enabled": (_KIND_BOOL, True),
             "temperature": (_KIND_FLOAT, 0.2),
             "tool_call_strategy": (_KIND_STR, "hybrid"),
         },
@@ -103,7 +102,6 @@ _PROVIDER_SPECS: dict[str, tuple[type[Any], dict[str, tuple[str, Any]]]] = {
             "base_url": (_KIND_STR, "http://127.0.0.1:11434"),
             "provider_identity": (_KIND_DICT_STR, {}),
             "timeout_seconds": (_KIND_INT, 60),
-            "http_connection_reuse_enabled": (_KIND_BOOL, True),
             "temperature": (_KIND_FLOAT, 0.2),
             "api_key": (_KIND_STR, ""),
             "api_key_env": (_KIND_STR, "OLLAMA_API_KEY"),
@@ -116,7 +114,6 @@ _PROVIDER_SPECS: dict[str, tuple[type[Any], dict[str, tuple[str, Any]]]] = {
             "model": (_KIND_STR, "gpt-oss-20b"),
             "base_url": (_KIND_STR, "http://127.0.0.1:8080/api/v2/completions"),
             "timeout_seconds": (_KIND_INT, 420),
-            "http_connection_reuse_enabled": (_KIND_BOOL, True),
             "transport_timeout_buffer_seconds": (_KIND_INT, 30),
             "result_wait_attempts": (_KIND_INT, 3),
             "result_wait_interval_seconds": (_KIND_FLOAT, 2.0),
@@ -187,8 +184,9 @@ def _build_providers_config(
         payload = provider_payloads.get(name, {})
         kwargs = {
             field_name: _coerce_value(payload.get(field_name), kind, default)
-            for field_name, (kind, default) in field_specs.items()
+            for field_name, (kind, default) in (field_specs | _SHARED_SPECS).items()
         }
+        kwargs["headers"] = payload.get("headers", {})
         configs[name] = provider_cls(**kwargs)
     return ProvidersConfig(**configs)
 
@@ -198,7 +196,7 @@ def _providers_config_to_payload(config: ProvidersConfig) -> dict[str, Any]:
     for name, (_, field_specs) in _PROVIDER_SPECS.items():
         provider_config = getattr(config, name)
         provider_payload: dict[str, Any] = {}
-        for field_name, (kind, _) in field_specs.items():
+        for field_name, (kind, _) in (field_specs | _SHARED_SPECS).items():
             value = getattr(provider_config, field_name)
             if kind == _KIND_INT_LIST:
                 provider_payload[field_name] = list(value)
@@ -206,5 +204,6 @@ def _providers_config_to_payload(config: ProvidersConfig) -> dict[str, Any]:
                 provider_payload[field_name] = dict(value)
             else:
                 provider_payload[field_name] = value
+        provider_payload["headers"] = deepcopy(provider_config.headers)
         payload[name] = provider_payload
     return payload
