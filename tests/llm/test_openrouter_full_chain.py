@@ -5,6 +5,7 @@ import json
 import unittest
 from unittest.mock import patch
 
+from openminion.modules.brain.schemas.closure import ClosureJudgment
 from openminion.modules.llm.providers.adapters import OpenRouterProvider
 from openminion.modules.llm.schemas import LLMRequest
 
@@ -388,6 +389,101 @@ class TestOpenRouterFullChainComplete(unittest.TestCase):
             )
 
         self.assertEqual(captured["json"]["max_tokens"], 333)
+
+
+# submit_output closure adapter tests
+
+
+class TestOpenRouterSubmitOutputClosureAdapter(unittest.TestCase):
+    def _complete_submit_output(self, arguments: dict) -> object:
+        native_tc = [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {
+                    "name": "submit_output",
+                    "arguments": json.dumps(arguments),
+                },
+            }
+        ]
+        tools = [
+            {
+                "name": "submit_output",
+                "description": "Submit output",
+                "input_schema": {"type": "object"},
+            }
+        ]
+        fake_resp = _FakeHTTPResponse(
+            _openrouter_json_response("", tool_calls=native_tc)
+        )
+        with patch(
+            "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+            return_value=fake_resp,
+        ):
+            return _provider().complete(
+                _request(
+                    tools=tools,
+                    tool_choice={
+                        "type": "function",
+                        "function": {"name": "submit_output"},
+                    },
+                ),
+                _config(),
+            )
+
+    def test_closure_judgment_json_string_preserved_through_complete(self):
+        arguments = {
+            "satisfied": True,
+            "reason": "Completed echo_add(2, 3) returning 5.",
+            "next_action": "close",
+            "final_answer": '{"result": 5, "note": "The sum of 2 and 3 is 5"}',
+            "mutation_claimed": False,
+        }
+        result = self._complete_submit_output(arguments)
+        self.assertTrue(result.ok)
+        self.assertEqual(len(result.tool_calls), 1)
+        call = result.tool_calls[0]
+        self.assertEqual(call.name, "submit_output")
+        self.assertEqual(call.arguments, arguments)
+        self.assertEqual(call.arguments["final_answer"], arguments["final_answer"])
+        judgment = ClosureJudgment.model_validate(call.arguments)
+        self.assertTrue(judgment.satisfied)
+        self.assertEqual(judgment.next_action, "close")
+        self.assertEqual(judgment.final_answer, arguments["final_answer"])
+
+    def test_closure_judgment_plain_answer_preserved_through_complete(self):
+        arguments = {
+            "satisfied": True,
+            "reason": "Completed echo_add(2, 3) returning 5.",
+            "next_action": "close",
+            "final_answer": "The sum of 2 and 3 is 5.",
+            "mutation_claimed": False,
+        }
+        result = self._complete_submit_output(arguments)
+        self.assertTrue(result.ok)
+        self.assertEqual(len(result.tool_calls), 1)
+        call = result.tool_calls[0]
+        self.assertEqual(call.name, "submit_output")
+        self.assertEqual(call.arguments, arguments)
+        judgment = ClosureJudgment.model_validate(call.arguments)
+        self.assertEqual(judgment.final_answer, "The sum of 2 and 3 is 5.")
+
+    def test_decision_payload_still_decoded_through_complete(self):
+        arguments = {
+            "mode": "act",
+            "reason_code": "proceed",
+            "confidence": 0.9,
+            "rationale": '{"text": "go"}',
+            "extra_key": "dropped",
+        }
+        result = self._complete_submit_output(arguments)
+        self.assertTrue(result.ok)
+        self.assertEqual(len(result.tool_calls), 1)
+        call = result.tool_calls[0]
+        self.assertEqual(call.name, "submit_output")
+        self.assertEqual(call.arguments["rationale"], {"text": "go"})
+        self.assertNotIn("extra_key", call.arguments)
+        self.assertEqual(call.arguments["sub_intents"], [])
 
 
 # Error handling tests
