@@ -250,7 +250,7 @@ class OnboardingStatusService:
         provider_validation = validate_for_provider(
             provider_name=provider_name, env=env, config=config
         )
-        provider_session = probe_provider_session(config, provider_name)
+        provider_session = probe_provider_session(config, provider_name, env=env)
         issues = _onboarding_probe_issues(
             storage_result, supported_probe, provider_session
         )

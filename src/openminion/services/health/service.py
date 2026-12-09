@@ -224,9 +224,9 @@ def collect_health_snapshot(
             provider_key_check.duration_ms = _duration_ms(provider_key_started_at)
             checks.append(provider_key_check)
         provider_session_started_at = perf_counter()
-        provider_session_probe = probe_provider_session(config, provider_name)
-        if provider_session_probe is not None:
-            provider_session_check = _health_check_from_probe(provider_session_probe)
+        session_probe = probe_provider_session(config, provider_name, env=env_config)
+        if session_probe is not None:
+            provider_session_check = _health_check_from_probe(session_probe)
             provider_session_check.duration_ms = _duration_ms(
                 provider_session_started_at
             )

@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `probe_provider_session()` now resolves effective Cortensor settings through
+  `resolve_cortensor_runtime_config()` (honoring `CORTENSOR_API_URL`,
+  `CORTENSOR_API_MODE`, `CORTENSOR_SESSION_ID`, `CORTENSOR_SESSION_IDS`,
+  `CORTENSOR_DEDICATED_SESSION_IDS`, and `CORTENSOR_EPHEMERAL_SESSION_IDS`, plus
+  onboarding's resolved environment) so `openminion doctor`, `/health`, and
+  onboarding readiness agree with `CortensorProvider` without changing provider
+  defaults or precedence (Refs #1028).
+
 - `build_timeline()` in `openminion.cli.presentation.session_timeline` now
   projects canonical durable `approval.requested` and `approval.resolved` events
   as `kind="approval"` entries (`actor="policy"`, distinguishing `pending`,
