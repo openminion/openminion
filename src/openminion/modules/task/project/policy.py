@@ -9,13 +9,18 @@ from typing import Any, cast
 
 from pydantic import ValidationError
 from openminion.modules.tool.errors import ToolRuntimeError
+from openminion.modules.tool.contracts.model_ids import MODEL_TASK_DELEGATE
 from .checkpoints import load_latest_project_checkpoint
 from .turn import project_workspace
 
 from openminion.modules.task.autonomy import now_ms
 from openminion.modules.task.runtime.lifecycle import TaskLifecycleRecord, TaskManager
 
-from .constants import REPOSITORY_LIFECYCLE_PAYLOAD_KEY, SECURITY_REPAIR_DELEGATE_MODES
+from .constants import (
+    REPOSITORY_LIFECYCLE_PAYLOAD_KEY,
+    SECURITY_REPAIR_TOOLS,
+    SECURITY_REPAIR_WRITE_TOOLS,
+)
 from .models import (
     ProjectBudgetPolicy,
     ProjectCheckpoint,
@@ -87,13 +92,22 @@ def code_bearing_project_inputs(
     )
 
 
-def security_repair_delegation_modes(
+def allowed_security_repair_tools(*, child: bool, readonly: bool) -> frozenset[str]:
+    tools = SECURITY_REPAIR_TOOLS
+    if child:
+        tools = tools - {MODEL_TASK_DELEGATE}
+    if readonly:
+        tools = tools - SECURITY_REPAIR_WRITE_TOOLS
+    return tools
+
+
+def security_repair_tool_names(
     manager: TaskManager | None,
     *,
     task_id: str | None,
     agent_id: str,
     child_binding: str | None = None,
-) -> tuple[str, ...] | None:
+) -> frozenset[str] | None:
     binding = json.loads(child_binding) if child_binding else None
     if binding is not None:
         task_id = binding["task_id"]
@@ -106,16 +120,16 @@ def security_repair_delegation_modes(
     if latest is None or "security_repair" not in latest[1].get("payload", {}):
         return None
     if binding is not None:
-        return (
-            ()
-            if security_repair_child_matches(
-                task, latest[1]["checkpoint_id"], agent_id, binding
-            )
-            else None
-        )
-    if task.agent_id != agent_id:
-        return None
-    return SECURITY_REPAIR_DELEGATE_MODES
+        if not security_repair_child_matches(
+            task, latest[1]["checkpoint_id"], agent_id, binding
+        ):
+            return None
+        readonly = task.metadata["security_repair_child"]["readonly"]
+    else:
+        if task.agent_id != agent_id:
+            return None
+        readonly = True
+    return allowed_security_repair_tools(child=binding is not None, readonly=readonly)
 
 
 def security_repair_child_matches(

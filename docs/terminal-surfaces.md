@@ -1,7 +1,7 @@
 # OpenMinion Terminal Surfaces
 
 Status: active
-Last updated: 2026-09-23
+Last updated: 2026-12-03
 
 OpenMinion has one canonical interactive CLI: `openminion`. It uses the
 terminal renderer.
@@ -37,6 +37,16 @@ store.
 The default terminal leaves mouse-wheel input with the terminal for native
 scrollback. It captures the mouse only while a clickable completion menu is
 open, then returns control to the terminal when the menu closes.
+
+## Session continuation
+
+`openminion sessions continue --last` continues the most recent active session
+into a new session. Add `--agent <id>` to choose that agent's most recent active
+session; without it, the agent comes from the selected session's
+`active_agent_id`. Archived sessions are not candidates for the implicit
+lookup. The explicit form
+`openminion sessions continue <session-id> --agent <id>` keeps its existing
+behavior, and `--dry-run` previews the continuation packet without writing.
 
 ## Failures and cancellation
 

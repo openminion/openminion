@@ -53,14 +53,17 @@ def _a2a_meta() -> dict[str, str]:
     return {"module_id": "a2a", "schema_head": "0005_job_idempotency_scope"}
 
 
-def _with_column(sig: str) -> str:
-    return sig.replace("; pk(", ", added_by_hand text; pk(")
+def _with_column(table_signature: str) -> str:
+    return table_signature.replace("; pk(", ", added_by_hand text; pk(")
 
 
 def _engine(**changed: str) -> dict[str, str]:
     """The storage engine's tables, as this code creates them next to a store's tables."""
     listed = ps._catalog().engine_tables
-    return {t: changed.get(t, sorted(sigs)[0]) for t, sigs in listed.items()}
+    return {
+        t: changed.get(t, sorted(table_signatures)[0])
+        for t, table_signatures in listed.items()
+    }
 
 
 FOREIGN_CORE_EVENTS = "foreign_payload text; pk()"
@@ -102,15 +105,19 @@ def test_listed_histories_name_their_tables_and_sources() -> None:
         for ledger, items in ledgers.items():
             for history in items:
                 assert history.measured, (owner, ledger)
-                assert all(";" in sig for sig in history.tables.values())
+                assert all(
+                    ";" in table_signature
+                    for table_signature in history.tables.values()
+                )
     assert set(catalog.engine_tables) == {
         "core_events",
         "core_sidecar_rows",
         "sidecar_ingest_log",
     }
     assert all(
-        sigs and all(";" in sig for sig in sigs)
-        for sigs in catalog.engine_tables.values()
+        table_signatures
+        and all(";" in table_signature for table_signature in table_signatures)
+        for table_signatures in catalog.engine_tables.values()
     )
 
 

@@ -15,7 +15,12 @@ from openminion.modules.cli_common import (
     print_json_payload,
 )
 from openminion.base.constants import OPENMINION_DATA_ROOT_ENV, OPENMINION_HOME_ENV
-from openminion.modules.identity.config import load_config, load_yaml_file, resolve_path
+from openminion.modules.identity.config import (
+    load_config,
+    load_yaml_file,
+    resolve_default_render_budget,
+    resolve_path,
+)
 from openminion.modules.identity.constants import DEFAULT_CONFIG_FILENAME
 from openminion.modules.identity.runtime.service import IdentityCtl
 from openminion.modules.identity.storage import (
@@ -273,10 +278,10 @@ def render_cmd(
 ) -> None:
     try:
         with _open_identity(config) as (identity, cfg):
-            resolved_purpose = purpose.strip().lower()
-            budget = cfg.rendering.default_budgets.get(resolved_purpose)
-            max_tokens_value = max_tokens or (
-                budget.max_tokens if budget is not None else 180
+            max_tokens_value = (
+                max_tokens
+                if max_tokens is not None
+                else resolve_default_render_budget(purpose, identity_cfg=cfg)
             )
             snippet = identity.render(
                 agent_id=agent_id,
