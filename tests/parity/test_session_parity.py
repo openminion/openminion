@@ -1,10 +1,11 @@
 """Cross-surface session parity.
 
 The same two-turn session runs through the CLI, SDK and HTTP drivers. Content is
-compared exactly; only session ids and surface message roles are mapped to the
-shared vocabulary because those are transport fields with a documented meaning.
-The CLI message state is the timeline presentation projection (whitespace
-collapsed, long text truncated), not the raw persisted body.
+compared exactly, and session ids are compared exactly. Only the surface message
+roles are mapped to the shared vocabulary because that is a transport field with
+a documented meaning. The CLI message state is the timeline presentation
+projection (whitespace collapsed, long text truncated), not the raw persisted
+body.
 """
 
 from __future__ import annotations
