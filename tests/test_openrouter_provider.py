@@ -14,6 +14,10 @@ from openminion.modules.llm.providers.base import (
 )
 from openminion.modules.llm.providers.factory import SUPPORTED_PROVIDERS
 from openminion.modules.llm.providers.bridge import LLMCTLBridgeProvider
+from openminion.modules.brain.schemas.closure import ClosureJudgment
+from openminion.modules.llm.providers.message_payloads import (
+    _normalize_submit_output_arguments,
+)
 
 
 def _fake_agent_profile_cls():
@@ -155,3 +159,32 @@ def test_tool_calls_returned() -> None:
         )
     assert len(result.tool_calls) == 1
     assert result.tool_calls[0].arguments.get("q") == "openrouter"
+
+
+def test_submit_output_closure_judgment_json_string_preserved() -> None:
+    arguments = {
+        "satisfied": True,
+        "reason": "Completed echo_add(2, 3) returning 5.",
+        "next_action": "close",
+        "final_answer": '{"result": 5, "note": "The sum of 2 and 3 is 5"}',
+        "mutation_claimed": False,
+    }
+    normalized = _normalize_submit_output_arguments("submit_output", arguments)
+    assert isinstance(normalized["final_answer"], str)
+    judgment = ClosureJudgment.model_validate(normalized)
+    assert judgment.satisfied is True
+    assert judgment.next_action == "close"
+
+
+def test_submit_output_decision_payload_still_decoded() -> None:
+    arguments = {
+        "mode": "act",
+        "reason_code": "proceed",
+        "confidence": 0.9,
+        "rationale": '{"text": "go"}',
+        "extra_key": "dropped",
+    }
+    normalized = _normalize_submit_output_arguments("submit_output", arguments)
+    assert normalized["rationale"] == {"text": "go"}
+    assert "extra_key" not in normalized
+    assert normalized["sub_intents"] == []
