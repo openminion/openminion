@@ -145,6 +145,7 @@ def _collect_pre_runtime_checks(
     provider_session_probe = probe_provider_session(
         config=config,
         provider_name=provider_name,
+        env=manager.env,
     )
     if provider_session_probe is not None:
         checks.append(_doctor_check_from_probe(provider_session_probe))

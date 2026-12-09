@@ -37,7 +37,7 @@ Re-exported from `openminion.modules.llm`:
 - Request/response: `LLMRequest`, `LLMResponse`, `Message`, `ToolCall`,
   `ToolChoice`, `ToolSpec`, `UsageInfo`
 - Provider boundary: `ProviderError`, `RuntimeLLMHandle`,
-  `is_provider_recovery_fallback_text`
+  `is_provider_recovery_fallback_text`, `resolve_cortensor_runtime_config`
 
 ## Dependencies
 

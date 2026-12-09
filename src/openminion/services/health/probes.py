@@ -1,9 +1,10 @@
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 
-from openminion.base.config.env import resolve_environment_config
+from openminion.base.config.env import EnvironmentConfig, resolve_environment_config
+from openminion.modules.llm import resolve_cortensor_runtime_config
 from openminion.modules.storage.runtime.context import build_runtime_storage
 
 
@@ -161,15 +162,21 @@ def probe_provider_key(config: Any, provider_name: str) -> ProbeResult | None:
     return None
 
 
-def probe_provider_session(config: Any, provider_name: str) -> ProbeResult | None:
+def probe_provider_session(
+    config: Any,
+    provider_name: str,
+    *,
+    env: Mapping[str, str] | EnvironmentConfig | None = None,
+) -> ProbeResult | None:
     if provider_name != "cortensor":
         return None
+    env_map = env.snapshot() if isinstance(env, EnvironmentConfig) else env
+    cortensor = resolve_cortensor_runtime_config(config, env=env_map)
     if not _cortensor_completion_mode(
-        api_mode=config.providers.cortensor.api_mode,
-        base_url=config.providers.cortensor.base_url,
+        api_mode=cortensor.api_mode, base_url=cortensor.base_url
     ):
         return None
-    session_ids = _resolve_cortensor_session_candidates(config)
+    session_ids = _resolve_cortensor_session_candidates(cortensor)
     if not session_ids:
         return ProbeResult(
             id="provider.cortensor.session_id",
@@ -315,23 +322,22 @@ def _resolve_key_source(config_key: str, env_name: str, default_env: str) -> str
     return None
 
 
-def _resolve_cortensor_session_candidates(config: Any) -> list[int]:
+def _resolve_cortensor_session_candidates(cortensor: Any) -> list[int]:
     seen: set[int] = set()
     results: list[int] = []
     for raw_value in [
-        config.providers.cortensor.session_id,
-        *list(config.providers.cortensor.session_ids),
-        *list(config.providers.cortensor.dedicated_session_ids),
-        *list(config.providers.cortensor.ephemeral_session_ids),
+        cortensor.session_id,
+        *list(cortensor.session_ids),
+        *list(cortensor.dedicated_session_ids),
+        *list(cortensor.ephemeral_session_ids),
     ]:
         try:
             parsed = int(raw_value)
         except (TypeError, ValueError):
             continue
-        if parsed <= 0 or parsed in seen:
-            continue
-        seen.add(parsed)
-        results.append(parsed)
+        if parsed > 0 and parsed not in seen:
+            seen.add(parsed)
+            results.append(parsed)
     return results
 
 
