@@ -7,6 +7,23 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Provider sections in `agents.json` and `llmctl.yaml` accept a `headers`
+  mapping of extra request headers, sent by the OpenAI, Groq, Cerebras,
+  OpenRouter, Anthropic, Ollama and Cortensor adapters on complete and stream
+  requests. The mapping is checked exactly as written, before any coercion or
+  trimming: it must be a mapping, names must be HTTP field names, values must be
+  printable ASCII strings without leading or trailing whitespace, and names must
+  be unique ignoring case. A malformed mapping fails with `INVALID_ARGUMENT`
+  when the LLM runtime builds its provider config and again before any request
+  is sent; the error names the header or its position, never the value. Headers
+  the adapter sets itself (credentials, `Content-Type`, `Accept`, the Anthropic
+  version and OpenRouter app headers when configured) win over a configured
+  header of the same name ignoring case. Request traces keep the existing
+  credential-name redaction. The root provider dataclasses now inherit
+  `http_connection_reuse_enabled` and `headers` from a keyword-only
+  `SharedProviderConfig`, so those two fields are keyword-only in their
+  constructors (Refs #912).
+
 - `build_timeline()` in `openminion.cli.presentation.session_timeline` now
   projects canonical durable `approval.requested` and `approval.resolved` events
   as `kind="approval"` entries (`actor="policy"`, distinguishing `pending`,

@@ -68,6 +68,6 @@ version.py	5	0	0	0
 config/core.py	480	14	71	4
 config/image_input.py	61	2	26	2
 config/parser/profiles.py	148	4	85	2
-config/parser/providers.py	210	4	20	3
-config/providers.py	143	0	0	0
+config/parser/providers.py	209	4	20	3
+config/providers.py	142	0	0	0
 types.py	34	2	1	1
