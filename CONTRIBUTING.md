@@ -136,6 +136,19 @@ provider-free suite, and the bounded provider-free E2E slice. `make test` and
 `make check` remain broader local suites; live providers and external services
 keep their existing opt-in gates.
 
+`make test` and `make check` select `pytest -m "not benchmark"`, so they also run
+modules marked `package_integration`. Some of those modules read an external
+workspace `test-configs/` tree that this repository does not ship, for example
+`tests/config/test_skill_e2e_configs.py` and
+`tests/test_tool_selection_provider_compat.py`. Such a module resolves its
+workspace root from `OPENMINION_LIVE_E2E_FRAMEWORK_ROOT` when the variable is
+set; otherwise it uses the outermost parent directory of the checkout that
+contains a `test-configs/` directory, and otherwise the checkout's parent
+directory. In a plain clone without that tree, expect those modules to fail:
+they are missing optional workspace fixtures, not a defect in the provider-free
+suite. Not every `package_integration` module has the same fixture requirement,
+so check a module's own prerequisites before treating a failure as a regression.
+
 Commit message guidance:
 
 1. Use commit messages in the form `<type>(<scope>): <summary>` for normal work
