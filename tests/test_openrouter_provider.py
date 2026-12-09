@@ -170,10 +170,25 @@ def test_submit_output_closure_judgment_json_string_preserved() -> None:
         "mutation_claimed": False,
     }
     normalized = _normalize_submit_output_arguments("submit_output", arguments)
-    assert isinstance(normalized["final_answer"], str)
+    assert normalized["final_answer"] == arguments["final_answer"]
     judgment = ClosureJudgment.model_validate(normalized)
     assert judgment.satisfied is True
     assert judgment.next_action == "close"
+    assert judgment.final_answer == arguments["final_answer"]
+
+
+def test_submit_output_closure_judgment_plain_answer_preserved() -> None:
+    arguments = {
+        "satisfied": True,
+        "reason": "Completed echo_add(2, 3) returning 5.",
+        "next_action": "close",
+        "final_answer": "The sum of 2 and 3 is 5.",
+        "mutation_claimed": False,
+    }
+    normalized = _normalize_submit_output_arguments("submit_output", arguments)
+    assert normalized["final_answer"] == arguments["final_answer"]
+    judgment = ClosureJudgment.model_validate(normalized)
+    assert judgment.final_answer == "The sum of 2 and 3 is 5."
 
 
 def test_submit_output_decision_payload_still_decoded() -> None:
