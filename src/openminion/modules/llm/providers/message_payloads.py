@@ -824,9 +824,7 @@ _DECISION_ALLOWED_KEYS = {
 
 def _sanitize_decision_like_arguments(arguments: dict[str, Any]) -> dict[str, Any]:
     if not (
-        "mode" in arguments
-        and "reason_code" in arguments
-        and "confidence" in arguments
+        "mode" in arguments and "reason_code" in arguments and "confidence" in arguments
     ):
         return dict(arguments)
     args = {key: _decode_json_like(value) for key, value in arguments.items()}

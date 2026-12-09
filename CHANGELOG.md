@@ -12,6 +12,7 @@ This file tracks package-facing release notes for `openminion`.
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
   while `enabled` is false. Publication behavior and defaults are unchanged
   (Refs #1005).
+- Keep a JSON-looking `ClosureJudgment.final_answer` string intact when normalizing `submit_output` arguments instead of decoding it into a dict, so the closure judge verdict validates; Decision-like payloads keep the existing decode and cleanup behaviour (Refs #1050).
 
 ## Current package line - 2026-12-09
 
