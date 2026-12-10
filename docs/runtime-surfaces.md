@@ -52,6 +52,14 @@ Pass `config_path` for a project-owned config and `agent_id` to select a
 configured profile. Agent calls return their result to Python without console
 delivery, and `AgentRunResult.session_id` exposes the resolved continuity key.
 `Agent` also supports `with Agent(...) as agent:` for deterministic cleanup.
+`session_id` scopes storage and lookup; it does not by itself resume a thread.
+Without `thread_id` or `resume=True`, `Agent.run()` and `run_stream()` start a
+new thread in that session. Pass `resume=True` to continue the session's latest
+resolved thread (parity with CLI `run --resume`), or pass an earlier result's
+`thread_id` to continue that thread. An explicit `thread_id` takes precedence
+over `resume=True`. SDK releases that have no `resume` parameter on
+`Agent.run()` continue a thread only through `thread_id` or the CLI `--resume`
+flag.
 `tools=None` keeps the configured default tool exposure; `tools=[]` disables
 application and orchestration tools for the turn. Explicit `handoffs` add their
 transfer tools to the list; each `Handoff` may also set keyword-only
