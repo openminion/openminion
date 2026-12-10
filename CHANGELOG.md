@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-04
+Last updated: 2026-12-09
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -17,6 +17,17 @@ This file tracks package-facing release notes for `openminion`.
   other wait. It is not persisted or inferred after a restart. `finish_reason`,
   `run_state` and the public `StepOutput` and decision schemas are unchanged
   (Refs #895, #718).
+
+## Current package line - 2026-12-09
+
+- Task schedule, watch, and memory-consolidation confirmations distinguish
+  ready, unavailable, and paused dispatch states before creating jobs.
+
+- Identity startup and profile edits keep atomic YAML synchronization,
+  file-scoped upserts, inherited profile refresh, and generated-lock integrity.
+
+- MCP tool publication preserves exact scope, destructive posture, and
+  idempotency, with standard annotations for outward consumers.
 
 - The `--demo` help text and the getting-started guide now describe what the
   flag does: on a bare `openminion` launch it skips the setup checks and starts
@@ -75,7 +86,7 @@ This file tracks package-facing release notes for `openminion`.
   new thread; pending-approval and replay handling on the resumed thread are
   unchanged (Refs #941).
 
-## Current package line - 2026-12-02
+## 0.1.25 - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
   through the existing controlplane `cp_audit_events` store via a durable
