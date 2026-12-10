@@ -1,6 +1,7 @@
 """Runtime ingress facade and compatibility patch points."""
 
 from typing import TYPE_CHECKING, Any, Callable
+from uuid import uuid4
 
 from openminion.base.config import combine_run_profile_overrides
 from openminion.base.config.core import resolve_default_agent_id
@@ -106,6 +107,8 @@ def submit_turn_payload(
     payload: dict[str, Any],
 ) -> RuntimeTurnHandle:
     payload = {"approval_transport": "turn_stream", **payload}
+    if not str(payload.get("session_id") or "").strip():
+        payload["session_id"] = uuid4().hex
     manager = getattr(runtime, "runtime_manager", None)
     if manager is None:
         raise RuntimeError("runtime manager is unavailable")
