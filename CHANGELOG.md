@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- The `--demo` help text and the getting-started guide now describe what the
+  flag does: on a bare `openminion` launch it skips the setup checks and starts
+  the interactive session; subcommands such as `run` ignore it and keep the
+  configured provider. Runtime behaviour is unchanged (Refs #968).
+
 - `build_timeline()` in `openminion.cli.presentation.session_timeline` now
   projects canonical durable `approval.requested` and `approval.resolved` events
   as `kind="approval"` entries (`actor="policy"`, distinguishing `pending`,

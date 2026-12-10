@@ -229,8 +229,11 @@ experimental endpoints, custom endpoints, and config import remain available
 from the same menu.
 
 Demo mode is not part of normal onboarding. It remains available through the
-explicit `openminion --demo` development/test path. A non-interactive demo can
-also be created with `openminion config init --provider echo`. It verifies
+explicit `openminion --demo` development/test path, which applies to the bare
+interactive launch only: it skips the setup checks and starts the interactive
+session. Subcommands such as `openminion run` ignore `--demo` and keep the
+configured provider. A non-interactive demo can also be created with
+`openminion config init --provider echo`. It verifies
 local configuration, storage, session, and CLI plumbing only; it does not call
 a model. `openminion status readiness` therefore reports `overall=demo` for
 that configuration instead of claiming provider readiness.
