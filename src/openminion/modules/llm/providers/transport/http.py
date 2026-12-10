@@ -149,7 +149,35 @@ def _read_http_response(
         status_code = int(getattr(response, "status", 200) or 200)
         request_id = response_request_id(getattr(response, "headers", None))
         raw = response.read().decode("utf-8")
+        ctype = ""
+        try:
+            ctype = (response.headers.get("Content-Type") or "").lower()
+        except Exception:  # noqa: BLE001 - header read is best-effort
+            ctype = ""
+    if ctype.startswith("text/event-stream"):
+        # Some OpenAI-compatible gateways stream SSE even when the client did
+        # not request streaming. Normalize the SSE envelope to a plain JSON
+        # body by taking the last complete chat.completion chunk, so the
+        # non-streaming JSON parser below can consume it.
+        raw = _sse_to_chat_completion_json(raw)
     return status_code, raw, request_id, response_open_ms
+
+
+def _sse_to_chat_completion_json(raw: str) -> str:
+    best: str | None = None
+    for line in raw.splitlines():
+        if not line.startswith("data:"):
+            continue
+        payload = line[len("data:") :].strip()
+        if not payload or payload == "[DONE]":
+            continue
+        try:
+            obj = json.loads(payload)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("object") == "chat.completion":
+            best = payload
+    return best if best is not None else raw
 
 
 def _curl_json_post_fallback(
