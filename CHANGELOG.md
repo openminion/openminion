@@ -7,7 +7,16 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-No unreleased package changes recorded yet.
+- Report `task_context_wait_reason` in a turn's final response metadata when a
+  top-level `waiting_user` result comes from an admitted task-entry producer
+  (`task_context_capacity_exceeded`, `invalid_task_context_update` outside
+  recovery, `task_context_update_required`). The producer marks the decision it
+  builds with a private attribute, so a model-authored clarify with the same
+  `reason_code` never reports it. The key is absent after any before_respond
+  replacement, in nested passthrough, in recovery-only rejections and on every
+  other wait. It is not persisted or inferred after a restart. `finish_reason`,
+  `run_state` and the public `StepOutput` and decision schemas are unchanged
+  (Refs #895, #718).
 
 ## Current package line - 2026-12-09
 

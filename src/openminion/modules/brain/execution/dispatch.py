@@ -190,6 +190,9 @@ def _respond_execute(ctx: ExecutionContext) -> ExecutionResult:
         action_result=action_result,
         # A freshness rewrite replaces the accepted answer.
         accepted_finish_reason="" if replaced else accepted_reason,
+        task_context_wait_reason=(
+            "" if replaced else getattr(ctx.decision, "_task_context_wait_reason", "")
+        ),
     )
     return ExecutionResult.from_step_output(step_output)
 
