@@ -7,7 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-No unreleased package changes recorded yet.
+- `openminion_config_from_dict()` now directs rejected legacy top-level
+  `provider` payloads to `agents.<id>.provider` and `providers.<name>` instead
+  of the unsupported `agent.provider` path. Legacy `agent` rejection and
+  parsing/runtime empty-agent validation boundaries are unchanged (Refs #1066).
 
 ## Current package line - 2026-12-09
 

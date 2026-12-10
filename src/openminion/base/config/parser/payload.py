@@ -86,7 +86,7 @@ def openminion_config_from_dict(payload: dict[str, Any]) -> OpenMinionConfig:
     if "provider" in payload:
         raise ConfigError(
             "Legacy config shape `provider` is no longer supported. "
-            "Use `agent.provider` and `providers.<name>` instead."
+            "Use `agents.<id>.provider` and `providers.<name>` instead."
         )
 
     normalized_channel_defaults = _normalize_channel_defaults(payload)

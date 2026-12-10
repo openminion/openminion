@@ -330,3 +330,27 @@ def test_build_runtime_config_rejects_model_override_for_echo_provider() -> None
 def test_resolve_default_agent_id_returns_sole_entry() -> None:
     config = OpenMinionConfig.from_dict({"agents": {"alpha": {"provider": "echo"}}})
     assert resolve_default_agent_id(config) == "alpha"
+
+
+def test_legacy_top_level_provider_recommends_agents_id_provider() -> None:
+    with pytest.raises(ConfigError) as exc:
+        OpenMinionConfig.from_dict({"provider": "openai"})
+
+    message = str(exc.value)
+    assert "agents.<id>.provider" in message
+    assert "providers.<name>" in message
+    assert "agent.provider" not in message
+
+
+def test_legacy_top_level_agent_block_remains_rejected_while_agents_profile_parses() -> (
+    None
+):
+    with pytest.raises(ConfigError) as exc:
+        OpenMinionConfig.from_dict({"agent": {"provider": "openai"}})
+
+    assert "Legacy 'agent' top-level block" in str(exc.value)
+    assert "agents.<id>.*" in str(exc.value)
+
+    config = OpenMinionConfig.from_dict({"agents": {"alpha": {"provider": "openai"}}})
+    assert config.agents["alpha"].provider == "openai"
+    assert resolve_default_agent_id(config) == "alpha"
