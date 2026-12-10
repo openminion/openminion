@@ -31,9 +31,16 @@ from tests.runtime.test_turn_denied_call_outcome import (
     _run,
 )
 
+JUDGE_REPLY = "Judge-confirmed: tabs over spaces."
+
 
 class _JudgeObservingProvider(_ArgsProvider):
-    """The scripted provider, plus a count of closure-judge requests."""
+    """The scripted provider, plus a count of closure-judge requests.
+
+    The judge's `final_answer` is overridden to `JUDGE_REPLY`, distinct
+    from the fixture's ordinary `REPLY`, so the turn's final text can
+    only match if the runtime actually surfaces the judge's answer.
+    """
 
     def __init__(self) -> None:
         super().__init__()
@@ -45,9 +52,27 @@ class _JudgeObservingProvider(_ArgsProvider):
             (choice.get("function") or {}).get("name") == "submit_output"
         )
         text = _text(body)
+        reply = super().respond(body)
         if forced_submit and ("purpose: judge" in text or "[JUDGE CONTEXT]" in text):
             self.judge_requests += 1
-        return super().respond(body)
+            for call in reply["choices"][0]["message"].get("tool_calls") or []:
+                if call["function"]["name"] == "submit_output":
+                    arguments = json.loads(call["function"]["arguments"])
+                    arguments["final_answer"] = JUDGE_REPLY
+                    call["function"]["arguments"] = json.dumps(arguments)
+        elif forced_submit and "finalization_status" in text:
+            # The base fixture answers structured requests with {}, which
+            # leaves the typed finalization status unset and voids the
+            # judge's close; declare the prior answer final instead.
+            for call in reply["choices"][0]["message"].get("tool_calls") or []:
+                if call["function"]["name"] == "submit_output":
+                    call["function"]["arguments"] = json.dumps(
+                        {
+                            "status": "final_answer",
+                            "reasoning": "The prior answer is complete.",
+                        }
+                    )
+        return reply
 
 
 @pytest.fixture
@@ -86,4 +111,7 @@ def test_approved_call_consults_closure_judge_and_answers(
     assert provider.judge_requests >= 1
     counts = json.loads(result.metadata["llm_call_counts_by_purpose"])
     assert counts["judge"] == 1
-    assert result.text == f"{AGENT_ID}: {REPLY}"
+    # The judge's answer is distinct from the ordinary fixture reply, so
+    # this equality only holds if the turn surfaces the judge's answer.
+    assert JUDGE_REPLY != REPLY
+    assert result.text == f"{AGENT_ID}: {JUDGE_REPLY}"

@@ -208,9 +208,10 @@ Assert effects, not transport. A completed run state only says the turn
 finished; it is not proof the requested action happened or that the answer
 is right. The turn-level contracts worth pinning are:
 
-- a denied or still-pending tool call has no effect: the handler never
-  runs, nothing is persisted, and a pending call leaves exactly one
-  confirmation prompt;
+- a denied or still-pending tool call has no persisted tool effect:
+  the handler never runs, no record or `tool_outcome` candidate is
+  staged for it, and a pending call leaves exactly one confirmation
+  prompt (session and approval facts may still persist);
 - an approved call runs exactly once and its persisted record exists;
 - the final answer follows the closure judge: a `purpose: judge` request
   reached the provider, the runtime recorded the judge call in the turn's
