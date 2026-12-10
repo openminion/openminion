@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-04
+Last updated: 2026-12-09
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -14,6 +14,22 @@ This file tracks package-facing release notes for `openminion`.
   produce nonzero totals). `RunStats` takes precedence over legacy metadata keys, turn
   metadata is preserved unchanged, and empty or absent `RunStats` report 0 without
   falling back to metadata. (Refs #773)
+
+## Current package line - 2026-12-09
+
+- Task schedule, watch, and memory-consolidation confirmations distinguish
+  ready, unavailable, and paused dispatch states before creating jobs.
+
+- Identity startup and profile edits keep atomic YAML synchronization,
+  file-scoped upserts, inherited profile refresh, and generated-lock integrity.
+
+- MCP tool publication preserves exact scope, destructive posture, and
+  idempotency, with standard annotations for outward consumers.
+
+- The `--demo` help text and the getting-started guide now describe what the
+  flag does: on a bare `openminion` launch it skips the setup checks and starts
+  the interactive session; subcommands such as `run` ignore it and keep the
+  configured provider. Runtime behaviour is unchanged (Refs #968).
 
 - `build_timeline()` in `openminion.cli.presentation.session_timeline` now
   projects canonical durable `approval.requested` and `approval.resolved` events
@@ -67,7 +83,7 @@ This file tracks package-facing release notes for `openminion`.
   new thread; pending-approval and replay handling on the resumed thread are
   unchanged (Refs #941).
 
-## Current package line - 2026-12-02
+## 0.1.25 - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
   through the existing controlplane `cp_audit_events` store via a durable
