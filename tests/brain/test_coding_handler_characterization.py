@@ -648,7 +648,9 @@ class TestCodingHandlerPureHelperBehavior:
             specs = handler._build_tool_specs(
                 frozenset({"exec.run"}),
                 ctx=SimpleNamespace(
-                    state=SimpleNamespace(session_id="coding", resume_task_id_hint=None)
+                    state=SimpleNamespace(
+                        session_id="coding", resume_task_id_hint=None, module_state={}
+                    )
                 ),
             )
 
@@ -682,7 +684,9 @@ class TestCodingHandlerPureHelperBehavior:
             specs = handler._build_tool_specs(
                 CODING_ALLOWED_TOOLS,
                 ctx=SimpleNamespace(
-                    state=SimpleNamespace(session_id="coding", resume_task_id_hint=None)
+                    state=SimpleNamespace(
+                        session_id="coding", resume_task_id_hint=None, module_state={}
+                    )
                 ),
             )
 
@@ -705,7 +709,9 @@ class TestCodingHandlerPureHelperBehavior:
             specs = handler._build_tool_specs(
                 frozenset({"file.read", "web.search"}),
                 ctx=SimpleNamespace(
-                    state=SimpleNamespace(session_id="coding", resume_task_id_hint=None)
+                    state=SimpleNamespace(
+                        session_id="coding", resume_task_id_hint=None, module_state={}
+                    )
                 ),
             )
 
@@ -727,7 +733,9 @@ class TestCodingHandlerPureHelperBehavior:
             specs = handler._build_tool_specs(
                 CODING_ALLOWED_TOOLS,
                 ctx=SimpleNamespace(
-                    state=SimpleNamespace(session_id="coding", resume_task_id_hint=None)
+                    state=SimpleNamespace(
+                        session_id="coding", resume_task_id_hint=None, module_state={}
+                    )
                 ),
             )
 
@@ -772,7 +780,9 @@ class TestCodingHandlerPureHelperBehavior:
 
         runtime_runner = SimpleNamespace(task_manager=object())
         ctx = SimpleNamespace(
-            state=SimpleNamespace(session_id="coding", resume_task_id_hint="task-1"),
+            state=SimpleNamespace(
+                session_id="coding", resume_task_id_hint="task-1", module_state={}
+            ),
             _services=SimpleNamespace(runner=runtime_runner),
             command_executor=SimpleNamespace(execute_command=execute_command),
             logger=None,
@@ -920,7 +930,10 @@ class TestCodingHandlerPureHelperBehavior:
         )
         ctx = SimpleNamespace(
             state=SimpleNamespace(
-                session_id="coding", resume_task_id_hint=None, goal=None
+                session_id="coding",
+                resume_task_id_hint=None,
+                module_state={},
+                goal=None,
             ),
             _services=SimpleNamespace(runner=SimpleNamespace(tool_api=object())),
         )

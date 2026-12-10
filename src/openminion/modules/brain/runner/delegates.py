@@ -3,7 +3,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any, Callable
 
-from openminion.modules.task.project.policy import security_repair_delegation_modes
+from openminion.modules.task.project.constants import SECURITY_REPAIR_DELEGATE_MODES
+from openminion.modules.task.project.policy import security_repair_tool_names
 from openminion.modules.tool.plugin_api import confirmation_preview_payload
 
 from ..runtime.context import build_context as build_context_pack
@@ -72,7 +73,8 @@ from .turn import (
 )
 from ..schemas import AskUserCommand, Command, PolicyDecision, WorkingState
 from ..constants import BRAIN_COMMAND_KIND_ASK_USER
-from ..schemas.commands import ToolCommand
+from ..schemas.commands import AgentCommand, ToolCommand
+from ..tools.action_dispatch import security_repair_active
 from openminion.modules.runtime.sync import raise_if_cancelled
 from openminion.modules.telemetry.trace.phase_timing import active_chat_phase
 from .tick.context import (
@@ -209,20 +211,31 @@ def _evaluate_policy_decision(
     command: Command,
     logger: Any,
 ) -> PolicyDecision:
-    unsupported_mode = False
-    if isinstance(command, ToolCommand) and command.tool_name == MODEL_TASK_DELEGATE:
-        modes = security_repair_delegation_modes(
+    outside_repair_scope = isinstance(command, AgentCommand) and security_repair_active(
+        runner, state
+    )
+    if isinstance(command, ToolCommand):
+        allowed_tools = security_repair_tool_names(
             getattr(runner, "task_manager", None),
             task_id=state.resume_task_id_hint,
             agent_id=state.agent_id,
+            child_binding=state.module_state.get("security_repair_binding"),
         )
-        unsupported_mode = (
-            modes is not None and command.args.get("mode", "sync") not in modes
+        mode = command.args.get("mode", "sync")
+        outside_repair_scope = allowed_tools is not None and (
+            command.tool_name not in allowed_tools
+            or (
+                command.tool_name == MODEL_TASK_DELEGATE
+                and (
+                    mode not in SECURITY_REPAIR_DELEGATE_MODES
+                    or (mode == "sync" and command.args.get("code_bearing") is not True)
+                )
+            )
         )
-    if unsupported_mode:
+    if outside_repair_scope:
         decision = PolicyDecision(
             outcome="DENY",
-            explanation="Delegation mode is outside the approved security repair scope.",
+            explanation="Command is outside the approved security repair scope.",
         )
     elif runner.policy_api is None:
         decision = PolicyDecision(

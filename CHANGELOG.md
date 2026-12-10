@@ -1,13 +1,83 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-02
+Last updated: 2026-12-09
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-## Current package line - 2026-12-02
+No unreleased package changes recorded yet.
+
+## Current package line - 2026-12-09
+
+- Task schedule, watch, and memory-consolidation confirmations distinguish
+  ready, unavailable, and paused dispatch states before creating jobs.
+
+- Identity startup and profile edits keep atomic YAML synchronization,
+  file-scoped upserts, inherited profile refresh, and generated-lock integrity.
+
+- MCP tool publication preserves exact scope, destructive posture, and
+  idempotency, with standard annotations for outward consumers.
+
+- The `--demo` help text and the getting-started guide now describe what the
+  flag does: on a bare `openminion` launch it skips the setup checks and starts
+  the interactive session; subcommands such as `run` ignore it and keep the
+  configured provider. Runtime behaviour is unchanged (Refs #968).
+
+- `build_timeline()` in `openminion.cli.presentation.session_timeline` now
+  projects canonical durable `approval.requested` and `approval.resolved` events
+  as `kind="approval"` entries (`actor="policy"`, distinguishing `pending`,
+  `applied`, `denied`, `expired`, and `cancelled` facts with bounded `tool_name`
+  and decision labels while keeping raw `consent_preview` and arguments out of
+  summaries), preserving ordering, canonical event IDs, legacy
+  `policy_confirmation_prompt` rows, and unrelated events (Refs #1029).
+
+- Ollama setup can optionally list installed models from the chosen endpoint;
+  manual model entry remains available. Readiness reports a configured Ollama
+  provider as `unverified`, and setup provider JSON includes `api_format`
+  (Refs #995).
+
+- `openminion sessions continue --last` continues the most recent active
+  session. `--agent` is optional and inferred from the session's
+  `active_agent_id` when omitted; the explicit source path, `--target-session`,
+  `--dry-run` and the continuation service are unchanged (Refs #947).
+
+- `Agent` temporary tool registration now reuses an already-registered `ToolSpec`
+  when it comes from the same `@openminion.tool` declaration (for example when a
+  parent agent and its same-thread `Handoff` or `subagent` share a decorated tool
+  on one `APIRuntime`, or when the tool was pre-registered on `APIRuntime.tools`),
+  preserving temporary prompt visibility and policy risk scoping during the run
+  without unregistering the outer registration on exit. Distinct tools colliding on
+  the same runtime name still raise `ToolRuntimeError` and roll back newly added
+  registrations.
+
+- Security repairs advertise tools permitted for the parent or current child and
+  reject unsupported calls before approval, including direct agent commands and
+  confirmation replay. Readonly children cannot write or delegate; scoped
+  implementation writes and generic delegation retain their existing permissions.
+  Dispatch keeps its workspace, baseline and path checks.
+
+- Preserve concurrently committed task metadata when entering and leaving a
+  security-repair child scope. Cleanup removes only its own matching binding,
+  preserving a newer child's binding (Refs #868).
+
+- The SQLite memory store's `supersede_by_contradiction` now checks stale state
+  once for the public path and the `expected_scope` path. Re-superseding an
+  already-superseded record raises `InvalidArgumentError` instead of a raw
+  `sqlite3.IntegrityError`. The public path also now refuses a deleted or
+  invalidated source or target with `InvalidArgumentError` and leaves the records
+  unchanged; before this change those four cases returned the new record and
+  modified durable rows. The `expected_scope` replay and its consolidation error
+  are unchanged, and the Postgres store is not covered by this change (Refs #950).
+
+- `Agent.run` and `Agent.run_stream` accept `resume=True` to continue the
+  session's latest resolved thread, parity with CLI `run --resume`. An
+  explicit `thread_id` still takes precedence and a plain run still starts a
+  new thread; pending-approval and replay handling on the resumed thread are
+  unchanged (Refs #941).
+
+## 0.1.25 - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
   through the existing controlplane `cp_audit_events` store via a durable

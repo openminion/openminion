@@ -293,11 +293,9 @@ def test_security_repair_dispatch_restricts_bypass_and_replay(
 
 
 def test_security_repair_allowed_tools_are_registered(repair_runtime):
-    from openminion.modules.brain.adapters.tool.policy_context import (
-        _SECURITY_REPAIR_TOOLS,
-    )
+    from openminion.modules.task.project.constants import SECURITY_REPAIR_TOOLS
 
-    for name in _SECURITY_REPAIR_TOOLS:
+    for name in SECURITY_REPAIR_TOOLS:
         assert repair_runtime.adapter.registry.get(name).name == name
 
 
@@ -576,6 +574,7 @@ def test_security_repair_delegate_schema_uses_canonical_owner(
     if restricted:
         assert mode["enum"] == ["sync", "review", "accept", "reject"]
         assert "list" not in mode["description"]
+        assert "code_bearing=true" in mode["description"]
     else:
         assert "enum" not in mode
         assert "list" in mode["description"]
@@ -586,9 +585,13 @@ def test_security_repair_delegate_schema_uses_canonical_owner(
 
 
 @pytest.mark.parametrize("replay", [False, True])
-@pytest.mark.parametrize("mode", ["list", "async", "status", "result", "cancel"])
+@pytest.mark.parametrize(
+    "args",
+    [{"mode": mode} for mode in ("list", "async", "status", "result", "cancel")]
+    + [{"mode": "sync"}, {"mode": "sync", "code_bearing": False}],
+)
 def test_security_repair_delegate_denied_before_confirmation(
-    repair_runtime, mode, replay
+    repair_runtime, args, replay
 ):
     from unittest.mock import Mock
     from openminion.modules.brain.runner.delegates import _approve_delegate
@@ -615,9 +618,7 @@ def test_security_repair_delegate_denied_before_confirmation(
         agent_id="parent",
         resume_task_id_hint="repair-task",
     )
-    command = ToolCommand(
-        title="delegate", tool_name="task.delegate", args={"mode": mode}
-    )
+    command = ToolCommand(title="delegate", tool_name="task.delegate", args=args)
     if replay:
         command.inputs.update(
             confirmation_source="policy_replay",
@@ -634,12 +635,21 @@ def test_security_repair_delegate_denied_before_confirmation(
 
 
 @pytest.mark.parametrize(
-    "task_id,agent_id,mode",
-    [("repair-task", "parent", mode) for mode in ("sync", "review", "accept", "reject")]
-    + [(None, "parent", "list"), ("repair-task", "foreign", "list")],
+    "task_id,agent_id,args",
+    [
+        ("repair-task", "parent", {"mode": "sync", "code_bearing": True}),
+        *[
+            ("repair-task", "parent", {"mode": mode})
+            for mode in ("review", "accept", "reject")
+        ],
+        (None, "parent", {"mode": "list"}),
+        ("repair-task", "foreign", {"mode": "list"}),
+        (None, "parent", {"mode": "sync"}),
+        (None, "parent", {"mode": "sync", "code_bearing": False}),
+    ],
 )
 def test_security_repair_supported_and_generic_delegation_keep_confirmation(
-    repair_runtime, task_id, agent_id, mode
+    repair_runtime, task_id, agent_id, args
 ):
     from unittest.mock import Mock
     from openminion.modules.brain.runner.delegates import _approve_delegate
@@ -666,7 +676,9 @@ def test_security_repair_supported_and_generic_delegation_keep_confirmation(
         runner,
         state=state,
         command=ToolCommand(
-            title="delegate", tool_name="task.delegate", args={"mode": mode}
+            title="delegate",
+            tool_name="task.delegate",
+            args=args,
         ),
         logger=Mock(),
     )
@@ -1013,3 +1025,376 @@ def test_feasibility_prompt_preserves_security_scope(
     assert mode.get("enum") == (
         ["sync", "review", "accept", "reject"] if task_id else None
     )
+
+
+@pytest.mark.parametrize("repair_child", [False, True])
+@pytest.mark.parametrize("replay", [False, True])
+def test_repair_child_cannot_request_nested_delegation(
+    repair_runtime, tmp_path, repair_child, replay
+):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+    from tests.brain.test_unified_turn_entry import _build_runner, _state
+    from tests.brain.modes.test_act_adaptive import _ctx, _FakeLLMClient
+    from openminion.modules.brain.adapters.a2a.runtime import (
+        _delegated_inbound_metadata,
+    )
+    from openminion.modules.brain.loop.adaptive.context import (
+        _AdaptiveLoopContextAdapter,
+    )
+    from openminion.modules.brain.schemas import ToolCommand
+    from openminion.modules.brain.tools.executor import RunnerCommandExecutor
+    from openminion.modules.brain.tools.schema import (
+        collect_runtime_tool_schemas,
+        runtime_tool_scope,
+    )
+    from openminion.modules.task.project.policy import security_repair_child_scope
+    from openminion.services.brain.post_execution.context import (
+        _attach_delegation_resume_context,
+    )
+
+    runner = _build_runner(tmp_path, llm_api=SimpleNamespace())
+    runner.task_manager = repair_runtime.manager
+    runner.tool_api = ToolAdapter(
+        workspace_root=repair_runtime.repository,
+        task_manager=repair_runtime.manager,
+        artifactctl=repair_runtime.artifacts,
+        agent_id="child",
+    )
+    state = _state("child-session")
+    state.agent_id = "child"
+    command = ToolCommand(
+        title="Nested delegation",
+        tool_name="task.delegate",
+        args={"mode": "sync", "code_bearing": True, "agent_id": "other"},
+        risk_level="high",
+    )
+    if replay:
+        command.inputs.update(
+            confirmation_source="policy_replay",
+            confirmation_grant_id="local-confirmation-test",
+        )
+        state.local_confirmation_command_ids.append(command.command_id)
+    lease = (
+        security_repair_child_scope(
+            repair_runtime.manager,
+            "repair-task",
+            "parent",
+            "child",
+            repair_runtime.repository,
+        )
+        if repair_child
+        else nullcontext(None)
+    )
+    with lease as binding:
+        inbound = _delegated_inbound_metadata(
+            envelope=SimpleNamespace(
+                meta={"session_id": "parent-session"},
+                params={"security_repair_binding": binding} if binding else {},
+                from_agent="parent",
+                trace_id="child-turn",
+            ),
+            target_agent_id="child",
+        )
+        inline = {}
+        _attach_delegation_resume_context(state_inline=inline, inbound_metadata=inbound)
+        state.module_state = inline["module_state"]
+        schemas = collect_runtime_tool_schemas(
+            runner, metadata=runtime_tool_scope(state)
+        )
+        names = {schema["name"] for schema in schemas}
+        assert "file.read" in names
+        assert ("task.delegate" in names) is not repair_child
+        runner._approval_callback = Mock() if repair_child else None
+        executor = RunnerCommandExecutor(runner)
+        ctx, services = _ctx(_FakeLLMClient(), executor, state=state)
+        services.runner = runner
+        adapter = _AdaptiveLoopContextAdapter(ctx)
+        prepared = adapter.prepare_tool_dispatch(command=command)
+        if replay and not repair_child:
+            from openminion.modules.brain.loop.tools.contracts import (
+                PreparedToolDispatch,
+            )
+
+            assert isinstance(prepared, PreparedToolDispatch)
+            return
+        outcome = adapter.finalize_prepare_outcome(prepare_outcome=prepared)
+    assert outcome.action_result.status == "needs_user"
+    if repair_child:
+        assert outcome.approved_command.disposition == "policy_denied"
+        assert state.pending_confirmation_command is None
+        assert state.pending_policy_approval_id is None
+        runner._approval_callback.assert_not_called()
+    else:
+        assert state.pending_confirmation_command.command_id == command.command_id
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "binding_id",
+        "parent_agent_id",
+        "target_agent_id",
+        "agent",
+        "checkpoint",
+        "retired",
+    ],
+)
+def test_repair_child_scope_matches_dispatch_lease(repair_runtime, case):
+    import json
+    from openminion.modules.task.project.policy import (
+        security_repair_child_scope,
+        security_repair_tool_names,
+    )
+
+    manager = repair_runtime.manager
+    agent_id = "foreign" if case == "agent" else "child"
+    child = ToolAdapter(
+        workspace_root=repair_runtime.repository,
+        task_manager=manager,
+        artifactctl=repair_runtime.artifacts,
+        agent_id=agent_id,
+    )
+    with security_repair_child_scope(
+        manager, "repair-task", "parent", "child", repair_runtime.repository
+    ) as binding:
+        binding.update(parent_agent_id="parent", target_agent_id="child")
+        if case in {"binding_id", "parent_agent_id", "target_agent_id"}:
+            binding[case] = "foreign"
+        if case in {"checkpoint", "retired"}:
+            metadata = manager.get_task("repair-task").metadata
+            if case == "checkpoint":
+                metadata["security_repair_child"]["checkpoint_id"] = "old-checkpoint"
+            else:
+                metadata.pop("security_repair_child")
+            manager.update_task_metadata(task_id="repair-task", metadata=metadata)
+        serialized = json.dumps(binding)
+        tools = security_repair_tool_names(
+            manager, task_id=None, agent_id=agent_id, child_binding=serialized
+        )
+        result = child.execute(
+            command={
+                "tool_name": "file.read",
+                "args": {"path": "app.py"},
+                "inputs": {"permission_mode": "bypass"},
+                "meta": {"orchestration": {"security_repair_binding": serialized}},
+            },
+            session_id="child-session",
+            trace_id="child-turn",
+        )
+    if case == "valid":
+        assert "file.read" in tools
+        assert "task.delegate" not in tools
+        assert result["status"] == "success", result
+    else:
+        assert tools is None
+        assert result["error"]["code"] == "POLICY_DENIED", result
+
+
+@pytest.mark.parametrize(
+    "phase,newer_binding", [("entry", False), ("cleanup", False), ("cleanup", True)]
+)
+def test_security_repair_scope_preserves_peer_metadata(
+    repair_runtime, tmp_path, monkeypatch, phase, newer_binding
+):
+    from openminion.modules.task import TaskManager
+    from openminion.modules.task.project.policy import security_repair_child_scope
+
+    manager = repair_runtime.manager
+    peer = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    update = manager.update_task_metadata
+    mutate = manager.mutate_task_metadata
+    pending = phase == "entry"
+    expected = {}
+
+    def commit_peer_update():
+        nonlocal pending
+        if not pending:
+            return
+        pending = False
+        metadata = dict(peer.get_task("repair-task").metadata)
+        metadata["peer_progress"] = {"revision": 2}
+        if newer_binding:
+            metadata["security_repair_child"] = {
+                **metadata["security_repair_child"],
+                "binding_id": "newer-child",
+            }
+        expected.update(metadata)
+        peer.update_task_metadata(task_id="repair-task", metadata=metadata)
+
+    def update_after_peer(**kwargs):
+        commit_peer_update()
+        return update(**kwargs)
+
+    def mutate_after_peer(**kwargs):
+        commit_peer_update()
+        return mutate(**kwargs)
+
+    # Commit at the write boundary, after any unprotected scope read.
+    monkeypatch.setattr(manager, "update_task_metadata", update_after_peer)
+    monkeypatch.setattr(manager, "mutate_task_metadata", mutate_after_peer)
+    try:
+        with security_repair_child_scope(
+            manager, "repair-task", "parent", "child", repair_runtime.repository
+        ):
+            if phase == "entry":
+                assert peer.get_task("repair-task").metadata["peer_progress"] == {
+                    "revision": 2
+                }
+            pending = phase == "cleanup"
+        assert not pending
+        if not newer_binding:
+            expected.pop("security_repair_child", None)
+        assert peer.get_task("repair-task").metadata == expected
+    finally:
+        peer.close()
+
+
+@pytest.mark.parametrize("readonly", [False, True])
+@pytest.mark.parametrize("fails", [False, True])
+def test_security_repair_scope_binding_and_cleanup(repair_runtime, readonly, fails):
+    from contextlib import nullcontext
+
+    from openminion.modules.task.project.policy import security_repair_child_scope
+
+    manager = repair_runtime.manager
+    initial = manager.get_task("repair-task").metadata
+    failure = RuntimeError("child failed")
+    with pytest.raises(RuntimeError, match="child failed") if fails else nullcontext():
+        with security_repair_child_scope(
+            manager,
+            "repair-task",
+            "parent",
+            "child",
+            repair_runtime.repository,
+            readonly=readonly,
+        ) as binding:
+            assert binding["task_id"] == "repair-task"
+            assert manager.get_task("repair-task").metadata == {
+                **initial,
+                "security_repair_child": {
+                    "binding_id": binding["binding_id"],
+                    "checkpoint_id": repair_runtime.checkpoint.checkpoint_id,
+                    "parent_agent_id": "parent",
+                    "target_agent_id": "child",
+                    "workspace": str(repair_runtime.repository.resolve()),
+                    "readonly": readonly,
+                },
+            }
+            if fails:
+                raise failure
+    assert manager.get_task("repair-task").metadata == initial
+
+
+@pytest.mark.parametrize("scope", ["generic", "parent", "child", "readonly_child"])
+@pytest.mark.parametrize("tool_name", ["agent", "exec.run", "file.write"])
+@pytest.mark.parametrize("replay", [False, True])
+def test_security_repair_command_scope_precedes_approval(
+    repair_runtime, tmp_path, scope, tool_name, replay
+):
+    import json
+    from contextlib import ExitStack
+    from unittest.mock import Mock
+
+    from openminion.modules.brain.adapters.policy import LocalPolicyAdapter
+    from openminion.modules.brain.schemas import AgentCommand, ToolCommand
+    from openminion.modules.brain.tools.executor import RunnerCommandExecutor
+    from openminion.modules.brain.tools.schema import runtime_tool_scope
+    from openminion.modules.policy.adapters.brain import PolicyCtlBrainAdapter
+    from openminion.modules.task.project.policy import security_repair_child_scope
+    from tests.brain.test_unified_turn_entry import _build_runner, _state
+
+    child = scope in {"child", "readonly_child"}
+    state = _state("scope-approval")
+    state.agent_id = "child" if child else "parent"
+    state.resume_task_id_hint = "repair-task" if scope == "parent" else None
+    state.permission_mode = "ask"
+    runner = _build_runner(tmp_path, llm_api=SimpleNamespace())
+    runner.task_manager = repair_runtime.manager
+    runner.tool_api = repair_runtime.adapter
+    runner.tool_api.agent_id = state.agent_id
+    if tool_name == "agent":
+        command = AgentCommand(
+            title="Direct delegate",
+            target_agent_id="other",
+            method="delegate",
+            risk_level="high",
+        )
+    else:
+        command = ToolCommand(
+            title=tool_name,
+            tool_name=tool_name,
+            risk_level="high",
+            args={"command": "touch forbidden"}
+            if tool_name == "exec.run"
+            else {
+                "path": "app.py",
+                "content": "VALUE = 1\n",
+            },
+        )
+    if replay:
+        command.inputs.update(
+            confirmation_source="policy_replay",
+            confirmation_grant_id="local-confirmation-test",
+        )
+        state.local_confirmation_command_ids.append(command.command_id)
+        state.pending_confirmation_command = command
+    permitted = scope == "generic" or (scope == "child" and tool_name == "file.write")
+    with ExitStack() as stack:
+        if child:
+            binding = stack.enter_context(
+                security_repair_child_scope(
+                    repair_runtime.manager,
+                    "repair-task",
+                    "parent",
+                    "child",
+                    repair_runtime.repository,
+                    readonly=scope == "readonly_child",
+                )
+            )
+            state.module_state["security_repair_binding"] = json.dumps(
+                {
+                    **binding,
+                    "parent_agent_id": "parent",
+                    "target_agent_id": "child",
+                }
+            )
+        if tool_name == "agent":
+            runner.policy_api = LocalPolicyAdapter()
+        else:
+            runner.policy_api = PolicyCtlBrainAdapter.with_sqlite(
+                tmp_path / "approval.db",
+                tool_registry=runner.tool_api.registry,
+            )
+            stack.callback(runner.policy_api.close)
+        approved = (
+            RunnerCommandExecutor(runner)
+            .execute_command(
+                state=state,
+                command=command,
+                logger=Mock(),
+                approve_only=True,
+            )
+            .approved_command
+        )
+        if permitted:
+            if replay:
+                assert approved is command
+            else:
+                assert approved.title == "Policy confirmation required"
+        else:
+            assert approved.disposition == "policy_denied"
+            assert state.pending_confirmation_command is None
+            assert state.pending_policy_approval_id is None
+            state.permission_mode = "bypass"
+            result, job = runner._act(state=state, command=command, logger=Mock())
+            assert job is None
+            assert result.error.code == "POLICY_DENIED"
+        if tool_name != "agent":
+            names = collect_runtime_tool_names(
+                runner, metadata=runtime_tool_scope(state)
+            )
+            assert (tool_name in names) is permitted
+        assert not (repair_runtime.repository / "forbidden").exists()
+        assert (repair_runtime.repository / "app.py").read_text() == "VALUE = 0\n"

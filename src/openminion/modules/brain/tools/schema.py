@@ -1,7 +1,8 @@
 from copy import deepcopy
 from typing import Any, TYPE_CHECKING
 
-from openminion.modules.task.project.policy import security_repair_delegation_modes
+from openminion.modules.task.project.constants import SECURITY_REPAIR_DELEGATE_MODES
+from openminion.modules.task.project.policy import security_repair_tool_names
 from openminion.modules.tool.contracts.model_ids import MODEL_TASK_DELEGATE
 from openminion.modules.tool.schema_service import ToolSchemaService
 from openminion.modules.tool.registry.runtime import binding_manager
@@ -20,6 +21,7 @@ def runtime_tool_scope(state: "WorkingState") -> dict[str, Any]:
     return {
         "session_id": state.session_id,
         "project_task_id": state.resume_task_id_hint,
+        "security_repair_binding": state.module_state.get("security_repair_binding"),
     }
 
 
@@ -59,20 +61,22 @@ def collect_runtime_tool_schemas(
         ),
         metadata=metadata,
     )
-    modes = security_repair_delegation_modes(
+    allowed_tools = security_repair_tool_names(
         getattr(tool_api, "task_manager", None),
         task_id=metadata.get("project_task_id"),
         agent_id=getattr(tool_api, "agent_id", ""),
+        child_binding=metadata.get("security_repair_binding"),
     )
-    if modes is not None:
+    if allowed_tools is not None:
+        schemas = [schema for schema in schemas if schema["name"] in allowed_tools]
         for index, schema in enumerate(schemas):
             if schema["name"] != MODEL_TASK_DELEGATE:
                 continue
             schema = deepcopy(schema)
             mode = schema["parameters"]["properties"]["mode"]
-            mode["enum"] = list(modes)
+            mode["enum"] = list(SECURITY_REPAIR_DELEGATE_MODES)
             mode["description"] = (
-                "Security repair: sync starts code-bearing work; review verifies the "
+                "Security repair: sync requires code_bearing=true; review verifies the "
                 "candidate; accept applies the reviewed candidate; reject discards it."
             )
             schemas[index] = schema
