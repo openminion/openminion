@@ -86,6 +86,32 @@ The CLI flag takes precedence over `NO_COLOR` and `OPENMINION_COLOR`. When the
 flag is omitted, those environment variables remain supported for automation
 and backward compatibility.
 
+## Local package documentation
+
+`openminion docs` reads the package-local Markdown without a browser or
+network:
+
+```bash
+openminion docs
+openminion docs getting-started
+openminion docs search cron
+openminion docs path
+```
+
+The page argument accepts a stem (`getting-started`), a relative path
+(`guides/...`) or a unique prefix; an ambiguous prefix lists every match.
+`--raw` prints the file bytes without Markdown rendering, `--no-pager` skips
+`$PAGER`, `--json` returns the page, index or search payload, and
+`--limit N` bounds search results. The command is read-only and keeps no cache
+or persistent index.
+
+The docs root is selected explicitly through `OPENMINION_DOCS_ROOT` when that
+variable is set; an explicitly selected root that does not contain Markdown
+fails clearly instead of falling back. Without the variable, a source checkout
+that has `pyproject.toml` next to `docs/` is used, and the command reports the
+public documentation URL when neither exists. Bundling `docs/` into the wheel
+is a separate packaging change and is not claimed by this command yet.
+
 ## Read-only operations overview
 
 Enter `/overview` in the interactive CLI. The report reads the active
