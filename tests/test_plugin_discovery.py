@@ -268,3 +268,55 @@ def _plugin_paths_env(paths: list[Path]):
 class _NullLogger:
     def debug(self, _msg: str, *_args) -> None:
         return
+
+
+def test_build_default_plugin_registry_discovers_under_home_root_when_env_unset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home_root = tmp_path / "home"
+    plugin_root = home_root / "src" / "openminion" / "extensions" / "custom"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(parents=True, exist_ok=True)
+    _write_custom_plugin(plugin_root, module_alias="homeroot", manifest_id="example.homeroot")
+    monkeypatch.delenv("OPENMINION_PLUGIN_PATHS", raising=False)
+    monkeypatch.chdir(elsewhere)
+
+    registry = build_default_plugin_registry(
+        _config(["example.homeroot"]),
+        logger=_NullLogger(),
+        home_root=home_root,
+    )
+
+    assert registry.manifest_ids() == ["example.homeroot"]
+
+
+def test_api_runtime_from_config_path_discovers_plugins_under_home_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openminion.api import APIRuntime
+    from openminion.base.config import save_config
+
+    home_root = tmp_path / "home"
+    data_root = tmp_path / "data"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir(parents=True, exist_ok=True)
+    plugin_root = home_root / "src" / "openminion" / "extensions" / "custom"
+    _write_custom_plugin(plugin_root, module_alias="homeroot", manifest_id="example.homeroot")
+    monkeypatch.delenv("OPENMINION_PLUGIN_PATHS", raising=False)
+    monkeypatch.chdir(elsewhere)
+
+    cfg = _config(["example.homeroot"])
+    cfg.storage.path = str(tmp_path / "state.db")
+    cfg.runtime.log_level = "ERROR"
+    cfg_path = tmp_path / "agents.json"
+    save_config(cfg, str(cfg_path))
+
+    runtime = APIRuntime.from_config_path(
+        str(cfg_path),
+        home_root=home_root,
+        data_root=data_root,
+    )
+    try:
+        assert runtime.plugins.manifest_ids() == ["example.homeroot"]
+    finally:
+        runtime.close()
