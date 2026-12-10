@@ -35,12 +35,8 @@ JUDGE_REPLY = "Judge-confirmed: tabs over spaces."
 
 
 class _JudgeObservingProvider(_ArgsProvider):
-    """The scripted provider, plus a count of closure-judge requests.
-
-    The judge's `final_answer` is overridden to `JUDGE_REPLY`, distinct
-    from the fixture's ordinary `REPLY`, so the turn's final text can
-    only match if the runtime actually surfaces the judge's answer.
-    """
+    """Scripted provider that counts closure-judge requests and answers
+    the judge's `final_answer` with `JUDGE_REPLY`."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -111,7 +107,5 @@ def test_approved_call_consults_closure_judge_and_answers(
     assert provider.judge_requests >= 1
     counts = json.loads(result.metadata["llm_call_counts_by_purpose"])
     assert counts["judge"] == 1
-    # The judge's answer is distinct from the ordinary fixture reply, so
-    # this equality only holds if the turn surfaces the judge's answer.
     assert JUDGE_REPLY != REPLY
     assert result.text == f"{AGENT_ID}: {JUDGE_REPLY}"
