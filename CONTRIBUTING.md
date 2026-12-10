@@ -90,6 +90,34 @@ When checking reports, inspect unanswered maintainer requests as well as new
 issues and PRs. Continue agreed contributor work, take over explicit inability
 or expired handoffs, and avoid duplicate reminders when nothing has changed.
 
+### Reviewing older pull requests
+
+Review each open PR once it is four weeks (28 calendar days) old. Age triggers
+review, not automatic closure. Check the current scope, contributor replies,
+revisions, agreed ETA and next-action owner; a rebase or green CI alone does
+not resolve a review finding.
+
+When a specific action remains with the contributor and no agreed work window
+or maintainer blocker applies, post one notice naming the remaining action
+and an explicit response deadline at least seven calendar days after posting.
+A response may be a correction, a concrete plan with an agreed ETA, an extension
+request, or a handoff. The window is for responding, not finishing every fix
+or getting the PR merged. Record agreed extensions instead of repeating notices.
+
+Do not start or continue an inactivity deadline while work waits on maintainer
+review, a scope/design decision, a brain/core hold, CI access or infrastructure,
+or repository metadata. Record the accountable maintainer and next review date.
+When the blocker clears, give a fresh response window rather than counting the
+blocked time against the contributor.
+
+After an unanswered deadline, a maintainer must recheck the latest replies,
+revisions, ETAs and blockers before closing the inactive PR with a specific
+reason and a path to resume or reopen it. Preserve useful commits and contributor
+credit. Closing an inactive PR does not resolve its confirmed bug report or
+waive published-release acceptance. Active work still needs every normal source,
+regression, quality and CI gate; age never justifies a lower merge standard.
+The separate contributor-takeover windows above remain unchanged.
+
 ### Implementation and review
 
 Every contributor, maintainer and coding agent must complete the
