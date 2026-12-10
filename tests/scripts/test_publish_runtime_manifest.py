@@ -20,6 +20,7 @@ from scripts.ci.publish_runtime_manifest import (
 )
 from scripts.ci.release_manifest import QUALIFICATION_CHECKS
 from scripts.ci.publish_runtime_manifest import verify_producer, verify_producer_wheel
+from openminion.base.version import OPENMINION_VERSION
 
 
 def test_observer_skips_testpypi_tags_before_publication_approval():
@@ -66,7 +67,9 @@ def test_one_time_source_recovery_still_requires_protected_dispatch_and_producer
     ]
     verify_producer(environment, run, jobs, commit, commit, recovery_tag, 1)
     with pytest.raises(ValueError, match="untrusted"):
-        verify_producer(environment, run, jobs, commit, commit, "v0.1.26", 1)
+        verify_producer(
+            environment, run, jobs, commit, commit, f"v{OPENMINION_VERSION}", 1
+        )
     run["head_branch"] = "dev"
     with pytest.raises(ValueError, match="untrusted"):
         verify_producer(environment, run, jobs, commit, commit, recovery_tag, 1)
