@@ -253,16 +253,45 @@ class TestStorageMigrateApply:
         } <= tables
 
 
+def _write_healthy_db(db: Path) -> None:
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE t(a NOT NULL)")
+        conn.execute("INSERT INTO t VALUES (1)")
+        conn.commit()
+
+
+def _write_quick_check_failure_db(db: Path) -> None:
+    # A NULL stored before the schema declares the column NOT NULL: SQLite
+    # opens the file, and PRAGMA quick_check reports the row.
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE t(a)")
+        conn.execute("INSERT INTO t VALUES (NULL)")
+        conn.execute("PRAGMA writable_schema=ON")
+        conn.execute(
+            "UPDATE sqlite_master SET sql='CREATE TABLE t(a NOT NULL)' WHERE name='t'"
+        )
+        conn.commit()
+
+
+def _write_non_database_file(db: Path) -> None:
+    db.write_bytes(b"this is not a database " * 100)
+
+
 class TestStorageVerify:
     def test_verify_calls_runner(self, tmp_path):
         from openminion.cli.commands.storage import run_storage_verify
+        from openminion.modules.storage.migrations.models import VerificationReport
 
         db = str(tmp_path / "test.db")
 
-        mock_report = MagicMock()
-        mock_report.passed = True
         mock_runner = MagicMock()
-        mock_runner.verify.return_value = mock_report
+        mock_runner.verify.return_value = VerificationReport(
+            module_id="secret",
+            db_path=db,
+            level="quick",
+            quick_check="ok",
+            integrity_check=None,
+        )
 
         with patch(
             "openminion.cli.commands.storage._make_runner", return_value=mock_runner
@@ -274,13 +303,29 @@ class TestStorageVerify:
 
     def test_verify_failure_exits_1(self, tmp_path):
         from openminion.cli.commands.storage import run_storage_verify
+        from openminion.modules.storage.migrations.models import (
+            Finding,
+            VerificationReport,
+        )
 
         db = str(tmp_path / "test.db")
 
-        mock_report = MagicMock()
-        mock_report.passed = False
         mock_runner = MagicMock()
-        mock_runner.verify.return_value = mock_report
+        mock_runner.verify.return_value = VerificationReport(
+            module_id="secret",
+            db_path=db,
+            level="quick",
+            quick_check="NULL value in t.a",
+            integrity_check=None,
+            findings=[
+                Finding(
+                    severity="fatal",
+                    code="quick_check_failed",
+                    message="PRAGMA quick_check returned non-ok result.",
+                )
+            ],
+            ok=False,
+        )
 
         with patch(
             "openminion.cli.commands.storage._make_runner", return_value=mock_runner
@@ -289,6 +334,64 @@ class TestStorageVerify:
             with pytest.raises(SystemExit) as exc:
                 run_storage_verify(args)
             assert exc.value.code == 1
+
+    @pytest.mark.parametrize("as_json", [True, False], ids=["json", "text"])
+    @pytest.mark.parametrize(
+        ("write_db", "exit_code", "status", "detail_key", "detail", "text_line"),
+        [
+            (_write_healthy_db, None, "passed", "report", "ok=True", "  pass  session"),
+            (
+                _write_quick_check_failure_db,
+                1,
+                "failed",
+                "report",
+                "quick_check_failed",
+                "  FAIL  session",
+            ),
+            (
+                _write_non_database_file,
+                1,
+                "error",
+                "error",
+                "file is not a database",
+                "  error session: file is not a database",
+            ),
+        ],
+        ids=["healthy", "quick_check_failure", "not_a_database"],
+    )
+    def test_verify_real_sqlite_file(
+        self,
+        tmp_path,
+        capsys,
+        as_json,
+        write_db,
+        exit_code,
+        status,
+        detail_key,
+        detail,
+        text_line,
+    ):
+        from openminion.cli.commands.storage import run_storage_verify
+
+        db = tmp_path / "session.db"
+        write_db(db)
+        args = _make_args(sqlite=str(db), module="session", json=as_json)
+
+        if exit_code is None:
+            run_storage_verify(args)
+        else:
+            with pytest.raises(SystemExit) as exc:
+                run_storage_verify(args)
+            assert exc.value.code == exit_code
+
+        out = capsys.readouterr().out
+        if as_json:
+            (module,) = json.loads(out)["modules"]
+            assert module["module_id"] == "session"
+            assert module["status"] == status
+            assert detail in module[detail_key]
+        else:
+            assert out.splitlines() == [text_line]
 
 
 class TestStorageBackup:
