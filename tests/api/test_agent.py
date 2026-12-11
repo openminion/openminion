@@ -740,7 +740,6 @@ def test_agent_run_result_parses_tool_activity_from_metadata() -> None:
 
     result = Agent(runtime=runtime).run("work")
 
-    assert result.tool_activity is True
     assert len(result.tools_executed) == 1
     record = result.tools_executed[0]
     assert (record.name, record.ok, record.verified, record.call_id) == (
@@ -755,7 +754,6 @@ def test_agent_run_result_without_tool_metadata_stays_empty() -> None:
     result = Agent(runtime=_FakeRuntime()).run("work")
 
     assert result.tools_executed == ()
-    assert result.tool_activity is False
 
 
 @pytest.mark.parametrize(
@@ -776,3 +774,24 @@ def test_agent_run_result_tolerates_unusable_tool_metadata(metadata: dict) -> No
     result = Agent(runtime=runtime).run("work")
 
     assert result.tools_executed == ()
+
+
+def test_tool_record_distinguishes_executed_failure_from_success() -> None:
+    # Per #1095 review: activity records observed executions, not success.
+    runtime = _FakeRuntime()
+    runtime.reply_payload_extra_metadata = {
+        "tool_results": json.dumps(
+            [
+                {"name": "t_ok", "ok": True, "verified": True, "call_id": "c1"},
+                {"name": "t_failed", "ok": False, "verified": False,
+                 "call_id": "c2", "error": "boom"},
+            ]
+        ),
+    }
+
+    result = Agent(runtime=runtime).run("work")
+
+    by_name = {record.name: record for record in result.tools_executed}
+    assert by_name["t_ok"].ok is True
+    assert by_name["t_failed"].ok is False
+    assert by_name["t_failed"].error == "boom"

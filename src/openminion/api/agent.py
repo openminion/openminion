@@ -50,11 +50,16 @@ class AgentOutputValidationError(ValueError):
 
 @dataclass(frozen=True)
 class ToolExecutionRecord:
-    """Public view of one executed tool call, parsed from turn metadata.
+    """Public view of one observed tool execution, parsed from turn metadata.
 
     Populated from the ``tool_results`` metadata entry that post-execution
-    processing attaches to every turn that dispatched tools. Applications use
-    it to distinguish "turn finished" from "the workflow's tools actually ran".
+    processing attaches to every turn that dispatched tools.
+
+    The record reports what was *observed*; it does not assert the
+    application's required effect. ``ok``/``verified`` describe the recorded
+    execution outcome only — an executed-but-failed call is still recorded
+    here, and absent records mean the metadata carries no evidence, not that
+    no execution happened.
     """
 
     name: str
@@ -89,11 +94,6 @@ class AgentRunResult(Generic[OutputT]):
     stats: dict[str, Any] = field(default_factory=dict)
     thread_id: str | None = None
     tools_executed: tuple[ToolExecutionRecord, ...] = field(default_factory=tuple)
-
-    @property
-    def tool_activity(self) -> bool:
-        """True when the turn recorded at least one executed tool."""
-        return bool(self.tools_executed)
 
     @classmethod
     def _parse_tool_activity(cls, metadata: dict[str, Any]) -> tuple[ToolExecutionRecord, ...]:
