@@ -4,6 +4,7 @@ import argparse
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from urllib import parse as urllib_parse
 
@@ -22,6 +23,10 @@ from openminion.tools.mcp.auth import (
     store_oauth_transaction,
 )
 from openminion.tools.mcp.oauth_callback import MCPOAuthCallbackResult
+
+FIXTURE_SERVER_PATH = (
+    Path(__file__).resolve().parent / "fixtures" / "mock_mcp_server.py"
+)
 
 
 def _args(mcp_command: str, **kwargs):
@@ -779,6 +784,51 @@ def test_mcp_browse_prompt_and_resource_commands(monkeypatch, capsys) -> None:
     assert resource["result"]["contents"][0]["text"] == "hello"
 
 
+def test_mcp_prompt_and_resource_accept_display_server_name(
+    tmp_path: Path, capsys
+) -> None:
+    config = _write_json(
+        tmp_path / "openminion.json",
+        _runtime_config(
+            {
+                "name": "Fixture Server",
+                "transport": "stdio",
+                "command": [sys.executable, str(FIXTURE_SERVER_PATH)],
+                "trusted": True,
+            }
+        ),
+    )
+
+    assert (
+        run_mcp(
+            _args(
+                "prompt",
+                config=str(config),
+                name="Fixture Server",
+                prompt_name="greet-user",
+                arguments='{"user_name": "Ada"}',
+            )
+        )
+        == 0
+    )
+    prompt = json.loads(capsys.readouterr().out)
+    assert prompt["result"]["content"] == "Hello, Ada!"
+
+    assert (
+        run_mcp(
+            _args(
+                "resource",
+                config=str(config),
+                name="Fixture Server",
+                uri="file://fixture/readme.md",
+            )
+        )
+        == 0
+    )
+    resource = json.loads(capsys.readouterr().out)
+    assert resource["result"]["data"]["mcp_server"] == "fixture_server"
+
+
 def test_mcp_test_reports_full_diagnostics(monkeypatch, capsys) -> None:
     fleet = _FakeFleet()
     monkeypatch.setattr(
@@ -918,7 +968,8 @@ def _oauth_server() -> MCPServerConfig:
     )
 
 
-def test_mcp_login_starts_cimd_pkce_flow(monkeypatch, capsys) -> None:
+@pytest.mark.parametrize("name", ("remote", "Remote"))
+def test_mcp_login_starts_cimd_pkce_flow(monkeypatch, capsys, name: str) -> None:
     base_server = _oauth_server()
     server = replace(
         base_server,
@@ -961,7 +1012,7 @@ def test_mcp_login_starts_cimd_pkce_flow(monkeypatch, capsys) -> None:
         lambda **_kwargs: secrets,
     )
 
-    assert run_mcp(_args("login", name="remote", code="", issuer="", manual=True)) == 0
+    assert run_mcp(_args("login", name=name, code="", issuer="", manual=True)) == 0
     payload = json.loads(capsys.readouterr().out)
     query = urllib_parse.parse_qs(
         urllib_parse.urlparse(payload["authorization_url"]).query
