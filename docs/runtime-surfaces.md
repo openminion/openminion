@@ -266,6 +266,29 @@ as `["time.*"]` to publish only selected tools. `exclude_tools` is applied after
 the lists contain. Tools that require a policy-service confirmation are never
 published, and published calls keep the runtime's normal tool policy.
 
+### 7. Model inspection
+
+`openminion models` is a read-only view over the configured agents and provider
+settings. `models list` prints one row per configured provider/model pair.
+Named model connections own a profile's route when present; the legacy provider
+route is used only for profiles without named connections, matching the
+agent/model connection catalog. `models list --local` narrows the view to local
+providers. `models show <model>` accepts a profile id, `provider:model`, or a
+unique model name, and `models compare <a> <b> --require tools,vision` marks row
+differences and exits 1 when either model does not declare a required
+capability. The JSON list uses
+`{"schema": "openminion.models.v1", "models": [...]}`.
+
+Curated facts are keyed by `provider:model` exactly. A model name alone is not
+provenance, so a local Ollama deployment with a hosted model's spelling does not
+inherit that hosted deployment's limits, costs or capabilities. Only reviewed
+provider/model pairs have curated values; everything else is `n/a` in the table
+and `null` in JSON. Unknown capability facts are not rendered as false and do
+not satisfy `--require`. `auth_ref` records that a credential reference is
+configured; it does not prove that a credential exists, is valid or is usable,
+and the reference value is never printed. The command never calls a provider;
+`--all`, `--check` and discovery are later slices.
+
 ## Example surfaces
 
 The package-owned `examples/` tree is part of the public teaching surface:
