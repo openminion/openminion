@@ -120,6 +120,20 @@ def test_handoff_description_falls_back_to_target_instructions_first_line() -> N
     assert decl.description == "First line."
 
 
+def test_handoff_description_handles_whitespace_only_instructions() -> None:
+    runtime = _FakeRuntime()
+    target = Agent(runtime=runtime, name="t", instructions="   \n\t  ")
+    decl = build_delegate_tool(Handoff(target=target))
+    assert decl.description == "Delegate this turn to the peer agent."
+
+
+def test_handoff_description_handles_empty_instructions() -> None:
+    runtime = _FakeRuntime()
+    target = Agent(runtime=runtime, name="t", instructions="")
+    decl = build_delegate_tool(Handoff(target=target))
+    assert decl.description == "Delegate this turn to the peer agent."
+
+
 def test_handoff_explicit_name_and_description_override() -> None:
     runtime = _FakeRuntime()
     target = Agent(runtime=runtime, name="t", instructions="anything")
