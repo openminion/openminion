@@ -12,6 +12,11 @@ This file tracks package-facing release notes for `openminion`.
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
   while `enabled` is false. Publication behavior and defaults are unchanged
   (Refs #1005).
+- Add a read-only `openminion models` view over configured agent and provider
+  facts with provider-qualified curated context, output, capability and cost
+  metadata; `list`, `show` and `compare` support JSON, a local filter and
+  capability requirements without changing routing or enforcement (Refs #1089).
+
 
 ## Current package line - 2026-12-09
 
