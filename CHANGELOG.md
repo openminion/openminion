@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Honour the root `--config` value for `channel telegram`, `channel slack`,
+  and `channel pairings` subcommands: each declared its own `--config` with a
+  default, which overwrote the root value so `openminion --config <path>
+  channel ...` silently read and wrote the default config.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

@@ -134,6 +134,14 @@ def test_channel_telegram_subcommands_registered() -> None:
     assert status_args.chat_id == 22
 
 
+def test_channel_telegram_subcommands_keep_root_config() -> None:
+    args = build_parser().parse_args(
+        ["--config", "root.json", "channel", "telegram", "status"]
+    )
+
+    assert args.config == "root.json"
+
+
 def test_setup_writes_unified_config_from_stdin(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

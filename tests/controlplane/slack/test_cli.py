@@ -3,6 +3,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from openminion.cli.parser.base import build_parser
 from openminion.modules.controlplane.channels.slack import cli as slack_cli
 
 
@@ -39,6 +40,27 @@ def test_slack_setup_writes_unified_config(tmp_path: Path, monkeypatch, capsys) 
     assert "slack" in payload["enabled_channels"]
     assert payload["channels"]["slack"]["botToken"] == "${SLACK_BOT_TOKEN}"
     assert "Tokens: [redacted]" in capsys.readouterr().out
+
+
+def test_channel_slack_subcommands_keep_root_config() -> None:
+    args = build_parser().parse_args(
+        ["--config", "root.json", "channel", "slack", "status"]
+    )
+
+    assert args.config == "root.json"
+
+
+def test_direct_slack_doctor_runs_without_config(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        slack_cli,
+        "_slack_doctor_checks",
+        lambda _args: [{"id": "config.parse", "ok": True, "required": True}],
+    )
+
+    result = slack_cli.main(["doctor"])
+
+    assert result == 0
+    assert "[ok] config.parse" in capsys.readouterr().out
 
 
 def test_slack_pair_uses_shared_controlplane_token_store(
