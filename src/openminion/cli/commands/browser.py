@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import shlex
 from typing import Any
 
 from openminion.base.config import OpenMinionConfig, resolve_runtime_profile
@@ -47,7 +48,7 @@ def _command_args(args: Any, *, action: str) -> str:
     for key in ("url", "provider", "tab", "instance", "instance_id"):
         value = str(getattr(args, key, "") or "").strip()
         if value:
-            parts.append(f"{key}={value}")
+            parts.append(shlex.quote(f"{key}={value}"))
     if bool(getattr(args, "sidecar", False)):
         parts.append("sidecar=1")
     elif action == "stop":

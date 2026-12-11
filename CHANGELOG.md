@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion browser navigate` now opens URLs that contain apostrophes as
+  given. Previously one apostrophe failed with an internal `No closing quotation`
+  error and two were silently dropped from the URL. An unbalanced quote in the
+  interactive `/browser` command is now reported as a browser error instead of
+  ending the session.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

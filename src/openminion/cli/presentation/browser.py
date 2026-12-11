@@ -35,7 +35,10 @@ def browser_command_payload(
     session_id: str = "cli-browser",
     agent_id: str = "",
 ) -> dict[str, Any]:
-    tokens = shlex.split(str(args or ""))
+    try:
+        tokens = shlex.split(str(args or ""))
+    except ValueError as exc:
+        return _error_payload(f"could not parse /browser args: {exc}")
     action = tokens[0].lower() if tokens else "status"
     options = _parse_options(tokens[1:])
     if action == "status":
