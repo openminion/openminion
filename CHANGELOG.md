@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `restore_snapshot()` in `openminion.modules.storage.migrations.backup` now
+  checkpoints the target's own `-wal` or hot `-journal` into it before
+  replacing it, so SQLite no longer replays them onto a restored or rolled-back
+  module database and a failed replacement keeps the target's committed state.
+  A target with an open transaction now fails with `BackupError` instead of
+  being replaced.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
