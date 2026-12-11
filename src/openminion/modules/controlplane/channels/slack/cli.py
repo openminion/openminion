@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import shlex
 import sqlite3
 import subprocess
 import sys
@@ -140,8 +141,11 @@ def slack_doctor(args: argparse.Namespace) -> int:
             status = "ok" if check["ok"] else "fail"
             detail = f" - {check['detail']}" if check.get("detail") else ""
             print(f"[{status}] {check['id']}{detail}")
+        command = "openminion channel slack run"
         config_path = getattr(args, "config", None)
-        print("Next: openminion channel slack run --config " + str(config_path))
+        if config_path:
+            command += " --config " + shlex.quote(str(config_path))
+        print("Next: " + command)
     return 0 if all(bool(check["ok"]) for check in checks if check["required"]) else 1
 
 
