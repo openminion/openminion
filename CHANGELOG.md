@@ -13,6 +13,13 @@ This file tracks package-facing release notes for `openminion`.
   while `enabled` is false. Publication behavior and defaults are unchanged
   (Refs #1005).
 
+- `openminion docs` reads the package-local Markdown offline: it lists every
+  page with its title, renders one page through rich or prints its exact bytes,
+  searches all pages with a bounded casefold match list, and reports the
+  resolved docs root. `OPENMINION_DOCS_ROOT` selects a root explicitly and
+  fails when that root has no Markdown; otherwise a source checkout is used,
+  and the public docs URL is reported when neither exists (Refs #1082).
+
 ## Current package line - 2026-12-09
 
 - Task schedule, watch, and memory-consolidation confirmations distinguish
