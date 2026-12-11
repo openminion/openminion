@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Added cross-surface session parity tests at `tests/parity` that run the same
+  two-turn session through the CLI, SDK and HTTP drivers, compare the exact
+  message content and fail on content corruption (Refs #1016).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
