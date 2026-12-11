@@ -7,6 +7,8 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Fixed `Handoff.resolved_description()` raising `IndexError` when target `instructions` contains only whitespace; now falls back to the default delegation description while preserving ordinary first-line behavior (Refs #1070).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
