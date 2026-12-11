@@ -55,6 +55,12 @@ def test_status_update_missing_session_raises(store: SQLiteSessionStore) -> None
         store.update_session_status("missing-session", "paused")
 
 
+def test_session_store_contract_retains_set_status() -> None:
+    from openminion.modules.session.storage.base import SessionStore
+
+    assert "set_status" in SessionStore.__abstractmethods__
+
+
 def test_bind_agent_updates_session(store: SQLiteSessionStore) -> None:
     session_id = store.create_session(
         initial_agent_id="agent.alpha", profile_version="pv1"
