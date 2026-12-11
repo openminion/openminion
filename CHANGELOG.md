@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- GitHub REST tools now authenticate with the agent profile's
+  `provider_config_overrides.github.token_env` as documented in
+  `openminion/tools/github/README.md`; `GithubRestProvider` previously always
+  read `GITHUB_TOKEN`, so a profile-scoped PAT was ignored.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
