@@ -54,6 +54,7 @@ class ToolEvent:
     full_content: str = ""
     call_id: str = ""
     state: str = ""
+    reason_code: str = ""
     model_tool_name: str = ""
     runtime_tool_name: str = ""
     runtime_binding_id: str = ""
@@ -71,6 +72,7 @@ class ToolEvent:
         if not self.full_content:
             self.full_content = self.content
         self.state = str(self.state or "").strip()
+        self.reason_code = str(self.reason_code or "").strip()
         self.model_tool_name = str(self.model_tool_name or "").strip()
         self.runtime_tool_name = str(self.runtime_tool_name or "").strip()
         self.runtime_binding_id = str(self.runtime_binding_id or "").strip()

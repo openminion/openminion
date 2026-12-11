@@ -26,6 +26,7 @@ from openminion.cli.presentation.markers import (
     token_rich_style,
 )
 from openminion.cli.presentation.models import ToolEvent
+from openminion.cli.presentation.tool.schema_hint import format_schema_hint
 from openminion.cli.status.token_usage import format_turn_usage
 from openminion.cli.presentation.tool.formatting import (
     format_tool_duration,
@@ -425,7 +426,7 @@ def _render_plain_tool_block(
     public_title: bool,
 ) -> Group:
     body_text = event.full_content or event.content or ""
-    return Group(
+    rows = [
         _tool_title_row(
             event,
             include_event_markers=include_event_markers,
@@ -437,7 +438,13 @@ def _render_plain_tool_block(
             hint_style=hint_style,
             max_chars=_TOOL_BLOCK_TRUNCATE_CHARS if public_title else None,
         ),
-    )
+    ]
+    if hint := format_schema_hint(
+        event.reason_code,
+        event.model_tool_name or event.tool_name,
+    ):
+        rows.append(Text(hint, style=token_rich_style(StyleToken.MUTED)))
+    return Group(*rows)
 
 
 def _diff_line_style(line: str) -> str:

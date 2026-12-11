@@ -211,3 +211,19 @@ def test_dashboard_chat_consumer_kind_prefix_match() -> None:
     )
     assert str(received[0]["kind"]).startswith("tool_")
     assert str(received[1]["kind"]).startswith("tool_")
+
+
+def test_emit_tool_progress_event_tool_completed_carries_reason_code() -> None:
+    runner, received = _capture_events()
+
+    runner._emit_tool_progress_event(
+        kind="tool_completed",
+        tool_name="file.read",
+        args={},
+        call_id="call-9",
+        ok=False,
+        content="Invalid tool arguments",
+        reason_code="tool_arg_validation_failed",
+    )
+
+    assert received[0]["reason_code"] == "tool_arg_validation_failed"

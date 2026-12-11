@@ -118,6 +118,8 @@ def _error_envelope(
     error: dict[str, Any] = {"code": code, "message": message}
     if details is not None:
         error["details"] = details
+    elif code == "INVALID_ARGUMENT":
+        error["details"] = {"reason_code": "tool_arg_validation_failed"}
     return {
         "status": status,
         "summary": summary,
@@ -236,6 +238,10 @@ def run_tool_spec(
             error = {"code": "EXEC_ERROR", "message": str(raw_error).strip()}
         else:
             error = {"code": "EXEC_ERROR", "message": summary}
+        if isinstance(data, Mapping) and isinstance(data.get("reason_code"), str):
+            error.setdefault("details", {}).setdefault(
+                "reason_code", data["reason_code"].strip()
+            )
         result["error"] = error
     succeeded = status in {
         BRAIN_ACTION_STATUS_SUCCESS,
