@@ -196,6 +196,7 @@ def _collect_text_fragments(content: Any) -> list[str]:
         return [
             part
             for value in content.values()
+            if isinstance(value, dict)
             for part in _collect_text_fragments(value)
         ]
     if isinstance(content, list):
