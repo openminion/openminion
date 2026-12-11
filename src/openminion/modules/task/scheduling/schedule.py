@@ -468,6 +468,7 @@ def _next_cron_occurrence(
 ) -> datetime | None:
     spec = _parse_cron_expression(expr)
     tz = _load_timezone(tz_name)
+    after_utc = after.astimezone(timezone.utc)
     cursor = after.astimezone(tz)
     if spec.has_seconds:
         cursor = (cursor + timedelta(seconds=1)).replace(microsecond=0)
@@ -478,7 +479,9 @@ def _next_cron_occurrence(
 
     limit = cursor + timedelta(days=366 * 5)
     while cursor <= limit:
-        if _cron_matches(spec, cursor):
+        # Wall-clock steps drop ``fold``: from the repeated hour of a DST
+        # fall-back the cursor restarts in the first pass, before ``after``.
+        if _cron_matches(spec, cursor) and cursor > after_utc:
             return cursor.astimezone(timezone.utc)
         cursor += step
     return None

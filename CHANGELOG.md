@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Cron schedules no longer return a next due time earlier than the reference
+  instant during the repeated hour of a DST fall-back (for example `30 1 * * *`
+  in `America/New_York` evaluated at 01:15 EST returned 01:30 EDT), so a job
+  created or resumed in that hour is no longer queued immediately for a due
+  time before it was created or resumed. A wall-clock time in the repeated
+  hour stays due once, at its first occurrence.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
