@@ -160,6 +160,35 @@ shapes:
 | invalid input | raises request error | failed submission/result | 400 `invalid_request` |
 | approval | callback or waiting thread | `approval` chunk and `resolve_approval` | stream and approval route |
 
+### Tool activity on `AgentRunResult`
+
+A completed run does not imply that the application's tools executed. When a
+turn dispatches tools, post-execution processing attaches tool evidence to the
+turn metadata (producer:
+`services/brain/post_execution/postprocess_metadata.py`, current-turn scope;
+`*_cumulative` keys carry the session-accumulated scope), and
+`AgentRunResult` parses it into typed records:
+
+```python
+result = agent.run("work")
+for record in result.tools_executed:  # tuple[ToolExecutionRecord, ...]
+    print(record.name, record.ok, record.verified, record.call_id, record.error)
+```
+
+Reading the evidence honestly:
+
+- `tools_executed` lists what the metadata *observed*. An executed-but-failed
+  call is still a record (`ok=False`); `ok`/`verified` describe the recorded
+  execution outcome, not the application's required effect.
+- Empty records mean the metadata carried no usable evidence — they do **not**
+  prove that no execution happened.
+- Absent or unusable metadata (missing key, blank, malformed, non-dict items)
+  yields an empty tuple; `result.metadata["tool_results"]` remains the raw
+  source for callers that need arguments and content.
+- Applications whose workflow requires a specific tool effect should validate
+  that effect in their own tool handler (as CareRelay does) and treat these
+  records as corroborating evidence, not as a success gate.
+
 Use `POST /v1/turn` for a synchronous structured result and
 `POST /v1/turn/stream` for the same result plus ordered chunks. The HTTP API is
 a trusted operator surface. Put it behind an application-owned authenticated
