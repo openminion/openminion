@@ -247,6 +247,14 @@ schemas. Successful calls return the same JSON object as a text content block
 and as `structuredContent`; output that does not match the declared schema is
 returned as an MCP tool error.
 
+`include_tools` and `exclude_tools` are `fnmatch` patterns over runtime tool
+names. An omitted or empty `include_tools` places no include restriction, the
+same as `["*"]`, so every eligible runtime tool is published; list patterns such
+as `["time.*"]` to publish only selected tools. `exclude_tools` is applied after
+`include_tools` and wins. Publication is off while `enabled` is false, whatever
+the lists contain. Tools that require a policy-service confirmation are never
+published, and published calls keep the runtime's normal tool policy.
+
 ## Example surfaces
 
 The package-owned `examples/` tree is part of the public teaching surface:
