@@ -213,6 +213,7 @@ class MigrationRunner:
     def restore(
         self, *, snapshot_path: str | Path, target_db_path: str | Path | None = None
     ) -> None:
+        """Needs exclusive access to the target; see ``restore_snapshot``."""
         with self._instrument_operation("restore") as telemetry:
             target = (
                 Path(target_db_path or self.db_path).expanduser().resolve(strict=False)
@@ -289,6 +290,8 @@ class MigrationRunner:
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)
                 if auto_rollback:
+                    # This runner holds no connection here; restore_snapshot also
+                    # needs every other user of db_path stopped.
                     restore_snapshot(
                         snapshot_path=Path(backup_artifact.snapshot_path),
                         target_db_path=self.db_path,

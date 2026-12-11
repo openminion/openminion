@@ -148,7 +148,7 @@ def test_restore_snapshot_copy_failure_keeps_committed_wal_state(
     assert _rows(db_path) == _COMMITTED_AFTER_SNAPSHOT_ROWS
 
 
-def test_restore_snapshot_refuses_target_with_open_reader(tmp_path: Path) -> None:
+def test_restore_snapshot_refuses_busy_wal_checkpoint(tmp_path: Path) -> None:
     db_path, snapshot_path = _snapshot_then_commit_to_wal(tmp_path)
 
     with closing(sqlite3.connect(str(db_path), isolation_level=None)) as reader:

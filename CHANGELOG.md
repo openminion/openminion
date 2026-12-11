@@ -11,8 +11,10 @@ This file tracks package-facing release notes for `openminion`.
   checkpoints the target's own `-wal` or hot `-journal` into it before
   replacing it, so SQLite no longer replays them onto a restored or rolled-back
   module database and a failed replacement keeps the target's committed state.
-  A target with an open transaction now fails with `BackupError` instead of
-  being replaced.
+  Restore and migration rollback still require exclusive access to the target:
+  nothing else may use it until the call returns. A checkpoint that finds the
+  target's WAL busy fails with `BackupError` and leaves the target in place;
+  this detects some concurrent use but is not a lock.
 
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
