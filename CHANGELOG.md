@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- A commerce order action that the provider rejects with a definite
+  `CommerceProviderError` now ends its local attempt as `failed`; the attempt
+  previously stayed active, so every later care action on that order failed with
+  `ACTION_ALREADY_OPEN`.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
