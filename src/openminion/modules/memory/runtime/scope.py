@@ -10,6 +10,8 @@ from sophiagraph.contracts.errors import (
     InvalidArgumentError as SophiaInvalidArgumentError,
 )
 
+from openminion.base.memory_scope import session_scope
+
 from .constants import (
     MEMORY_SCOPE_BOUNDARY_EVENT_TYPE as _SCOPE_BOUNDARY_EVENT_TYPE,
     MEMORY_SCOPE_BOUNDARY_LEDGER_MAX_EVENTS as _LEDGER_MAX,
@@ -159,7 +161,7 @@ def build_agent_read_scopes(
             raise InvalidArgumentError(
                 "session_plus_agent mode requires a non-empty session_id"
             )
-        scopes = [f"session:{str(session_id).strip()}", agent_scope]
+        scopes = [session_scope(str(session_id).strip()), agent_scope]
     elif mode == "project_plus_agent":
         if not (project_id and str(project_id).strip()):
             raise InvalidArgumentError(

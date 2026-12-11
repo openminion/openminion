@@ -6,6 +6,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from openminion.base.memory_scope import session_scope
+
 
 class MemoryRuntimeSnapshot(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -104,7 +106,7 @@ def export_to_files(
     out.mkdir(parents=True, exist_ok=True)
 
     for scope_key, filename in [
-        (f"session:{session_id}", "session_records.json"),
+        (session_scope(session_id), "session_records.json"),
         (f"agent:{agent_id}", "agent_records.json"),
         ("global:system", "global_records.json"),
     ]:
@@ -129,7 +131,7 @@ def build_memory_snapshot(
     """MRIR-02: Build a bounded memory runtime snapshot from a memory store."""
     snapshot = MemoryRuntimeSnapshot(
         snapshot_timestamp=_utc_now_isoformat(),
-        scope_filter=f"session:{session_id}",
+        scope_filter=session_scope(session_id),
     )
 
     if store is None:
@@ -139,7 +141,7 @@ def build_memory_snapshot(
 
     try:
         session_records = len(
-            _list_store_records(store, [f"session:{session_id}"], limit=1000)
+            _list_store_records(store, [session_scope(session_id)], limit=1000)
         )
         agent_records = len(
             _list_store_records(store, [f"agent:{agent_id}"], limit=1000)
@@ -168,7 +170,7 @@ def build_memory_snapshot(
     try:
         recent_records = _list_store_records(
             store,
-            [f"session:{session_id}", f"agent:{agent_id}"],
+            [session_scope(session_id), f"agent:{agent_id}"],
             limit=max_highlights,
         )
         for record in recent_records:
