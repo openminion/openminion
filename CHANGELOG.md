@@ -7,7 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-No unreleased package changes recorded yet.
+- `Handoff` now accepts optional keyword-only `timeout_seconds` and `approval_callback`
+  controls forwarded by `build_delegate_tool` to each delegated `target.run()` call. A
+  positive `timeout_seconds` tightens without widening an existing
+  `target.subagent_context.timeout_seconds` bound while leaving validation in
+  `resolve_timeout_seconds`, and `approval_callback` governs child-turn tool confirmations
+  without altering the `transfer_to_<name>` parent-policy check or inheriting parent
+  callbacks when omitted. (Refs #774)
 
 ## Current package line - 2026-12-09
 
