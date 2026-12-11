@@ -3,6 +3,7 @@ from __future__ import annotations
 import socket
 import threading
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -140,6 +141,7 @@ def test_public_https_post_preserves_fixed_internal_headers() -> None:
         "file:///tmp/example",
         "https://user:password@example.com",
         "https://example.com/path#fragment",
+        "https://example.com:0/rpc",
         "https://example.com:99999",
     ],
 )
@@ -155,6 +157,7 @@ def test_public_https_rejects_invalid_endpoint_shape(url: str) -> None:
     [
         "127.0.0.1",
         "10.0.0.1",
+        "100.64.0.1",
         "169.254.1.1",
         "224.0.0.1",
         "240.0.0.1",
@@ -333,12 +336,68 @@ def test_public_https_enforces_one_deadline_across_response_reads(
 
 
 def test_public_https_rejects_invalid_method_and_bounds_without_network() -> None:
+    def fail_resolver(*args, **kwargs):
+        del args, kwargs
+        pytest.fail("resolver must not be called for invalid bounds")
+
     with pytest.raises(PublicHttpsError, match="METHOD_NOT_ALLOWED"):
-        request_public_https("https://example.com", method="PUT")
-    with pytest.raises(PublicHttpsError, match="INVALID_BOUND"):
-        request_public_https("https://example.com", timeout=0)
-    with pytest.raises(PublicHttpsError, match="INVALID_BOUND"):
-        request_public_https("https://example.com", max_body_bytes=0)
+        request_public_https(
+            "https://example.com", method="PUT", resolver=fail_resolver
+        )
+    bad_timeouts: tuple[Any, ...] = (
+        0,
+        -1.0,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        True,
+    )
+    for bad_timeout in bad_timeouts:
+        with pytest.raises(PublicHttpsError) as excinfo:
+            request_public_https(
+                "https://example.com",
+                timeout=bad_timeout,
+                resolver=fail_resolver,
+            )
+        assert excinfo.value.code == "INVALID_BOUND"
+    bad_body_bounds: tuple[Any, ...] = (0, -1, True)
+    for bad_max_body_bytes in bad_body_bounds:
+        with pytest.raises(PublicHttpsError) as excinfo:
+            request_public_https(
+                "https://example.com",
+                max_body_bytes=bad_max_body_bytes,
+                resolver=fail_resolver,
+            )
+        assert excinfo.value.code == "INVALID_BOUND"
+
+
+@pytest.mark.parametrize(
+    "timeout",
+    [10**1000, 1e308],
+    ids=["int-above-float-range", "float-above-timeout-max"],
+)
+def test_public_https_rejects_unrepresentable_timeout_without_resolution(
+    timeout: float,
+) -> None:
+    calls: list[str] = []
+
+    def resolver(host: str, port: int, *, type: int) -> list[tuple]:
+        calls.append(host)
+        return [_answer("93.184.216.34")]
+
+    with pytest.raises(PublicHttpsError) as excinfo:
+        request_public_https("https://example.com", timeout=timeout, resolver=resolver)
+
+    assert excinfo.value.code == "INVALID_BOUND"
+    assert calls == []
+
+
+def test_public_https_accepts_normal_positive_timeout() -> None:
+    result, connection, calls, _ = _request(timeout=5)
+
+    assert result.status == 200
+    assert calls == [("example.com", 443)]
+    assert connection.closed is True
 
 
 class _RawSocket:
