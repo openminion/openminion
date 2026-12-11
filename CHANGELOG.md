@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion run --image-clipboard` and Focus `/image paste` attach one image from
+  the system clipboard instead of requiring a saved file first. Both feed the existing
+  selected-image path, so the same bounds apply: PNG/JPEG/WebP only, 10 MiB per image,
+  20 MiB per request and at most four images, with `/image paste` stored through the
+  existing `images/<session>/` owner. The read tries `wl-paste`, `xclip` and
+  `pngpaste` in that order; a missing tool, a non-image payload or an oversized one
+  fails with one line and starts no turn, and Windows keeps `--image`. (Refs #806)
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
