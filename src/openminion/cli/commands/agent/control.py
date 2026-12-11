@@ -61,14 +61,20 @@ def run_agent_operator(args) -> int:
         agent_id = getattr(args, "agent_id", None) or _default_agent_id(config)
         return agent_attach(registry, agent_id, config_path)
     if action == "inspect":
+        from openminion.api.runtime import APIRuntime
+
         agent_id = getattr(args, "agent_id", None) or _default_agent_id(config)
-        return agent_inspect(
-            registry,
-            agent_id,
-            as_json=getattr(args, "json", False),
-            config=config,
-            config_path=config_path,
-        )
+        runtime = APIRuntime.from_config_path(config_path)
+        try:
+            return agent_inspect(
+                registry,
+                agent_id,
+                as_json=getattr(args, "json", False),
+                config=config,
+                tools=runtime.tools,
+            )
+        finally:
+            runtime.close()
     if action in {
         "delegate",
         "delegate-list",
@@ -393,14 +399,10 @@ def _collect_skill_inspect_data() -> dict[str, Any]:
     return skills_data
 
 
-def _collect_tools_inspect_data(config_path: str | None) -> dict[str, Any]:
+def _collect_tools_inspect_data(tools: Any) -> dict[str, Any]:
     tools_data: dict[str, Any] = {"catalog_summary": {"total": 0, "by_category": {}}}
-    runtime = None
     try:
-        from openminion.api.runtime import APIRuntime
-
-        runtime = APIRuntime.from_config_path(config_path)
-        tool_specs = runtime.tools.provider_specs()
+        tool_specs = tools.provider_specs()
         tools_data["catalog_summary"]["total"] = len(tool_specs)
         by_category: dict[str, int] = {}
         for spec in tool_specs:
@@ -409,9 +411,6 @@ def _collect_tools_inspect_data(config_path: str | None) -> dict[str, Any]:
         tools_data["catalog_summary"]["by_category"] = by_category
     except Exception:
         pass
-    finally:
-        if runtime:
-            runtime.close()
     return tools_data
 
 
@@ -501,7 +500,7 @@ def agent_inspect(
     *,
     as_json: bool,
     config: Any,
-    config_path: str | None,
+    tools: Any,
 ) -> int:
     agent = registry.get_agent(agent_id)
     hb = registry.get_heartbeat(agent_id)
@@ -510,7 +509,7 @@ def agent_inspect(
 
     skills_data = _collect_skill_inspect_data()
     provider_info = _get_provider_diagnostics(config)
-    tools_data = _collect_tools_inspect_data(config_path)
+    tools_data = _collect_tools_inspect_data(tools)
     payload = _build_agent_inspect_payload(
         agent_id=agent_id,
         agent=agent,

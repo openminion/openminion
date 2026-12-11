@@ -81,7 +81,7 @@ def inspect_agent(
                 normalized_agent_id,
                 as_json=True,
                 config=active_runtime.config,
-                config_path=config_path,
+                tools=active_runtime.tools,
             )
         text = buf.getvalue().strip()
         if not text:
