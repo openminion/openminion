@@ -61,7 +61,8 @@ through `openminion daemon start`, `openminion daemon status` and
 safe to remove only once no daemon serves it: if an application points
 `OPENMINION_HOME` at a throwaway home, stop that daemon with
 `openminion daemon stop` first, using the same config and home selection the
-daemon was started with (`--config`, `--home-root`, or `OPENMINION_HOME`).
+daemon was started with (`--config`, `--home-root`/`--data-root`, or
+`OPENMINION_HOME`/`OPENMINION_DATA_ROOT`).
 `session_id` scopes storage and lookup; it does not by itself resume a thread.
 Without `thread_id` or `resume=True`, `Agent.run()` and `run_stream()` start a
 new thread in that session. Pass `resume=True` to continue the session's latest
