@@ -125,6 +125,14 @@ def test_channel_pairings_subcommands_registered() -> None:
     assert args.json is True
 
 
+def test_channel_pairings_subcommands_keep_root_config() -> None:
+    args = build_parser().parse_args(
+        ["--config", "root.json", "channel", "pairings", "list"]
+    )
+
+    assert args.config == "root.json"
+
+
 def test_pairings_list_and_show_json_are_stable_and_redacted(
     tmp_path: Path,
     capsys,

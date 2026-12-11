@@ -105,7 +105,7 @@ def register_telegram_subcommands(
 
 
 def _add_config_arg(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("--config", default=None, help="Config file path")
+    parser.add_argument("--config", default=argparse.SUPPRESS, help="Config file path")
 
 
 def _add_scope_args(parser: argparse.ArgumentParser) -> None:
