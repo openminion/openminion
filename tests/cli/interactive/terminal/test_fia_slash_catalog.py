@@ -1123,6 +1123,35 @@ def test_ordinary_custom_command_still_renders_and_runs(
     assert transcript._messages[-1].body == "Sample: topic"
 
 
+def test_custom_command_with_unbalanced_quote_reports_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from openminion.cli.interactive.terminal import shell as terminal_shell
+
+    captured: list[str] = []
+
+    async def _capture_turn(*, text: str, **_kwargs: object) -> None:
+        captured.append(text)
+
+    monkeypatch.setattr(terminal_shell, "_run_interruptible_agent_turn", _capture_turn)
+    command = CustomCommand(
+        slash="/fix",
+        body="Use this focused repair workflow for: $ARGUMENTS",
+        source="bundled",
+        path=tmp_path / "fix.md",
+    )
+    should_exit, transcript = _run_prompt_slash(
+        "/fix the login button doesn't respond",
+        tmp_path,
+        custom_commands={"/fix": command},
+    )
+
+    assert should_exit is False
+    assert captured == []
+    assert transcript._messages[-1].kind == MessageKind.ERROR
+    assert transcript._messages[-1].body == "No closing quotation"
+
+
 def test_prompt_loop_passes_skill_id_to_skill_detail_report(tmp_path: Path) -> None:
     class _SkillDetailRuntime(_VisibleRuntime):
         def skills_report(self, skill_id: str = "") -> str:

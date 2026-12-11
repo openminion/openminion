@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- A custom slash command typed in the interactive shell with an unbalanced
+  quote, such as `/fix the login button doesn't respond`, now shows the
+  `No closing quotation` error and keeps the session open. Previously that
+  error escaped the slash dispatcher and ended the session.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

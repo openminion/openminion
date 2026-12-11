@@ -198,11 +198,17 @@ async def _handle_slash_input(
     if cmd_name in custom_commands:
         from openminion.cli.presentation.custom_commands import render_command
 
-        rendered = render_command(
-            custom_commands[cmd_name],
-            arg_string=slash_arg,
-            working_dir=Path(working_dir) if working_dir else None,
-        )
+        try:
+            rendered = render_command(
+                custom_commands[cmd_name],
+                arg_string=slash_arg,
+                working_dir=Path(working_dir) if working_dir else None,
+            )
+        except ValueError as exc:
+            transcript.push_message(
+                ChatMessage(kind=MessageKind.ERROR, sender="error", body=str(exc))
+            )
+            return False
         transcript.push_message(
             ChatMessage(kind=MessageKind.USER, sender="you", body=rendered),
             render=False,
