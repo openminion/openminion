@@ -7,7 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-No unreleased package changes recorded yet.
+- `TurnResponse.telemetry.tokens_in` / `tokens_out` now read from the turn's `RunStats`,
+  the same authoritative totals projected into `TurnResponse.stats`, instead of
+  `usage_prompt_tokens` / `usage_completion_tokens` metadata keys that have no in-tree
+  turn producer and yielded 0 when absent (though explicitly supplied metadata keys could
+  produce nonzero totals). `RunStats` takes precedence over legacy metadata keys, turn
+  metadata is preserved unchanged, and empty or absent `RunStats` report 0 without
+  falling back to metadata. (Refs #773)
 
 ## Current package line - 2026-12-09
 
