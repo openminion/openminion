@@ -48,13 +48,14 @@ from openminion.services.diagnostics.security import (
     run_security_validate,
 )
 from openminion.modules.storage.runtime.sqlite import resolve_database_path
+from openminion.services.supervision import SupervisionDecision
 from openminion.services.health.service import (
     _evaluate_supervision_decision,
     _load_lifecycle_facts,
     _supervision_policies_for_lifecycle_facts,
 )
 from openminion.cli.parser.flags import add_json_output_flag
-from openminion.cli.presentation.json_output import print_json_payload
+from openminion.cli.presentation.doctor import render_doctor_output
 
 _DOCTOR_LOG = logging.getLogger("openminion.doctor")
 
@@ -231,7 +232,10 @@ def _run_runtime_bootstrap_probe(
         probe_runtime_bootstrap(
             bootstrap_fn=_runtime_bootstrap_details,
             success_message="Runtime context bootstrapped successfully",
-            failure_remediation="Fix provider/config/channel/plugin issues and re-run doctor.",
+            failure_remediation=(
+                "Fix the failing provider, config, channel and plugin checks above, "
+                "then re-run the same doctor command."
+            ),
         )
     )
     return check, app, loaded_plugin_manifest_ids, loaded_tool_names
@@ -305,34 +309,6 @@ def _build_doctor_summary(
     return summary, ok_count, warn_count, fail_count
 
 
-def _render_doctor_output(
-    *,
-    args,
-    summary: dict[str, Any],
-    checks: list[DoctorCheck],
-    ok_count: int,
-    warn_count: int,
-    fail_count: int,
-) -> None:
-    if args.json:
-        print_json_payload(
-            {"summary": summary, "checks": [check.to_dict() for check in checks]}
-        )
-        return
-    print(
-        f"doctor: {summary['status'].upper()} "
-        f"(ok={ok_count} warn={warn_count} fail={fail_count})"
-    )
-    summary_only = bool(getattr(args, "summary_only", False))
-    for check in checks:
-        if summary_only and check.status == "ok":
-            continue
-        tag = check.status.upper()
-        print(f"[{tag}] {check.id}: {check.message}")
-        if check.remediation:
-            print(f"  remediation: {check.remediation}")
-
-
 def _resolve_doctor_runtime_context(args, manager):
     run_profile_overrides = run_profile_overrides_from_mapping(vars(args))
     agent_id = getattr(args, "agent_id", None)
@@ -399,7 +375,10 @@ def run_doctor(args) -> int:
                     id="agent.turn_smoke",
                     status="fail",
                     message="Skipped turn smoke test because runtime bootstrap failed",
-                    remediation="Resolve runtime bootstrap issues first.",
+                    remediation=(
+                        "Resolve the runtime bootstrap failure above, then re-run the "
+                        "same doctor command."
+                    ),
                 )
             )
         else:
@@ -441,7 +420,7 @@ def run_doctor(args) -> int:
         checks=checks,
         summary=summary,
     )
-    _render_doctor_output(
+    render_doctor_output(
         args=args,
         summary=summary,
         checks=checks,
@@ -519,8 +498,9 @@ def _build_identity_bundle_check(
             status="warn",
             message=f"Identity profile is missing in IdentityCtl for agent '{agent_id}'.",
             remediation=(
-                "Create/import a profile via `openminion identity upsert ...` "
-                "or configure bundle import at startup."
+                f"Create or import an identity profile for agent '{agent_id}', "
+                "or configure bundle import at startup, then re-run the same "
+                "doctor command."
             ),
             details=details,
         )
@@ -649,6 +629,8 @@ def _build_supervision_checks(*, home_root: Path) -> list[DoctorCheck]:
             remediation = f"Automated restart is suppressed ({decision.restart.reason}); investigate repeated failures before retrying."
         elif decision.restart.action in {"backoff", "restart_now"}:
             remediation = f"Supervision restart policy is active ({decision.restart.reason}); check lifecycle telemetry for restart follow-up."
+        if not remediation and status != "ok":
+            remediation = _supervision_manual_remediation(decision)
         checks.append(
             DoctorCheck(
                 id=f"supervision.{component_kind}.{component_id}",
@@ -670,6 +652,15 @@ def _build_supervision_checks(*, home_root: Path) -> list[DoctorCheck]:
             )
         )
     return checks
+
+
+def _supervision_manual_remediation(decision: SupervisionDecision) -> str:
+    reason = str(decision.reason or "").strip()
+    if reason in {"stale_heartbeat_failed", "stale_heartbeat_degraded"}:
+        return "Check whether the component is still running and inspect lifecycle telemetry; recover it manually."
+    if reason in {"scheduler_lag_failed", "scheduler_lag_degraded"}:
+        return "Inspect the daemon-hosted scheduler loop and lifecycle telemetry; recover it manually."
+    return "Inspect the component lifecycle telemetry and recover it manually."
 
 
 def _diagnostics_severity_from_status(status: str) -> str:
@@ -858,7 +849,10 @@ def _run_turn_smoke_check(
             id="agent.turn_smoke",
             status="fail",
             message=f"Agent turn smoke test failed: {exc}",
-            remediation="Run `openminion agent-check --json` for detailed functional failure context.",
+            remediation=(
+                "Run `openminion agent-check --json` with the same configuration and "
+                "profile for detailed functional failure context."
+            ),
             details={
                 "channel": selected_channel,
                 "target": target,
@@ -898,7 +892,10 @@ def _run_provider_connection_check(app: APIRuntime, message: str) -> DoctorCheck
                 id="provider.connection_smoke",
                 status="fail",
                 message=f"Provider connection check failed: {detail}",
-                remediation="Verify the provider endpoint, credential, and selected model.",
+                remediation=(
+                    "Verify the provider endpoint, credential, and selected model "
+                    "for the selected profile and configuration."
+                ),
             )
         if not response.output_text.strip():
             return DoctorCheck(
@@ -923,7 +920,10 @@ def _run_provider_connection_check(app: APIRuntime, message: str) -> DoctorCheck
             id="provider.connection_smoke",
             status="fail",
             message=f"Provider connection check failed: {exc}",
-            remediation="Verify the provider endpoint, credential, and selected model.",
+            remediation=(
+                "Verify the provider endpoint, credential, and selected model "
+                "for the selected profile and configuration."
+            ),
         )
 
 
