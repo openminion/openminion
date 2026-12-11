@@ -7,6 +7,8 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Fixed `CortensorProvider` URL mode detection and endpoint builders so `/v1/chat/completions` is classified as `openai_chat` without duplicating `/chat`, and trailing slashes on `/completions` endpoints resolve consistently (Refs #1069).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
