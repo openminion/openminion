@@ -49,7 +49,7 @@ def backup_module_db(
 
 
 def restore_module_db(backup_path: str | Path, target_path: str | Path) -> None:
-    """Restore a snapshot into target_path."""
+    """Restore a snapshot into target_path. Needs exclusive access to target_path."""
     restore_snapshot(
         snapshot_path=_resolve(backup_path),
         target_db_path=_resolve(target_path),

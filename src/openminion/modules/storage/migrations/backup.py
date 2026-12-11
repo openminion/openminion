@@ -93,6 +93,14 @@ def create_snapshot(
 
 
 def restore_snapshot(*, snapshot_path: Path, target_db_path: Path) -> None:
+    """Replace ``target_db_path`` with a copy of ``snapshot_path``.
+
+    The caller must keep every other connection off the target until this
+    returns; nothing here locks it. The target's WAL or hot journal is folded
+    into it first, so SQLite cannot replay either onto the restored file and a
+    failed replacement keeps the committed state. A busy checkpoint raises
+    ``BackupError``, which detects only some concurrent use.
+    """
     snapshot_path = snapshot_path.expanduser().resolve(strict=False)
     target_db_path = target_db_path.expanduser().resolve(strict=False)
 
@@ -102,6 +110,13 @@ def restore_snapshot(*, snapshot_path: Path, target_db_path: Path) -> None:
     tmp_target = target_db_path.with_suffix(target_db_path.suffix + ".restore.tmp")
     target_db_path.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(snapshot_path, tmp_target)
+    if any(
+        Path(f"{target_db_path}{suffix}").exists() for suffix in ("-wal", "-journal")
+    ):
+        with closing(sqlite3.connect(str(target_db_path), timeout=0)) as conn:
+            busy, _, _ = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        if busy:
+            raise BackupError(f"Target database is in use: {target_db_path}")
     tmp_target.replace(target_db_path)
 
 
