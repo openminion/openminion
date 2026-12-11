@@ -178,6 +178,16 @@ the provider-free suite. Not every `package_integration` module has the same
 fixture requirement, so check a module's own prerequisites before treating a
 failure as a regression.
 
+`make lint`, and therefore `make ci-check` and `make check`, also runs
+`scripts/validate/openminion_eval_layout.py`, which checks the layout of a
+separate [`openminion-eval`](https://github.com/openminion/openminion-eval)
+checkout. It uses the first of these directories that contains
+`src/openminion_eval`: `OPENMINION_EVAL_ROOT` when that value is non-empty
+after trimming, `.deps/openminion-eval` inside this checkout, then
+`openminion-eval` next to this checkout. Without such a checkout that validator
+fails, so `make lint` fails. The hosted `lint` job clones `openminion-eval` into
+`.deps/openminion-eval` before it runs `make lint`.
+
 Commit message guidance:
 
 1. Use commit messages in the form `<type>(<scope>): <summary>` for normal work
