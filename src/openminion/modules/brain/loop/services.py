@@ -3,6 +3,10 @@ from contextlib import nullcontext
 from typing import Any
 
 from openminion.modules.llm.schemas import Message
+from openminion.modules.runtime.live_turn_control import (
+    live_steering_scope,
+    wait_at_live_turn_boundary,
+)
 
 
 def runner_from_context(ctx: Any) -> Any | None:
@@ -15,14 +19,17 @@ def apply_turn_steering(
     state: Any,
     messages: list[Message],
 ) -> list[Message]:
+    wait_at_live_turn_boundary()
     if runner is None:
         return []
     queue = getattr(runner, "turn_input_queue", None)
     if queue is None:
         return []
-    session_id = str(state.session_id or "").strip()
-    agent_id = str(state.agent_id or "").strip()
-    trace_id = str(state.trace_id or "").strip()
+    session_id, agent_id, trace_id = live_steering_scope() or (
+        str(state.session_id or "").strip(),
+        str(state.agent_id or "").strip(),
+        str(state.trace_id or "").strip(),
+    )
     if not session_id or not agent_id or not trace_id:
         return []
     entries = queue.reserve_steering(
