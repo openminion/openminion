@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion tools list --verbose` now shows each tool's risk, idempotent,
+  dangerous and sandbox_kind metadata, and the inventory JSON includes the
+  same fields. Risk comes from the policy owner; unresolved bindings leave
+  idempotent and dangerous unknown rather than defaulted (Refs #932).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
