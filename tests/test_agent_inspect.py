@@ -1,6 +1,8 @@
+import argparse
 import io
 import json
 from contextlib import redirect_stdout
+from pathlib import Path
 from unittest.mock import MagicMock
 
 
@@ -15,11 +17,18 @@ def _missing_agent_registry() -> MagicMock:
 
 
 def _inspect_agent(registry: MagicMock, *, as_json: bool) -> tuple[int, str]:
+    from openminion.base.config import OpenMinionConfig
     from openminion.cli.commands.agent.control import agent_inspect
 
     buf = io.StringIO()
     with redirect_stdout(buf):
-        result = agent_inspect(registry, "test-agent", as_json=as_json)
+        result = agent_inspect(
+            registry,
+            "test-agent",
+            as_json=as_json,
+            config=OpenMinionConfig(),
+            config_path=None,
+        )
     return result, buf.getvalue()
 
 
@@ -85,6 +94,65 @@ def test_agent_inspect_tools_have_category_breakdown():
     data = json.loads(json_output)
     assert "by_category" in data["tools"]["catalog_summary"]
     assert isinstance(data["tools"]["catalog_summary"]["by_category"], dict)
+
+
+def _write_ollama_project_config(tmp_path: Path) -> Path:
+    config_path = tmp_path / "project" / "openminion.json"
+    config_path.parent.mkdir()
+    config_path.write_text(
+        json.dumps(
+            {
+                "agents": {"worker": {"provider": "ollama"}},
+                "default_agent": "worker",
+                "providers": {
+                    "ollama": {
+                        "model": "qwen3:8b",
+                        "base_url": "http://127.0.0.1:11434",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return config_path
+
+
+def test_agent_inspect_reports_the_selected_config(monkeypatch, tmp_path: Path):
+    from openminion.cli.commands.agent import control
+
+    config_path = _write_ollama_project_config(tmp_path)
+    monkeypatch.setattr(
+        control, "AgentRegistryStore", lambda _path: _missing_agent_registry()
+    )
+    args = argparse.Namespace(
+        config=str(config_path),
+        agent_command="inspect",
+        agent_id=None,
+        json=True,
+    )
+
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert control.run_agent_operator(args) == 0
+
+    data = json.loads(buf.getvalue())
+    assert data["agent_id"] == "worker"
+    assert data["runtime"]["provider"] == "ollama"
+    assert data["provider_diagnostics"]["model"] == "qwen3:8b"
+    assert data["provider_diagnostics"]["last_error"] is None
+    assert data["tools"]["catalog_summary"]["total"] > 0
+
+
+def test_api_agent_inspect_reports_the_runtime_config(tmp_path: Path):
+    from openminion.api.queries.agents import inspect_agent
+
+    config_path = _write_ollama_project_config(tmp_path)
+
+    data = inspect_agent(config_path=str(config_path), runtime=None, agent_id="worker")
+
+    assert data["runtime"]["provider"] == "ollama"
+    assert data["provider_diagnostics"]["model"] == "qwen3:8b"
+    assert data["provider_diagnostics"]["last_error"] is None
 
 
 def test_debug_module_probes_all_core_modules():

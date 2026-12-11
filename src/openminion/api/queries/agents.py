@@ -76,7 +76,13 @@ def inspect_agent(
         registry = AgentRegistryStore(storage_path)
         buf = io.StringIO()
         with redirect_stdout(buf):
-            agent_inspect(registry, normalized_agent_id, as_json=True)
+            agent_inspect(
+                registry,
+                normalized_agent_id,
+                as_json=True,
+                config=active_runtime.config,
+                config_path=config_path,
+            )
         text = buf.getvalue().strip()
         if not text:
             raise AgentQueryError(

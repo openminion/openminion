@@ -62,7 +62,13 @@ def run_agent_operator(args) -> int:
         return agent_attach(registry, agent_id, config_path)
     if action == "inspect":
         agent_id = getattr(args, "agent_id", None) or _default_agent_id(config)
-        return agent_inspect(registry, agent_id, as_json=getattr(args, "json", False))
+        return agent_inspect(
+            registry,
+            agent_id,
+            as_json=getattr(args, "json", False),
+            config=config,
+            config_path=config_path,
+        )
     if action in {
         "delegate",
         "delegate-list",
@@ -311,13 +317,6 @@ def _get_provider_diagnostics(config) -> dict[str, Any]:
     }
 
     try:
-        if config is None:
-            try:
-                config = load_cli_config(None)
-            except Exception:
-                diagnostics["last_error"] = "could not load config"
-                return diagnostics
-
         default_agent_id = _default_agent_id(config)
         agent_profile = getattr(config, "agents", {}).get(default_agent_id)
         agent_provider = getattr(agent_profile, "provider", None) or "echo"
@@ -394,17 +393,13 @@ def _collect_skill_inspect_data() -> dict[str, Any]:
     return skills_data
 
 
-def _collect_provider_inspect_data() -> dict[str, Any]:
-    return _get_provider_diagnostics(None)
-
-
-def _collect_tools_inspect_data() -> dict[str, Any]:
+def _collect_tools_inspect_data(config_path: str | None) -> dict[str, Any]:
     tools_data: dict[str, Any] = {"catalog_summary": {"total": 0, "by_category": {}}}
     runtime = None
     try:
         from openminion.api.runtime import APIRuntime
 
-        runtime = APIRuntime.from_config_path(None)
+        runtime = APIRuntime.from_config_path(config_path)
         tool_specs = runtime.tools.provider_specs()
         tools_data["catalog_summary"]["total"] = len(tool_specs)
         by_category: dict[str, int] = {}
@@ -500,15 +495,22 @@ def _render_agent_inspect_text(payload: dict[str, Any]) -> None:
         print(f"  - {flag}")
 
 
-def agent_inspect(registry: AgentRegistryStore, agent_id: str, *, as_json: bool) -> int:
+def agent_inspect(
+    registry: AgentRegistryStore,
+    agent_id: str,
+    *,
+    as_json: bool,
+    config: Any,
+    config_path: str | None,
+) -> int:
     agent = registry.get_agent(agent_id)
     hb = registry.get_heartbeat(agent_id)
     is_stale = registry.is_agent_stale(agent_id)
     status = hb.status if hb and not is_stale else "stopped"
 
     skills_data = _collect_skill_inspect_data()
-    provider_info = _collect_provider_inspect_data()
-    tools_data = _collect_tools_inspect_data()
+    provider_info = _get_provider_diagnostics(config)
+    tools_data = _collect_tools_inspect_data(config_path)
     payload = _build_agent_inspect_payload(
         agent_id=agent_id,
         agent=agent,
