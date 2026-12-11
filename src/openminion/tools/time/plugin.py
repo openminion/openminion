@@ -630,6 +630,23 @@ def _h_format(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]:
         return {"formatted": formatted, "source": _TIME_TOOL_SOURCE}
 
 
+def _skipped_wall_time_jump_utc(wall_dt: datetime) -> datetime | None:
+    # A skipped wall time converts with the offset before the clock jump at
+    # fold=0 and after it at fold=1, so the jump lies between the two instants.
+    before_jump = wall_dt.replace(fold=1).astimezone(_UTC)
+    after_jump = wall_dt.replace(fold=0).astimezone(_UTC)
+    if before_jump >= after_jump:
+        return None
+    naive_wall = wall_dt.replace(tzinfo=None)
+    while after_jump - before_jump > timedelta(microseconds=1):
+        midpoint = before_jump + (after_jump - before_jump) // 2
+        if midpoint.astimezone(wall_dt.tzinfo).replace(tzinfo=None) > naive_wall:
+            after_jump = midpoint
+        else:
+            before_jump = midpoint
+    return after_jump
+
+
 def _h_start_of_day(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]:
     with _ToolCallLog(ctx, "time.start_of_day") as call:
         call.timezone_name, call.defaulted_from_identity = _resolve_timezone(
@@ -647,9 +664,12 @@ def _h_start_of_day(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]
         start_local = local_dt.replace(
             hour=0, minute=0, second=0, microsecond=0, fold=0
         )
+        start_utc = _skipped_wall_time_jump_utc(start_local)
+        if start_utc is None:
+            start_utc = start_local.astimezone(_UTC)
         return {
             "start": _build_instant(
-                dt_utc=start_local.astimezone(_UTC),
+                dt_utc=start_utc,
                 timezone_name=call.timezone_name,
             ),
             "source": _TIME_TOOL_SOURCE,
@@ -673,9 +693,14 @@ def _h_end_of_day(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]:
         end_local = local_dt.replace(
             hour=23, minute=59, second=59, microsecond=999999, fold=1
         )
+        jump_utc = _skipped_wall_time_jump_utc(end_local)
+        if jump_utc is None:
+            end_utc = end_local.astimezone(_UTC)
+        else:
+            end_utc = jump_utc - timedelta(microseconds=1)
         return {
             "end": _build_instant(
-                dt_utc=end_local.astimezone(_UTC),
+                dt_utc=end_utc,
                 timezone_name=call.timezone_name,
             ),
             "source": _TIME_TOOL_SOURCE,

@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -295,17 +296,39 @@ def test_end_of_day_is_last_instant_when_dst_changes_near_midnight(
     assert payload["end"]["local"] == expected_end
 
 
+def test_day_boundaries_stop_at_clock_jump_that_skips_midnight(
+    tmp_path: Path,
+) -> None:
+    # Toronto jumped from 23:30 to 00:30, so 23:59 and 00:00 never happened.
+    end = _h_end_of_day(
+        {"iso": "1919-03-30T12:00:00-05:00", "timezone": "America/Toronto"},
+        _ctx(tmp_path),
+    )["end"]
+    start = _h_start_of_day(
+        {"iso": "1919-03-31T12:00:00-04:00", "timezone": "America/Toronto"},
+        _ctx(tmp_path),
+    )["start"]
+
+    assert end["local"] == "1919-03-30T23:29:59.999999-05:00"
+    assert end["utc"] == "1919-03-31T04:29:59.999999Z"
+    assert start["local"] == "1919-03-31T00:30:00-04:00"
+    assert start["utc"] == "1919-03-31T04:30:00Z"
+
+
 def test_start_of_day_is_first_midnight_when_midnight_repeats(
     tmp_path: Path,
 ) -> None:
-    # Havana falls back from 01:00 to 00:00; 05:30Z is the second 00:30.
+    # Havana fell back from 01:00 to 00:00; 05:30Z is the second 00:30.
+    iso = "2024-11-03T05:30:00Z"
+    assert _parse_iso(iso).astimezone(ZoneInfo("America/Havana")).fold == 1
+
     payload = _h_start_of_day(
-        {"iso": "2026-11-01T05:30:00Z", "timezone": "America/Havana"},
+        {"iso": iso, "timezone": "America/Havana"},
         _ctx(tmp_path),
     )
 
-    assert payload["start"]["local"] == "2026-11-01T00:00:00-04:00"
-    assert payload["start"]["utc"] == "2026-11-01T04:00:00Z"
+    assert payload["start"]["local"] == "2024-11-03T00:00:00-04:00"
+    assert payload["start"]["utc"] == "2024-11-03T04:00:00Z"
 
 
 def test_next_cron_returns_monotonic_future_instants(tmp_path: Path) -> None:

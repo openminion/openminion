@@ -9,10 +9,12 @@ This file tracks package-facing release notes for `openminion`.
 
 - `time.start_of_day` and `time.end_of_day` now return the first and last
   instant of the local day when a daylight-saving change happens next to
-  midnight. Previously `time.end_of_day` could stop an hour early (Santiago,
-  Cairo, Beirut on their fall-back day) or land on the next day (Nuuk on its
-  spring-forward day), and `time.start_of_day` could return the second of two
-  midnights (Havana).
+  midnight or skips it. Previously `time.end_of_day` could stop an hour early
+  (Santiago, Cairo, Beirut on their fall-back day) or land on the next day
+  (Nuuk on its spring-forward day), `time.start_of_day` could return the
+  second of two midnights (Havana), and a clock jump across midnight (Toronto
+  on 1919-03-30, 23:30 to 00:30) moved both boundaries half an hour off the
+  jump.
 
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
