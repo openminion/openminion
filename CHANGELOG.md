@@ -13,6 +13,11 @@ This file tracks package-facing release notes for `openminion`.
   while `enabled` is false. Publication behavior and defaults are unchanged
   (Refs #1005).
 
+- `openminion storage verify` now reads the verification report's `ok`
+  result: a SQLite file that opens but fails `PRAGMA quick_check` is reported
+  as `failed` and exits 1 instead of `passed` and 0. Healthy files and files
+  SQLite cannot read keep their results (Refs #1097).
+
 ## Current package line - 2026-12-09
 
 - Task schedule, watch, and memory-consolidation confirmations distinguish
