@@ -551,3 +551,129 @@ def test_delegation_preserves_parent_position_session_flag():
     )
     assert args.session_id == "conversation-1"
     assert args.parent_agent_id == "selected"
+
+
+def _run_agent_cli(monkeypatch, db: Path, argv: list[str]) -> int:
+    import openminion.cli.commands.agent.control as agents_mod
+
+    monkeypatch.setattr(
+        agents_mod,
+        "load_cli_config",
+        lambda _path: SimpleNamespace(
+            storage=SimpleNamespace(path=str(db)),
+            runtime=SimpleNamespace(env={}),
+        ),
+    )
+    monkeypatch.setattr(
+        agents_mod,
+        "resolve_cli_roots",
+        lambda: SimpleNamespace(home_root=str(db.parent)),
+    )
+    return run_agent_operator(build_parser().parse_args(["agent", *argv]))
+
+
+def _ledger(db: Path) -> list[int]:
+    import sqlite3
+
+    with sqlite3.connect(db) as conn:
+        return [
+            row[0]
+            for row in conn.execute("SELECT version FROM migrations ORDER BY version")
+        ]
+
+
+def test_agent_ls_on_fresh_config_is_empty_and_creates_nothing(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    db = tmp_path / "state" / "openminion.db"
+
+    code = _run_agent_cli(monkeypatch, db, ["list", "--json"])
+
+    assert code == 0
+    assert json.loads(capsys.readouterr().out) == []
+    assert not db.exists()
+
+
+def test_agent_inspect_on_fresh_config_matches_an_empty_registry(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    from openminion.modules.storage.runtime.migrations import migrate_database
+
+    fresh = tmp_path / "fresh" / "openminion.db"
+    fresh_code = _run_agent_cli(monkeypatch, fresh, ["inspect", "--agent-id", "ghost"])
+    fresh_out = capsys.readouterr().out
+
+    empty = tmp_path / "empty" / "openminion.db"
+    empty.parent.mkdir()
+    migrate_database(empty)
+    empty_code = _run_agent_cli(monkeypatch, empty, ["inspect", "--agent-id", "ghost"])
+    empty_out = capsys.readouterr().out
+
+    assert (fresh_code, fresh_out) == (empty_code, empty_out)
+    assert not fresh.exists()
+
+
+def test_agent_ls_never_migrates_an_existing_database(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    import sqlite3
+
+    from openminion.modules.storage.runtime.migrations import (
+        DEFAULT_MIGRATIONS,
+        MigrationError,
+        migrate_database,
+        run_migrations,
+    )
+    from openminion.modules.storage.runtime.registry_store import AgentRegistryStore
+
+    db = tmp_path / "openminion.db"
+    with sqlite3.connect(db) as conn:
+        run_migrations(conn, [m for m in DEFAULT_MIGRATIONS if m.version <= 14])
+    AgentRegistryStore(str(db)).upsert_agent(agent_id="agent-1", display_name="Agent")
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO sessions (id, session_key, channel, target, metadata_json) "
+            "VALUES ('s1', 'k1', 'cli', 't', 'not json')"
+        )
+    before = _ledger(db)
+
+    code = _run_agent_cli(monkeypatch, db, ["list", "--json"])
+
+    assert code == 0
+    assert [row["agent_id"] for row in json.loads(capsys.readouterr().out)] == [
+        "agent-1"
+    ]
+    assert _ledger(db) == before
+    # Control: the runtime owner's migration does fail on this database.
+    with pytest.raises(MigrationError):
+        migrate_database(db)
+
+
+def test_agent_spawn_on_fresh_config_asks_for_the_daemon(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    db = tmp_path / "state" / "openminion.db"
+
+    code = _run_agent_cli(monkeypatch, db, ["spawn", "--agent-id", "agent-1"])
+
+    assert code == 1
+    assert "start the daemon first: openminion daemon start" in capsys.readouterr().out
+    assert not db.exists()
+
+
+def test_agent_spawn_after_runtime_migration_registers_the_agent(
+    tmp_path: Path, capsys, monkeypatch
+) -> None:
+    from openminion.modules.storage.runtime.migrations import migrate_database
+    from openminion.modules.storage.runtime.registry_store import AgentRegistryStore
+
+    db = tmp_path / "openminion.db"
+    migrate_database(db)
+    before = _ledger(db)
+
+    code = _run_agent_cli(monkeypatch, db, ["spawn", "--agent-id", "agent-1"])
+
+    assert code == 0
+    agent = AgentRegistryStore(str(db)).get_agent("agent-1")
+    assert agent is not None and agent.status == "starting"
+    assert _ledger(db) == before

@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from openminion.base.time import utc_now_iso as _now_iso
-from .sqlite import connect_database
+from .sqlite import connect_database, resolve_database_path
 
 
 @dataclass(frozen=True)
@@ -40,6 +40,28 @@ class AgentRegistryStore:
 
     def __init__(self, database_path: str) -> None:
         self._path = database_path
+        self._initialized = False
+
+    def registry_initialized(self) -> bool:
+        """Whether the runtime storage owner has created the registry tables.
+
+        Never creates the database file and never migrates. A config the daemon has
+        not started on yet reads as an empty registry; writes stay with the daemon.
+        """
+        if self._initialized:
+            return True
+        if not resolve_database_path(self._path).exists():
+            return False
+        with connect_database(self._path) as conn:
+            found = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' "
+                    "AND name IN ('daemon_registry', 'daemon_heartbeats')"
+                )
+            }
+        self._initialized = found == {"daemon_registry", "daemon_heartbeats"}
+        return self._initialized
 
     # Registry (static agent definitions)
 
@@ -95,6 +117,8 @@ class AgentRegistryStore:
             conn.commit()
 
     def get_agent(self, agent_id: str) -> AgentRegistryRecord | None:
+        if not self.registry_initialized():
+            return None
         with connect_database(self._path) as conn:
             row = conn.execute(
                 "SELECT * FROM daemon_registry WHERE agent_id = ?", (agent_id,)
@@ -108,6 +132,8 @@ class AgentRegistryStore:
         else:
             sql = "SELECT * FROM daemon_registry ORDER BY registered_at ASC"
             params = ()
+        if not self.registry_initialized():
+            return []
         with connect_database(self._path) as conn:
             rows = conn.execute(sql, params).fetchall()
         return [_row_to_registry(row) for row in rows]
@@ -158,6 +184,8 @@ class AgentRegistryStore:
             conn.commit()
 
     def get_heartbeat(self, agent_id: str) -> AgentHeartbeatRecord | None:
+        if not self.registry_initialized():
+            return None
         with connect_database(self._path) as conn:
             row = conn.execute(
                 "SELECT * FROM daemon_heartbeats WHERE agent_id = ?", (agent_id,)
@@ -165,6 +193,8 @@ class AgentRegistryStore:
         return None if row is None else _row_to_heartbeat(row)
 
     def list_heartbeats(self) -> list[AgentHeartbeatRecord]:
+        if not self.registry_initialized():
+            return []
         with connect_database(self._path) as conn:
             rows = conn.execute(
                 "SELECT * FROM daemon_heartbeats ORDER BY last_heartbeat_at DESC"
