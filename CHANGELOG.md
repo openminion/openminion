@@ -7,6 +7,15 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- The A2A HTTP server (`openminion.modules.a2a.transport.http_server`) now
+  advertises the agent card `url` from the `Host` header only when it is a
+  valid RFC 9110 authority (host name, IPv4 or bracketed IPv6, optional port)
+  and otherwise uses the bound server address, as it already did without a
+  `Host` header; it rejects a negative `Content-Length` with `400`, and
+  `/a2a/job/status` and `/a2a/job/cancel` return the `500` `INTERNAL_ERROR`
+  envelope on runtime dependency failures instead of dropping the connection
+  (Refs #1046).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
