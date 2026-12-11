@@ -819,7 +819,9 @@ class CortensorProvider:
         normalized = (configured_mode or "").strip().lower()
         if normalized in {"openai_chat", "cortensor_completion"}:
             return normalized
-        path = urlparse(base_url).path.strip().lower()
+        path = urlparse(base_url).path.strip().rstrip("/").lower()
+        if path.endswith("/chat/completions"):
+            return "openai_chat"
         if path.endswith("/completions"):
             return "cortensor_completion"
         return "openai_chat"
@@ -832,14 +834,16 @@ class CortensorProvider:
 
     def _resolve_openai_chat_url(self, base_url: str) -> str:
         normalized = self._normalize_cortensor_base_url(base_url).rstrip("/")
-        if normalized.lower().endswith("/completions"):
-            normalized = normalized[: -len("/completions")]
         if normalized.lower().endswith("/chat/completions"):
             return normalized
+        if normalized.lower().endswith("/completions"):
+            normalized = normalized[: -len("/completions")]
         return f"{normalized}/chat/completions"
 
     def _resolve_completion_url(self, base_url: str) -> str:
         normalized = self._normalize_cortensor_base_url(base_url).rstrip("/")
+        if normalized.lower().endswith("/chat/completions"):
+            normalized = normalized[: -len("/chat/completions")]
         if normalized.lower().endswith("/completions"):
             return normalized
         return f"{normalized}/completions"
