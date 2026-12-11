@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from .api import AgentOutputValidationError as AgentOutputValidationError
     from .api import TurnTimeoutError as TurnTimeoutError
     from .api import AgentRunResult as AgentRunResult, Handoff as Handoff
+    from .api import ToolExecutionRecord as ToolExecutionRecord
     from .api import ProviderError as ProviderError, subagent as subagent
     from .base.config import OpenMinionConfig as OpenMinionConfig
     from .modules.memory.portability import MemoryBundle as MemoryBundle
@@ -23,6 +24,7 @@ _LAZY_EXPORTS = {
     "Agent": ("openminion.api", "Agent"),
     "AgentOutputValidationError": ("openminion.api", "AgentOutputValidationError"),
     "AgentRunResult": ("openminion.api", "AgentRunResult"),
+    "ToolExecutionRecord": ("openminion.api", "ToolExecutionRecord"),
     "Handoff": ("openminion.api", "Handoff"),
     "MemoryBundle": ("openminion.modules.memory.portability", "MemoryBundle"),
     "OpenMinionConfig": ("openminion.base.config", "OpenMinionConfig"),

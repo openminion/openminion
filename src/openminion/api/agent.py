@@ -48,6 +48,32 @@ class AgentOutputValidationError(ValueError):
         self.validation_error = validation_error
 
 
+@dataclass(frozen=True)
+class ToolExecutionRecord:
+    """Public view of one executed tool call, parsed from turn metadata.
+
+    Populated from the ``tool_results`` metadata entry that post-execution
+    processing attaches to every turn that dispatched tools. Applications use
+    it to distinguish "turn finished" from "the workflow's tools actually ran".
+    """
+
+    name: str
+    ok: bool
+    verified: bool
+    call_id: str = ""
+    error: str = ""
+
+    @classmethod
+    def from_payload(cls, item: dict[str, Any]) -> ToolExecutionRecord:
+        return cls(
+            name=str(item.get("name") or item.get("tool_name") or ""),
+            ok=bool(item.get("ok")),
+            verified=bool(item.get("verified")),
+            call_id=str(item.get("call_id") or item.get("id") or ""),
+            error=str(item.get("error") or ""),
+        )
+
+
 @dataclass
 class AgentRunResult(Generic[OutputT]):
     """Normalized result returned by :class:`Agent` runs."""
@@ -62,6 +88,34 @@ class AgentRunResult(Generic[OutputT]):
     metadata: dict[str, Any] = field(default_factory=dict)
     stats: dict[str, Any] = field(default_factory=dict)
     thread_id: str | None = None
+    tools_executed: tuple[ToolExecutionRecord, ...] = field(default_factory=tuple)
+
+    @property
+    def tool_activity(self) -> bool:
+        """True when the turn recorded at least one executed tool."""
+        return bool(self.tools_executed)
+
+    @classmethod
+    def _parse_tool_activity(cls, metadata: dict[str, Any]) -> tuple[ToolExecutionRecord, ...]:
+        """Best-effort parse of the tool-activity metadata keys.
+
+        Missing or malformed entries fall back to empty; the metadata dict
+        itself remains the source of truth for callers that need the raw form.
+        """
+        raw_results = metadata.get("tool_results")
+        if not isinstance(raw_results, str) or not raw_results.strip():
+            return ()
+        try:
+            items = json.loads(raw_results)
+        except (json.JSONDecodeError, TypeError):
+            return ()
+        if not isinstance(items, list):
+            return ()
+        records = []
+        for item in items:
+            if isinstance(item, dict):
+                records.append(ToolExecutionRecord.from_payload(item))
+        return tuple(records)
 
 
 class Agent(Generic[InputT, OutputT]):
@@ -418,6 +472,7 @@ class Agent(Generic[InputT, OutputT]):
             metadata=dict(metadata_value),
             stats=dict(stats_value),
             thread_id=str(metadata_value.get("thread_id") or "").strip() or None,
+            tools_executed=AgentRunResult._parse_tool_activity(metadata_value),
         )
 
     def run(

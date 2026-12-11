@@ -160,6 +160,27 @@ shapes:
 | invalid input | raises request error | failed submission/result | 400 `invalid_request` |
 | approval | callback or waiting thread | `approval` chunk and `resolve_approval` | stream and approval route |
 
+### Tool activity on `AgentRunResult`
+
+A completed run does not imply that the application's tools executed. When a
+turn dispatches tools, post-execution processing attaches tool evidence to the
+turn metadata, and `AgentRunResult` parses it into typed records:
+
+```python
+result = agent.run("work")
+for record in result.tools_executed:  # tuple[ToolExecutionRecord, ...]
+    print(record.name, record.ok, record.verified, record.call_id, record.error)
+if not result.tool_activity:
+    ...  # the turn finished, but no tool ran
+```
+
+- `tools_executed` is empty when no tool ran, when metadata is absent, or when
+  the payload is unusable; `result.metadata["tool_results"]` remains the raw
+  source for callers that need arguments and content.
+- `tool_activity` is `True` when at least one execution was recorded.
+- Applications that must have a tool run should check `tool_activity` instead
+  of trusting `run_state == "completed"` alone.
+
 Use `POST /v1/turn` for a synchronous structured result and
 `POST /v1/turn/stream` for the same result plus ordered chunks. The HTTP API is
 a trusted operator surface. Put it behind an application-owned authenticated

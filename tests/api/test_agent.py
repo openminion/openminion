@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import fields
 from threading import Event
 from typing import Any
@@ -41,6 +42,7 @@ class _FakeRuntime:
         self.run_count = 0
         self.closed = False
         self.tool_result: Any = None
+        self.reply_payload_extra_metadata: dict[str, Any] = {}
 
     def run_turn(self, *, payload, progress_callback=None, **kwargs):
         self.run_count += 1
@@ -57,7 +59,7 @@ class _FakeRuntime:
         result = {
             "body": self.reply_body,
             "id": "fake-result-1",
-            "metadata": {"request_id": "fake-req-1"},
+            "metadata": {"request_id": "fake-req-1", **self.reply_payload_extra_metadata},
             "stats": {"tokens_in": 3, "tokens_out": 2},
             "session_id": payload.get("session_id"),
         }
@@ -222,9 +224,12 @@ def test_agent_run_result_keeps_its_positional_field_order() -> None:
     )
 
     # thread_id follows the existing fields and defaults to None.
+    # tools_executed trails as a defaulted field; existing positional
+    # construction keeps working unchanged.
     assert tuple(item.name for item in fields(AgentRunResult)) == (
         *_RESULT_FIELDS,
         "thread_id",
+        "tools_executed",
     )
     assert (result.id, result.metadata, result.stats) == (
         "result-1",
@@ -713,3 +718,61 @@ def test_extract_json_object_handles_nested_braces() -> None:
 def test_extract_json_object_returns_none_when_no_object() -> None:
     assert _extract_json_object("no braces here") is None
     assert _extract_json_object("") is None
+
+
+def test_agent_run_result_parses_tool_activity_from_metadata() -> None:
+    runtime = _FakeRuntime("done", run_state="completed")
+    runtime.run_state = "completed"
+    runtime.reply_payload_extra_metadata = {
+        "tool_results": json.dumps(
+            [
+                {
+                    "name": "lookup_availability",
+                    "ok": True,
+                    "verified": True,
+                    "call_id": "call-1",
+                }
+            ]
+        ),
+        "tool_execution_count": "1",
+        "tool_verified": "true",
+    }
+
+    result = Agent(runtime=runtime).run("work")
+
+    assert result.tool_activity is True
+    assert len(result.tools_executed) == 1
+    record = result.tools_executed[0]
+    assert (record.name, record.ok, record.verified, record.call_id) == (
+        "lookup_availability",
+        True,
+        True,
+        "call-1",
+    )
+
+
+def test_agent_run_result_without_tool_metadata_stays_empty() -> None:
+    result = Agent(runtime=_FakeRuntime()).run("work")
+
+    assert result.tools_executed == ()
+    assert result.tool_activity is False
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {},
+        {"tool_results": ""},
+        {"tool_results": "not json"},
+        {"tool_results": '"a bare string"'},
+        {"tool_results": json.dumps(["not-a-dict", 7])},
+    ],
+    ids=["missing", "blank", "malformed", "non-list", "non-dict-items"],
+)
+def test_agent_run_result_tolerates_unusable_tool_metadata(metadata: dict) -> None:
+    runtime = _FakeRuntime()
+    runtime.reply_payload_extra_metadata = metadata
+
+    result = Agent(runtime=runtime).run("work")
+
+    assert result.tools_executed == ()
