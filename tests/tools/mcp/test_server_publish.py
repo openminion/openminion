@@ -10,6 +10,10 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 
+from openminion.base.config.mcp import (
+    coerce_mcp_publish_config,
+    mcp_publish_config_to_dict,
+)
 from openminion.modules.tool.registry import ToolRegistry, ToolSpec
 from openminion.tools.mcp.server import (
     MCPServerError,
@@ -313,14 +317,60 @@ class _EchoArgs(BaseModel):
     x: int
 
 
-def test_runtime_publish_is_opt_in() -> None:
+@pytest.mark.parametrize(
+    "mcp_publish",
+    [{}, {"enabled": False, "include_tools": ["*"]}],
+)
+def test_runtime_publish_is_opt_in(mcp_publish: dict[str, object]) -> None:
     registry = ToolRegistry()
+    registry.add(
+        ToolSpec(
+            name="utility.echo",
+            args_model=dict,
+            min_scope="READ_ONLY",
+            handler=lambda _args, _ctx: {"ok": True},
+        )
+    )
     runtime = SimpleNamespace(
-        config=SimpleNamespace(runtime=SimpleNamespace(mcp_publish={})),
+        config=SimpleNamespace(runtime=SimpleNamespace(mcp_publish=mcp_publish)),
         tools=registry,
     )
 
     assert build_runtime_published_tools(runtime) == []
+
+
+@pytest.mark.parametrize(
+    "mcp_publish",
+    [
+        {"enabled": True},
+        {"enabled": True, "include_tools": []},
+        {"enabled": True, "include_tools": ["*"]},
+        mcp_publish_config_to_dict(coerce_mcp_publish_config({"enabled": True})),
+    ],
+)
+def test_runtime_publish_treats_omitted_empty_and_star_include_alike(
+    mcp_publish: dict[str, object],
+) -> None:
+    registry = ToolRegistry()
+    for name in ("file.read", "time.now"):
+        registry.add(
+            ToolSpec(
+                name=name,
+                args_model=dict,
+                min_scope="READ_ONLY",
+                handler=lambda _args, _ctx: {"ok": True},
+            )
+        )
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(runtime=SimpleNamespace(mcp_publish=mcp_publish)),
+        tools=registry,
+        authored_tools=None,
+        sandbox_runner=None,
+    )
+
+    published = build_runtime_published_tools(runtime)
+
+    assert [tool.runtime_tool_name for tool in published] == ["file.read", "time.now"]
 
 
 def test_runtime_publish_invokes_real_tool_registry() -> None:
@@ -440,7 +490,10 @@ def test_runtime_publish_honors_include_exclude_scope() -> None:
     assert rendered["openminion.tool.file.write"]["idempotentHint"] is False
 
 
-def test_runtime_publish_omits_tools_requiring_policy_confirmation() -> None:
+@pytest.mark.parametrize("include_tools", [["financial.*"], ["*"]])
+def test_runtime_publish_omits_tools_requiring_policy_confirmation(
+    include_tools: list[str],
+) -> None:
     registry = ToolRegistry()
     registry.add(
         ToolSpec(
@@ -463,7 +516,7 @@ def test_runtime_publish_omits_tools_requiring_policy_confirmation() -> None:
     runtime = SimpleNamespace(
         config=SimpleNamespace(
             runtime=SimpleNamespace(
-                mcp_publish={"enabled": True, "include_tools": ["financial.*"]}
+                mcp_publish={"enabled": True, "include_tools": include_tools}
             )
         ),
         tools=registry,

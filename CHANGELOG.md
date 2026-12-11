@@ -7,7 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-No unreleased package changes recorded yet.
+- Documented how `runtime.mcp_publish` selects tools: an omitted or empty
+  `include_tools` behaves like `["*"]` and publishes every eligible runtime
+  tool, `exclude_tools` wins over `include_tools`, and nothing is published
+  while `enabled` is false. Publication behavior and defaults are unchanged
+  (Refs #1005).
 
 ## Current package line - 2026-12-09
 
