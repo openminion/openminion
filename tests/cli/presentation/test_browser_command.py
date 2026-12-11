@@ -7,6 +7,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from openminion.base.config import OpenMinionConfig
 from openminion.base.config.runtime.tool_family import ToolFamilyRuntimeConfig
 from openminion.cli.commands import browser as browser_cli
@@ -198,8 +200,15 @@ def test_browser_tabs_and_navigate_use_browser_tool(monkeypatch, tmp_path) -> No
     ]
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://en.wikipedia.org/wiki/Ender's_Game",
+        "https://en.wikipedia.org/wiki/Schindler's_List_(Spielberg's_film)",
+    ],
+)
 def test_browser_cli_navigates_to_url_with_apostrophes(
-    monkeypatch, capsys, tmp_path
+    monkeypatch, capsys, tmp_path, url
 ) -> None:
     tool = _Tool()
     monkeypatch.setattr(browser_ui, "default_browser_tool", lambda: tool)
@@ -207,7 +216,6 @@ def test_browser_cli_navigates_to_url_with_apostrophes(
         browser_cli, "load_cli_config_from_args", lambda _args: OpenMinionConfig()
     )
     monkeypatch.chdir(tmp_path)
-    url = "https://en.wikipedia.org/wiki/Schindler's_List_(Spielberg's_film)"
 
     exit_code = browser_cli.run_browser(
         SimpleNamespace(browser_command="navigate", url=url, json=True)
