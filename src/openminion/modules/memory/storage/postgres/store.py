@@ -473,7 +473,7 @@ class PostgresMemoryStore(MemoryStore):
             SELECT relation_id, source_record_id, target_record_id, relation_type,
                    meta_json, created_at
             FROM memory_relations
-            WHERE source_record_id = :record_id OR target_record_id = :record_id
+            WHERE (source_record_id = :record_id OR target_record_id = :record_id)
         """
         if relation_types:
             params["relation_types"] = list(relation_types)

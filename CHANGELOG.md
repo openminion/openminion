@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `list_relations(relation_types=...)` on the SQLite and PostgreSQL memory
+  stores now filters outgoing relations by type as well; the unparenthesized
+  `source OR target AND type` predicate returned every outgoing relation of the
+  record regardless of `relation_types`, unlike the in-memory store.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
