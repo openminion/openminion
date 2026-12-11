@@ -52,6 +52,17 @@ Pass `config_path` for a project-owned config and `agent_id` to select a
 configured profile. Agent calls return their result to Python without console
 delivery, and `AgentRunResult.session_id` exposes the resolved continuity key.
 `Agent` also supports `with Agent(...) as agent:` for deterministic cleanup.
+`Agent` closes only the runtime it created: `close()` and the context manager
+release an agent-owned `APIRuntime`, while a runtime passed in as `runtime=`
+stays open because the caller that built it owns it. The library API does not
+start or stop the CLI daemon. That daemon is a separate shared process managed
+through `openminion daemon start`, `openminion daemon status` and
+`openminion daemon stop`, and every client connected to it shares it. A home is
+safe to remove only once no daemon serves it: if an application points
+`OPENMINION_HOME` at a throwaway home, stop that daemon with
+`openminion daemon stop` first, using the same config and home selection the
+daemon was started with (`--config`, `--home-root`/`--data-root`, or
+`OPENMINION_HOME`/`OPENMINION_DATA_ROOT`).
 `session_id` scopes storage and lookup; it does not by itself resume a thread.
 Without `thread_id` or `resume=True`, `Agent.run()` and `run_stream()` start a
 new thread in that session. Pass `resume=True` to continue the session's latest
