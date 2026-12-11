@@ -139,11 +139,20 @@ def test_mcp_tool_result_preserves_rich_content_and_validates_structured_content
 
 
 def test_mcp_prompt_result_keeps_non_text_content_out_of_text() -> None:
+    metadata = {"_meta": {"text": "METADATA_NOT_PROMPT"}}
     messages = [
-        {"role": "user", "content": {"type": "text", "text": "Review this."}},
         {
             "role": "user",
-            "content": {"type": "image", "mimeType": "image/png", "data": "abc123"},
+            "content": {"type": "text", "text": "Review this.", **metadata},
+        },
+        {
+            "role": "user",
+            "content": {
+                "type": "image",
+                "mimeType": "image/png",
+                "data": "abc123",
+                **metadata,
+            },
         },
         {
             "role": "user",
@@ -161,7 +170,9 @@ def test_mcp_prompt_result_keeps_non_text_content_out_of_text() -> None:
                     "uri": "file://fixture/notes.md",
                     "mimeType": "text/markdown",
                     "text": "Notes body.",
+                    **metadata,
                 },
+                **metadata,
             },
         },
         {
@@ -172,7 +183,9 @@ def test_mcp_prompt_result_keeps_non_text_content_out_of_text() -> None:
                     "uri": "file://fixture/logo.png",
                     "mimeType": "image/png",
                     "blob": "ghi789",
+                    **metadata,
                 },
+                **metadata,
             },
         },
     ]

@@ -186,22 +186,16 @@ def normalize_resource_result(
 
 
 def _collect_text_fragments(content: Any) -> list[str]:
-    if isinstance(content, str):
-        text = content.strip()
-        return [text] if text else []
-    if isinstance(content, dict):
-        text = str(content.get("text", "") or "").strip()
-        if text:
-            return [text]
-        return [
-            part
-            for value in content.values()
-            if isinstance(value, dict)
-            for part in _collect_text_fragments(value)
-        ]
-    if isinstance(content, list):
-        return [part for item in content for part in _collect_text_fragments(item)]
-    return []
+    text = content
+    if isinstance(content, dict) and content.get("type") == "text":
+        text = content.get("text")
+    elif isinstance(content, dict) and content.get("type") == "resource":
+        resource = content.get("resource")
+        text = resource.get("text") if isinstance(resource, dict) else None
+    if not isinstance(text, str):
+        return []
+    text = text.strip()
+    return [text] if text else []
 
 
 def _object_list(result: dict[str, Any], key: str) -> list[dict[str, Any]]:

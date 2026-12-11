@@ -7,10 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- MCP prompt results now build their text only from text content and embedded
-  resource text, matching tool results. Image, audio, resource-link, and blob
-  messages no longer add their type tag, MIME type, URI, or base64 data to the
-  prompt text; the raw messages are still returned in `data.messages`.
+- MCP prompt results now build their text only from text content (a text
+  block's `text` or a plain string) and the `resource.text` of embedded text
+  resources. Image, audio, resource-link, and blob messages no longer add their
+  type tag, MIME type, URI, or base64 data to the prompt text, and `_meta` or
+  other fields of a message are not read; the raw messages are still returned
+  in `data.messages`.
 
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
