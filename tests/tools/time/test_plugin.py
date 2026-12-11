@@ -270,6 +270,44 @@ def test_day_boundaries_handle_dst_transition(tmp_path: Path) -> None:
     assert _parse_iso(start["utc"]) < _parse_iso(end["utc"])
 
 
+@pytest.mark.parametrize(
+    ("timezone", "iso", "expected_end"),
+    [
+        # Clocks fall back from 00:00 to 23:00, so 23:00-23:59 happens twice.
+        (
+            "America/Santiago",
+            "2026-04-04T12:00:00-03:00",
+            "2026-04-04T23:59:59.999999-04:00",
+        ),
+        # Clocks spring forward from 23:00 to 00:00, so 23:59 never happens.
+        (
+            "America/Nuuk",
+            "2026-03-28T12:00:00-02:00",
+            "2026-03-28T22:59:59.999999-02:00",
+        ),
+    ],
+)
+def test_end_of_day_is_last_instant_when_dst_changes_near_midnight(
+    tmp_path: Path, timezone: str, iso: str, expected_end: str
+) -> None:
+    payload = _h_end_of_day({"iso": iso, "timezone": timezone}, _ctx(tmp_path))
+
+    assert payload["end"]["local"] == expected_end
+
+
+def test_start_of_day_is_first_midnight_when_midnight_repeats(
+    tmp_path: Path,
+) -> None:
+    # Havana falls back from 01:00 to 00:00; 05:30Z is the second 00:30.
+    payload = _h_start_of_day(
+        {"iso": "2026-11-01T05:30:00Z", "timezone": "America/Havana"},
+        _ctx(tmp_path),
+    )
+
+    assert payload["start"]["local"] == "2026-11-01T00:00:00-04:00"
+    assert payload["start"]["utc"] == "2026-11-01T04:00:00Z"
+
+
 def test_next_cron_returns_monotonic_future_instants(tmp_path: Path) -> None:
     payload = _h_next_cron(
         {

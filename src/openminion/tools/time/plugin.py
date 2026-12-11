@@ -644,7 +644,9 @@ def _h_start_of_day(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]
         else:
             dt_utc = datetime.now(_UTC)
         local_dt = dt_utc.astimezone(zone)
-        start_local = local_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        start_local = local_dt.replace(
+            hour=0, minute=0, second=0, microsecond=0, fold=0
+        )
         return {
             "start": _build_instant(
                 dt_utc=start_local.astimezone(_UTC),
@@ -668,7 +670,9 @@ def _h_end_of_day(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]:
         else:
             dt_utc = datetime.now(_UTC)
         local_dt = dt_utc.astimezone(zone)
-        end_local = local_dt.replace(hour=23, minute=59, second=59, microsecond=999999)
+        end_local = local_dt.replace(
+            hour=23, minute=59, second=59, microsecond=999999, fold=1
+        )
         return {
             "end": _build_instant(
                 dt_utc=end_local.astimezone(_UTC),
