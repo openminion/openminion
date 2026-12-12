@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- List every inactive tool by name with its full description at any directory
+  size; the entry-limit branch that replaced descriptions with a 40-character
+  phrase is gone, so two capabilities that differ only after a shared clause stay
+  distinguishable (Refs #619).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
