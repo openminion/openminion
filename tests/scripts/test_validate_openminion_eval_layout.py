@@ -43,3 +43,24 @@ def test_eval_layout_rejects_unexpected_root_file(tmp_path: Path) -> None:
         "Unexpected root files under openminion-eval/src/openminion_eval/: "
         "extra_owner.py"
     ]
+
+
+def test_eval_layout_resolves_env_then_deps_then_sibling_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    checkout = tmp_path / "openminion"
+    sibling_root = tmp_path / "openminion-eval" / "src" / "openminion_eval"
+    deps_root = checkout / ".deps" / "openminion-eval" / "src" / "openminion_eval"
+    explicit_root = tmp_path / "eval" / "src" / "openminion_eval"
+    sibling_root.mkdir(parents=True)
+    monkeypatch.setattr(MODULE, "REPO_ROOT", checkout)
+    monkeypatch.setenv("OPENMINION_EVAL_ROOT", "  ")
+
+    assert MODULE._resolve_eval_root() == sibling_root
+
+    deps_root.mkdir(parents=True)
+    assert MODULE._resolve_eval_root() == deps_root
+
+    explicit_root.mkdir(parents=True)
+    monkeypatch.setenv("OPENMINION_EVAL_ROOT", f" {tmp_path / 'eval'} ")
+    assert MODULE._resolve_eval_root() == explicit_root
