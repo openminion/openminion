@@ -7,7 +7,11 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from openminion.base.config import OpenMinionConfig
 from openminion.base.config.runtime.tool_family import ToolFamilyRuntimeConfig
+from openminion.cli.commands import browser as browser_cli
 from openminion.cli.presentation import browser as browser_ui
 from openminion.tools.browser.constants import (
     OPENMINION_BROWSER_PLAYWRIGHT_LOCALE_ENV,
@@ -194,6 +198,49 @@ def test_browser_tabs_and_navigate_use_browser_tool(monkeypatch, tmp_path) -> No
         {"op": "tab.list"},
         {"op": "tab.navigate", "url": "https://example.com", "tab_id": "t1"},
     ]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://en.wikipedia.org/wiki/Ender's_Game",
+        "https://en.wikipedia.org/wiki/Schindler's_List_(Spielberg's_film)",
+    ],
+)
+def test_browser_cli_navigates_to_url_with_apostrophes(
+    monkeypatch, capsys, tmp_path, url
+) -> None:
+    tool = _Tool()
+    monkeypatch.setattr(browser_ui, "default_browser_tool", lambda: tool)
+    monkeypatch.setattr(
+        browser_cli, "load_cli_config_from_args", lambda _args: OpenMinionConfig()
+    )
+    monkeypatch.chdir(tmp_path)
+
+    exit_code = browser_cli.run_browser(
+        SimpleNamespace(browser_command="navigate", url=url, json=True)
+    )
+
+    assert exit_code == 0
+    assert json.loads(capsys.readouterr().out)["ok"] is True
+    assert tool.calls == [{"op": "tab.navigate", "url": url}]
+
+
+def test_browser_slash_reports_unbalanced_quote_instead_of_raising(
+    monkeypatch, tmp_path
+) -> None:
+    tool = _Tool()
+    monkeypatch.setattr(browser_ui, "default_browser_tool", lambda: tool)
+
+    body = browser_ui.render_browser_command(
+        "navigate https://en.wikipedia.org/wiki/Ender's_Game",
+        working_dir=str(tmp_path),
+    )
+
+    assert body == (
+        "Browser: error: could not parse /browser args: No closing quotation"
+    )
+    assert tool.calls == []
 
 
 def test_focus_browser_tabs_use_runtime_context_and_mark_active_tab(
