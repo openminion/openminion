@@ -85,7 +85,7 @@ The supported submission fields for application use are:
 | `timeout_seconds` | Optional turn deadline. |
 | `deliver` | Whether the configured channel should receive the result. |
 | `allowed_tools` | Optional turn tool allowlist. An empty list disables application tools. |
-| `forced_tools` | Optional exact tool names requested for the turn. Policy still applies. |
+| `forced_tools` | Optional exact tool names requested for the turn. Policy still applies. Under the offline echo/mock brain this does not guarantee a natural-language request executes a tool; use the explicit tool-command form in `API_COMPATIBILITY.md`. |
 | `permission_mode` | Optional documented runtime permission posture. |
 | `image_refs` | Up to four session-owned `image://` references. |
 
