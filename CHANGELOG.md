@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion agent list`, `status` and `inspect` on a config the daemon has not
+  started on yet report an empty registry instead of exiting with `no such table:
+  daemon_registry`, and create no database file. `agent spawn` and `restart` there
+  exit 1 and ask to start the daemon first; registry reads never run migrations
+  (Refs #1103).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

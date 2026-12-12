@@ -199,6 +199,12 @@ def agent_status(registry: AgentRegistryStore, agent_id: str, *, as_json: bool) 
 
 
 def agent_spawn(registry: AgentRegistryStore, agent_id: str) -> int:
+    if not registry.registry_initialized():
+        print(
+            "Agent registry is not initialized for this config yet; "
+            "start the daemon first: openminion daemon start"
+        )
+        return 1
     agent = registry.get_agent(agent_id)
     if not agent:
         registry.upsert_agent(agent_id=agent_id, display_name=agent_id)
