@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from openminion.modules.brain.constants import (
     BRAIN_STATE_WAITING_USER,
@@ -108,18 +108,16 @@ def _append_partial_success(
 
 
 def _waiting_without_plan_can_close(
-    *, ctx: ExecutionContext, remaining_ids: list[str]
+    *,
+    ctx: ExecutionContext,
+    remaining_ids: list[str],
+    advance_outcome: Literal["missing_plan"] | None,
 ) -> bool:
-    post_action_message = str(
-        getattr(ctx.state, "post_action_user_message", "") or ""
-    ).strip()
     return (
         ctx.state.plan is None
         and not remaining_ids
         and ctx.state.status == BRAIN_STATE_WAITING_USER
-        and post_action_message.startswith(
-            "I no longer have an active plan for that result"
-        )
+        and advance_outcome == "missing_plan"
     )
 
 

@@ -1,5 +1,5 @@
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from openminion.modules.brain.tools.schema import runtime_tool_scope
 
@@ -412,8 +412,9 @@ class ActLoopSeededMixin:
             "run_adaptive_tool_loop", run_adaptive_tool_loop
         )
         initial_state = self._seeded_replay_initial_state(ctx)
+        adapter = _AdaptiveLoopContextAdapter(ctx)
         outcome = run_loop(
-            _AdaptiveLoopContextAdapter(ctx),
+            adapter,
             profile=profile,
             runtime=runtime,
             model=model,
@@ -424,6 +425,7 @@ class ActLoopSeededMixin:
             finalizer=lambda loop_outcome: self._finalize_seeded_success(
                 ctx,
                 loop_outcome=loop_outcome,
+                advance_outcome=adapter.advance_outcome,
             ),
         )
         if outcome.action_result is not None:
@@ -434,8 +436,6 @@ class ActLoopSeededMixin:
                 outcome.state.messages.append(
                     Message(role="system", content=recovery_message)
                 )
-                ctx.state.post_action_user_message = ""
-                ctx.state.last_result = outcome.action_result
                 return cast(
                     ExecutionResult,
                     self._continue_after_seeded_policy_denial(
@@ -471,6 +471,7 @@ class ActLoopSeededMixin:
         ctx: ExecutionContext,
         *,
         loop_outcome: AdaptiveToolLoopOutcome,
+        advance_outcome: Literal["missing_plan"] | None,
     ) -> ExecutionResult:
         completed_ids, remaining_ids = _sync_adaptive_intent_tracking(
             ctx=ctx,
@@ -506,18 +507,16 @@ class ActLoopSeededMixin:
         continuation_guidance = self._seeded_autonomous_continuation_guidance(
             ctx=ctx, loop_outcome=loop_outcome
         )
-        if self._seeded_continue_stays_autonomous(
-            ctx
-        ) and _waiting_without_plan_can_close(ctx=ctx, remaining_ids=remaining_ids):
+        waiting_without_plan = _waiting_without_plan_can_close(
+            ctx=ctx, remaining_ids=remaining_ids, advance_outcome=advance_outcome
+        )
+        if self._seeded_continue_stays_autonomous(ctx) and waiting_without_plan:
             ctx.state.post_action_user_message = continuation_guidance
             return cast(
                 ExecutionResult,
-                self._autonomous_seeded_result(
-                    ctx,
-                    action_result=action_result,
-                ),
+                self._autonomous_seeded_result(ctx, action_result=action_result),
             )
-        if _waiting_without_plan_can_close(ctx=ctx, remaining_ids=remaining_ids):
+        if waiting_without_plan:
             adaptive_modes.transition(ctx.state, "task_completed", logger=ctx.logger)
         if ctx.state.status == BRAIN_STATE_WAITING_USER:
             return ExecutionResult.from_step_output(
