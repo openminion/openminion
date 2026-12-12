@@ -5,7 +5,7 @@ from openminion.base.config import EnvironmentConfig
 
 from openminion.modules.tool.errors import ToolRuntimeError
 
-from .config import GithubToolProfileConfig
+from .config import GithubToolProfileConfig, profile_config_from_context
 from .env import get_github_token
 
 
@@ -17,6 +17,8 @@ def require_github_pat(
     env: EnvironmentConfig | Mapping[str, object] | None = None,
 ) -> str:
     """Resolve the GitHub PAT or raise a deterministic ``AUTH_REQUIRED``."""
+    if profile is None and context is not None:
+        profile = profile_config_from_context(context)
     resolved_env = (token_env or "").strip()
     if not resolved_env and profile is not None:
         if isinstance(profile, GithubToolProfileConfig):

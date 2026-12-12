@@ -1236,3 +1236,57 @@ def test_post_pr_comment_denies_disallowed_pr_head_after_read_no_write(
     assert captured == [
         ("GET", "/repos/openminion/test-repo-for-agent/pulls/42", None),
     ]
+
+
+def test_list_prs_uses_profile_token_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "default-token")
+    monkeypatch.setenv("PROFILE_GITHUB_TOKEN", "profile-token")
+    captured: dict[str, Any] = {}
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
+        captured["auth"] = request.headers.get("Authorization")
+        return _FakeResponse("[]")
+
+    monkeypatch.setattr("openminion.tools.github.rest.urlopen", fake_urlopen)
+    ctx = SimpleNamespace(
+        agent_profile=SimpleNamespace(
+            provider_config_overrides={
+                "github": {"token_env": "PROFILE_GITHUB_TOKEN"},
+            }
+        )
+    )
+
+    result = GithubRestProvider().list_prs(args={"owner": "o", "repo": "r"}, ctx=ctx)
+
+    assert result["ok"] is True
+    assert captured["auth"] == "Bearer profile-token"
+
+
+def test_list_prs_missing_profile_token_env_skips_network(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "default-token")
+    monkeypatch.delenv("PROFILE_GITHUB_TOKEN", raising=False)
+    call_count = 0
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
+        nonlocal call_count
+        del request, timeout
+        call_count += 1
+        return _FakeResponse("[]")
+
+    monkeypatch.setattr("openminion.tools.github.rest.urlopen", fake_urlopen)
+    ctx = SimpleNamespace(
+        agent_profile=SimpleNamespace(
+            provider_config_overrides={
+                "github": {"token_env": "PROFILE_GITHUB_TOKEN"},
+            }
+        )
+    )
+
+    with pytest.raises(ToolRuntimeError) as exc:
+        GithubRestProvider().list_prs(args={"owner": "o", "repo": "r"}, ctx=ctx)
+
+    assert exc.value.code == "AUTH_REQUIRED"
+    assert exc.value.details.get("env_name") == "PROFILE_GITHUB_TOKEN"
+    assert call_count == 0
