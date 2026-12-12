@@ -86,8 +86,8 @@ runtime. Inspect readiness, create a plan, then run the exact reviewed hash:
 ```bash
 opsctl status --config /path/to/openminion.yaml
 opsctl target-inspect staging-web --probe --config /path/to/openminion.yaml
-opsctl command-plan staging-web uname -a --session SESSION_ID \
-  --config /path/to/openminion.yaml
+opsctl command-plan staging-web --session SESSION_ID \
+  --config /path/to/openminion.yaml -- uname -a
 opsctl command-run opplan-... PLAN_HASH --session SESSION_ID --confirm \
   --config /path/to/openminion.yaml
 opsctl job-inspect opjob-... --config /path/to/openminion.yaml
