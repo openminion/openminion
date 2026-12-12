@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import http.server
+import json
+import socket
+import sqlite3
 import threading
 import time
 
@@ -414,3 +417,129 @@ def test_http_call_replay_binds_arguments_and_sender(base_url: str) -> None:
     assert second.params["cached"] is False
     assert transport.call(first).params["data"]["params"] == {"value": 1}
     assert transport.call(first).params["cached"] is True
+
+
+def _raw_http_request(
+    server: A2AHTTPServer, raw_request: bytes
+) -> tuple[int, dict[str, object]]:
+    host, port = server.server_address[:2]
+    with socket.create_connection((host, port), timeout=2.0) as sock:
+        sock.settimeout(2.0)
+        sock.sendall(raw_request)
+        chunks: list[bytes] = []
+        while True:
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    raw_response = b"".join(chunks)
+    head, _, body = raw_response.partition(b"\r\n\r\n")
+    status_line = head.split(b"\r\n", 1)[0].decode("ascii")
+    status_code = int(status_line.split(" ", 2)[1])
+    return status_code, json.loads(body.decode("utf-8"))
+
+
+def _agent_card_request(host_header: str, *, authorized: bool = True) -> bytes:
+    auth = f"Authorization: Bearer {TOKEN}\r\n" if authorized else ""
+    return (
+        f"GET /.well-known/agent.json HTTP/1.1\r\n"
+        f"Host: {host_header}\r\n"
+        f"{auth}"
+        f"Connection: close\r\n"
+        f"\r\n"
+    ).encode("ascii")
+
+
+@pytest.mark.parametrize(
+    "host_header",
+    [
+        "a2a.example.test",
+        "a2a.example.test:8443",
+        "192.0.2.7:18790",
+        "[::1]:18790",
+        "[2001:db8::1]",
+    ],
+)
+def test_agent_card_origin_uses_valid_host_authority(
+    server: A2AHTTPServer, host_header: str
+) -> None:
+    status_code, payload = _raw_http_request(server, _agent_card_request(host_header))
+    assert status_code == 200
+    assert payload["url"] == f"http://{host_header}"
+
+
+@pytest.mark.parametrize(
+    "host_header",
+    [
+        "https://a2a.example.test",
+        "http://a2a.example.test",
+        "a2a.example.test/",
+        "a2a.example.test:8443/path",
+        "a2a.example.test:port",
+        "user@a2a.example.test",
+        "[zz]:18790",
+        "[::1",
+    ],
+)
+def test_agent_card_origin_falls_back_to_server_address_for_malformed_host(
+    server: A2AHTTPServer, base_url: str, host_header: str
+) -> None:
+    status_code, payload = _raw_http_request(server, _agent_card_request(host_header))
+    assert status_code == 200
+    assert payload["url"] == base_url
+
+
+def test_agent_card_with_malformed_host_still_requires_auth(
+    server: A2AHTTPServer,
+) -> None:
+    status_code, payload = _raw_http_request(
+        server, _agent_card_request("https://a2a.example.test", authorized=False)
+    )
+    assert status_code == 401
+    assert "url" not in payload
+
+
+def test_negative_content_length_returns_400(server: A2AHTTPServer) -> None:
+    request = (
+        f"POST /a2a/call HTTP/1.1\r\n"
+        f"Host: 127.0.0.1\r\n"
+        f"Authorization: Bearer {TOKEN}\r\n"
+        f"Content-Length: -1\r\n"
+        f"Connection: close\r\n"
+        f"\r\n"
+    ).encode("ascii")
+    status_code, payload = _raw_http_request(server, request)
+    assert status_code == 400
+    error = payload["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "INVALID_ARGUMENT"
+    assert "Invalid Content-Length header" in str(error["message"])
+
+
+@pytest.mark.parametrize(
+    ("path", "runtime_method"),
+    [
+        ("/a2a/job/status", "job_status"),
+        ("/a2a/job/cancel", "job_cancel"),
+    ],
+)
+def test_job_status_and_cancel_return_500_envelope_on_runtime_dependency_error(
+    runtime: A2ARuntime,
+    base_url: str,
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    runtime_method: str,
+) -> None:
+    def fail(_task_id: str) -> object:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(runtime, runtime_method, fail)
+    response = httpx.post(
+        f"{base_url}{path}",
+        json={"task_id": "task-1"},
+        headers=AUTH,
+    )
+    assert response.status_code == 500
+    payload = response.json()
+    assert payload["error"]["code"] == "INTERNAL_ERROR"
+    assert "database is locked" in payload["error"]["message"]

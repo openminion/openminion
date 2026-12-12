@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 import json
+import re
 import sqlite3
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -47,6 +49,27 @@ _RUNTIME_DEPENDENCY_ERRORS = (
     OSError,
     RuntimeError,
 )
+
+
+# RFC 9110 section 7.2: Host = uri-host [ ":" port ], with uri-host an IP-literal
+# or a reg-name (which also covers IPv4 addresses).
+_HOST_AUTHORITY = re.compile(
+    r"(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+)"
+    r"(?::[0-9]*)?"
+)
+
+
+def _is_host_authority(host: str) -> bool:
+    match = _HOST_AUTHORITY.fullmatch(host)
+    if match is None:
+        return False
+    if match["ipv6"] is None:
+        return True
+    try:
+        ipaddress.IPv6Address(match["ipv6"])
+    except ValueError:
+        return False
+    return True
 
 
 def _status_for_a2a_error(exc: A2AError) -> HTTPStatus:
@@ -186,6 +209,13 @@ class A2AHTTPRequestHandler(BaseHTTPRequestHandler):
                 _status_for_a2a_error(exc), exc.code, exc.message, exc.details
             )
             return
+        except _RUNTIME_DEPENDENCY_ERRORS as exc:
+            self._send_error(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                ERROR_CODE_INTERNAL_ERROR,
+                str(exc),
+            )
+            return
         self._send_json(HTTPStatus.OK, record.to_dict())
 
     def _handle_job_cancel(self, body: dict[str, Any]) -> None:
@@ -200,6 +230,13 @@ class A2AHTTPRequestHandler(BaseHTTPRequestHandler):
         except A2AError as exc:
             self._send_error(
                 _status_for_a2a_error(exc), exc.code, exc.message, exc.details
+            )
+            return
+        except _RUNTIME_DEPENDENCY_ERRORS as exc:
+            self._send_error(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                ERROR_CODE_INTERNAL_ERROR,
+                str(exc),
             )
             return
         self._send_json(HTTPStatus.OK, record.to_dict())
@@ -228,7 +265,9 @@ class A2AHTTPRequestHandler(BaseHTTPRequestHandler):
             content_length = int(content_length_raw)
         except ValueError as exc:
             raise ValueError("Invalid Content-Length header") from exc
-        if content_length <= 0:
+        if content_length < 0:
+            raise ValueError("Invalid Content-Length header")
+        if content_length == 0:
             return {}
         raw_body = self.rfile.read(content_length).decode("utf-8")
         try:
@@ -264,9 +303,8 @@ class A2AHTTPRequestHandler(BaseHTTPRequestHandler):
 
     def _origin(self) -> str:
         host = self.headers.get("Host", "")
-        if host:
-            scheme = "https" if host.startswith("https://") else "http"
-            return f"{scheme}://{host}"
+        if _is_host_authority(host):
+            return f"http://{host}"
         address = cast(tuple[str, int], self._server.server_address)
         return f"http://{address[0]}:{address[1]}"
 
