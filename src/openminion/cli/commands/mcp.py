@@ -357,10 +357,9 @@ def _mcp_login(args: argparse.Namespace) -> int:
     from openminion.tools.mcp.transport import probe_oauth_challenge
 
     manager = load_cli_manager_from_args(args)
-    servers = _filter_servers(manager.base_config.runtime.mcp_servers, args.name)
-    if len(servers) != 1 or servers[0].authorization.mode != "oauth_pkce":
+    server = _require_server(manager.base_config.runtime.mcp_servers, args.name)
+    if server.authorization.mode != "oauth_pkce":
         raise RuntimeError("mcp login requires one oauth_pkce server")
-    server = servers[0]
     if not server.authorization.access_token_ref:
         raise RuntimeError("oauth_pkce server requires access_token_ref for mcp login")
     secret_service = build_secret_service(data_root=manager.data_root, env=manager.env)
@@ -638,10 +637,12 @@ def _mcp_browse(args: argparse.Namespace) -> int:
 
 
 def _mcp_prompt(args: argparse.Namespace) -> int:
+    from openminion.base.config.mcp import normalize_mcp_server_name
+
     manager = _configured_manager(args)
     try:
         result = manager.get_prompt(
-            server_name=args.name,
+            server_name=normalize_mcp_server_name(args.name),
             remote_name=args.prompt_name,
             arguments=_json_object(args.arguments),
         )
@@ -652,10 +653,12 @@ def _mcp_prompt(args: argparse.Namespace) -> int:
 
 
 def _mcp_resource(args: argparse.Namespace) -> int:
+    from openminion.base.config.mcp import normalize_mcp_server_name
+
     manager = _configured_manager(args)
     try:
         result = manager.read_resource(
-            server_name=args.name,
+            server_name=normalize_mcp_server_name(args.name),
             resource_uri=args.uri,
         )
         print_json_payload(
@@ -810,15 +813,6 @@ def _servers_from_external_payload(payload: Any) -> list[MCPServerConfig]:
             )
         )
     return servers
-
-
-def _filter_servers(
-    servers: list[MCPServerConfig], name: object
-) -> list[MCPServerConfig]:
-    token = str(name or "").strip()
-    if not token:
-        return list(servers)
-    return [server for server in servers if server.name == token]
 
 
 def _require_server(servers: list[MCPServerConfig], name: object) -> MCPServerConfig:

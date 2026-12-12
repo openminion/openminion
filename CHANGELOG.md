@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion mcp prompt`, `mcp resource` and `mcp login` now resolve the
+  server name the same way as `mcp get`, `mcp test` and `mcp browse`, so a
+  server added as `"Fixture Server"` is found by that name instead of failing
+  with `MCP server 'Fixture Server' is not configured.` or
+  `mcp login requires one oauth_pkce server`.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
