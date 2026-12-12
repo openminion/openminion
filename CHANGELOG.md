@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `request_public_https()` in `openminion.tools.blockchain.public_https` now
+  blocks non-global IP destinations (such as RFC 6598 CGNAT `100.64.0.0/10`),
+  rejects explicit port `0` with `INVALID_URL`, and rejects with
+  `INVALID_BOUND`, before resolution, a `timeout` that is not a positive number
+  within `threading.TIMEOUT_MAX` (including `NaN`, `inf`, booleans and values
+  such as `10**1000` or `1e308` that previously raised `OverflowError`) and a
+  `max_body_bytes` that is not a positive integer (Refs #1045).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

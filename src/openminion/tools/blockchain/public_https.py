@@ -27,7 +27,8 @@ def _is_forbidden_ip(
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address,
 ) -> bool:
     return bool(
-        ip.is_private
+        not ip.is_global
+        or ip.is_private
         or ip.is_loopback
         or ip.is_link_local
         or ip.is_reserved
@@ -227,18 +228,25 @@ def request_public_https(
     resolver: _Resolver = socket.getaddrinfo,
     connection_factory: _ConnectionFactory = _default_connection_factory,
 ) -> PublicHttpsResponse:
-    deadline = time.monotonic() + float(timeout)
     normalized_method = str(method).strip().upper()
     if normalized_method not in {"GET", "POST"}:
         raise PublicHttpsError("METHOD_NOT_ALLOWED")
     if not isinstance(body, (bytes, type(None))):
         raise PublicHttpsError("INVALID_BODY")
-    if timeout <= 0 or max_body_bytes < 1:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not 0 < timeout <= threading.TIMEOUT_MAX
+        or isinstance(max_body_bytes, bool)
+        or not isinstance(max_body_bytes, int)
+        or max_body_bytes < 1
+    ):
         raise PublicHttpsError("INVALID_BOUND")
+    deadline = time.monotonic() + float(timeout)
 
     parsed = urllib.parse.urlsplit(str(url).strip())
     try:
-        port = parsed.port or 443
+        port = 443 if parsed.port is None else parsed.port
     except ValueError as exc:
         raise PublicHttpsError("INVALID_URL") from exc
     host = str(parsed.hostname or "").strip()
@@ -246,6 +254,7 @@ def request_public_https(
         parsed.scheme.lower() != "https"
         or not parsed.netloc
         or not host
+        or port == 0
         or parsed.username is not None
         or parsed.password is not None
         or bool(parsed.fragment)
