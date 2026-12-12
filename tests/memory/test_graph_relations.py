@@ -55,6 +55,32 @@ def test_put_and_list_relations_round_trip(service: MemoryService) -> None:
     assert relations[0].meta["reason"] == "same project"
 
 
+def test_list_relations_filters_type_in_both_directions(
+    service: MemoryService,
+) -> None:
+    service.put_relation(
+        source_record_id="r1",
+        target_record_id="r2",
+        relation_type="supports",
+    )
+    service.put_relation(
+        source_record_id="r1",
+        target_record_id="r3",
+        relation_type="depends_on",
+    )
+    service.put_relation(
+        source_record_id="r3",
+        target_record_id="r1",
+        relation_type="depends_on",
+    )
+
+    relations = service.list_relations(record_id="r1", relation_types=["supports"])
+
+    assert [(item.source_record_id, item.target_record_id) for item in relations] == [
+        ("r1", "r2")
+    ]
+
+
 def test_get_related_records_filters_by_scope_and_type(service: MemoryService) -> None:
     service.put_relation(
         source_record_id="r1",

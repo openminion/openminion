@@ -634,6 +634,7 @@ def test_relation_conformance_round_trip(store) -> None:
     second = _record("r2")
     store.put(first)
     store.put(second)
+    store.put(_record("r3"))
 
     from openminion.modules.memory.models import MemoryRelation
 
@@ -648,6 +649,15 @@ def test_relation_conformance_round_trip(store) -> None:
         )
     )
     assert relation_id == "rel_1"
+    store.put_relation(
+        MemoryRelation(
+            relation_id="rel_2",
+            source_record_id="r1",
+            target_record_id="r3",
+            relation_type="depends_on",
+            created_at=_now(),
+        )
+    )
 
     relations = store.list_relations("r1", relation_types=["supports"])
     assert len(relations) == 1
