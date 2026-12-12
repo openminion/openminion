@@ -141,6 +141,8 @@ def _build_postprocess_response_metadata(
         termination_reason=termination_reason,
     )
     metadata["respond_kind"] = str(getattr(step_out, "kind", "") or "assistant")
+    if outcome := getattr(step_out, "confirmation_outcome", None):
+        metadata["confirmation_outcome"] = json.dumps(outcome, sort_keys=True)
     metadata.update(self._identity_metadata())
     memory_policy_metadata = self._extract_memory_policy_metadata(
         response_text=response_text
