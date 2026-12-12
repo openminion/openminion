@@ -196,6 +196,35 @@ That slice checks second-brain memory rendering, third-brain provider-envelope
 rendering, GraphFakos provider conformance, static HTML generation, and an
 optional Chromium render smoke when Playwright browser binaries are available.
 
+### Offline runtime-turn evidence
+
+A runtime turn can be exercised end to end without a live provider by
+pointing the runtime at a scripted OpenAI-compatible server on loopback and
+driving a real `Agent.run` turn with a registered tool forced. That fixture
+is test evidence only: it is not a live-provider check and it does not prove
+anything about an installed package beyond the checkout under test.
+
+Assert effects, not transport. A completed run state only says the turn
+finished; it is not proof the requested action happened or that the answer
+is right. The turn-level contracts worth pinning are:
+
+- a denied or still-pending tool call has no persisted tool effect:
+  the handler never runs, no record or `tool_outcome` candidate is
+  staged for it, and a pending call leaves exactly one confirmation
+  prompt (session and approval facts may still persist);
+- an approved call runs exactly once and its persisted record exists;
+- the final answer follows the closure judge: a `purpose: judge` request
+  reached the provider, the runtime recorded the judge call in the turn's
+  `llm_call_counts_by_purpose`, and the returned text is the judged answer.
+
+Approvals in such tests are explicit test callbacks that approve or deny;
+nothing auto-approves. The runtime test family owns this evidence:
+`tests/runtime/test_turn_capture_authorization.py` holds the scripted
+provider fixture, `tests/runtime/test_turn_denied_call_outcome.py` covers
+the denied, pending, and executed-call outcomes, and
+`tests/runtime/test_turn_approved_call_closure_judge.py` observes the
+closure judge on an approved turn.
+
 ## Broader runtime checks
 
 For package-release or integration-owner validation, use:
