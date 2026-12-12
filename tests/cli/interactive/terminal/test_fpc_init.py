@@ -61,6 +61,7 @@ def test_init_added_to_catalog() -> None:
 
 
 def test_init_writes_openminion_md_when_confirmed(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
     runtime = _Runtime()
     overlay = _Overlay("allow")
 
@@ -77,6 +78,7 @@ def test_init_writes_openminion_md_when_confirmed(tmp_path: Path) -> None:
 
 
 def test_init_cancelled_does_not_write(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
     runtime = _Runtime()
     overlay = _Overlay("deny")
 

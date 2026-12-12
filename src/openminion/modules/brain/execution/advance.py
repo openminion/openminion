@@ -1,3 +1,5 @@
+from typing import Literal
+
 from ..constants import (
     BRAIN_ACTION_STATUS_FAILED,
     BRAIN_ACTION_STATUS_FAILURES,
@@ -208,7 +210,7 @@ def advance_after_action(
     action_result: ActionResult,
     force_replan: bool = False,
     logger: CanonicalEventLogger | None = None,
-) -> None:
+) -> Literal["missing_plan"] | None:
     clear_post_action_user_message(state=state)
     _transition_to_replan = _build_replan_transition(runner, state=state, logger=logger)
 
@@ -227,11 +229,11 @@ def advance_after_action(
 
     if force_replan:
         _transition_to_replan(reason="adaptive_or_meta_replan")
-        return
+        return None
 
     if current_plan is None:
         _handle_missing_plan(state=state, logger=logger)
-        return
+        return "missing_plan"
 
     if _handle_consecutive_failure_limit(
         runner,
@@ -239,7 +241,7 @@ def advance_after_action(
         action_result=action_result,
         logger=logger,
     ):
-        return
+        return None
 
     if _handle_time_sensitive_failure(
         runner,
@@ -248,7 +250,7 @@ def advance_after_action(
         current_command=current_command,
         logger=logger,
     ):
-        return
+        return None
     judgment = _policy_replay_success_judgment(
         current_command=current_command,
         action_result=action_result,
@@ -274,7 +276,7 @@ def advance_after_action(
         state.post_action_user_message = (
             "Post-action judgment is unavailable; user guidance is required."
         )
-        return
+        return None
 
     apply_post_action_judgment(
         state=state,
@@ -286,3 +288,4 @@ def advance_after_action(
         ),
         transition_to_replan=_transition_to_replan,
     )
+    return None

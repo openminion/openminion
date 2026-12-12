@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock
 
+import pytest
+
 from openminion.modules.brain.schemas import (
     ActionResult,
     BudgetCounters,
@@ -65,7 +67,10 @@ def test_runner_command_executor_executes_approve_act_in_order() -> None:
     assert outcome.reflect_report is None
 
 
-def test_runner_command_executor_advance_after_action_delegates() -> None:
+@pytest.mark.parametrize("advance_outcome", [None, "missing_plan"])
+def test_runner_command_executor_advance_after_action_delegates(
+    advance_outcome,
+) -> None:
     state = _state()
     action_result = ActionResult(
         command_id="cmd-1",
@@ -73,14 +78,16 @@ def test_runner_command_executor_advance_after_action_delegates() -> None:
         summary="ok",
     )
     runner = MagicMock()
+    runner._advance_after_action.return_value = advance_outcome
 
-    RunnerCommandExecutor(runner).advance_after_action(
+    outcome = RunnerCommandExecutor(runner).advance_after_action(
         state=state,
         action_result=action_result,
         force_replan=True,
         logger=None,
     )
 
+    assert outcome == advance_outcome
     runner._advance_after_action.assert_called_once_with(
         state=state,
         action_result=action_result,
