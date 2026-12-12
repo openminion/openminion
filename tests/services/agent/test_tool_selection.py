@@ -1082,6 +1082,7 @@ def _assert_invalid_tool_arguments_contract_metadata(
     assert expected_missing in (
         (tool_results[0].get("data") or {}).get("missing_fields") or []
     )
+    assert "openminion tools schema" not in json.dumps(tool_results)
 
 
 def test_required_lane_invalid_arguments_contract_payload_stable_for_missing_fields() -> (

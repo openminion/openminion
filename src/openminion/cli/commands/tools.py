@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import json
 from pathlib import Path
+import sys
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlencode
@@ -16,6 +17,7 @@ from openminion.api.queries.runtime_reports import (
 from openminion.cli.config import load_cli_config_from_args
 from openminion.cli.parser.flags import add_runtime_source_flag, add_tool_session_arg
 from openminion.cli.presentation.json_output import print_json_payload
+from openminion.cli.presentation.tool.schema_hint import format_schema_hint
 from openminion.cli.transport.runtime_source import call_daemon_or_inproc, daemon_get
 from openminion.modules.llm.providers.base import ProviderToolCall
 from openminion.api.runtime import APIRuntime
@@ -200,6 +202,15 @@ def _tools_run(args) -> int:
         ),
     )
     print_json_payload(payload)
+    tool_payload = payload.get("tool")
+    tool_data = tool_payload.get("data") if isinstance(tool_payload, dict) else None
+    reason_code = tool_data.get("reason_code") if isinstance(tool_data, dict) else None
+    model_name = (
+        tool_data.get("model_tool_name") if isinstance(tool_data, dict) else None
+    )
+    hint = format_schema_hint(reason_code, model_name or tool_name)
+    if hint:
+        print(hint, file=sys.stderr)
     return 0 if payload.get("ok", False) else 1
 
 

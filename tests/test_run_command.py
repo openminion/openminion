@@ -612,3 +612,82 @@ def test_selected_root_reaches_file_tools_through_the_ingress(
     denied = _h_read_file({"path": str(outside)}, ctx)
     assert denied["ok"] is False
     assert denied["error"]["code"] == "POLICY_DENIED"
+
+
+def test_run_text_output_appends_schema_hint(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(run_command, "load_config", lambda _cfg: _run_config())
+    monkeypatch.setattr(
+        run_command, "resolve_default_agent_id", lambda _cfg: "default-agent"
+    )
+    monkeypatch.setattr(
+        run_command,
+        "run_turn",
+        lambda **_kwargs: {
+            "run_id": "trace-hint",
+            "final_text": "Invalid tool arguments",
+            "metadata": {
+                "tool_results": json.dumps(
+                    [
+                        {
+                            "tool_name": "file.read",
+                            "ok": False,
+                            "error": "Invalid tool arguments",
+                            "data": {
+                                "error_code": "INVALID_ARGUMENT",
+                                "error_details": {
+                                    "reason_code": "tool_arg_validation_failed"
+                                },
+                                "model_tool_name": "file.read",
+                            },
+                        }
+                    ]
+                )
+            },
+        },
+    )
+
+    assert run_command.run_openminion(_run_args()) == 0
+
+    output = capsys.readouterr().out
+    assert "Invalid tool arguments" in output
+    assert "openminion tools schema file.read" in output
+
+
+def test_run_json_keeps_schema_hint_out_of_payload(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(run_command, "load_config", lambda _cfg: _run_config())
+    monkeypatch.setattr(
+        run_command, "resolve_default_agent_id", lambda _cfg: "default-agent"
+    )
+    monkeypatch.setattr(
+        run_command,
+        "run_turn",
+        lambda **_kwargs: {
+            "run_id": "trace-hint-json",
+            "final_text": "Invalid tool arguments",
+            "metadata": {
+                "tool_results": json.dumps(
+                    [
+                        {
+                            "tool_name": "file.read",
+                            "ok": False,
+                            "error": "Invalid tool arguments",
+                            "data": {
+                                "error_code": "INVALID_ARGUMENT",
+                                "error_details": {
+                                    "reason_code": "tool_arg_validation_failed"
+                                },
+                                "model_tool_name": "file.read",
+                            },
+                        }
+                    ]
+                )
+            },
+        },
+    )
+
+    assert run_command.run_openminion(_run_args(as_json=True)) == 0
+
+    output = capsys.readouterr().out
+    payload = json.loads(output)
+    assert "tool_results" in payload["turn"]["metadata"]
+    assert "openminion tools schema" not in output

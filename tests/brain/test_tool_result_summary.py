@@ -87,3 +87,43 @@ def test_tool_values_survive_action_result_normalization(monkeypatch, value):
         "tool.execution.started",
         "tool.execution.completed",
     ]
+
+
+def test_invalid_argument_envelope_carries_the_reason_code() -> None:
+    from openminion.modules.brain.adapters.tool.results import _error_envelope
+
+    envelope = _error_envelope(
+        status="error",
+        summary="Invalid tool arguments",
+        code="INVALID_ARGUMENT",
+        message="path: required",
+    )
+
+    details = envelope["error"].get("details") or {}
+    assert details.get("reason_code") == "tool_arg_validation_failed"
+
+
+def test_run_tool_spec_keeps_handler_reason_code(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "openminion.modules.brain.adapters.tool.results.emit_tool_execution_event",
+        lambda **_event: None,
+    )
+    spec = SimpleNamespace(
+        name="lookup_order",
+        handler=lambda _args, _ctx: {
+            "ok": False,
+            "error": {"code": "INVALID_ARGUMENT", "message": "Invalid tool arguments"},
+            "reason_code": "tool_arg_validation_failed",
+        },
+    )
+    raw = run_tool_spec(
+        spec=spec,
+        validated_args={},
+        context=SimpleNamespace(tool_call_id="call-1", artifacts=[]),
+        start_time=time.monotonic(),
+        background_write_authorized=False,
+        tool_name=spec.name,
+    )
+
+    details = raw["error"].get("details") or {}
+    assert details.get("reason_code") == "tool_arg_validation_failed"

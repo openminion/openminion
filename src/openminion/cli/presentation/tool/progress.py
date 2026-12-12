@@ -39,6 +39,7 @@ def build_tool_event_from_progress(
         full_content=content,
         call_id=str(payload.get("call_id", "") or "").strip(),
         state=str(payload.get("state", "") or "").strip(),
+        reason_code=str(payload.get("reason_code", "") or "").strip(),
         model_tool_name=str(payload.get("model_tool_name", "") or "").strip(),
         runtime_tool_name=str(payload.get("runtime_tool_name", "") or "").strip(),
         runtime_binding_id=str(payload.get("runtime_binding_id", "") or "").strip(),

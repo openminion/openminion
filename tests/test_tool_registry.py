@@ -612,6 +612,7 @@ class ToolRegistryTests(unittest.TestCase):
         self.assertEqual(len(batch.results), 1)
         self.assertFalse(batch.results[0].ok)
         self.assertIn("invalid tool arguments", batch.results[0].error.lower())
+        self.assertNotIn("openminion tools schema", batch.results[0].error)
         self.assertEqual(
             (batch.results[0].data or {}).get("error_code"), "invalid_arguments"
         )

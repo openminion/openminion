@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 from pathlib import Path
+import sys
 from typing import Any
 from urllib.parse import quote, urlencode
 
 from openminion.base.config.bootstrap import bootstrap_config_path
 from openminion.base.config.core import resolve_default_agent_id
 from openminion.cli.presentation.json_output import print_json_payload
+from openminion.cli.presentation.tool.schema_hint import format_schema_hint
 from openminion.cli.transport.runtime_source import call_daemon_or_inproc
 from openminion.cli.transport.daemon_client import (
     DaemonStreamEvent,
@@ -252,9 +255,41 @@ def _print_output(args: Any, payload: dict[str, Any]) -> None:
         text = (
             str(turn.get("final_text", "")).strip() or str(turn.get("body", "")).strip()
         )
+        metadata = turn.get("metadata")
+        hint = None
+        if isinstance(metadata, dict):
+            raw_results = metadata.get("tool_results")
+            if isinstance(raw_results, str):
+                try:
+                    raw_results = json.loads(raw_results)
+                except (TypeError, ValueError):
+                    raw_results = None
+            for result in raw_results if isinstance(raw_results, list) else ():
+                if not isinstance(result, dict):
+                    continue
+                data = result.get("data")
+                data = data if isinstance(data, dict) else {}
+                error_details = data.get("error_details")
+                error_details = error_details if isinstance(error_details, dict) else {}
+                reason_code = (
+                    result.get("reason_code")
+                    or data.get("reason_code")
+                    or error_details.get("reason_code")
+                )
+                if str(reason_code or "").strip() != "tool_arg_validation_failed":
+                    continue
+                hint = format_schema_hint(
+                    reason_code,
+                    data.get("model_tool_name") or result.get("tool_name"),
+                )
+                break
         if text:
             print(text)
+            if hint:
+                print(hint)
             return
+        if hint:
+            print(hint, file=sys.stderr)
     print_json_payload(payload)
 
 
