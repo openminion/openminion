@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Model-backed tool argument coercion now decodes stringified JSON containers
+  for optional container and nested-model fields (`list[...] | None`,
+  `dict[...] | None`, `BaseModel | None`, including aliased fields) while
+  preserving already-valid string values on `str | list[...]` and other mixed
+  string/container unions and keeping existing malformed-JSON `ValidationError`
+  handling (Refs #1116).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
