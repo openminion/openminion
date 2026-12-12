@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Non-entry LLM calls (`act`, `judge`, `reflect`, freshness fallback) now record the
+  request they were billed for, next to the provider-billed `usage`: `context_bytes`,
+  `context_tokens` (named as an estimate), segment count, tool-schema count and bytes,
+  and request/response bytes. A call whose request this recorder was not given is
+  marked `attribution: usage_only` instead of reporting zero context columns, so an
+  absent measurement cannot be read as an empty request (Refs #640).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
