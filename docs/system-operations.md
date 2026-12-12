@@ -186,7 +186,7 @@ Use the narrowest existing owner for each question:
 | Reproduce, diagnose, patch, and verify an application failure | `/fix <symptom or failing test>` |
 | Review ordered durable events for one session | `openminion debug timeline --session <id>` |
 | Aggregate executions, model/tool calls, policy, failures, timing, and usage for one invocation | `telemetryctl invocation list`, then `show` or `graph` |
-| Inspect current OpenMinion runtime wiring | `openminion debug modules` and `openminion debug module <name>` |
+| Inspect current OpenMinion runtime wiring | `openminion debug modules` and `openminion debug module --name <name>` |
 | Inspect normalized runtime readiness and health | `openminion doctor` and current health/status surfaces |
 | Inspect a configured host, service, log window, process, or port | the exact `ops.*` observation tool |
 
