@@ -1,7 +1,7 @@
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field
 import pytest
+from pydantic import BaseModel, ConfigDict, Field
 
 from openminion import tool
 from openminion.modules.tool.runtime.argument_repair import (
@@ -85,13 +85,15 @@ def test_validate_model_tool_args_decodes_optional_container_json_strings() -> N
     }
 
 
-def test_validate_model_tool_args_decodes_aliased_container_and_handles_invalid_json() -> None:
+def test_validate_model_tool_args_decodes_aliased_container_and_handles_invalid_json() -> (
+    None
+):
     class _AliasedArgs(BaseModel):
         model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
-        ignore_patterns: Annotated[
-            list[str] | None, Field(alias="ignorePatterns")
-        ] = None
+        ignore_patterns: Annotated[list[str] | None, Field(alias="ignorePatterns")] = (
+            None
+        )
 
     validated = validate_model_tool_args(
         {"ignorePatterns": '["*.tmp"]'},
@@ -155,4 +157,84 @@ def test_execute_tool_spec_call_coerces_optional_container_args(
         "paths": ["README.md"],
         "ignore_patterns": ["*.pyc"],
         "labels": {"env": "ci"},
+    }
+
+
+def test_str_or_container_union_preserves_json_shaped_string_literal(
+    tmp_path, monkeypatch
+) -> None:
+    from openminion.modules.tool.base import ToolExecutionContext
+    from openminion.modules.tool.framework import derive_tool_specs
+    from openminion.modules.tool.runtime.registry_toolspec import execute_tool_spec_call
+
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    monkeypatch.setenv("OPENMINION_DATA_ROOT", str(tmp_path / ".openminion"))
+
+    @tool(min_scope="READ_ONLY", idempotent=True)
+    def accept_text_or_list(
+        value: str | list[str],
+        optional_value: str | dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        return {
+            "ok": True,
+            "data": {
+                "value": value,
+                "value_type": type(value).__name__,
+                "optional_value": optional_value,
+                "optional_type": type(optional_value).__name__,
+            },
+        }
+
+    args_model = accept_text_or_list.tool_decl.args_model
+    assert validate_model_tool_args(
+        {"value": '["literal"]', "optional_value": '{"k": "v"}'},
+        args_model,
+        "accept_text_or_list",
+    ) == {"value": '["literal"]', "optional_value": '{"k": "v"}'}
+
+    spec = derive_tool_specs(accept_text_or_list.tool_family_spec())[0]
+    ctx = ToolExecutionContext(
+        session_id="s-union",
+        channel="console",
+        target="tests",
+        metadata={"workspace_root": str(tmp_path)},
+    )
+
+    literal_res = execute_tool_spec_call(
+        tool=spec,
+        arguments={"value": '["literal"]', "optional_value": '{"k": "v"}'},
+        context=ctx,
+    )
+    assert literal_res.ok is True
+    assert literal_res.data == {
+        "value": '["literal"]',
+        "value_type": "str",
+        "optional_value": '{"k": "v"}',
+        "optional_type": "str",
+    }
+
+    plain_res = execute_tool_spec_call(
+        tool=spec,
+        arguments={"value": "ordinary text"},
+        context=ctx,
+    )
+    assert plain_res.ok is True
+    assert plain_res.data == {
+        "value": "ordinary text",
+        "value_type": "str",
+        "optional_value": None,
+        "optional_type": "NoneType",
+    }
+
+    list_res = execute_tool_spec_call(
+        tool=spec,
+        arguments={"value": ["actual", "list"]},
+        context=ctx,
+    )
+    assert list_res.ok is True
+    assert list_res.data == {
+        "value": ["actual", "list"],
+        "value_type": "list",
+        "optional_value": None,
+        "optional_type": "NoneType",
     }

@@ -220,37 +220,31 @@ def _resolve_schema(schema: Any, definitions: Mapping[str, Any]) -> Any:
     return schema
 
 
-def _structured_schema_field(
-    schema: Any,
-    definitions: Mapping[str, Any],
-    *,
-    seen_refs: frozenset[str] = frozenset(),
-) -> bool:
-    if not isinstance(schema, Mapping):
-        return False
-    ref = str(schema.get("$ref", "") or "")
-    if ref:
-        if ref in seen_refs:
-            return False
-        seen_refs = seen_refs | {ref}
+def _structured_schema_field(schema: Any, definitions: Mapping[str, Any]) -> bool:
     resolved = _resolve_schema(schema, definitions)
     if not isinstance(resolved, Mapping):
         return False
-    schema_type = resolved.get("type")
-    if schema_type in {"array", "object"}:
+    if resolved.get("type") in {"array", "object"}:
         return True
-    if isinstance(schema_type, (list, tuple)) and any(
-        item in {"array", "object"} for item in schema_type
-    ):
-        return True
-    for key in ("anyOf", "oneOf", "allOf"):
-        branches = resolved.get(key)
-        if isinstance(branches, list) and any(
-            _structured_schema_field(branch, definitions, seen_refs=seen_refs)
-            for branch in branches
-        ):
-            return True
-    return False
+    branches = resolved.get("anyOf")
+    if not isinstance(branches, list) or not branches:
+        return False
+    non_null = [
+        branch
+        for branch in branches
+        if not (isinstance(branch, Mapping) and branch.get("type") == "null")
+    ]
+    return bool(non_null) and all(
+        _is_direct_structured_schema(branch, definitions) for branch in non_null
+    )
+
+
+def _is_direct_structured_schema(schema: Any, definitions: Mapping[str, Any]) -> bool:
+    resolved = _resolve_schema(schema, definitions)
+    return isinstance(resolved, Mapping) and resolved.get("type") in {
+        "array",
+        "object",
+    }
 
 
 def _decode_json_container(value: Any) -> Any:
@@ -259,10 +253,7 @@ def _decode_json_container(value: Any) -> Any:
     stripped = value.strip()
     if not stripped.startswith(("{", "[")):
         return value
-    try:
-        decoded = json.loads(stripped)
-    except json.JSONDecodeError:
-        return value
+    decoded = json.loads(stripped)
     return decoded if isinstance(decoded, (dict, list)) else value
 
 
