@@ -21,6 +21,7 @@ from openminion.api.routes import (
     handle_skill_request,
     handle_tasks_request,
     handle_tools_request,
+    handle_turn_control_request,
     handle_turns_request,
 )
 from openminion.api.routes.approve_pending import (
@@ -38,6 +39,7 @@ _ROUTE_HANDLERS = (
     handle_tools_request,
     handle_cron_request,
     handle_debug_request,
+    handle_turn_control_request,
     handle_turns_request,
     handle_sessions_request,
     handle_memory_request,

@@ -39,6 +39,10 @@ package source and release surface.
   review-before-apply, SQLite rollback, and audit evidence for memory changes.
 - [`graph-viewer.md`](graph-viewer.md): second-brain memory and third-brain
   provider graph inspection through GraphFakos.
+- Live turn control: pause, resume and redirect queued or running turns through
+  `openminion runs` and `GET/POST /v1/turns/{trace_id}`; live-only, at the
+  adaptive loop's model boundary, with no terminal or restart-safe resume
+  ([`runtime-surfaces.md`](runtime-surfaces.md)).
 - [`turn-budgets.md`](turn-budgets.md): turn limits, context-pack targets,
   token cost, and the automatic fact-extraction call.
 - [`retry-and-redispatch.md`](retry-and-redispatch.md): the three retry layers,

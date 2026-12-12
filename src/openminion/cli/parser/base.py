@@ -34,6 +34,11 @@ COMMAND_SPECS = (
     ),
     CommandSpec("run", "openminion.cli.commands.run", "Run a prompt"),
     CommandSpec(
+        "runs",
+        "openminion.cli.commands.runs",
+        "Inspect and control live runtime turns",
+    ),
+    CommandSpec(
         "schedule", "openminion.cli.commands.schedule", "Schedule routine operations"
     ),
     CommandSpec(
