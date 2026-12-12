@@ -9,7 +9,7 @@ from unittest.mock import patch
 import pytest
 from pydantic import BaseModel
 
-from openminion import tool
+from openminion import ProviderError, TurnTimeoutError, tool
 from openminion.api.agent import (
     Agent,
     AgentOutputValidationError,
@@ -353,6 +353,169 @@ def test_agent_output_validation_error_reports_the_failing_validation(
     ] == expected_errors
     assert error.raw_text == reply
     assert error.__cause__ is error.validation_error
+
+
+_FACT_FIELDS = (
+    "run_id",
+    "run_state",
+    "session_id",
+    "id",
+    "metadata",
+    "stats",
+    "thread_id",
+)
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+def test_agent_output_validation_error_carries_the_result_facts(method: str) -> None:
+    runtime = _MetadataRuntime(
+        {"request_id": "req-1", "thread_id": "sdk-session:thread-1"}
+    )
+    runtime.run_id = "run-1"
+    runtime.run_state = "completed"
+    agent = Agent(output_type=_ReplyModel, runtime=runtime, session_id="sdk-session")
+    runtime.reply_body = '{"sentiment": "neutral", "summary": "ok"}'
+    result = getattr(agent, method)("evaluate")
+    runtime.reply_body = '{"sentiment": "neutral"}'
+
+    with pytest.raises(AgentOutputValidationError) as exc_info:
+        getattr(agent, method)("evaluate")
+
+    error = exc_info.value
+    facts = {name: getattr(error, name) for name in _FACT_FIELDS}
+    assert facts == {
+        "run_id": "run-1",
+        "run_state": "completed",
+        "session_id": "sdk-session",
+        "id": "fake-result-1",
+        "metadata": {"request_id": "req-1", "thread_id": "sdk-session:thread-1"},
+        "stats": {"tokens_in": 3, "tokens_out": 2},
+        "thread_id": "sdk-session:thread-1",
+    }
+    assert facts == {name: getattr(result, name) for name in _FACT_FIELDS}
+    assert result.output == _ReplyModel(sentiment="neutral", summary="ok")
+    assert isinstance(error, ValueError)
+    assert error.raw_text == '{"sentiment": "neutral"}'
+    assert error.__cause__ is error.validation_error
+    assert runtime.run_count == 2
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+def test_agent_reraises_the_same_output_validation_error(method: str) -> None:
+    coercion_error = AgentOutputValidationError("m", raw_text="x")
+    agent = Agent(runtime=_FakeRuntime())
+
+    with patch.object(agent, "_coerce_output", side_effect=coercion_error):
+        with pytest.raises(AgentOutputValidationError) as exc_info:
+            getattr(agent, method)("evaluate")
+
+    assert exc_info.value is coercion_error
+    assert coercion_error.id == "fake-result-1"
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+def test_agent_sets_no_facts_on_other_coercion_errors(method: str) -> None:
+    coercion_error = TypeError("boom")
+    agent = Agent(runtime=_FakeRuntime())
+
+    with patch.object(agent, "_coerce_output", side_effect=coercion_error):
+        with pytest.raises(TypeError) as exc_info:
+            getattr(agent, method)("evaluate")
+
+    assert exc_info.value is coercion_error
+    assert not any(hasattr(coercion_error, name) for name in _FACT_FIELDS)
+
+
+def test_agent_output_validation_error_has_no_facts_outside_a_run() -> None:
+    error = AgentOutputValidationError("m", raw_text="x")
+
+    assert all(getattr(error, name) is None for name in _FACT_FIELDS)
+    assert (error.raw_text, error.validation_error) == ("x", None)
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+@pytest.mark.parametrize(
+    "returned",
+    [
+        {},
+        {
+            "id": " ",
+            "session_id": "",
+            "run_id": None,
+            "run_state": "  ",
+            "metadata": {"thread_id": " "},
+            "stats": {},
+        },
+    ],
+    ids=["absent", "blank"],
+)
+def test_agent_output_validation_error_does_not_invent_missing_facts(
+    method: str, returned: dict[str, Any]
+) -> None:
+    class _SparseRuntime(_FakeRuntime):
+        def run_turn(self, *, payload, progress_callback=None, **kwargs):
+            del payload, progress_callback, kwargs
+            return {"body": "not json", **returned}
+
+    agent = Agent(output_type=_ReplyModel, runtime=_SparseRuntime())
+    with pytest.raises(AgentOutputValidationError) as exc_info:
+        getattr(agent, method)("evaluate")
+
+    error = exc_info.value
+    assert (
+        error.id,
+        error.session_id,
+        error.run_id,
+        error.run_state,
+        error.thread_id,
+    ) == (None,) * 5
+    assert error.metadata == returned.get("metadata", {})
+    assert error.stats == {}
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+def test_agent_output_validation_error_facts_are_copies(method: str) -> None:
+    class _RecordingRuntime(_FakeRuntime):
+        def run_turn(self, *, payload, progress_callback=None, **kwargs):
+            self.returned = super().run_turn(
+                payload=payload, progress_callback=progress_callback, **kwargs
+            )
+            return self.returned
+
+    runtime = _RecordingRuntime("not json")
+    with pytest.raises(AgentOutputValidationError) as exc_info:
+        getattr(Agent(output_type=_ReplyModel, runtime=runtime), method)("evaluate")
+
+    error = exc_info.value
+    assert error.metadata is not runtime.returned["metadata"]
+    assert error.stats is not runtime.returned["stats"]
+    error.metadata["request_id"] = "changed"
+    error.stats["tokens_in"] = 99
+    assert runtime.returned["metadata"] == {"request_id": "fake-req-1"}
+    assert runtime.returned["stats"] == {"tokens_in": 3, "tokens_out": 2}
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+@pytest.mark.parametrize(
+    "error_type",
+    [RuntimeError, ProviderError, TurnTimeoutError],
+    ids=["runtime", "provider", "timeout"],
+)
+def test_agent_runtime_error_is_not_replaced_by_output_validation(
+    method: str, error_type: type[RuntimeError]
+) -> None:
+    runtime_error = error_type("turn failed")
+
+    class _FailingRuntime(_FakeRuntime):
+        def run_turn(self, *, payload, progress_callback=None, **kwargs):
+            del payload, progress_callback, kwargs
+            raise runtime_error
+
+    agent = Agent(output_type=_ReplyModel, runtime=_FailingRuntime("not json"))
+    with pytest.raises(RuntimeError) as exc_info:
+        getattr(agent, method)("evaluate")
+
+    assert exc_info.value is runtime_error
 
 
 def test_agent_model_param_propagates_to_payload() -> None:

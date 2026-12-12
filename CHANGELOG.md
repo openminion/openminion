@@ -37,6 +37,12 @@ This file tracks package-facing release notes for `openminion`.
   summaries), preserving ordering, canonical event IDs, legacy
   `policy_confirmation_prompt` rows, and unrelated events (Refs #1029).
 
+- `AgentOutputValidationError` raised by `Agent.run` or `Agent.run_stream` now
+  carries the `id`, `session_id`, `run_id`, `run_state`, `thread_id`, `metadata`
+  and `stats` the runtime returned for the turn, under their `AgentRunResult`
+  names. They are `None` on an error raised outside a run; the constructor,
+  `raw_text` and `validation_error` are unchanged (Refs #990).
+
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
   provider as `unverified`, and setup provider JSON includes `api_format`
