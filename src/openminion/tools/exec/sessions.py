@@ -18,6 +18,7 @@ from openminion.modules.runtime.sandboxes.security_lab import (
 from openminion.modules.tool.commands import normalize_cd_prefixed_command
 from openminion.modules.tool.runtime.context import RuntimeContext
 from openminion.modules.tool.family.events import emit_family_event
+from openminion.tools.config import resolve_tool_workspace_root
 from .command_parser import (
     is_read_only_exec_command,
 )
@@ -132,7 +133,9 @@ def _build_exec_sandbox_spec(
         shell_name = Path(shell_cmd).name
         if shell_name and shell_name not in cmd_allowlist:
             cmd_allowlist.append(shell_name)
-    workspace_root = str(Path(ctx.workspace).expanduser().resolve(strict=False))
+    workspace_root = str(
+        resolve_tool_workspace_root(env=ctx.env, fallback=ctx.workspace)
+    )
     return ExecutionSandboxSpec(
         workspace_root=workspace_root,
         read_allow=[workspace_root],

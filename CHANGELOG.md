@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Sandboxed `exec.run` now builds the sandbox `workspace_root`, `read_allow` and
+  `write_allow` from the same workspace resolution as the command working
+  directory, so an `OPENMINION_WORKSPACE_ROOT` / `OPENMINION_WORKSPACE` override
+  no longer makes every sandboxed command fail with `SANDBOX_UNAVAILABLE` (cwd
+  outside workspace_root).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

@@ -7,6 +7,7 @@ from typing import get_args
 
 import pytest
 
+from openminion.base.runtime.runners import _check_cwd
 from openminion.base.runtime.sandbox import ExecResult
 from openminion.base.config.env import EnvironmentConfig
 from openminion.modules.brain.runtime.escalation import ApprovalResponse
@@ -384,6 +385,36 @@ def test_exec_run_uses_shared_sandbox_runner_for_foreground_sandbox(tmp_path):
     )
     assert sandbox.workspace_root == str(ctx.workspace)
     assert sandbox.session_mode == "foreground"
+
+
+def test_exec_run_sandbox_uses_env_workspace_root_override(tmp_path):
+    class _CwdCheckingSandboxRunner(_RecordingSandboxRunner):
+        def run_exec(self, spec, sandbox):
+            _check_cwd(spec.cwd, sandbox.workspace_root)
+            return super().run_exec(spec, sandbox)
+
+    workspace_override = (tmp_path / "workspace-override").resolve()
+    workspace_override.mkdir()
+    runner = _CwdCheckingSandboxRunner(
+        ExecResult(returncode=0, stdout="runner hello\n", stderr="")
+    )
+    ctx = _ctx(
+        tmp_path,
+        sandbox_runner=runner,
+        env=EnvironmentConfig.from_sources(
+            process_env={"OPENMINION_WORKSPACE_ROOT": str(workspace_override)}
+        ),
+    )
+    ctx.policy.raw["paths"]["read_allow"].append(str(workspace_override))
+
+    result = _h_exec_run({"command": "printf 'runner hello\\n'"}, ctx)
+
+    assert result["status"] == "ok", result
+    spec, sandbox = runner.calls[0]
+    assert spec.cwd == str(workspace_override)
+    assert sandbox.workspace_root == str(workspace_override)
+    assert sandbox.read_allow == [str(workspace_override)]
+    assert sandbox.write_allow == [str(workspace_override)]
 
 
 def test_exec_run_background_with_sandbox_runner_returns_session_unsupported(tmp_path):
