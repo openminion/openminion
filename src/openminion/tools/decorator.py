@@ -54,6 +54,17 @@ def _build_args_model(func: Callable[..., Any], model_name: str) -> type[BaseMod
     signature = inspect.signature(func)
     parameters = _exposed_parameters(signature)
     resolved_annotations = _resolve_postponed_annotations(func, parameters)
+    variadic = [
+        name
+        for name, param in signature.parameters.items()
+        if param.kind
+        in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+    ]
+    if variadic:
+        raise TypeError(
+            "@tool cannot represent variadic parameters "
+            f"{variadic!r} in the args model; declare explicit parameters instead."
+        )
     fields: dict[str, Any] = {}
     for name, param in parameters.items():
         annotation = resolved_annotations.get(name, param.annotation)
@@ -335,6 +346,12 @@ def tool(
     Confirmations go to the turn's ``approval_callback`` when one is given.
     For a read-only lookup, declare ``@tool(min_scope="READ_ONLY",
     idempotent=True)``.
+
+    Variadic parameters (``*args``/``**kwargs``) cannot be represented in
+    the generated args model, so decoration raises ``TypeError`` naming
+    them; declare explicit parameters instead. A wrapper without
+    ``functools.wraps`` exposes only its variadic signature and is rejected
+    the same way, while a wrapped explicit signature keeps working.
     """
 
     def _wrap(actual: Callable[..., Any]) -> Callable[..., Any]:
