@@ -442,6 +442,9 @@ class CommerceRuntime(CommerceRuntimePersistenceMixin):
                 self._finish_attempt(attempt, state="outcome_unknown")
                 raise
             result = recovered
+        except CommerceProviderError:
+            self._finish_attempt(attempt, state="failed")
+            raise
         self._validate_action_result(request, result, attempt)
         return self._action_result(result, attempt)
 

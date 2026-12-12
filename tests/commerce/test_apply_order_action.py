@@ -319,6 +319,41 @@ def test_submitted_action_without_result_requires_recovery(
     assert [item.operation for item in provider.ledger].count("apply_action") == 0
 
 
+def test_rejected_action_does_not_block_a_second_care_request(
+    tmp_path, monkeypatch
+) -> None:
+    runtime, provider, args = _prepared_action(tmp_path, kind="cancel")
+
+    def reject(_request):
+        raise CommerceProviderError("ACTION_NOT_ALLOWED", "Merchant rejected it.")
+
+    monkeypatch.setattr(provider, "apply_action", reject)
+    with pytest.raises(CommerceProviderError) as exc_info:
+        runtime.apply_action_public(args, authorization_hash="b" * 64)
+    assert exc_info.value.code == "ACTION_NOT_ALLOWED"
+    monkeypatch.undo()
+
+    second_action = runtime.prepare_action_public(
+        {
+            "local_order_ref": args["preparation"]["order_ref"],
+            "order_revision": args["preparation"]["order_revision"],
+            "kind": "return",
+            "reason": "damaged",
+        }
+    )
+    result = runtime.apply_action_public(
+        {
+            "action_ref": second_action.action_ref,
+            "preparation": second_action.model_dump(mode="json"),
+            "action_digest": second_action.action_digest,
+        },
+        authorization_hash="c" * 64,
+    )
+
+    assert result.state == "completed"
+    assert [item.operation for item in provider.ledger].count("apply_action") == 1
+
+
 @pytest.mark.parametrize("state", ["pending", "outcome_unknown"])
 def test_active_action_blocks_a_second_care_request(tmp_path, state) -> None:
     runtime, provider, args = _prepared_action(tmp_path, kind="cancel")
