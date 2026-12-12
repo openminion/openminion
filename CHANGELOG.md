@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion --config <path> agent inspect` now reports the provider, model
+  and tool catalog of the selected config. The `inspect_agent()` API query
+  behind `GET /v1/agents/{id}/inspect` reports them from the runtime it is
+  given, or from the runtime it loads from `config_path` when none is given,
+  and leaves a given runtime open. Both previously re-read the default config,
+  so a selected config could show `provider: echo` with
+  `last_error: could not load config` and an empty tool catalog.
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
