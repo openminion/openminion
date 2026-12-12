@@ -5,6 +5,7 @@ import sqlite3
 import tempfile
 import unittest
 from argparse import Namespace
+from types import SimpleNamespace
 from contextlib import contextmanager, redirect_stdout
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,13 +14,18 @@ from tests._csc_fixtures import _csc_install_default_agent
 
 
 from openminion.cli.commands.doctor import (
+    _build_supervision_checks,
+    _doctor_check_from_probe,
     _run_provider_connection_check,
+    _run_turn_smoke_check,
     run_doctor,
 )
 from openminion.cli.commands.setup import run_setup
 from openminion.base.config import OpenMinionConfig, save_config
+from openminion.services.health.probes import probe_config_exists
 from openminion.modules.telemetry.lifecycle import (
     build_component_identity,
+    build_cron_scheduler_component_identity,
     build_lifecycle_telemetry_event,
 )
 from openminion.modules.telemetry.service import (
@@ -91,6 +97,37 @@ def _record_lifecycle_event(
         conn.commit()
     finally:
         conn.close()
+
+
+def _doctor_check_blocks(output: str) -> dict[str, list[str]]:
+    blocks: dict[str, list[str]] = {}
+    current_id = ""
+    for line in output.splitlines():
+        if line.startswith("["):
+            header = line[1:].split("] ", 1)
+            if len(header) == 2:
+                current_id = header[1].split(":", 1)[0]
+                blocks[current_id] = [line]
+                continue
+        if current_id:
+            blocks[current_id].append(line)
+    return blocks
+
+
+def _render_doctor_checks(checks) -> str:
+    from openminion.cli.presentation.doctor import render_doctor_output
+
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        render_doctor_output(
+            args=Namespace(json=False, summary_only=False),
+            summary={"status": "fail"},
+            checks=checks,
+            ok_count=0,
+            warn_count=0,
+            fail_count=len(checks),
+        )
+    return buffer.getvalue()
 
 
 class DoctorCommandTests(unittest.TestCase):
@@ -533,6 +570,293 @@ class DoctorCommandTests(unittest.TestCase):
             finally:
                 if previous is not None:
                     os.environ["OPENMINION_TEST_OPENAI_KEY"] = previous
+
+    def test_doctor_next_steps_cover_failures_in_text_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config = OpenMinionConfig()
+            _csc_install_default_agent(config, provider="openai")
+            config.runtime.log_level = "ERROR"
+            config.providers.openai.api_key = ""
+            config.providers.openai.api_key_env = "OPENMINION_TEST_OPENAI_KEY"
+            config.storage.path = str(Path(tmp) / "state" / "doctor.db")
+            save_config(config, str(config_path))
+
+            previous = os.environ.pop("OPENMINION_TEST_OPENAI_KEY", None)
+            try:
+                args = Namespace(
+                    config=str(config_path),
+                    check_turn=False,
+                    message="doctor ping",
+                    target="doctor",
+                    channel=None,
+                    json=False,
+                )
+                text_output = io.StringIO()
+                with redirect_stdout(text_output):
+                    code = run_doctor(args)
+                self.assertEqual(code, 1)
+
+                args.json = True
+                json_output = io.StringIO()
+                with redirect_stdout(json_output):
+                    code = run_doctor(args)
+                self.assertEqual(code, 1)
+                payload = json.loads(json_output.getvalue())
+            finally:
+                if previous is None:
+                    os.environ.pop("OPENMINION_TEST_OPENAI_KEY", None)
+                else:
+                    os.environ["OPENMINION_TEST_OPENAI_KEY"] = previous
+
+            blocks = _doctor_check_blocks(text_output.getvalue())
+            for check in payload["checks"]:
+                block = blocks[check["id"]]
+                self.assertFalse(
+                    any(line.startswith("  remediation:") for line in block)
+                )
+                if check["status"] == "ok":
+                    self.assertNotIn("next_steps", check)
+                    continue
+                actions = check.get("recommended_actions") or []
+                guidance = [
+                    str(action.get("description") or "").strip() for action in actions
+                ]
+                guidance = [step for step in guidance if step]
+                if not guidance and check.get("remediation"):
+                    guidance = [str(check["remediation"]).strip()]
+                self.assertTrue(guidance, check["id"])
+                self.assertEqual(check.get("next_steps"), guidance)
+                rendered = [
+                    line.removeprefix("  Next: ")
+                    for line in block[1:]
+                    if line.startswith("  Next: ")
+                ]
+                self.assertEqual(rendered, guidance)
+
+            provider_guidance = next(
+                check["next_steps"]
+                for check in payload["checks"]
+                if check["id"] == "provider.openai.key"
+            )
+            self.assertEqual(
+                provider_guidance,
+                [
+                    "Set `providers.openai.api_key` in the selected config or export OPENMINION_TEST_OPENAI_KEY."
+                ],
+            )
+            self.assertNotIn("openminion setup --provider", text_output.getvalue())
+
+    def test_doctor_summary_only_prints_guided_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = Path(tmp) / "config.json"
+            config = OpenMinionConfig()
+            _csc_install_default_agent(config, provider="openai")
+            config.runtime.log_level = "ERROR"
+            config.providers.openai.api_key = ""
+            config.providers.openai.api_key_env = "OPENMINION_TEST_OPENAI_KEY"
+            config.storage.path = str(Path(tmp) / "state" / "doctor.db")
+            save_config(config, str(config_path))
+
+            previous = os.environ.pop("OPENMINION_TEST_OPENAI_KEY", None)
+            try:
+                args = Namespace(
+                    config=str(config_path),
+                    check_turn=False,
+                    message="doctor ping",
+                    target="doctor",
+                    channel=None,
+                    json=False,
+                    summary_only=True,
+                )
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    run_doctor(args)
+            finally:
+                if previous is None:
+                    os.environ.pop("OPENMINION_TEST_OPENAI_KEY", None)
+                else:
+                    os.environ["OPENMINION_TEST_OPENAI_KEY"] = previous
+
+            rendered = output.getvalue()
+            self.assertNotIn("[OK]", rendered)
+            blocks = _doctor_check_blocks(rendered)
+            self.assertIn("provider.openai.key", blocks)
+            for check_id, block in blocks.items():
+                self.assertTrue(
+                    any(line.startswith("  Next: ") for line in block[1:]),
+                    check_id,
+                )
+
+    def test_doctor_supervision_guidance_keeps_owner_cautions(self) -> None:
+        from openminion.cli.commands import doctor as doctor_module
+        from openminion.services.supervision import (
+            BackoffState,
+            SupervisionObservation,
+            SupervisionPolicy,
+            SupervisionService,
+        )
+
+        observed = datetime(2026, 12, 6, tzinfo=timezone.utc)
+        service = SupervisionService()
+        scenarios = [
+            (
+                "disabled",
+                SupervisionPolicy(restart_enabled=False),
+                BackoffState(),
+                "Automated restart is disabled for this supervision path; "
+                "inspect and recover manually.",
+            ),
+            (
+                "suppressed",
+                SupervisionPolicy(restart_enabled=True, restart_max_attempts=1),
+                BackoffState(restart_attempts=1),
+                "Automated restart is suppressed (restart_attempt_limit_reached); "
+                "investigate repeated failures before retrying.",
+            ),
+            (
+                "backoff",
+                SupervisionPolicy(
+                    restart_enabled=True, restart_initial_backoff_seconds=5.0
+                ),
+                BackoffState(),
+                "Supervision restart policy is active (restart_backoff); "
+                "check lifecycle telemetry for restart follow-up.",
+            ),
+            (
+                "restart_now",
+                SupervisionPolicy(
+                    restart_enabled=True, restart_initial_backoff_seconds=0.0
+                ),
+                BackoffState(),
+                "Supervision restart policy is active (restart_immediate); "
+                "check lifecycle telemetry for restart follow-up.",
+            ),
+        ]
+        stale_observed = datetime.now(tz=timezone.utc)
+        stale_policy = SupervisionPolicy(
+            stale_heartbeat_warn_after_seconds=5,
+            stale_heartbeat_fail_after_seconds=10,
+        )
+        stale_observation = SupervisionObservation(
+            component=build_component_identity(
+                component_kind="daemon",
+                component_id="primary",
+                scope="system",
+                owner_module="openminion-runtime",
+            ),
+            latest_event_type="component.heartbeat",
+            last_heartbeat_at=(stale_observed - timedelta(seconds=60)).isoformat(),
+        )
+        stale_decision = service.evaluate(
+            observation=stale_observation,
+            policy=stale_policy,
+            observed_at=stale_observed,
+        )
+        self.assertEqual(stale_decision.restart.action, "none")
+
+        with tempfile.TemporaryDirectory() as home_tmp:
+            home_root = Path(home_tmp)
+            with _isolated_openminion_home(home_root):
+                _record_lifecycle_event(
+                    home_root=home_root,
+                    component=build_component_identity(
+                        component_kind="daemon",
+                        component_id="primary",
+                        scope="system",
+                        owner_module="openminion-runtime",
+                    ),
+                    event_type="component.crashed",
+                    reason="crashed",
+                )
+                _record_lifecycle_event(
+                    home_root=home_root,
+                    component=build_cron_scheduler_component_identity(
+                        daemon_component_id="primary"
+                    ),
+                    event_type="component.crashed",
+                    reason="crashed",
+                )
+                for label, scenario_policy, backoff, expected in scenarios:
+
+                    def _decide(*, component, **_kwargs):
+                        return service.evaluate(
+                            observation=SupervisionObservation(
+                                component=component,
+                                latest_event_type="component.crashed",
+                            ),
+                            policy=scenario_policy,
+                            observed_at=observed,
+                            backoff_state=backoff,
+                        )
+
+                    with mock.patch.object(
+                        doctor_module,
+                        "_evaluate_supervision_decision",
+                        side_effect=_decide,
+                    ):
+                        checks = _build_supervision_checks(home_root=home_root)
+                    self.assertTrue(checks, label)
+                    for check in checks:
+                        self.assertEqual(check.remediation, expected, label)
+                    rendered = _render_doctor_checks(checks)
+                    self.assertIn(f"  Next: {expected}", rendered, label)
+                    self.assertNotIn("openminion daemon restart", rendered, label)
+
+                with mock.patch.object(
+                    doctor_module,
+                    "_evaluate_supervision_decision",
+                    return_value=stale_decision,
+                ):
+                    checks = _build_supervision_checks(home_root=home_root)
+                self.assertTrue(checks)
+                for check in checks:
+                    self.assertEqual(
+                        check.remediation,
+                        "Check whether the component is still running and inspect "
+                        "lifecycle telemetry; recover it manually.",
+                    )
+
+    def test_doctor_turn_smoke_failure_keeps_agent_check_guidance(self) -> None:
+        class _RaisingChannels:
+            def get(self, _name):
+                raise RuntimeError("channel offline")
+
+        class _FakeApp:
+            channels = _RaisingChannels()
+
+            def resolve_agent_profile(self, _agent_id):
+                return SimpleNamespace(
+                    name="openminion",
+                    provider="openai",
+                    default_channel="console",
+                )
+
+            def resolve_agent_service(self, _name):
+                return object()
+
+        check = _run_turn_smoke_check(
+            _FakeApp(), "doctor ping", "doctor", None, "openminion"
+        )
+        self.assertEqual(check.status, "fail")
+        self.assertIn("openminion agent-check --json", check.remediation)
+        self.assertIn("same configuration and profile", check.remediation)
+        rendered = _render_doctor_checks([check])
+        self.assertIn(f"  Next: {check.remediation}", rendered)
+
+    def test_doctor_config_guidance_names_the_supplied_config(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as one,
+            tempfile.TemporaryDirectory() as two,
+        ):
+            paths = [Path(one) / "agents.json", Path(two) / "agents.json"]
+            rendered = []
+            for path in paths:
+                check = _doctor_check_from_probe(probe_config_exists(path))
+                output = _render_doctor_checks([check])
+                self.assertIn(str(path), output)
+                rendered.append(output)
+            self.assertNotEqual(rendered[0], rendered[1])
 
     def test_doctor_uses_resolved_openminion_home_for_supervision_lookup(self) -> None:
         with (

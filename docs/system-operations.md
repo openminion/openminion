@@ -200,6 +200,13 @@ timeout/cancellation, policy, and evidence owners. They do not accept command
 text or arbitrary arguments. A missing process/listener or unavailable system
 binary is evidence of an incomplete observation, not proof of a root cause.
 
+Every `openminion doctor` check that is not `ok` prints the recovery guidance
+its own check already carries as `Next:` lines: a command, a configuration
+edit, or a manual investigation step depending on the check. Checks without
+owner guidance print none. `--json` exposes the same list as `next_steps`.
+Doctor does not run those repairs; its probes keep their existing behavior,
+including storage initialization and identity state reads.
+
 Read-only diagnosis does not authorize a patch, process signal, service
 restart, package install, or remote change. Those actions remain separately
 owned and approved.

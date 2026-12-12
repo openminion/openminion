@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion doctor` now prints the recovery guidance each check already
+  carries as `Next:` lines for checks that are not `ok`, and `--json` exposes
+  the same guidance as `next_steps`. Doctor does not execute the suggested
+  repairs, and existing probe behavior is unchanged (Refs #1007).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
