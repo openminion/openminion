@@ -197,11 +197,17 @@ def _model_type_coercions(args_model: Any) -> dict[str, Any]:
         resolved = _resolve_schema(candidate, definitions)
         if isinstance(resolved, Mapping):
             properties.update(resolved.get("properties", {}) or {})
-    return {
-        str(name): _decode_json_container
-        for name, field_schema in properties.items()
-        if _structured_schema_field(field_schema, definitions)
-    }
+    alias_map = _model_alias_map(args_model)
+    coercions: dict[str, Any] = {}
+    for name, field_schema in properties.items():
+        if not _structured_schema_field(field_schema, definitions):
+            continue
+        key = str(name)
+        coercions[key] = _decode_json_container
+        canonical = alias_map.get(key)
+        if canonical:
+            coercions[canonical] = _decode_json_container
+    return coercions
 
 
 def _resolve_schema(schema: Any, definitions: Mapping[str, Any]) -> Any:
@@ -214,12 +220,37 @@ def _resolve_schema(schema: Any, definitions: Mapping[str, Any]) -> Any:
     return schema
 
 
-def _structured_schema_field(schema: Any, definitions: Mapping[str, Any]) -> bool:
+def _structured_schema_field(
+    schema: Any,
+    definitions: Mapping[str, Any],
+    *,
+    seen_refs: frozenset[str] = frozenset(),
+) -> bool:
+    if not isinstance(schema, Mapping):
+        return False
+    ref = str(schema.get("$ref", "") or "")
+    if ref:
+        if ref in seen_refs:
+            return False
+        seen_refs = seen_refs | {ref}
     resolved = _resolve_schema(schema, definitions)
-    return isinstance(resolved, Mapping) and resolved.get("type") in {
-        "array",
-        "object",
-    }
+    if not isinstance(resolved, Mapping):
+        return False
+    schema_type = resolved.get("type")
+    if schema_type in {"array", "object"}:
+        return True
+    if isinstance(schema_type, (list, tuple)) and any(
+        item in {"array", "object"} for item in schema_type
+    ):
+        return True
+    for key in ("anyOf", "oneOf", "allOf"):
+        branches = resolved.get(key)
+        if isinstance(branches, list) and any(
+            _structured_schema_field(branch, definitions, seen_refs=seen_refs)
+            for branch in branches
+        ):
+            return True
+    return False
 
 
 def _decode_json_container(value: Any) -> Any:
@@ -228,7 +259,10 @@ def _decode_json_container(value: Any) -> Any:
     stripped = value.strip()
     if not stripped.startswith(("{", "[")):
         return value
-    decoded = json.loads(stripped)
+    try:
+        decoded = json.loads(stripped)
+    except json.JSONDecodeError:
+        return value
     return decoded if isinstance(decoded, (dict, list)) else value
 
 
