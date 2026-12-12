@@ -229,22 +229,18 @@ def _structured_schema_field(schema: Any, definitions: Mapping[str, Any]) -> boo
     branches = resolved.get("anyOf")
     if not isinstance(branches, list) or not branches:
         return False
-    non_null = [
-        branch
-        for branch in branches
-        if not (isinstance(branch, Mapping) and branch.get("type") == "null")
-    ]
-    return bool(non_null) and all(
-        _is_direct_structured_schema(branch, definitions) for branch in non_null
-    )
-
-
-def _is_direct_structured_schema(schema: Any, definitions: Mapping[str, Any]) -> bool:
-    resolved = _resolve_schema(schema, definitions)
-    return isinstance(resolved, Mapping) and resolved.get("type") in {
-        "array",
-        "object",
-    }
+    has_non_null = False
+    for branch in branches:
+        if isinstance(branch, Mapping) and branch.get("type") == "null":
+            continue
+        has_non_null = True
+        branch_resolved = _resolve_schema(branch, definitions)
+        if not (
+            isinstance(branch_resolved, Mapping)
+            and branch_resolved.get("type") in {"array", "object"}
+        ):
+            return False
+    return has_non_null
 
 
 def _decode_json_container(value: Any) -> Any:
