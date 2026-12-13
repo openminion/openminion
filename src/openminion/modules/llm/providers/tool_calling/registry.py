@@ -11,6 +11,9 @@ from openminion.modules.llm.providers.tool_calling.models import (
     PlainCliToolCommandParser,
     PlainToolDirectiveParser,
 )
+from openminion.modules.llm.providers.tool_calling.models.gemma_call import (
+    is_gemma_model,
+)
 from openminion.modules.llm.providers.tool_calling.providers import (
     OpenRouterEnvelopeParser,
 )
@@ -19,7 +22,6 @@ _NATIVE_HANDLERS = [OpenAINativeToolCallParser()]
 _MODEL_HANDLERS = [
     MinimaxXmlToolCallParser(),
     MinimaxBracketToolCallParser(),
-    GemmaCallToolCallParser(),
     PlainCliToolCommandParser(),
     PlainToolDirectiveParser(),
     JsonFallbackToolCallParser(),
@@ -27,13 +29,14 @@ _MODEL_HANDLERS = [
 _STRUCTURED_MODEL_HANDLERS = [
     MinimaxXmlToolCallParser(),
     MinimaxBracketToolCallParser(),
-    GemmaCallToolCallParser(),
     PlainCliToolCommandParser(),
     JsonFallbackToolCallParser(
         allow_explicit_tool_envelopes=False,
         name="json_schema",
     ),
 ]
+# Model-scoped: only Gemma models get the Gemma call-syntax parser.
+_GEMMA_HANDLER = GemmaCallToolCallParser()
 _PROVIDER_ENVELOPE_HANDLERS = {
     "openrouter": [OpenRouterEnvelopeParser()],
 }
@@ -44,9 +47,14 @@ _PARSER_HANDLERS_BY_NAME = {
         *_NATIVE_HANDLERS,
         *_MODEL_HANDLERS,
         *_STRUCTURED_MODEL_HANDLERS,
+        _GEMMA_HANDLER,
         *_PROVIDER_ENVELOPE_HANDLERS["openrouter"],
     )
 }
+
+
+def _model_handlers(handlers: list[Any], model_name: str | None) -> list[Any]:
+    return [_GEMMA_HANDLER, *handlers] if is_gemma_model(model_name) else handlers
 
 
 def resolve_fallback_parser_plugins(
@@ -64,7 +72,9 @@ def resolve_fallback_parser_plugins(
 
     structured_only = str(fallback_parser_policy or "").strip().lower() == "structured"
     handlers = _STRUCTURED_MODEL_HANDLERS if structured_only else _MODEL_HANDLERS
-    plugin_names.extend(handler.name for handler in handlers)
+    plugin_names.extend(
+        handler.name for handler in _model_handlers(handlers, model_name)
+    )
     return tuple(plugin_names)
 
 
@@ -127,7 +137,7 @@ def parse_fallback_tool_calls(
             and not hasattr(_PARSER_HANDLERS_BY_NAME[name], "parse_envelope")
         ]
     else:
-        model_handlers = _MODEL_HANDLERS
+        model_handlers = _model_handlers(_MODEL_HANDLERS, model_name)
 
     for handler in model_handlers:
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)
@@ -150,7 +160,7 @@ def parse_structured_tool_call_envelopes(
     allowed_tool_names: Iterable[str] | None = None,
     parser_plugin_selection: Sequence[str] | None = None,
 ) -> ToolCallParseResult:
-    del provider_name, model_name
+    del provider_name
     collected_metadata: dict[str, Any] = {}
     parser_names = tuple(parser_plugin_selection or ())
     if parser_names:
@@ -162,7 +172,7 @@ def parse_structured_tool_call_envelopes(
             and not hasattr(_PARSER_HANDLERS_BY_NAME[name], "parse_envelope")
         ]
     else:
-        handlers = _STRUCTURED_MODEL_HANDLERS
+        handlers = _model_handlers(_STRUCTURED_MODEL_HANDLERS, model_name)
 
     for handler in handlers:
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)

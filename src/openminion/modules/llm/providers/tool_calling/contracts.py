@@ -66,7 +66,7 @@ _RAW_TOOL_MARKUP_RE = re.compile(
     r"<functioncall>|</functioncall>|"
     r"<invoke\s+name=|</invoke>|\[tool_call\]|\[/tool_call\]|<tool_code>|</tool_code>|"
     r"<tool\s+name=|</tool>|<param(?:eter)?\s+name=|</param(?:eter)?>|"
-    r"<\|tool_call>|<tool_call\|>|^\s*call:[\w.\-]+\s*\{",
+    r"<\|tool_call>|<tool_call\|>",
     re.IGNORECASE,
 )
 _RAW_XML_TOOL_WRAPPER_RE = re.compile(

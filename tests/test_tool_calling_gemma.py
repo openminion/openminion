@@ -6,105 +6,156 @@ from openminion.modules.llm.providers.normalization import normalize_provider_re
 from openminion.modules.llm.providers.tool_calling import (
     extract_fallback_tool_calls_from_text,
 )
-from openminion.modules.llm.providers.tool_calling.contracts import (
-    detect_raw_tool_markup,
-)
 
+GEMMA = "google/gemma-4-31b-it"
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        '<|tool_call>call:respond{answer: "ok",freshness: "local_only"}<tool_call|>',
-        'call:respond{answer: "ok",freshness: "local_only"}',
+# Raw replies captured from google/gemma-4-31b-it via OpenRouter in subagent runs
+# (MinionBench runs 2026-12-11/12, after stripping the "gemma4: " display prefix).
+CAPTURED = [
+    (
+        '<|tool_call>call:respond{answer: "Blue",freshness: "local_only"}<tool_call|>',
+        {"answer": "Blue", "freshness": "local_only"},
+    ),
+    (
+        "<|tool_call>call:respond{answer: 'ok',freshness: 'local_only'}<tool_call|>",
+        {"answer": "ok", "freshness": "local_only"},
+    ),
+    (
+        'call:respond{answer: "ok", freshness: "local_only"}',
+        {"answer": "ok", "freshness": "local_only"},
+    ),
+    (
         "call:respond{answer: 'ok', freshness: 'local_only'}",
-        '<|tool_call>call:respond{answer:<|"|>ok<|"|>,freshness:<|"|>local_only<|"|>}<tool_call|>',
-    ],
-)
-def test_extracts_gemma_respond_call_forms(text: str) -> None:
-    calls = extract_fallback_tool_calls_from_text(
-        text,
-        allowed_tool_names={"respond"},
+        {"answer": "ok", "freshness": "local_only"},
+    ),
+    (
+        "<|tool_call>call:respond(answer='Blue',freshness='local_only')<tool_call|>",
+        {"answer": "Blue", "freshness": "local_only"},
+    ),
+    (
+        'call:respond(answer="ok",freshness="local_only")',
+        {"answer": "ok", "freshness": "local_only"},
+    ),
+]
+
+
+def _normalize(text: str, model: str = GEMMA):
+    return normalize_provider_response(
+        {
+            "text": text,
+            "model": model,
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            "tool_calls": [],
+            "finish_reason": "stop",
+            "normalization": {},
+        },
+        provider_name="openrouter",
+        model_name=model,
+        allowed_tool_names=["respond"],
     )
 
-    assert len(calls) == 1
-    assert calls[0].name == "respond"
-    assert calls[0].arguments == {"answer": "ok", "freshness": "local_only"}
 
-
-def test_extracts_gemma_call_with_typed_and_nested_arguments() -> None:
-    text = (
-        '<|tool_call>call:file.read{path: <|"|>a, b.md<|"|>, limit: 20, '
-        "strict: true, ranges: [1, 2.5], opts: {mode: 'it\\'s'}}<tool_call|>"
+def _calls(text: str, model: str = GEMMA, allowed=("respond",)):
+    return extract_fallback_tool_calls_from_text(
+        text, model_name=model, allowed_tool_names=set(allowed)
     )
 
-    calls = extract_fallback_tool_calls_from_text(
-        text,
-        allowed_tool_names={"file.read"},
+
+@pytest.mark.parametrize(("text", "arguments"), CAPTURED)
+def test_captured_gemma_replies_are_promoted(text: str, arguments: dict) -> None:
+    normalized = _normalize(text)
+
+    assert normalized.text == ""
+    assert normalized.finish_reason == "tool_calls"
+    assert [call.name for call in normalized.tool_calls] == ["respond"]
+    assert normalized.tool_calls[0].arguments == arguments
+
+
+def test_quote_token_strings_are_taken_literally() -> None:
+    calls = _calls(
+        '<|tool_call>call:respond{answer:<|"|>a "quoted" \\n line<|"|>}<tool_call|>'
     )
 
-    assert len(calls) == 1
+    assert calls[0].arguments == {"answer": 'a "quoted" \\n line'}
+
+
+def test_quoted_strings_decode_json_escapes() -> None:
+    calls = _calls(
+        'call:respond{answer: "line\\nnext \\u0041", note: \'it\\\'s \\"x\\"\'}'
+    )
+
+    assert calls[0].arguments == {"answer": "line\nnext A", "note": 'it\'s "x"'}
+
+
+def test_typed_and_nested_values() -> None:
+    calls = _calls(
+        "call:file.read{path: 'a, b.md', limit: 20, strict: true, "
+        "ranges: [1, 2.5], opts: {mode: null}}",
+        allowed=("file.read",),
+    )
+
     assert calls[0].arguments == {
         "path": "a, b.md",
         "limit": 20,
         "strict": True,
         "ranges": [1, 2.5],
-        "opts": {"mode": "it's"},
+        "opts": {"mode": None},
     }
 
 
-def test_ignores_gemma_like_text_inside_prose() -> None:
-    text = "To call the tool, write call:respond{answer: ...} in your reply."
-
-    assert detect_raw_tool_markup(text) is False
-    assert (
-        extract_fallback_tool_calls_from_text(text, allowed_tool_names={"respond"})
-        == []
+def test_every_call_is_promoted_when_the_reply_is_only_calls() -> None:
+    calls = _calls(
+        "<|tool_call>call:respond{answer: 'a'}<tool_call|>\n"
+        "<|tool_call>call:respond{answer: 'b'}<tool_call|>"
     )
 
-
-def test_normalize_provider_response_promotes_gemma_respond_markup() -> None:
-    raw = {
-        "text": '<|tool_call>call:respond{answer: "ok",freshness: "local_only"}<tool_call|>',
-        "model": "google/gemma-4-31b-it",
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-        "tool_calls": [],
-        "finish_reason": "stop",
-        "normalization": {},
-    }
-
-    normalized = normalize_provider_response(
-        raw,
-        provider_name="openrouter",
-        model_name="google/gemma-4-31b-it",
-        allowed_tool_names=["respond"],
-    )
-
-    assert normalized.text == ""
-    assert normalized.finish_reason == "tool_calls"
-    assert len(normalized.tool_calls) == 1
-    assert normalized.tool_calls[0].name == "respond"
-    assert normalized.tool_calls[0].arguments == {
-        "answer": "ok",
-        "freshness": "local_only",
-    }
+    assert [call.arguments["answer"] for call in calls] == ["a", "b"]
 
 
-def test_normalize_provider_response_sanitizes_malformed_gemma_markup() -> None:
-    raw = {
-        "text": '<|tool_call>call:respond{answer: "ok"<tool_call|>',
-        "model": "google/gemma-4-31b-it",
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
-        "tool_calls": [],
-        "finish_reason": "stop",
-        "normalization": {},
-    }
-
-    normalized = normalize_provider_response(
-        raw,
-        provider_name="openrouter",
-        model_name="google/gemma-4-31b-it",
-        allowed_tool_names=["respond"],
-    )
-
+@pytest.mark.parametrize(
+    "text",
+    [
+        "call:respond{answer:}",
+        "call:respond{answer: ok}",
+        "call:respond{answer: 'bad \\q escape'}",
+        "call:respond{answer: 'a', answer: 'b'}",
+        "<|tool_call>call:respond{answer: 'ok'}",
+        "call:respond{answer: 'ok'}<tool_call|>",
+        "call:respond{answer: 'ok'",
+        "call:respond{answer: 'ok'} and then some prose",
+        "call:respond{answer: 'a'} call:respond{answer: ",
+        "Sure. call:respond{answer: 'ok'}",
+    ],
+)
+def test_malformed_partial_or_mixed_replies_are_not_promoted(text: str) -> None:
+    assert _calls(text) == []
+    normalized = _normalize(text)
     assert normalized.tool_calls == []
-    assert "<|tool_call>" not in normalized.text
+    assert normalized.finish_reason != "tool_calls"
+
+
+def test_unparseable_wrapped_markup_is_blocked_not_shown() -> None:
+    normalized = _normalize("<|tool_call>call:respond{answer: 'ok'}")
+
+    assert normalized.text.startswith("[system: UNEXECUTABLE_TOOL_ENVELOPE]")
+
+
+def test_bare_call_with_prose_is_left_unchanged() -> None:
+    text = "call:respond{answer: 'ok'} and then some prose"
+
+    assert _normalize(text).text == text
+
+
+def test_disallowed_tool_is_not_promoted() -> None:
+    assert _calls("call:shell.exec{cmd: 'ls'}") == []
+
+
+@pytest.mark.parametrize("model", ["gpt-4", "openai/gpt-4.1-mini"])
+def test_non_gemma_models_do_not_execute_gemma_syntax(model: str) -> None:
+    bare = "call:respond{answer: 'ok'}"
+    wrapped = "<|tool_call>call:respond{answer: 'ok'}<tool_call|>"
+
+    assert _calls(bare, model=model) == []
+    assert _calls(wrapped, model=model) == []
+    assert _normalize(bare, model=model).text == bare
+    assert _normalize(wrapped, model=model).tool_calls == []

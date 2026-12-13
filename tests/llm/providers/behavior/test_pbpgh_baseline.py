@@ -170,7 +170,7 @@ class TestParserRoutingOutcomes:
             model_name="gpt-4",
             fallback_parser_policy=DEFAULT_FALLBACK_PARSER_POLICY,
         )
-        assert len(plugins) == 6
+        assert len(plugins) == 5
         assert "minimax_xml" in plugins or any("minimax" in p for p in plugins)
 
     def test_minimax_model_full_policy(self) -> None:
@@ -179,7 +179,22 @@ class TestParserRoutingOutcomes:
             model_name="minimax-m2-7",
             fallback_parser_policy=DEFAULT_FALLBACK_PARSER_POLICY,
         )
-        assert len(plugins) == 6
+        assert len(plugins) == 5
+
+    def test_gemma_model_adds_gemma_call_handler_only_for_gemma(self) -> None:
+        plugins = resolve_fallback_parser_plugins(
+            provider_name="openrouter",
+            model_name="google/gemma-4-31b-it",
+            fallback_parser_policy=DEFAULT_FALLBACK_PARSER_POLICY,
+        )
+        other = resolve_fallback_parser_plugins(
+            provider_name="openrouter",
+            model_name="gpt-4",
+            fallback_parser_policy=DEFAULT_FALLBACK_PARSER_POLICY,
+        )
+        assert "gemma_call" in plugins
+        assert "gemma_call" not in other
+        assert len(plugins) == len(other) + 1
 
     def test_structured_policy_returns_fewer_handlers(self) -> None:
         plugins = resolve_fallback_parser_plugins(
@@ -187,7 +202,7 @@ class TestParserRoutingOutcomes:
             model_name="minimax-m2-7",
             fallback_parser_policy=STRUCTURED_FALLBACK_PARSER_POLICY,
         )
-        assert len(plugins) == 5
+        assert len(plugins) == 4
 
     def test_openrouter_provider_prepends_envelope_handler(self) -> None:
         plugins = resolve_fallback_parser_plugins(
@@ -195,7 +210,7 @@ class TestParserRoutingOutcomes:
             model_name="gpt-4",
             fallback_parser_policy=DEFAULT_FALLBACK_PARSER_POLICY,
         )
-        assert len(plugins) >= 7
+        assert len(plugins) >= 6
         assert plugins[0] != plugins[1]  # envelope handler is distinct
 
     def test_unknown_provider_falls_back_to_default(self) -> None:
@@ -204,7 +219,7 @@ class TestParserRoutingOutcomes:
             model_name="some-model",
             fallback_parser_policy=DEFAULT_FALLBACK_PARSER_POLICY,
         )
-        assert len(plugins) == 6
+        assert len(plugins) == 5
 
 
 class TestRequestCompatFallbackBehavior:

@@ -7,11 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Gemma 4 text tool calls (`<|tool_call>call:NAME{...}<tool_call|>` and a bare
-  leading `call:NAME{...}`, with `<|"|>` or plain quotes) are now parsed into
-  tool calls, so a subagent's `respond` call returns its answer instead of the
-  raw markup. Malformed calls are flagged as raw tool markup and sanitized
-  (Refs #1141).
+- For Gemma models only, a reply that consists entirely of Gemma 4 text tool
+  calls (`[<|tool_call>]call:NAME{key: value}[<tool_call|>]` or
+  `call:NAME(key=value)`) is parsed into tool calls. Malformed, partial or mixed
+  replies are not promoted (Refs #1141).
 
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
