@@ -7,7 +7,6 @@ from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 import inspect
 import json
-import warnings
 from threading import Event
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar, cast
@@ -114,21 +113,6 @@ class Agent(Generic[InputT, OutputT]):
             if tool_name not in self.tools:
                 self.tools.append(tool_name)
         self.forced_tools = list(forced_tools) if forced_tools else []
-        # forced_tools may also name runtime-visible tools beyond Agent.tools
-        # (builtin catalog, configured profiles), so unknown names are not
-        # invalid here — but a typo would previously be dropped silently at
-        # run time with no signal (issue #1104). Warn when a forced name
-        # matches nothing registered on this agent; runtime-side resolution
-        # still applies before the turn dispatches.
-        unknown_forced = [name for name in self.forced_tools if name not in self.tools]
-        if unknown_forced:
-            warnings.warn(
-                "forced_tools name(s) not passed via Agent(tools=...): "
-                + ", ".join(sorted(unknown_forced))
-                + ". They may still resolve to runtime-visible tools; "
-                "if not, the turn completes without executing them.",
-                stacklevel=2,
-            )
         self.handoffs: list["Handoff"] = list(handoffs) if handoffs else []
         self.name = name or "agent"
         self.session_id = (session_id or "").strip() or uuid4().hex

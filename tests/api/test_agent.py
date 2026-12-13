@@ -714,27 +714,3 @@ def test_extract_json_object_returns_none_when_no_object() -> None:
     assert _extract_json_object("no braces here") is None
     assert _extract_json_object("") is None
 
-
-def test_agent_forced_tools_unknown_name_warns_but_propagates() -> None:
-    # Issue #1104: a typo in forced_tools must not be silently dropped with
-    # zero signal. Agent-level: warn (runtime-visible tools may still resolve);
-    # the payload still carries the name so the runtime contract is unchanged.
-    runtime = _FakeRuntime()
-    with pytest.warns(UserWarning, match="not passed via Agent"):
-        agent = Agent(forced_tools=["looup"], runtime=runtime)
-    agent.run("hello")
-    assert runtime.last_payload["forced_tools"] == ["looup"]
-
-
-def test_agent_forced_tools_registered_name_does_not_warn() -> None:
-    import warnings as _warnings
-
-    @tool(min_scope="READ_ONLY", idempotent=True)
-    def lookup(day: str) -> str:
-        """Lookup."""
-        return day
-
-    agent = Agent(tools=[lookup], forced_tools=["lookup"], runtime=_FakeRuntime())
-    with _warnings.catch_warnings():
-        _warnings.simplefilter("error")
-        assert agent.forced_tools == ["lookup"]

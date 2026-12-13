@@ -11,6 +11,8 @@ from openminion.modules.brain.loop.services import runtime_allows_tool
 from openminion.modules.brain.loop.strategies.coding.contracts import (
     CODING_ALLOWED_TOOLS,
 )
+import json
+
 from openminion.modules.brain.loop.tools.runtime import build_runtime_tool_specs
 from openminion.modules.brain.tools.schema import collect_runtime_tool_names
 from openminion.modules.brain.loop.tools.shortlisting import build_tool_request_spec
@@ -419,6 +421,15 @@ def _with_forced_runtime_tool_specs(
     *,
     metadata: dict[str, Any] | None = None,
 ) -> list[Any]:
+    """Resolve forced names against this turn's tool specs.
+
+    This is the authoritative per-turn boundary: specs passed in already
+    reflect the turn's permission allowlist and exposure filtering. Forced
+    names that match no spec here are recorded in the turn metadata as
+    ``forced_tools_unresolved`` (distinguishing them from permission/exposure
+    denial, which the spec list represents by omission before this call), so
+    a typo cannot silently disappear (#1104).
+    """
     forced = {str(name or "").strip() for name in list(forced_tools or [])}
     forced.discard("")
     if not forced:
@@ -434,4 +445,12 @@ def _with_forced_runtime_tool_specs(
     dynamic_specs = build_runtime_tool_specs(
         runner, allowed_tools=frozenset(missing), metadata=metadata
     )
+    resolved_dynamic = {
+        str(getattr(spec, "name", "") or "").strip()
+        for spec in dynamic_specs
+        if str(getattr(spec, "name", "") or "").strip()
+    }
+    unresolved = sorted(missing - resolved_dynamic)
+    if unresolved and metadata is not None:
+        metadata["forced_tools_unresolved"] = json.dumps(unresolved, sort_keys=True)
     return [*tool_specs, *dynamic_specs]
