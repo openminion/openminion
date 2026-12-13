@@ -266,6 +266,19 @@ as `["time.*"]` to publish only selected tools. `exclude_tools` is applied after
 the lists contain. Tools that require a policy-service confirmation are never
 published, and published calls keep the runtime's normal tool policy.
 
+## Discord channel
+
+The official Discord channel adapter uses the Gateway through the optional
+`openminion[discord]` extra. It reads `channels.discord` configuration, keeps
+the bot token only as a secret reference and refuses raw tokens. A bot without
+the Message Content Intent fails at startup with an explicit message instead of
+connecting silently. Access is limited by guild/channel allowlists and
+`mention_only`; DM pairing issues one-time codes, and thread messages continue
+the same session. The adapter is one feature surface for text, pairing,
+attachments, approvals and `/openminion` commands; voice, stage, forum
+channels, sharding, HTTP interactions, multi-tenant operation and full slash
+parity are out of scope.
+
 ## Example surfaces
 
 The package-owned `examples/` tree is part of the public teaching surface:

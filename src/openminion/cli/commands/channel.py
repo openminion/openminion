@@ -141,6 +141,13 @@ def run_channel(args: argparse.Namespace) -> int:
         )
 
         return run_slack_channel(args, runner_builder=build_unified_slack_runner)
+    if channel == "discord":
+        from openminion.modules.controlplane.channels.discord.cli import (
+            run_discord_channel,
+        )
+
+        result: int = run_discord_channel(args)
+        return result
     raise RuntimeError("unknown channel command")
 
 
@@ -962,4 +969,10 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
 
     register_slack_subcommands(channel_subcommands, handler=run_channel)
+
+    from openminion.modules.controlplane.channels.discord.cli import (
+        register_discord_subcommands,
+    )
+
+    register_discord_subcommands(channel_subcommands, handler=run_channel)
     register_pairings_subcommands(channel_subcommands, handler=run_channel)
