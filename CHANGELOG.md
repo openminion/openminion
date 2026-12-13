@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Fixed free-text redaction missing credential assignments whose names carry
+  a prefix, such as `OPENAI_API_KEY=...`, `GITHUB_TOKEN=...` or
+  `client_secret: ...`; their values are now replaced with `[REDACTED]`.
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
