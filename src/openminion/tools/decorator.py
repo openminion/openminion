@@ -191,6 +191,20 @@ def _decorate(
 ) -> Callable[..., Any]:
     from openminion.modules.tool.exposure import ToolExposureProfile
     from openminion.modules.tool.framework import ToolDecl, ToolFamilySpec
+    from openminion.modules.tool.registry import Scope as _Scope
+    import typing as _typing
+
+    if min_scope is not None:
+        normalized = str(min_scope).strip().upper()
+        valid_scopes = set(_typing.get_args(_Scope))
+        if normalized not in valid_scopes:
+            raise ValueError(
+                f"invalid min_scope {min_scope!r} for tool {func.__name__!r}; "
+                f"expected one of {sorted(valid_scopes)} (case-insensitive). "
+                "A casing-correct typo would otherwise silently reclassify "
+                "the tool's risk."
+            )
+        min_scope = normalized
 
     resolved_name = (name or func.__name__).strip()
     resolved_description = (
