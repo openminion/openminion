@@ -3,6 +3,7 @@ from collections.abc import Iterable, Sequence
 
 from openminion.modules.llm.providers.tool_calling.base import ToolCallParseResult
 from openminion.modules.llm.providers.tool_calling.models import (
+    GemmaCallToolCallParser,
     JsonFallbackToolCallParser,
     MinimaxBracketToolCallParser,
     MinimaxXmlToolCallParser,
@@ -18,6 +19,7 @@ _NATIVE_HANDLERS = [OpenAINativeToolCallParser()]
 _MODEL_HANDLERS = [
     MinimaxXmlToolCallParser(),
     MinimaxBracketToolCallParser(),
+    GemmaCallToolCallParser(),
     PlainCliToolCommandParser(),
     PlainToolDirectiveParser(),
     JsonFallbackToolCallParser(),
@@ -25,6 +27,7 @@ _MODEL_HANDLERS = [
 _STRUCTURED_MODEL_HANDLERS = [
     MinimaxXmlToolCallParser(),
     MinimaxBracketToolCallParser(),
+    GemmaCallToolCallParser(),
     PlainCliToolCommandParser(),
     JsonFallbackToolCallParser(
         allow_explicit_tool_envelopes=False,
