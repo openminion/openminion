@@ -159,3 +159,62 @@ def test_non_gemma_models_do_not_execute_gemma_syntax(model: str) -> None:
     assert _calls(wrapped, model=model) == []
     assert _normalize(bare, model=model).text == bare
     assert _normalize(wrapped, model=model).tool_calls == []
+
+
+def test_rejected_gemma_reply_is_not_rescued_by_a_later_parser() -> None:
+    from openminion.modules.llm.providers.behavior.resolver import (
+        resolve_behavior_profile,
+    )
+    from openminion.modules.llm.providers.tool_calling.registry import (
+        parse_fallback_tool_calls,
+    )
+
+    text = 'call:respond{answer:}{"name":"respond","arguments":{"answer":"fallback"}}'
+    selection = resolve_behavior_profile(
+        provider="openrouter", model=GEMMA
+    ).parser_plugin_selection
+    result = parse_fallback_tool_calls(
+        text,
+        provider_name="openrouter",
+        model_name=GEMMA,
+        allowed_tool_names=["respond"],
+        parser_plugin_selection=selection,
+    )
+
+    assert result.calls == []
+    assert result.metadata["fallback_parse_mode"] == "gemma_call"
+    assert _calls(text) == []
+    assert _normalize(text).tool_calls == []
+
+
+def test_deeply_nested_gemma_value_is_rejected_without_raising() -> None:
+    text = "call:respond{answer: " + "[" * 600 + "]" * 600 + "}"
+
+    assert _calls(text) == []
+    normalized = _normalize(text)
+    assert normalized.tool_calls == []
+    assert normalized.finish_reason != "tool_calls"
+
+
+def test_json_tool_call_reply_from_gemma_still_uses_json_fallback() -> None:
+    calls = _calls('{"name": "respond", "arguments": {"answer": "ok"}}')
+
+    assert [(call.name, call.arguments) for call in calls] == [
+        ("respond", {"answer": "ok"})
+    ]
+
+
+def test_gemma_selection_follows_model_family() -> None:
+    from openminion.modules.llm.config import resolve_model_family
+    from openminion.modules.llm.providers.tool_calling.registry import (
+        resolve_fallback_parser_plugins,
+    )
+
+    assert resolve_model_family(GEMMA) == "gemma"
+    assert resolve_model_family("google/gemini-3.1-flash-lite") == "gemini"
+    assert "gemma_call" in resolve_fallback_parser_plugins(
+        model_name="my-local-model", model_family="gemma"
+    )
+    assert "gemma_call" not in resolve_fallback_parser_plugins(
+        model_name="google/gemini-3.1-flash-lite"
+    )

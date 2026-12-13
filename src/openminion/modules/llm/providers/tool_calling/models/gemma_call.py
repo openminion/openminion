@@ -2,35 +2,50 @@ import json
 import re
 from typing import Any, Iterable
 
+from openminion.modules.llm.config import resolve_model_family
 from openminion.modules.llm.providers.base import ProviderToolCall
-from openminion.modules.llm.providers.tool_calling.base import ToolCallParseResult
+from openminion.modules.llm.providers.tool_calling.base import (
+    ERROR_INVALID_TOOL_ARGUMENTS,
+    ToolCallParseError,
+    ToolCallParseResult,
+)
 from openminion.modules.llm.providers.tool_calling.contracts import (
     _normalize_allowed_tool_names,
     _resolve_allowed_tool_name,
 )
 
-# Gemma 4 text tool calls, as captured from google/gemma-4-31b-it:
+# Contract for Gemma 4 text tool calls (shape taken from google/gemma-4-31b-it
+# replies captured in #1141). A reply that starts with Gemma call syntax is owned
+# by this parser: it is promoted only if the whole reply is one or more calls,
 #   [<|tool_call>]call:NAME{key: value, ...}[<tool_call|>]
 #   [<|tool_call>]call:NAME(key=value, ...)[<tool_call|>]
-# The wrapper is all-or-nothing per call, and the whole reply must be calls.
-# Strings are "..." (JSON escapes), '...' (JSON escapes plus \') or <|"|>...<|"|>.
+# with both wrapper markers or neither. Otherwise it is rejected with an error so
+# no later fallback parser promotes a fragment of it. Values are JSON numbers,
+# true/false/null, lists, nested objects or strings: "..." (JSON escapes),
+# '...' (JSON escapes plus \') or <|"|>...<|"|> (literal).
 _GEMMA_WRAP_OPEN = "<|tool_call>"
 _GEMMA_WRAP_CLOSE = "<tool_call|>"
 _GEMMA_QUOTE_TOKEN = '<|"|>'
+_GEMMA_MAX_DEPTH = 32
 _GEMMA_CALL_NAME_RE = re.compile(r"call:([\w.\-]+)")
-_GEMMA_BARE_CALL_RE = re.compile(r"\s*call:[\w.\-]+\s*[{(]")
+_GEMMA_LEADING_CALL_RE = re.compile(r"\s*(?:<\|tool_call>\s*)?call:([\w.\-]+)\s*[{(]")
 _GEMMA_KEY_RE = re.compile(r"[A-Za-z_][\w.\-]*")
 _GEMMA_NUMBER_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
 _GEMMA_LITERALS: dict[str, Any] = {"true": True, "false": False, "null": None}
 _GEMMA_CLOSERS = {"{": "}", "(": ")"}
 
 
-def is_gemma_model(model_name: str | None) -> bool:
-    return "gemma" in str(model_name or "").lower()
+def is_gemma_model(model_name: str | None, model_family: str = "") -> bool:
+    from openminion.modules.llm.providers.behavior.constants import (
+        GEMMA_MODEL_FAMILY,
+    )
+
+    family: str = model_family or resolve_model_family(str(model_name or ""))
+    return family == str(GEMMA_MODEL_FAMILY)
 
 
-def starts_with_bare_gemma_call(text: str) -> bool:
-    return _GEMMA_BARE_CALL_RE.match(text) is not None
+def starts_with_gemma_call(text: str) -> bool:
+    return _GEMMA_LEADING_CALL_RE.match(text) is not None
 
 
 class _GemmaCallError(ValueError):
@@ -41,6 +56,7 @@ class _GemmaCallReader:
     def __init__(self, text: str) -> None:
         self.text = text
         self.pos = 0
+        self.depth = 0
 
     def _skip_ws(self) -> None:
         while self.pos < len(self.text) and self.text[self.pos].isspace():
@@ -127,10 +143,15 @@ class _GemmaCallReader:
 
     def _read_value(self) -> Any:
         self._skip_ws()
-        if self._startswith("{"):
-            return self._read_mapping("{")
-        if self._startswith("["):
-            return self._read_list()
+        if self._startswith("{") or self._startswith("["):
+            self.depth += 1
+            if self.depth > _GEMMA_MAX_DEPTH:
+                raise _GemmaCallError("nesting too deep")
+            value = (
+                self._read_mapping("{") if self._startswith("{") else self._read_list()
+            )
+            self.depth -= 1
+            return value
         if self._starts_string():
             return self._read_string()
         number = _GEMMA_NUMBER_RE.match(self.text, self.pos)
@@ -185,18 +206,17 @@ class GemmaCallToolCallParser:
         *,
         allowed_tool_names: Iterable[str] | None = None,
     ) -> ToolCallParseResult:
-        name_match = _GEMMA_CALL_NAME_RE.search(text)
-        if name_match is None:
+        leading = _GEMMA_LEADING_CALL_RE.match(text)
+        if leading is None:
             return ToolCallParseResult()
         metadata: dict[str, Any] = {
             "fallback_parse_mode": self.name,
-            "fallback_tool_name_raw": name_match.group(1),
+            "fallback_tool_name_raw": leading.group(1),
         }
         try:
             calls = _GemmaCallReader(text).read_calls()
-        except _GemmaCallError:
-            metadata["fallback_rejected_reason"] = "malformed_json_args"
-            return ToolCallParseResult(metadata=metadata)
+        except _GemmaCallError as exc:
+            return _rejected(metadata, "malformed_json_args", str(exc))
 
         allowed = _normalize_allowed_tool_names(allowed_tool_names)
         parsed: list[ProviderToolCall] = []
@@ -207,8 +227,7 @@ class GemmaCallToolCallParser:
                 arguments=args,
             )
             if not resolved_name:
-                metadata["fallback_rejected_reason"] = "tool_not_allowed"
-                return ToolCallParseResult(metadata=metadata)
+                return _rejected(metadata, "tool_not_allowed", name)
             parsed.append(
                 ProviderToolCall(
                     id="",
@@ -219,3 +238,18 @@ class GemmaCallToolCallParser:
             )
         metadata["fallback_tool_name_normalized"] = parsed[0].name
         return ToolCallParseResult(calls=parsed, metadata=metadata)
+
+
+def _rejected(
+    metadata: dict[str, Any], reason: str, detail: str
+) -> ToolCallParseResult:
+    metadata["fallback_rejected_reason"] = reason
+    return ToolCallParseResult(
+        errors=[
+            ToolCallParseError(
+                code=ERROR_INVALID_TOOL_ARGUMENTS,
+                message=f"rejected Gemma tool call: {detail}",
+            )
+        ],
+        metadata=metadata,
+    )

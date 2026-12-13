@@ -53,8 +53,12 @@ _PARSER_HANDLERS_BY_NAME = {
 }
 
 
-def _model_handlers(handlers: list[Any], model_name: str | None) -> list[Any]:
-    return [_GEMMA_HANDLER, *handlers] if is_gemma_model(model_name) else handlers
+def _model_handlers(
+    handlers: list[Any], model_name: str | None, model_family: str = ""
+) -> list[Any]:
+    if is_gemma_model(model_name, model_family):
+        return [_GEMMA_HANDLER, *handlers]
+    return handlers
 
 
 def resolve_fallback_parser_plugins(
@@ -62,6 +66,7 @@ def resolve_fallback_parser_plugins(
     provider_name: str | None = None,
     model_name: str | None = None,
     fallback_parser_policy: str = "full",
+    model_family: str = "",
 ) -> tuple[str, ...]:
     plugin_names: list[str] = []
     provider = str(provider_name or "").strip().lower()
@@ -73,7 +78,7 @@ def resolve_fallback_parser_plugins(
     structured_only = str(fallback_parser_policy or "").strip().lower() == "structured"
     handlers = _STRUCTURED_MODEL_HANDLERS if structured_only else _MODEL_HANDLERS
     plugin_names.extend(
-        handler.name for handler in _model_handlers(handlers, model_name)
+        handler.name for handler in _model_handlers(handlers, model_name, model_family)
     )
     return tuple(plugin_names)
 
@@ -143,7 +148,8 @@ def parse_fallback_tool_calls(
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)
         if result.metadata:
             collected_metadata.update(result.metadata)
-        if result.calls:
+        # A handler that owns the reply and rejects it stops the chain.
+        if result.calls or result.errors:
             if collected_metadata and result.metadata is not collected_metadata:
                 result.metadata = dict(collected_metadata)
             return result
@@ -178,7 +184,8 @@ def parse_structured_tool_call_envelopes(
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)
         if result.metadata:
             collected_metadata.update(result.metadata)
-        if result.calls:
+        # A handler that owns the reply and rejects it stops the chain.
+        if result.calls or result.errors:
             if collected_metadata and result.metadata is not collected_metadata:
                 result.metadata = dict(collected_metadata)
             return result

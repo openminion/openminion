@@ -7,10 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- For Gemma models only, a reply that consists entirely of Gemma 4 text tool
-  calls (`[<|tool_call>]call:NAME{key: value}[<tool_call|>]` or
-  `call:NAME(key=value)`) is parsed into tool calls. Malformed, partial or mixed
-  replies are not promoted (Refs #1141).
+- Models in the new `gemma` model family get a Gemma 4 text tool-call parser.
+  A reply that starts with Gemma call syntax is promoted only if the whole reply
+  is well-formed calls; otherwise it is rejected and no later fallback parser
+  promotes part of it. `google/gemma-*` models now resolve to model family
+  `gemma` instead of `gemini` (Refs #1141).
 
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
