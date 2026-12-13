@@ -551,3 +551,12 @@ def test_declared_skill_id_ignores_items_outside_metadata() -> None:
     )
 
     assert declared_skill_id({}, sections) == ""
+
+
+def test_goal_heading_is_the_summary_section() -> None:
+    # `skill test` asks for "`## Purpose` or `## Goal`"; both must satisfy it.
+    for heading in ("## Goal", "# Goal"):
+        sections, warnings = _split_sections(f"{heading}\nSay hello.\n")
+        assert "summary" in sections, f"{heading!r} gave {list(sections)}"
+        assert "goal" not in sections
+        assert warnings == []
