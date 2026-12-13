@@ -1,3 +1,4 @@
+import functools
 import inspect
 import types
 from typing import Any, Optional, cast, get_type_hints, overload
@@ -272,6 +273,47 @@ def _decorate(
     return func
 
 
+class _ToolMethod:
+    """Descriptor for ``@tool`` on an instance method.
+
+    Class access returns the plain decorated function; instance access
+    returns a tool bound to that instance (cached per instance), so
+    ``Agent(tools=[obj.method])`` calls the method with ``self``.
+    """
+
+    def __init__(self, func: Callable[..., Any], options: dict[str, Any]) -> None:
+        self._func = _decorate(func, **options)
+        self._options = options
+        functools.update_wrapper(self, func)
+
+    def __set_name__(self, owner: type, attr: str) -> None:
+        self._attr = attr
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        return self._func(*args, **kwargs)
+
+    def __get__(self, instance: Any, owner: type | None = None) -> Any:
+        if instance is None:
+            return self._func
+        cache = instance.__dict__.setdefault("_openminion_bound_tools", {})
+        bound = cache.get(self._attr)
+        if bound is None:
+            func = self._func
+            method = types.MethodType(func, instance)
+
+            def _bound(*args: Any, **kwargs: Any) -> Any:
+                return func(instance, *args, **kwargs)
+
+            _bound.__name__ = func.__name__
+            _bound.__qualname__ = func.__qualname__
+            _bound.__doc__ = func.__doc__
+            _bound.__module__ = func.__module__
+            _bound.__wrapped__ = func  # type: ignore[attr-defined]
+            _bound.__signature__ = inspect.signature(method)  # type: ignore[attr-defined]
+            bound = cache[self._attr] = _decorate(_bound, **self._options)
+        return bound
+
+
 @overload
 def tool(
     func: Callable[..., Any],
@@ -337,16 +379,22 @@ def tool(
     idempotent=True)``.
     """
 
+    options: dict[str, Any] = dict(
+        name=name,
+        description=description,
+        min_scope=min_scope,
+        dangerous=dangerous,
+        idempotent=idempotent,
+        tags=tags,
+        capabilities=capabilities,
+    )
+
     def _wrap(actual: Callable[..., Any]) -> Callable[..., Any]:
-        return _decorate(
-            actual,
-            name=name,
-            description=description,
-            min_scope=min_scope,
-            dangerous=dangerous,
-            idempotent=idempotent,
-            tags=tags,
-            capabilities=capabilities,
-        )
+        params = list(inspect.signature(actual).parameters)
+        if params and params[0] == "self":
+            # Instance method: the tool must be bound to an instance, else the
+            # handler calls the plain function without ``self``.
+            return _ToolMethod(actual, options)
+        return _decorate(actual, **options)
 
     return _wrap(func) if func is not None else _wrap

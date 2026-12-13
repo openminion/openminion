@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `@tool` on an instance method now binds `self`: `Agent(tools=[obj.method])`
+  calls the method on `obj` instead of failing with a missing `self`
+  argument on every call. Plain-function tools are unchanged (Refs #1131).
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

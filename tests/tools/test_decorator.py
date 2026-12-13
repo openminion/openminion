@@ -511,3 +511,24 @@ def test_decorator_handler_accepts_nested_alias_model_mappings() -> None:
     assert report.tool_decl.handler({"inner": {"external": 2}, "label": "x"}) == (
         "2:none:x"
     )
+
+
+class _Shop:
+    def __init__(self, n: int) -> None:
+        self.stock = {"apple": n}
+
+    @tool(min_scope="READ_ONLY", idempotent=True)
+    def lookup(self, item: str) -> int:
+        """Return stock for an item."""
+        return self.stock.get(item, 0)
+
+
+def test_tool_on_instance_method_binds_self() -> None:
+    a, b = _Shop(3), _Shop(7)
+    spec = derive_tool_specs(a.lookup.tool_family_spec())[0]
+    assert list(spec.args_model.model_fields) == ["item"]
+    assert spec.handler({"item": "apple"}, None) == 3
+    other = derive_tool_specs(b.lookup.tool_family_spec())[0]
+    assert other.handler({"item": "apple"}, None) == 7
+    assert a.lookup is a.lookup
+    assert a.lookup("apple") == 3
