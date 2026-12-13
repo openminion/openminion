@@ -11,8 +11,6 @@ from openminion.base.config import OpenMinionConfig
 from openminion.base.config.env import resolve_environment_config
 from openminion.base.config.parse import _as_bool, _as_int, split_comma_tokens
 from openminion.modules.controlplane.channels.discord.constants import (
-    DEFAULT_ALLOWED_MIME,
-    DEFAULT_MAX_ATTACHMENT_BYTES,
     DEFAULT_STATE_DB_NAME,
     DEFAULT_TOKEN_TTL_SECONDS,
     MAX_BUTTONS_PER_ROW,
@@ -23,12 +21,6 @@ from openminion.modules.controlplane.channels.discord.constants import (
 
 class DiscordConfigError(ValueError):
     """Raised when Discord channel configuration is invalid."""
-
-
-@dataclass(frozen=True)
-class DiscordAttachmentConfig:
-    max_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES
-    allowed_mime: tuple[str, ...] = DEFAULT_ALLOWED_MIME
 
 
 @dataclass(frozen=True)
@@ -57,9 +49,6 @@ class DiscordChannelConfig:
     command_scope: str = "guild"
     request_members_intent: bool = False
     state_sqlite_path: str = ""
-    attachments: DiscordAttachmentConfig = field(
-        default_factory=DiscordAttachmentConfig
-    )
     pairing: DiscordPairingConfig = field(default_factory=DiscordPairingConfig)
     delivery: DiscordDeliveryConfig = field(default_factory=DiscordDeliveryConfig)
 
@@ -167,7 +156,6 @@ def _from_dict(
             default=False,
         ),
         state_sqlite_path=state_path,
-        attachments=_attachments_from_dict(raw.get("attachments") or {}),
         pairing=_pairing_from_dict(raw.get("pairing") or {}),
         delivery=_delivery_from_dict(raw.get("delivery") or {}),
     )
@@ -187,20 +175,6 @@ def _tuple(raw: Any) -> tuple[str, ...]:
     if isinstance(raw, str):
         return tuple(split_comma_tokens(raw))
     return tuple(str(item).strip() for item in raw if str(item).strip())
-
-
-def _attachments_from_dict(raw: Mapping[str, Any]) -> DiscordAttachmentConfig:
-    allowed = _tuple(raw.get("allowedMime") or raw.get("allowed_mime"))
-    return DiscordAttachmentConfig(
-        max_bytes=max(
-            1,
-            _as_int(
-                raw.get("maxBytes") or raw.get("max_bytes"),
-                default=DEFAULT_MAX_ATTACHMENT_BYTES,
-            ),
-        ),
-        allowed_mime=allowed or DEFAULT_ALLOWED_MIME,
-    )
 
 
 def _pairing_from_dict(raw: Mapping[str, Any]) -> DiscordPairingConfig:

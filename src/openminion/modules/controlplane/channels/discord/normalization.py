@@ -1,14 +1,11 @@
-"""Discord gateway events -> controlplane inbound contracts."""
+"""Discord Gateway message events -> controlplane inbound contracts."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from typing import Any
 
 from openminion.modules.controlplane.channels.discord.constants import CHANNEL_ID
 from openminion.modules.controlplane.channels.discord.models import (
-    DiscordAttachment,
-    DiscordEvent,
     DiscordInboundEnvelope,
 )
 from openminion.modules.controlplane.contracts.inbound import (
@@ -30,28 +27,7 @@ def chat_key(
     return base
 
 
-def _attachments(raw: list[Any]) -> tuple[DiscordAttachment, ...]:
-    result: list[DiscordAttachment] = []
-    for item in raw:
-        if not isinstance(item, dict):
-            continue
-        attachment_id = str(item.get("id") or "").strip()
-        filename = str(item.get("filename") or "").strip()
-        if not attachment_id or not filename:
-            continue
-        result.append(
-            DiscordAttachment(
-                attachment_id=attachment_id,
-                filename=filename,
-                content_type=str(item.get("content_type") or "").strip(),
-                size=int(item.get("size") or 0),
-                url=str(item.get("url") or "").strip(),
-            )
-        )
-    return tuple(result)
-
-
-def _thread_id(message: dict[str, Any]) -> str | None:
+def _thread_id(message: dict[str, object]) -> str | None:
     thread = message.get("thread")
     if isinstance(thread, dict) and thread.get("id"):
         return str(thread["id"])
@@ -59,7 +35,7 @@ def _thread_id(message: dict[str, Any]) -> str | None:
 
 
 def normalize_message(
-    event: dict[str, Any],
+    event: dict[str, object],
     *,
     bot_user_id: str | None = None,
 ) -> DiscordInboundEnvelope | None:
@@ -75,7 +51,6 @@ def normalize_message(
         return None
     guild_id = str(event.get("guild_id") or "").strip() or None
     text = str(event.get("content") or "")
-    attachments = _attachments(list(event.get("attachments") or []))
     mentioned = bool(
         bot_user_id and (f"<@{bot_user_id}>" in text or f"<@!{bot_user_id}>" in text)
     )
@@ -85,7 +60,7 @@ def normalize_message(
             .replace(f"<@!{bot_user_id}>", "")
             .strip()
         )
-    if not text.strip() and not attachments:
+    if not text.strip():
         return None
     referenced = event.get("referenced_message")
     referenced_id = (
@@ -94,7 +69,6 @@ def normalize_message(
         else None
     )
     return DiscordInboundEnvelope(
-        gateway_event="MESSAGE_CREATE",
         message_id=message_id,
         channel_id=channel_id,
         user_id=author_id,
@@ -102,7 +76,6 @@ def normalize_message(
         guild_id=guild_id,
         thread_id=_thread_id(event),
         referenced_message_id=referenced_id,
-        attachments=attachments,
         is_dm=guild_id is None,
         mentioned_bot=mentioned,
         raw=dict(event),
@@ -121,15 +94,6 @@ def inbound_from_envelope(
         "thread_id": envelope.thread_id,
         "referenced_message_id": envelope.referenced_message_id,
         "is_dm": envelope.is_dm,
-        "attachments": [
-            {
-                "id": item.attachment_id,
-                "filename": item.filename,
-                "content_type": item.content_type,
-                "size": item.size,
-            }
-            for item in envelope.attachments
-        ],
     }
     inbound = InboundMessage(
         user_key=paired_user_key or user_key(envelope.user_id),
@@ -148,55 +112,3 @@ def inbound_from_envelope(
         meta=metadata,
     )
     return canonicalize_inbound_message(inbound)
-
-
-def emotion_event(event: dict[str, Any]) -> DiscordEvent | None:
-    user_id = str(event.get("user_id") or "").strip()
-    message_id = str(event.get("message_id") or "").strip()
-    channel_id = str(event.get("channel_id") or "").strip()
-    if not user_id or not message_id or not channel_id:
-        return None
-    emoji = event.get("emoji") if isinstance(event.get("emoji"), dict) else {}
-    return DiscordEvent(
-        kind="reaction",
-        message_id=message_id,
-        channel_id=channel_id,
-        user_id=user_id,
-        guild_id=str(event.get("guild_id") or "").strip(),
-        emoji=str((emoji or {}).get("name") or ""),
-        raw=dict(event),
-    )
-
-
-def interaction_event(event: dict[str, Any]) -> DiscordEvent | None:
-    interaction_type = int(event.get("type") or 0)
-    if interaction_type not in {2, 3}:
-        return None
-    data = event.get("data")
-    if not isinstance(data, dict):
-        return None
-    member = event.get("member")
-    user = event.get("user")
-    actor = member.get("user") if isinstance(member, dict) else user
-    actor_id = str((actor or {}).get("id") or "").strip()
-    if not actor_id:
-        return None
-    if interaction_type == 2:
-        options = data.get("options") if isinstance(data.get("options"), list) else []
-        text = str(data.get("name") or "")
-        if options:
-            text += " " + " ".join(str(option.get("value") or "") for option in options)
-        return DiscordEvent(
-            kind="slash",
-            user_id=actor_id,
-            guild_id=str(event.get("guild_id") or "").strip(),
-            text=text,
-            raw=dict(event),
-        )
-    return DiscordEvent(
-        kind="button",
-        user_id=actor_id,
-        channel_id=str(event.get("channel_id") or "").strip(),
-        custom_id=str(data.get("custom_id") or ""),
-        raw=dict(event),
-    )

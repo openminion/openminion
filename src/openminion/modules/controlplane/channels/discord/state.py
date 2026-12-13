@@ -1,4 +1,4 @@
-"""SQLite state for Discord dedupe, pairing and sent-message reconciliation."""
+"""Durable SQLite state for Discord dedupe, pairing and send reconciliation."""
 
 from __future__ import annotations
 
@@ -6,8 +6,6 @@ import hashlib
 import sqlite3
 import time
 from pathlib import Path
-
-DEFAULT_SEEN_TTL_SECONDS = 86_400
 
 
 class DiscordStateStore:
@@ -18,20 +16,21 @@ class DiscordStateStore:
         self._conn.row_factory = sqlite3.Row
         self._migrate()
 
-    def mark_message_seen(
-        self, message_id: str, *, ttl_seconds: int = DEFAULT_SEEN_TTL_SECONDS
-    ) -> bool:
+    def mark_message_seen(self, message_id: str) -> bool:
+        """Durably record a message before dispatch.
+
+        The message id stays in the table so a reconnect or a second adapter
+        process cannot execute the same inbound event twice. There is no TTL
+        deletion on this table.
+        """
+
         value = str(message_id or "").strip()
         if not value:
             return False
-        now = time.time()
-        self._conn.execute(
-            "DELETE FROM discord_seen WHERE seen_at < ?", (now - ttl_seconds,)
-        )
         try:
             self._conn.execute(
                 "INSERT INTO discord_seen(message_id, seen_at) VALUES (?, ?)",
-                (value, now),
+                (value, time.time()),
             )
             self._conn.commit()
         except sqlite3.IntegrityError:
@@ -71,14 +70,32 @@ class DiscordStateStore:
         row = self._conn.execute(
             "SELECT 1 FROM discord_pairings WHERE user_key = ?", (user_key,)
         ).fetchone()
-        return row is not None
+        return bool(row)
 
-    def remember_sent(self, outbox_id: str, message_id: str | None) -> None:
+    def remember_sent(
+        self, outbox_id: str, message_id: str | None, *, unknown: bool = False
+    ) -> None:
         self._conn.execute(
-            "INSERT OR REPLACE INTO discord_sent(outbox_id, message_id, sent_at) VALUES (?, ?, ?)",
-            (outbox_id, message_id, time.time()),
+            "INSERT OR REPLACE INTO discord_sent(outbox_id, message_id, status, sent_at) VALUES (?, ?, ?, ?)",
+            (outbox_id, message_id, "unknown" if unknown else "sent", time.time()),
         )
         self._conn.commit()
+
+    def reconcile_sent(self, outbox_id: str, message_id: str) -> None:
+        self._conn.execute(
+            "UPDATE discord_sent SET message_id = ?, status = 'sent' WHERE outbox_id = ?",
+            (message_id, outbox_id),
+        )
+        self._conn.commit()
+
+    def unknown_sends(self) -> list[dict[str, str | None]]:
+        rows = self._conn.execute(
+            "SELECT outbox_id, message_id FROM discord_sent WHERE status = 'unknown'"
+        ).fetchall()
+        return [
+            {"outbox_id": str(row["outbox_id"]), "message_id": row["message_id"]}
+            for row in rows
+        ]
 
     def mark_reconnect(self) -> None:
         self._conn.execute(
@@ -91,17 +108,6 @@ class DiscordStateStore:
             "SELECT COUNT(*) AS n FROM discord_reconnects"
         ).fetchone()
         return int(row["n"] if row else 0)
-
-    def set_health(self, key: str, value: str) -> None:
-        self._conn.execute(
-            "INSERT OR REPLACE INTO discord_health(key, value, updated_at) VALUES (?, ?, ?)",
-            (key, value, time.time()),
-        )
-        self._conn.commit()
-
-    def get_health(self) -> dict[str, str]:
-        rows = self._conn.execute("SELECT key, value FROM discord_health").fetchall()
-        return {str(row["key"]): str(row["value"]) for row in rows}
 
     def close(self) -> None:
         self._conn.close()
@@ -126,14 +132,10 @@ class DiscordStateStore:
             CREATE TABLE IF NOT EXISTS discord_sent (
                 outbox_id TEXT PRIMARY KEY,
                 message_id TEXT,
+                status TEXT NOT NULL,
                 sent_at REAL NOT NULL
             );
             CREATE TABLE IF NOT EXISTS discord_reconnects (at REAL NOT NULL);
-            CREATE TABLE IF NOT EXISTS discord_health (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL,
-                updated_at REAL NOT NULL
-            );
             """
         )
         self._conn.commit()

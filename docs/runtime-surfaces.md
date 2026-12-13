@@ -269,15 +269,16 @@ published, and published calls keep the runtime's normal tool policy.
 ## Discord channel
 
 The official Discord channel adapter uses the Gateway through the optional
-`openminion[discord]` extra. It reads `channels.discord` configuration, keeps
-the bot token only as a secret reference and refuses raw tokens. A bot without
-the Message Content Intent fails at startup with an explicit message instead of
-connecting silently. Access is limited by guild/channel allowlists and
-`mention_only`; DM pairing issues one-time codes, and thread messages continue
-the same session. The adapter is one feature surface for text, pairing,
-attachments, approvals and `/openminion` commands; voice, stage, forum
-channels, sharding, HTTP interactions, multi-tenant operation and full slash
-parity are out of scope.
+`openminion[discord]` extra. This first surface is text-only: it reads
+`channels.discord` configuration, keeps the bot token only as a secret
+reference and refuses raw tokens. A bot without the Message Content Intent
+fails at startup with an explicit message instead of connecting silently.
+Access is limited by guild/channel allowlists and `mention_only`; DM pairing
+issues one-time codes, thread messages continue the same session, and seen
+message ids are persisted before dispatch so reconnects cannot execute the same
+event twice. Media downloads, reactions, approvals, slash-command expansion,
+voice, stage/forum channels, sharding, HTTP interactions and multi-tenant
+operation are later slices.
 
 ## Example surfaces
 

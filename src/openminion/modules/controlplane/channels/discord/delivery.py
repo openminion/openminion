@@ -1,4 +1,4 @@
-"""Discord outbound delivery: split, sanitize, embeds, files, buttons, retry."""
+"""Discord text delivery: split, mention safety and unknown-send accounting."""
 
 from __future__ import annotations
 
@@ -58,18 +58,6 @@ def sanitize_mentions(text: str) -> str:
     )
 
 
-def _extract_meta(payload: Any, key: str) -> dict[str, Any]:
-    meta = (
-        payload.get("metadata")
-        if isinstance(payload, dict)
-        else getattr(payload, "metadata", None)
-    )
-    if not isinstance(meta, dict):
-        return {}
-    nested = meta.get(key)
-    return dict(nested) if isinstance(nested, dict) else dict(meta)
-
-
 class DiscordDeliveryService:
     contract_version = CONTROLPLANE_INTERFACE_VERSION
 
@@ -79,17 +67,17 @@ class DiscordDeliveryService:
         client: Any,
         delivery_config: DiscordDeliveryConfig | None = None,
         state_store: Any | None = None,
-        audit_logger: Any | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._client = client
         self._config = delivery_config or DiscordDeliveryConfig()
         self._state = state_store
-        self._audit = audit_logger
         self._sleep = sleep_fn
 
     def deliver(
-        self, payload: Any, ctx: DeliveryContext | DiscordReplyTarget | dict[str, Any]
+        self,
+        payload: Any,
+        ctx: DeliveryContext | DiscordReplyTarget | dict[str, Any],
     ) -> DiscordDeliveryResult:
         target = _resolve_target(ctx)
         text = str(
@@ -97,10 +85,6 @@ class DiscordDeliveryService:
             if isinstance(payload, dict)
             else getattr(payload, "text", "")
         )
-        meta = _extract_meta(payload, "discord")
-        embeds = _dict_list(meta.get("embeds"))
-        files = _dict_list(meta.get("files"))
-        components = self._buttons(_dict_list(meta.get("buttons")))
         outbox_id = f"discord:{uuid.uuid4().hex[:16]}"
         chunks = split_text(sanitize_mentions(text), self._config.max_message_chars)
         last_id: str | None = None
@@ -109,13 +93,10 @@ class DiscordDeliveryService:
                 target,
                 chunk or " ",
                 reply_to=target.message_id if index == 0 else None,
-                embeds=embeds[: self._config.max_embeds] if index == 0 else None,
-                components=components if index == 0 else None,
-                files=files if index == 0 else None,
             )
             if result.get("unknown"):
                 if self._state is not None:
-                    self._state.remember_sent(outbox_id, None)
+                    self._state.remember_sent(outbox_id, None, unknown=True)
                 return DiscordDeliveryResult(
                     ok=False,
                     outbox_id=outbox_id,
@@ -135,9 +116,6 @@ class DiscordDeliveryService:
         text: str,
         *,
         reply_to: str | None,
-        embeds: list[dict[str, Any]] | None,
-        components: list[dict[str, Any]] | None,
-        files: list[dict[str, Any]] | None,
     ) -> dict[str, Any]:
         attempts = 3
         for attempt in range(1, attempts + 1):
@@ -146,44 +124,19 @@ class DiscordDeliveryService:
                     target.channel_id,
                     text,
                     reply_to=reply_to,
-                    embeds=embeds,
-                    components=components,
-                    files=files,
                 )
                 return dict(result)
             except DiscordTransportError as exc:
-                retryable = exc.status == 429 or exc.status >= 500
-                if not retryable:
-                    raise
+                if exc.status != 429:
+                    # A 5xx may have completed remotely; retrying would duplicate
+                    # the send. Persist the unknown outcome for reconciliation.
+                    return {"unknown": True, "status": exc.status}
                 if attempt >= attempts:
                     return {"unknown": True, "status": exc.status}
                 self._sleep(float(exc.retry_after or min(2.0, 0.25 * (2**attempt))))
             except (OSError, RuntimeError, TimeoutError):
                 return {"unknown": True}
         return {"unknown": True}
-
-    def _buttons(self, buttons: list[Any]) -> list[dict[str, Any]]:
-        rows = []
-        for index in range(0, len(buttons), self._config.max_buttons_per_row):
-            row = [
-                {
-                    "type": 2,
-                    "style": 1,
-                    "label": str(item.get("text") or item.get("label") or "Open"),
-                    "custom_id": str(item.get("custom_id") or item.get("id") or ""),
-                }
-                for item in buttons[index : index + self._config.max_buttons_per_row]
-                if isinstance(item, dict)
-            ]
-            if row:
-                rows.append({"type": 1, "components": row})
-        return rows
-
-
-def _dict_list(value: Any) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    return [item for item in value if isinstance(item, dict)]
 
 
 def _resolve_target(

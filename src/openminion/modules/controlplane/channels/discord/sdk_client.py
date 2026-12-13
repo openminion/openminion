@@ -25,7 +25,6 @@ class DiscordSdkClient:
             ) from exc
         intents = discord.Intents.default()
         intents.message_content = True
-        intents.reactions = True
         if request_members:
             intents.members = True
         self._discord = discord

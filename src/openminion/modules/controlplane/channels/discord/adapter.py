@@ -6,7 +6,6 @@ import logging
 from collections.abc import Callable
 from typing import Any
 
-from openminion.modules.controlplane.channels.discord.approvals import ApprovalRegistry
 from openminion.modules.controlplane.channels.discord.client import (
     DiscordClientAPI,
 )
@@ -29,7 +28,6 @@ def build_discord_runner(
     client: DiscordClientAPI | None = None,
     state: DiscordStateStore | None = None,
     pairing: DiscordPairingService | None = None,
-    approvals: ApprovalRegistry | None = None,
     delivery: DiscordDeliveryService | None = None,
     audit_logger: Any | None = None,
     logger: logging.Logger | None = None,
@@ -45,7 +43,6 @@ def build_discord_runner(
         client=client,
         state=state,
         pairing=pairing,
-        approvals=approvals,
         delivery=delivery,
         audit_logger=audit_logger,
         logger=logger,

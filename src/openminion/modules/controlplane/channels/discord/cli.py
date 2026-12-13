@@ -12,9 +12,6 @@ from typing import Any
 
 from openminion.base.config import OpenMinionConfig, resolve_config_path, save_config
 from openminion.cli.config import load_cli_config
-from openminion.modules.controlplane.channels.discord.commands import (
-    command_definitions,
-)
 from openminion.modules.controlplane.channels.discord.config import (
     DiscordConfigError,
     load_config,
@@ -29,7 +26,6 @@ def run_discord_channel(args: argparse.Namespace) -> int:
         "status": discord_status,
         "test": discord_test,
         "pair": discord_pair,
-        "sync-commands": discord_sync_commands,
     }
     handler = handlers.get(action)
     if handler is None:
@@ -170,12 +166,6 @@ def discord_pair(args: argparse.Namespace) -> int:
     return 0
 
 
-def discord_sync_commands(args: argparse.Namespace) -> int:
-    del args
-    print(json.dumps({"commands": command_definitions()}, indent=2))
-    return 0
-
-
 def register_discord_subcommands(
     channel_subcommands: argparse._SubParsersAction[argparse.ArgumentParser],
     *,
@@ -190,7 +180,6 @@ def register_discord_subcommands(
         "status": "Show Discord adapter state",
         "test": "Check token, intent and optional dependency",
         "pair": "Create a one-time pairing code",
-        "sync-commands": "Print the slash command definitions",
     }.items():
         parser = sub.add_parser(name, help=help_text)
         parser.add_argument(

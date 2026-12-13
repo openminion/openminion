@@ -1,4 +1,4 @@
-"""Synchronous Discord Gateway runner with an injectable client protocol."""
+"""Synchronous text-only Discord Gateway runner with an injectable client."""
 
 from __future__ import annotations
 
@@ -7,17 +7,8 @@ import threading
 from typing import Any
 
 from openminion.modules.controlplane.channels.discord.access import DiscordAccessPolicy
-from openminion.modules.controlplane.channels.discord.approvals import (
-    APPROVAL_EXPIRED,
-    ApprovalRegistry,
-)
 from openminion.modules.controlplane.channels.discord.client import (
     DiscordContentIntentMissingError,
-)
-from openminion.modules.controlplane.channels.discord.commands import (
-    command_definitions,
-    command_help_text,
-    parse_command,
 )
 from openminion.modules.controlplane.channels.discord.config import DiscordChannelConfig
 from openminion.modules.controlplane.channels.discord.constants import (
@@ -32,9 +23,7 @@ from openminion.modules.controlplane.channels.discord.models import (
     DiscordInboundEnvelope,
 )
 from openminion.modules.controlplane.channels.discord.normalization import (
-    emotion_event,
     inbound_from_envelope,
-    interaction_event,
     normalize_message,
     user_key,
 )
@@ -42,10 +31,7 @@ from openminion.modules.controlplane.channels.discord.pairing import (
     DiscordPairingService,
 )
 from openminion.modules.controlplane.channels.discord.state import DiscordStateStore
-from openminion.modules.controlplane.contracts.models import (
-    DeliveryContext,
-    InboundMessage,
-)
+from openminion.modules.controlplane.contracts.models import DeliveryContext
 from openminion.modules.controlplane.interfaces import CONTROLPLANE_INTERFACE_VERSION
 
 
@@ -61,7 +47,6 @@ class DiscordRunner:
         client: Any,
         state: DiscordStateStore | None = None,
         pairing: DiscordPairingService | None = None,
-        approvals: ApprovalRegistry | None = None,
         delivery: DiscordDeliveryService | None = None,
         audit_logger: Any | None = None,
         logger: logging.Logger | None = None,
@@ -75,7 +60,6 @@ class DiscordRunner:
             token_ttl_seconds=config.pairing.token_ttl_seconds,
             allow_in_groups=config.pairing.allow_in_groups,
         )
-        self._approvals = approvals or ApprovalRegistry()
         self._delivery = delivery or DiscordDeliveryService(
             client=client, delivery_config=config.delivery, state_store=self._state
         )
@@ -93,9 +77,8 @@ class DiscordRunner:
         try:
             while not event.is_set():
                 payload = self._client.recv(timeout=1.0)
-                if payload is None:
-                    continue
-                self._handle(payload)
+                if payload is not None:
+                    self._handle(payload)
         finally:
             self._client.close()
             self._connected = False
@@ -115,33 +98,21 @@ class DiscordRunner:
             state=self._state,
             queue_depth=int(getattr(self._client, "queue_depth", 0) or 0),
         )
+        payload["unknown_sends"] = len(self._state.unknown_sends())
         return payload
 
-    def command_definitions(self) -> list[dict[str, object]]:
-        definitions: list[dict[str, object]] = command_definitions()
-        return definitions
-
     def _handle(self, payload: dict[str, Any]) -> None:
-        gateway_event = str(payload.get("t") or payload.get("type") or "")
+        event_type = str(payload.get("t") or payload.get("type") or "")
         raw_data = payload.get("d")
         data = raw_data if isinstance(raw_data, dict) else payload
-        if gateway_event in {"READY", "RESUMED", "RECONNECT"}:
+        if event_type in {"READY", "RESUMED", "RECONNECT"}:
             self._connected = True
-            if gateway_event in {"RESUMED", "RECONNECT"}:
+            if event_type in {"RESUMED", "RECONNECT"}:
                 self._state.mark_reconnect()
+                self._reconcile_unknown_sends()
             return
-        if gateway_event in {"MESSAGE_CREATE", "MESSAGE_UPDATE", "MESSAGE_DELETE"}:
-            self._handle_message(gateway_event, data)
-            return
-        if gateway_event == "MESSAGE_REACTION_ADD":
-            self._handle_reaction(data)
-            return
-        if gateway_event == "INTERACTION_CREATE":
-            self._handle_interaction(data)
-
-    def _handle_message(self, gateway_event: str, data: dict[str, Any]) -> None:
-        if gateway_event != "MESSAGE_CREATE":
-            self._audit_event(f"cp.discord.event.{gateway_event.lower()}", data=data)
+        if event_type != "MESSAGE_CREATE":
+            self._audit_event(f"cp.discord.event.{event_type.lower()}", data=data)
             return
         envelope = normalize_message(
             data, bot_user_id=getattr(self._client, "bot_user_id", None)
@@ -165,10 +136,12 @@ class DiscordRunner:
         self._dispatch(inbound_from_envelope(envelope), envelope)
 
     def _handle_pairing(self, envelope: DiscordInboundEnvelope) -> None:
-        inbound = inbound_from_envelope(envelope)
-        reply = self._pairing.handle_attempt(inbound)
+        reply = self._pairing.handle_attempt(inbound_from_envelope(envelope))
         if reply is None:
-            reply = "Pair this account before talking to OpenMinion. Use /openminion pair <code>."
+            reply = (
+                "Pair this account before talking to OpenMinion. "
+                "Use /openminion pair <code>."
+            )
         self._send_text(envelope.channel_id, reply, reply_to=envelope.message_id)
 
     def _dispatch(self, inbound: Any, envelope: DiscordInboundEnvelope) -> None:
@@ -189,71 +162,19 @@ class DiscordRunner:
                 ),
             )
 
-    def _handle_reaction(self, data: dict[str, Any]) -> None:
-        event = emotion_event(data)
-        if event is None:
+    def _reconcile_unknown_sends(self) -> None:
+        fetch = getattr(self._client, "fetch_message", None)
+        if not callable(fetch):
             return
-        self._audit_event(
-            "cp.discord.reaction", data=data, user_id=event.user_id, emoji=event.emoji
-        )
-
-    def _handle_interaction(self, data: dict[str, Any]) -> None:
-        event = interaction_event(data)
-        if event is None:
-            return
-        if event.kind == "button":
-            decision = self._approvals.resolve(event.custom_id, user_id=event.user_id)
-            if decision == APPROVAL_EXPIRED:
-                text = "This approval expired."
-            elif decision in {"allow", "deny"}:
-                text = f"Approval recorded: {decision}."
-            elif decision == "unauthorized":
-                text = "You are not allowed to resolve this approval."
-            else:
-                text = "Unknown approval."
-            self._send_text(event.channel_id, text)
-            return
-        command = parse_command(event.text)
-        if command is None:
-            self._send_text(event.raw.get("channel_id", ""), command_help_text())
-            return
-        if command.name == "help":
-            self._send_text(event.raw.get("channel_id", ""), command_help_text())
-        elif command.name == "status":
-            self._send_text(
-                event.raw.get("channel_id", ""),
-                f"connected={self._connected} reconnects={self._state.reconnect_count()}",
-            )
-        elif command.name == "pair":
-            channel_id = str(event.raw.get("channel_id") or "")
-            guild_id = str(event.guild_id or "").strip()
-            synthetic = InboundMessage(
-                user_key=f"discord:{event.user_id}",
-                chat_key=(
-                    f"discord:{guild_id}:{channel_id}"
-                    if guild_id
-                    else f"discord:{channel_id}"
-                ),
-                text=f"/openminion pair {command.argument}",
-                channel=CHANNEL_ID,
-                user_id=event.user_id,
-                chat_id=channel_id,
-            )
-            reply = self._pairing.handle_attempt(synthetic)
-            self._send_text(channel_id, reply or command_help_text())
-        else:
-            channel_id = str(event.raw.get("channel_id") or "")
-            envelope = DiscordInboundEnvelope(
-                gateway_event="INTERACTION_CREATE",
-                message_id=str(event.raw.get("id") or channel_id),
-                channel_id=channel_id,
-                user_id=event.user_id,
-                text=event.text,
-                guild_id=event.guild_id or None,
-                is_dm=not event.guild_id,
-                mentioned_bot=True,
-            )
-            self._dispatch(inbound_from_envelope(envelope), envelope)
+        for row in self._state.unknown_sends():
+            outbox_id = str(row["outbox_id"])
+            message_id = str(row.get("message_id") or "")
+            try:
+                found = fetch(message_id) if message_id else None
+            except (OSError, RuntimeError, TimeoutError):
+                continue
+            if isinstance(found, dict) and found.get("id"):
+                self._state.reconcile_sent(outbox_id, str(found["id"]))
 
     def _send_text(
         self, channel_id: str, text: str, *, reply_to: str | None = None
@@ -266,7 +187,7 @@ class DiscordRunner:
             self._log.warning("discord send failed: %s", exc)
 
     def _audit_event(
-        self, gateway_event: str, *, data: dict[str, Any] | None = None, **details: Any
+        self, event_type: str, *, data: dict[str, Any] | None = None, **details: Any
     ) -> None:
         if self._audit is None:
             return
@@ -274,6 +195,4 @@ class DiscordRunner:
         if data is not None:
             payload["message_id"] = str(data.get("id") or "")
         if hasattr(self._audit, "emit"):
-            self._audit.emit(
-                gateway_event, outcome="ok", severity="info", details=payload
-            )
+            self._audit.emit(event_type, outcome="ok", severity="info", details=payload)
