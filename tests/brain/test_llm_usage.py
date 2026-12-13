@@ -96,3 +96,35 @@ def test_failed_response_retains_known_usage_and_unknown_purpose(tmp_path):
     assert count_llm_calls(events, 9)["custom_phase"] == 1
     assert summarize_llm_usage(events)["total_tokens_used"] == 6
     assert count_llm_calls([], 9)["unknown"] == 9
+
+
+def test_served_model_is_latest_completed_call_model(tmp_path):
+    from types import SimpleNamespace
+
+    from openminion.services.brain.post_execution.usage import (
+        collect_llm_call_events,
+        served_model,
+    )
+
+    session = LocalSessionStore(tmp_path)
+    with llm_usage_scope(session, "s", "trace", "run"):
+        record_llm_response(
+            purpose="entry",
+            response=LLMResponse(ok=True, provider="test", model="vendor/first"),
+        )
+        record_llm_response(
+            purpose="act",
+            response=LLMResponse(ok=True, provider="test", model="vendor/second"),
+        )
+        record_llm_response(
+            purpose="judge",
+            response=LLMResponse(ok=False, provider="test", model="vendor/failed"),
+        )
+    events = collect_llm_call_events(
+        runner=SimpleNamespace(session_api=session),
+        session_id="s",
+        trace_id="trace",
+        run_id="run",
+    )
+    assert served_model(events) == "vendor/second"
+    assert served_model([]) == ""

@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Run metadata `model` now names the provider model that served the turn (the
+  model of the latest completed LLM call) instead of always reading
+  `brain-orchestrator`, which remains the fallback when no LLM call was recorded
+  (Refs #1143).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

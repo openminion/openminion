@@ -10,6 +10,7 @@ from openminion.modules.telemetry.usage.coverage import coverage_from_session_ev
 from openminion.services.brain.post_execution.usage import (
     collect_llm_call_events,
     count_llm_calls,
+    served_model,
     summarize_llm_usage,
 )
 
@@ -77,7 +78,7 @@ def _build_turn_response_metadata(
     metadata = {
         "agent": self._config.agents[_default_agent_id].name or _default_agent_id,
         "provider": str(getattr(self._provider, "name", "brain-orchestrator")),
-        "model": "brain-orchestrator",
+        "model": served_model(events) or "brain-orchestrator",
         "inference_steps": str(max(llm_steps, 1)),
         "tool_loop_max_steps": "16",
         "tool_loop_termination_reason": termination_reason,
