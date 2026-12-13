@@ -1252,6 +1252,51 @@ class ProviderHTTPTests(unittest.TestCase):
         self.assertEqual(response.output_text, "Hi there!")
         self.assertNotIn("<think>", response.output_text)
 
+    def test_gemini_openai_compat_hides_gemma_thought_blocks_from_visible_output(
+        self,
+    ) -> None:
+        provider = OpenAIProvider()
+        request = LLMRequest.model_validate(
+            {
+                "model": "gemma-4-31b-it",
+                "messages": [{"role": "user", "content": "Say ok"}],
+            }
+        )
+        payload = {
+            "model": "gemma-4-31b-it",
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            "<thought>The user wants me to say ok.\n"
+                            "Respond with ok.</thought>ok"
+                        ),
+                        "extra_content": {"google": {"thought": True}},
+                    },
+                }
+            ],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5},
+        }
+
+        with patch(
+            "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+            return_value=_FakeHTTPResponse(payload),
+        ):
+            response = provider.complete(
+                request,
+                {
+                    "api_key": "test-key",
+                    "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+                    "tool_call_strategy": "hybrid",
+                },
+            )
+
+        self.assertTrue(response.ok)
+        self.assertEqual(response.output_text, "ok")
+        self.assertNotIn("<thought>", response.output_text)
+
     def test_openai_dashscope_minimax_preserves_required_string_for_submit_output(
         self,
     ) -> None:
