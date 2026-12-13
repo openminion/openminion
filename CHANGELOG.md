@@ -12,6 +12,9 @@ This file tracks package-facing release notes for `openminion`.
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
   while `enabled` is false. Publication behavior and defaults are unchanged
   (Refs #1005).
+- Fixed run stats footers rendering durations just under a minute
+  boundary as "60.0s" or "1m 60.0s"; the rounded seconds now carry into
+  the minute count (for example "1m 0.0s" and "2m 0.0s").
 
 ## Current package line - 2026-12-09
 
