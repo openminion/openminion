@@ -200,7 +200,8 @@ def _decorate(
         if normalized not in valid_scopes:
             raise ValueError(
                 f"invalid min_scope {min_scope!r} for tool {func.__name__!r}; "
-                f"expected one of {sorted(valid_scopes)} (case-insensitive). "
+                f"expected one of {sorted(valid_scopes)} (case-insensitive), "
+                "or omit the argument for the family default (WRITE_SAFE). "
                 "A casing-correct typo would otherwise silently reclassify "
                 "the tool's risk."
             )

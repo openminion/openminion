@@ -545,3 +545,25 @@ def test_min_scope_none_and_valid_values_are_accepted() -> None:
 
     assert t_default.tool_decl.min_scope is None
     assert t_write.tool_decl.min_scope == "WRITE_SAFE"
+
+
+def test_min_scope_empty_string_is_rejected_with_family_default_hint() -> None:
+    # "" previously fell through to the generic write classification at policy
+    # time; rejecting it visibly is the point of #1105. The error points to the
+    # family default (WRITE_SAFE) for authors who meant "no explicit scope".
+    with pytest.raises(ValueError, match="family default"):
+        @tool(min_scope="", idempotent=True)
+        def t(x: str) -> str:
+            """Doc."""
+            return x
+
+
+def test_min_scope_omitted_keeps_family_default_path() -> None:
+    @tool(idempotent=True)
+    def t(x: str) -> str:
+        """Doc."""
+        return x
+
+    fam = t.tool_family_spec()
+    assert t.tool_decl.min_scope is None
+    assert fam.min_scope_default == "WRITE_SAFE"
