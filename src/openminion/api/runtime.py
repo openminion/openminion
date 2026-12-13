@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from importlib import import_module
+from types import TracebackType
 from typing import Any, Callable, cast
 
 from openminion.base.config import EnvironmentConfig, RunProfileOverrides
@@ -167,6 +168,18 @@ class APIRuntime(RuntimeBootstrapMixin, RuntimeProfilesMixin, RuntimeToolExposur
             had_agent = normalized in self._agent_services
         self.evict_agent_runtime(agent_id=normalized, reason=reason)
         return had_gateway or had_agent
+
+    def __enter__(self) -> "APIRuntime":
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        del exc_type, exc_value, traceback
+        self.close()
 
     def close(self) -> None:
         if self._closed:

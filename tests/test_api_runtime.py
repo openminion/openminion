@@ -133,6 +133,32 @@ class APIRuntimeTests(unittest.TestCase):
             runtime.close()
             runtime.close()
 
+    def test_runtime_context_manager_closes_on_exit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config_path = _write_echo_config(Path(tmp))
+            with APIRuntime.from_config_path(str(config_path)) as runtime:
+                self.assertIsInstance(runtime, APIRuntime)
+                self.assertFalse(runtime._closed)
+            self.assertTrue(runtime._closed)
+
+    def test_runtime_context_manager_closes_when_body_raises(self) -> None:
+        runtime = object.__new__(APIRuntime)
+        close_calls: list[str] = []
+
+        class FakeOpsService:
+            def close(self) -> None:
+                close_calls.append("ops_service.close")
+
+        runtime._closed = False
+        runtime.ops_service = FakeOpsService()
+
+        with self.assertRaises(RuntimeError):
+            with runtime:
+                raise RuntimeError("boom")
+
+        self.assertTrue(runtime._closed)
+        self.assertEqual(close_calls, ["ops_service.close"])
+
     def test_runtime_close_closes_owned_ops_service(self) -> None:
         runtime = object.__new__(APIRuntime)
         close_calls: list[str] = []

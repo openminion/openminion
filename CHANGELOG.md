@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `APIRuntime` now supports the context-manager protocol, matching `Agent`:
+  `with APIRuntime.from_config_path(...) as runtime:` calls `close()` on exit,
+  including when the body raises (Refs #1134).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
