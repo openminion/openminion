@@ -91,6 +91,15 @@ def summarize_llm_usage(events: list[dict[str, Any]]) -> dict[str, int]:
     return totals
 
 
+def served_model(events: list[dict[str, Any]]) -> str:
+    """Return the provider model of the latest completed LLM call, if any."""
+    for event in reversed(events):
+        model = str(event["payload"].get("model") or "").strip()
+        if event.get("type") == "llm.call.completed" and model:
+            return model
+    return ""
+
+
 def count_llm_calls(events: list[dict[str, Any]], fallback: int) -> dict[str, int]:
     counts = dict.fromkeys(
         "act decide entry judge plan reflect self_compaction skill_selection summarize tool_shortlist follow_up".split(),
