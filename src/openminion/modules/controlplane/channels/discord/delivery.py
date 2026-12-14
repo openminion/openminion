@@ -24,6 +24,7 @@ class DiscordTransportError(Exception):
     status: int
     retry_after: float | None = None
     message: str = "discord transport failed"
+    unknown: bool = False
 
 
 def split_text(text: str, limit: int = 2000) -> list[str]:
@@ -100,23 +101,41 @@ class DiscordDeliveryService:
                 return DiscordDeliveryResult(
                     ok=False,
                     outbox_id=outbox_id,
-                    chunks_sent=index + 1,
+                    chunks_sent=index,
+                    completed_chunks=index,
                     unknown=True,
-                    error_code=str(result.get("error_code") or "delivery_unknown"),
+                    error_code=_error_code(result, sent=index),
                 )
             if result.get("ok") is False:
+                code = str(result.get("error_code") or "delivery_rejected")
+                if index > 0:
+                    if self._state is not None:
+                        self._state.remember_sent(outbox_id, None, unknown=True)
+                    return DiscordDeliveryResult(
+                        ok=False,
+                        outbox_id=outbox_id,
+                        chunks_sent=index,
+                        completed_chunks=index,
+                        unknown=True,
+                        error_code=f"partial_after_{index}_chunks:{code}",
+                    )
                 return DiscordDeliveryResult(
                     ok=False,
                     outbox_id=outbox_id,
-                    chunks_sent=index + 1,
+                    chunks_sent=0,
+                    completed_chunks=0,
                     retryable=bool(result.get("retryable")),
-                    error_code=str(result.get("error_code") or "delivery_rejected"),
+                    error_code=code,
                 )
             last_id = str(result.get("message_id") or "") or last_id
         if self._state is not None:
             self._state.remember_sent(outbox_id, last_id)
         return DiscordDeliveryResult(
-            ok=True, message_id=last_id, chunks_sent=len(chunks), outbox_id=outbox_id
+            ok=True,
+            message_id=last_id,
+            chunks_sent=len(chunks),
+            completed_chunks=len(chunks),
+            outbox_id=outbox_id,
         )
 
     def _send(
@@ -136,6 +155,8 @@ class DiscordDeliveryService:
                 )
                 return dict(result)
             except DiscordTransportError as exc:
+                if exc.unknown or exc.status == 0:
+                    return {"unknown": True, "error_code": "transport"}
                 if exc.status == 429:
                     if attempt >= attempts:
                         return {
@@ -158,6 +179,11 @@ class DiscordDeliveryService:
             except (OSError, RuntimeError, TimeoutError):
                 return {"unknown": True, "error_code": "transport"}
         return {"unknown": True}
+
+
+def _error_code(result: dict[str, Any], *, sent: int) -> str:
+    code = str(result.get("error_code") or "delivery_unknown")
+    return f"partial_after_{sent}_chunks:{code}" if sent else code
 
 
 def _outbox_id(ctx: DeliveryContext | DiscordReplyTarget | dict[str, Any]) -> str:

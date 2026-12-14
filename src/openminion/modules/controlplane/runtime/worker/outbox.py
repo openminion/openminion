@@ -43,32 +43,8 @@ class OutboxWorker:
             result, route_reason = self._deliver(
                 payload=payload, delivery_ctx=delivery_ctx
             )
-            if isinstance(result, DeliveryOutcome):
-                if result.unknown:
-                    self.store.mark_outbox_unknown(  # type: ignore[attr-defined]
-                        outbox_id, error=result.error_code or "delivery_unknown"
-                    )
-                    self._audit(
-                        "cp.delivery.unknown",
-                        outbox_id=outbox_id,
-                        channel=delivery_ctx.channel,
-                        chat_id=delivery_ctx.chat_id,
-                        reason=result.error_code or "delivery_unknown",
-                    )
-                    return {"status": "unknown", "outbox_id": outbox_id}
-                if not result.ok:
-                    if result.retryable:
-                        state = self.store.mark_outbox_retry(  # type: ignore[attr-defined]
-                            outbox_id,
-                            error=result.error_code or "delivery_failed",
-                            max_attempts=self.max_attempts,
-                            max_backoff_s=self.max_backoff_s,
-                        )
-                        return {"status": state, "outbox_id": outbox_id}
-                    self.store.mark_outbox_dead(  # type: ignore[attr-defined]
-                        outbox_id, error=result.error_code or "delivery_rejected"
-                    )
-                    return {"status": "dead", "outbox_id": outbox_id}
+            if isinstance(result, DeliveryOutcome) and not result.ok:
+                return self._complete_outcome(outbox_id, result, delivery_ctx)
             self._audit(
                 "cp.route.outbox.selected",
                 outbox_id=outbox_id,
@@ -115,6 +91,62 @@ class OutboxWorker:
                     reason="max_attempts_exceeded",
                 )
             return {"status": state, "outbox_id": outbox_id, "error": str(exc)}
+
+    def _complete_outcome(
+        self,
+        outbox_id: str,
+        result: DeliveryOutcome,
+        delivery_ctx: DeliveryContext,
+    ) -> dict[str, Any] | None:
+        error_code = result.error_code or "delivery_unknown"
+        if result.unknown:
+            self.store.mark_outbox_unknown(  # type: ignore[attr-defined]
+                outbox_id, error=error_code
+            )
+            self._audit(
+                "cp.delivery.unknown",
+                outbox_id=outbox_id,
+                channel=delivery_ctx.channel,
+                chat_id=delivery_ctx.chat_id,
+                reason=error_code,
+                completed_chunks=result.completed_chunks,
+            )
+            return {"status": "unknown", "outbox_id": outbox_id}
+        if not result.ok:
+            self._audit(
+                "cp.delivery.failed",
+                outbox_id=outbox_id,
+                channel=delivery_ctx.channel,
+                chat_id=delivery_ctx.chat_id,
+                reason=error_code,
+                completed_chunks=result.completed_chunks,
+            )
+            if result.retryable:
+                state = self.store.mark_outbox_retry(  # type: ignore[attr-defined]
+                    outbox_id,
+                    error=error_code,
+                    max_attempts=self.max_attempts,
+                    max_backoff_s=self.max_backoff_s,
+                )
+                if state == "dead":
+                    self._audit(
+                        "cp.outbox.deadletter",
+                        outbox_id=outbox_id,
+                        error=error_code,
+                        reason="max_attempts_exceeded",
+                    )
+                return {"status": state, "outbox_id": outbox_id}
+            self.store.mark_outbox_dead(  # type: ignore[attr-defined]
+                outbox_id, error=error_code
+            )
+            self._audit(
+                "cp.outbox.deadletter",
+                outbox_id=outbox_id,
+                error=error_code,
+                reason="delivery_rejected",
+            )
+            return {"status": "dead", "outbox_id": outbox_id}
+        return None
 
     def _deliver(
         self,

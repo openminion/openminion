@@ -13,3 +13,4 @@ class DeliveryOutcome:
     unknown: bool = False
     retryable: bool = False
     error_code: str = ""
+    completed_chunks: int = 0

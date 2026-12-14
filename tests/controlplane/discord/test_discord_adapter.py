@@ -27,6 +27,7 @@ from openminion.modules.controlplane.channels.discord.delivery import (
     split_text,
 )
 from openminion.modules.controlplane.channels.discord.models import (
+    DiscordDeliveryResult,
     DiscordInboundEnvelope,
 )
 from openminion.modules.controlplane.channels.discord.normalization import (
@@ -520,81 +521,6 @@ def test_delivery_preserves_canonical_outbox_identity(tmp_path: Path) -> None:
     state.close()
 
 
-class _UnknownChannel:
-    contract_version = "1"
-    channel_id = "discord"
-
-    def deliver(self, payload: object, ctx: object) -> object:
-        del payload, ctx
-        from openminion.modules.controlplane.channels.discord.models import (
-            DiscordDeliveryResult,
-        )
-
-        return DiscordDeliveryResult(ok=False, unknown=True)
-
-
-class _OutboxStore:
-    def __init__(self) -> None:
-        self.retried: list[str] = []
-        self.sent: list[str] = []
-
-    def claim_outbox(self, *, lock_owner: str) -> dict[str, object]:
-        del lock_owner
-        return {
-            "outbox_id": "canonical-1",
-            "channel": "discord",
-            "chat_id": "c1",
-            "thread_id": None,
-            "reply_to": None,
-            "payload_json": '{"text": "hello"}',
-        }
-
-    def mark_outbox_retry(
-        self, outbox_id: str, *, error: str, max_attempts: int, max_backoff_s: int
-    ) -> str:
-        del error, max_attempts, max_backoff_s
-        self.retried.append(outbox_id)
-        return "dead"
-
-    def mark_outbox_sent(self, outbox_id: str) -> None:
-        self.sent.append(outbox_id)
-
-
-class _Registry:
-    contract_version = "v1"
-
-    def register(self, adapter: object) -> None:
-        del adapter
-
-    def get(self, channel_id: str) -> object:
-        del channel_id
-        return _UnknownChannel()
-
-    def start_all(self) -> dict[str, object]:
-        return {}
-
-    def stop_all(self) -> dict[str, object]:
-        return {}
-
-    def health(self) -> dict[str, object]:
-        return {}
-
-    def list(self) -> list[str]:
-        return ["discord"]
-
-
-def test_outbox_worker_does_not_mark_unknown_delivery_sent() -> None:
-    from openminion.modules.controlplane.runtime.worker.outbox import OutboxWorker
-
-    store = _OutboxStore()
-    worker = OutboxWorker(store=store, registry=_Registry(), max_attempts=1)
-    result = worker.run_once()
-    assert result is not None
-    assert result["status"] == "dead"
-    assert store.retried == ["canonical-1"]
-    assert store.sent == []
-
-
 def test_real_outbox_store_persists_unknown_and_healthy_neighbor(
     tmp_path: Path,
 ) -> None:
@@ -625,6 +551,15 @@ def test_real_outbox_store_persists_unknown_and_healthy_neighbor(
         def health(self) -> dict[str, Any]:
             return {"ok": True}
 
+    class _Audit:
+        def __init__(self) -> None:
+            self.events: list[str] = []
+
+        def log(self, event: str, **payload: Any) -> None:
+            del payload
+            self.events.append(event)
+
+    audit = _Audit()
     store = SQLiteControlPlaneStore(str(tmp_path / "controlplane.db"))
     channel = OutcomeChannel()
     registry = ChannelRegistry()
@@ -632,13 +567,13 @@ def test_real_outbox_store_persists_unknown_and_healthy_neighbor(
     unknown_id = store.enqueue_outbox(
         channel="discord", chat_id="c1", payload={"text": "a"}
     )
-    channel.outcome = __import__(
-        "openminion.modules.controlplane.channels.discord.models",
-        fromlist=["DiscordDeliveryResult"],
-    ).DiscordDeliveryResult(ok=False, unknown=True, error_code="http_503")
-    worker = OutboxWorker(store=store, registry=registry)
+    channel.outcome = DiscordDeliveryResult(
+        ok=False, unknown=True, error_code="http_503"
+    )
+    worker = OutboxWorker(store=store, registry=registry, audit_logger=audit)
     result = worker.run_once()
     assert result is not None and result["status"] == "unknown"
+    assert "cp.delivery.unknown" in audit.events
     row = store.get_outbox(unknown_id)
     assert row is not None
     assert row["status"] == "unknown"
@@ -647,15 +582,25 @@ def test_real_outbox_store_persists_unknown_and_healthy_neighbor(
     healthy_id = store.enqueue_outbox(
         channel="discord", chat_id="c1", payload={"text": "b"}
     )
-    channel.outcome = __import__(
-        "openminion.modules.controlplane.channels.discord.models",
-        fromlist=["DiscordDeliveryResult"],
-    ).DiscordDeliveryResult(ok=True, message_id="m2")
+    channel.outcome = DiscordDeliveryResult(ok=True, message_id="m2")
     result = worker.run_once()
     assert result is not None and result["status"] == "sent"
     healthy = store.get_outbox(healthy_id)
     assert healthy is not None
     assert healthy["status"] == "sent"
+    dead_id = store.enqueue_outbox(
+        channel="discord", chat_id="c1", payload={"text": "c"}
+    )
+    channel.outcome = DiscordDeliveryResult(
+        ok=False, retryable=False, error_code="http_403"
+    )
+    result = worker.run_once()
+    assert result is not None and result["status"] == "dead"
+    dead = store.get_outbox(dead_id)
+    assert dead is not None
+    assert dead["status"] == "dead"
+    assert "cp.delivery.failed" in audit.events
+    assert "cp.outbox.deadletter" in audit.events
     store.close()
 
 
@@ -687,3 +632,159 @@ def test_delivery_distinguishes_rejection_rate_limit_and_unknown() -> None:
     assert rate.unknown is False
     assert rate.retryable is True
     assert rate.error_code == "rate_limited"
+
+
+def test_delivery_treats_timeout_as_unknown_not_rejection() -> None:
+    client = FakeClient()
+
+    def timed_out(
+        channel_id: str, text: str, *, reply_to: str | None = None
+    ) -> dict[str, Any]:
+        del channel_id, text, reply_to
+        raise TimeoutError("gateway future timed out")
+
+    client.send_message = timed_out  # type: ignore[method-assign]
+    result = DiscordDeliveryService(client=client).deliver(
+        {"text": "hello"}, {"channel_id": "c1"}
+    )
+    assert result.ok is False
+    assert result.unknown is True
+    assert result.error_code == "transport"
+
+
+def test_partial_two_chunk_rate_limit_is_not_replayed(tmp_path: Path) -> None:
+    from openminion.modules.controlplane.interfaces import (
+        CONTROLPLANE_INTERFACE_VERSION,
+    )
+    from openminion.modules.controlplane.runtime.channels import ChannelRegistry
+    from openminion.modules.controlplane.runtime.worker.outbox import OutboxWorker
+    from openminion.modules.controlplane.storage.sqlite import SQLiteControlPlaneStore
+
+    calls: list[str] = []
+    client = FakeClient()
+
+    def send(
+        channel_id: str, text: str, *, reply_to: str | None = None
+    ) -> dict[str, Any]:
+        del channel_id, reply_to
+        calls.append(text)
+        if text == "b" * 10:
+            raise DiscordTransportError(429, retry_after=0.0)
+        return {"message_id": "m-first"}
+
+    client.send_message = send  # type: ignore[method-assign]
+    service = DiscordDeliveryService(client=client, sleep_fn=lambda _: None)
+
+    class DeliveryChannel:
+        contract_version = CONTROLPLANE_INTERFACE_VERSION
+        channel_id = "discord"
+
+        def start(self, stop_event: Any | None = None) -> None:
+            del stop_event
+
+        def stop(self) -> None:
+            return None
+
+        def deliver(self, payload: dict[str, Any], ctx: Any) -> Any:
+            return service.deliver(payload, ctx)
+
+        def health(self) -> dict[str, Any]:
+            return {"ok": True}
+
+    class _Audit:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, dict[str, Any]]] = []
+
+        def log(self, event: str, **payload: Any) -> None:
+            self.events.append((event, payload))
+
+    audit = _Audit()
+    store = SQLiteControlPlaneStore(str(tmp_path / "partial.db"))
+    registry = ChannelRegistry()
+    registry.register(DeliveryChannel())
+    outbox_id = store.enqueue_outbox(
+        channel="discord", chat_id="c1", payload={"text": "a" * 2000 + "b" * 10}
+    )
+    worker = OutboxWorker(
+        store=store, registry=registry, max_attempts=3, audit_logger=audit
+    )
+    result = worker.run_once()
+    assert result is not None and result["status"] == "unknown"
+    row = store.get_outbox(outbox_id)
+    assert row is not None
+    assert row["status"] == "unknown"
+    assert "partial_after_1_chunks:rate_limited" in str(row["last_error"])
+    assert calls == ["a" * 2000, "b" * 10, "b" * 10, "b" * 10]
+    unknown_events = [e for e in audit.events if e[0] == "cp.delivery.unknown"]
+    assert unknown_events
+    assert unknown_events[0][1]["completed_chunks"] == 1
+    assert unknown_events[0][1]["reason"] == "partial_after_1_chunks:rate_limited"
+    assert worker.run_once() is None
+    store.close()
+
+
+def test_sdk_future_timeout_is_ambiguous_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openminion.modules.controlplane.channels.discord import sdk_client
+    from openminion.modules.controlplane.channels.discord.sdk_client import (
+        DiscordSdkClient,
+    )
+
+    class _Future:
+        def result(self, timeout: int) -> dict[str, Any]:
+            del timeout
+            raise TimeoutError("future timed out")
+
+    def fake_run(coro: Any, loop: Any) -> _Future:
+        del loop
+        coro.close()
+        return _Future()
+
+    class _Discord:
+        HTTPException = RuntimeError
+
+    monkeypatch.setattr(sdk_client.asyncio, "run_coroutine_threadsafe", fake_run)
+    client = object.__new__(DiscordSdkClient)
+    client._loop = object()
+    client._discord = _Discord()
+    with pytest.raises(DiscordTransportError) as captured:
+        client.send_message("1", "hello")
+    assert captured.value.status == 0
+    assert captured.value.unknown is True
+
+
+def test_foreground_runtime_surfaces_listener_failure_and_stops() -> None:
+    from openminion.cli.commands.channel_discord import DiscordForegroundRuntime
+    from openminion.services.runtime.channel_supervisor import (
+        ChannelRuntimeSupervisor,
+    )
+
+    class FailingAdapter:
+        stopped = False
+
+        def start(self, stop_event: Any | None = None) -> None:
+            del stop_event
+            raise RuntimeError("listener failed")
+
+        def stop(self) -> None:
+            self.stopped = True
+
+    class Channels:
+        def __init__(self) -> None:
+            self.adapter = FailingAdapter()
+
+        def names(self) -> list[str]:
+            return ["discord"]
+
+        def get(self, channel_id: str) -> Any:
+            del channel_id
+            return self.adapter
+
+    channels = Channels()
+    supervisor = ChannelRuntimeSupervisor(channels=channels, channel_ids=["discord"])
+    runtime = DiscordForegroundRuntime(supervisor=supervisor)
+    with pytest.raises(RuntimeError, match="listener failed"):
+        runtime.start()
+    runtime.stop()
+    assert channels.adapter.stopped is True

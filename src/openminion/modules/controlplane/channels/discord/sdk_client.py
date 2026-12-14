@@ -169,6 +169,7 @@ class DiscordSdkClient:
                 status=status,
                 retry_after=float(retry_after) if retry_after is not None else None,
                 message=str(exc),
+                unknown=isinstance(exc, TimeoutError),
             ) from exc
 
     def close(self) -> None:

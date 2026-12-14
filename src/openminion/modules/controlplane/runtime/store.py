@@ -458,6 +458,32 @@ class InMemoryControlPlaneStore:
                     }
                 )
 
+    def mark_outbox_unknown(
+        self, outbox_id: str, *, error: str = "delivery_unknown"
+    ) -> None:
+        with self._lock:
+            if outbox_id in self._outbox:
+                self._outbox[outbox_id].update(
+                    {
+                        "status": "unknown",
+                        "last_error": error[:2000],
+                        "lock_owner": None,
+                        "locked_at": None,
+                    }
+                )
+
+    def mark_outbox_dead(self, outbox_id: str, *, error: str) -> None:
+        with self._lock:
+            if outbox_id in self._outbox:
+                self._outbox[outbox_id].update(
+                    {
+                        "status": "dead",
+                        "last_error": error[:2000],
+                        "lock_owner": None,
+                        "locked_at": None,
+                    }
+                )
+
     def mark_outbox_retry(
         self,
         outbox_id: str,
