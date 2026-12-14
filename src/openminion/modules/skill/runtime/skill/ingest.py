@@ -709,10 +709,7 @@ class SkillIngestMixin:
                 )
             )
 
-        has_verification = bool(
-            package.verification_rules
-            or (package.recipe and package.recipe.verification)
-        )
+        has_verification = package.has_verification()
 
         if package.risk_class in HIGH_RISK_CLASSES and not has_verification:
             issues.append(

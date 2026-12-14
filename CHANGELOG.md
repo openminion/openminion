@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- The `operator_admission_command` returned by `skill.ingest` and
+  `skill.ingest_url` now includes the `--verification-*` evidence flags when the
+  staged skill declares no verification, so the printed command no longer fails
+  admission with `status.requires_verification` (Refs #1159).
+
 - Documented how Cortensor Router session ids resolve from configuration and
   that the doctor session check does not establish session ownership or
   reachability. Session behavior is unchanged (Refs #1133).

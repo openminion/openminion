@@ -223,6 +223,7 @@ def test_skill_ingest_pending_version_does_not_render_snippet(caplog) -> None:
             "admission_state": "pending",
             "active_version_hash": None,
         },
+        get_skill=lambda *_args: SimpleNamespace(has_verification=lambda: True),
         render_snippet=_render_snippet_boom,
     )
     ctx = SimpleNamespace(skill_api=api, agent_id="agent-a")

@@ -137,7 +137,7 @@ def _h_skill_ingest(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
         )
 
     admission_command = operator_admission_command(
-        skill_id=skill_id, version_hash=version_hash, lifecycle=lifecycle
+        skill, skill_id=skill_id, version_hash=version_hash, lifecycle=lifecycle
     )
     snippet = ""
     snippet_hash = ""

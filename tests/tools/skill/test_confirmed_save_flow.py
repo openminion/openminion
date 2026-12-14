@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import argparse
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from openminion.cli.commands.skill_admission import (
+    register_skill_admission_subcommands,
+    skill_verification_evidence_from_args,
+)
 from openminion.modules.brain.adapters.tool import ToolAdapter
 from openminion.modules.skill.config import SkillConfig
 from openminion.modules.skill.errors import SkillError
@@ -45,6 +51,9 @@ class _FakeSkill:
 
     def get_skill_version_state(self, **kwargs: Any) -> dict[str, str | None]:
         return {"admission_state": "pending", "active_version_hash": None}
+
+    def get_skill(self, *_args: Any) -> SimpleNamespace:
+        return SimpleNamespace(has_verification=lambda: True)
 
     def render_snippet(self, **kwargs: Any) -> tuple[str, str]:
         return "snippet", "snippet-hash"
@@ -438,3 +447,65 @@ def test_missing_canonical_stage_fails_without_success_event(
 
     assert excinfo.value.code == "INGEST_NOT_DURABLE"
     assert not any(name == "skill.ingested" for name, _payload in events)
+
+
+def _run_printed_admission_command(skill: Skill, command: str) -> dict[str, Any]:
+    parser = argparse.ArgumentParser(prog="openminion skill")
+    register_skill_admission_subcommands(
+        parser.add_subparsers(),
+        handler=lambda *_args, **_kwargs: 0,
+        add_config_arg=lambda _parser: None,
+    )
+    argv = shlex.split(command)
+    assert argv[:3] == ["openminion", "skill", "admit"]
+    args = parser.parse_args(argv[2:])
+    expected = str(args.expected_active_version_hash)
+    return skill.admit_skill_version(
+        skill_id=args.skill_id,
+        version_hash=args.version_hash,
+        expected_active_version_hash=None if expected == "none" else expected,
+        target_status=args.target_status,
+        reason=args.reason,
+        authority=SkillIngestAuthority.local_operator(
+            surface="cli.skill.admit", principal_id="local:test"
+        ),
+        verification_evidence=skill_verification_evidence_from_args(args),
+    )
+
+
+@pytest.mark.parametrize("with_verification", [True, False])
+def test_printed_admission_command_admits_the_staged_version(
+    tmp_path: Path, with_verification: bool
+) -> None:
+    markdown = (
+        _MARKDOWN
+        if with_verification
+        else _MARKDOWN.split("# Verification")[0].rstrip() + "\n"
+    )
+    events: list[tuple[str, dict[str, Any]]] = []
+    skill = _skill(tmp_path, events)
+    try:
+        staged = _h_skill_ingest(
+            {"name": "Confirmed Save", "markdown": markdown},
+            SimpleNamespace(skill_api=skill, agent_id="agent-a"),
+        )
+        command = staged["operator_admission_command"]
+        if not with_verification:
+            assert "--verification-result passed" in command
+            command = command.replace("<check>", "focused-tests").replace(
+                "<evidence-ref>", "ci:run-1"
+            )
+        else:
+            assert "--verification-" not in command
+        admitted = _run_printed_admission_command(skill, command)
+        state = skill.get_skill_version_state(
+            skill_id=staged["skill_id"], version_hash=staged["version_hash"]
+        )
+    finally:
+        skill.close()
+
+    assert admitted["active_version_hash"] == staged["version_hash"]
+    assert state == {
+        "admission_state": "admitted",
+        "active_version_hash": staged["version_hash"],
+    }

@@ -391,7 +391,7 @@ def ingest_skill_url(
         }
 
     admission_command = operator_admission_command(
-        skill_id=skill_id, version_hash=version_hash, lifecycle=lifecycle
+        skill_api, skill_id=skill_id, version_hash=version_hash, lifecycle=lifecycle
     )
     snippet, snippet_hash = _render_active_snippet(
         skill_api,
@@ -451,16 +451,22 @@ def _unsafe_ingest_result(
 
 
 def operator_admission_command(
-    *, skill_id: str, version_hash: str, lifecycle: dict[str, Any]
+    skill_api: Any, *, skill_id: str, version_hash: str, lifecycle: dict[str, Any]
 ) -> str | None:
     if lifecycle["admission_state"] != "pending":
         return None
-    return (
+    command = (
         "openminion skill admit "
         f"--skill-id {skill_id} --version-hash {version_hash} "
         f"--expected-active-version-hash {lifecycle['active_version_hash'] or 'none'} "
         '--target-status verified --reason "Reviewed and approved staged skill"'
     )
+    if not skill_api.get_skill(skill_id, version_hash).has_verification():
+        command += (
+            ' --verification-check "<check>" --verification-result passed'
+            ' --verification-evidence-ref "<evidence-ref>"'
+        )
+    return command
 
 
 def _render_active_snippet(
