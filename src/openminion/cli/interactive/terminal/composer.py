@@ -1,4 +1,4 @@
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 import logging
 import os
 from pathlib import Path
@@ -12,7 +12,7 @@ from typing import Any
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import run_in_terminal
 from prompt_toolkit.application.current import get_app
-from prompt_toolkit.completion import Completer, Completion, PathCompleter
+from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, is_done
 from prompt_toolkit.formatted_text import ANSI, FormattedText, to_formatted_text
@@ -250,6 +250,48 @@ def _use_click_only_mouse_tracking(session: PromptSession[str]) -> None:
     setattr(output, "enable_mouse_support", enable_click_support)
 
 
+class _WorkspacePathCompleter(Completer):
+    """List files only under configured workspace roots, as relative paths."""
+
+    def __init__(self, roots: Iterable[Path], *, limit: int = 50) -> None:
+        self._roots = tuple(root.expanduser().resolve(strict=False) for root in roots)
+        self._limit = limit
+
+    def get_completions(
+        self, document: Any, complete_event: Any
+    ) -> Iterator[Completion]:
+        del complete_event
+        typed = document.text
+        if typed.startswith(("/", "~")) or ".." in Path(typed).parts:
+            return
+        needle = typed.removeprefix("./")
+        seen: set[str] = set()
+        for root in self._roots:
+            pattern = f"{needle}*" if needle else "*"
+            try:
+                matches = sorted(root.glob(pattern))
+            except (OSError, ValueError):
+                continue
+            for path in matches:
+                try:
+                    relative = path.relative_to(root).as_posix()
+                except ValueError:
+                    continue
+                if relative in seen:
+                    continue
+                seen.add(relative)
+                display = relative + ("/" if path.is_dir() else "")
+                replacement = f'"{display}"' if " " in display else display
+                yield Completion(
+                    replacement,
+                    start_position=-len(typed),
+                    display=display,
+                    display_meta="dir" if path.is_dir() else "file",
+                )
+                if len(seen) >= self._limit:
+                    return
+
+
 class _SlashAndAtCompleter(Completer):
     """Completer that fires on `/` (slash commands) or `@` (paths)."""
 
@@ -287,7 +329,11 @@ class _SlashAndAtCompleter(Completer):
                     )
             return
         at_pos = text.rfind("@")
-        if at_pos >= 0 and self._path_completer is not None:
+        if (
+            at_pos >= 0
+            and (at_pos == 0 or text[at_pos - 1].isspace())
+            and self._path_completer is not None
+        ):
             from prompt_toolkit.document import Document
 
             sub_doc = Document(text=text[at_pos + 1 :])
@@ -298,6 +344,17 @@ class _SlashAndAtCompleter(Completer):
                     display=c.display,
                     display_meta=c.display_meta,
                 )
+
+
+def _build_completer(
+    slash_commands: Iterable[str],
+    working_dir: str | None,
+    workspace_roots: Iterable[Path],
+) -> _SlashAndAtCompleter:
+    roots = list(workspace_roots) or (
+        [Path(working_dir)] if working_dir else [Path.cwd()]
+    )
+    return _SlashAndAtCompleter(slash_commands, _WorkspacePathCompleter(roots))
 
 
 class TerminalComposer:
@@ -316,6 +373,7 @@ class TerminalComposer:
         editor_command: str = "",
         on_editor_error: Callable[[str], None] | None = None,
         working_dir: str | None = None,
+        workspace_roots: Iterable[Path] = (),
         animation: AnimationResolution | None = None,
         progress: str = "full",
         color: bool | None = None,
@@ -325,8 +383,7 @@ class TerminalComposer:
         self._on_editor_error = on_editor_error
         self._next_draft: str | None = None
         self.image_paths: list[str] = []
-        path = PathCompleter(only_directories=False)
-        self._completer = _SlashAndAtCompleter(slash_commands, path)
+        self._completer = _build_completer(slash_commands, working_dir, workspace_roots)
         self._is_resumed = False
         self._disabled = False
         self._busy = False

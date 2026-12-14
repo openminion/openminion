@@ -15,6 +15,10 @@ except ImportError:  # pragma: no cover - POSIX-only terminal interrupt support.
 from rich.console import Console
 from rich.text import Text
 from openminion.cli.presentation.animation import AnimationResolution
+from .mention_submit import (
+    prepare_submission as _prepare_submission,
+    workspace_roots_for as _workspace_roots_for,
+)
 from openminion.cli.presentation.models import ChatMessage, MessageKind
 from openminion.cli.presentation.queue import (
     is_queue_command,
@@ -67,10 +71,10 @@ from .session_paths import (
 )
 from .slash_output import (
     PROMPT_SAFE_OUTPUT_SLASHES,
-    copy_latest_message as _copy_latest_message,
     handle_prompt_safe_output_slash,
 )
 from .actions import (
+    _build_ctrl_o_handler,
     _handle_slash,
     _run_shell_escape,
     _SLASH_COMMANDS,
@@ -137,15 +141,6 @@ def run_terminal_focus(
         return 0
 
 
-def _build_ctrl_o_handler(
-    *, transcript: TerminalTranscript, console: Console
-) -> Callable[[], None]:
-    def _handle_ctrl_o() -> None:
-        _copy_latest_message(transcript, console)
-
-    return _handle_ctrl_o
-
-
 async def _handle_slash_input(
     text: str,
     *,
@@ -159,19 +154,16 @@ async def _handle_slash_input(
     approval_callback: Callable[..., Any] | None = None,
 ) -> bool:
     """Dispatch a slash command and return whether the shell should exit."""
-
     help_output = contextual_slash_help(text, custom_commands, width=console.width)
     if help_output is not None:
         transcript.push_message(
             ChatMessage(kind=MessageKind.SYSTEM, sender="system", body=help_output)
         )
         return False
-
     text = canonical_slash_command(text)
     parts = text.split(maxsplit=1)
     cmd_name = parts[0]
     slash_arg = parts[1] if len(parts) > 1 else ""
-
     if cmd_name in _SLASH_COMMANDS:
         if cmd_name in PROMPT_SAFE_OUTPUT_SLASHES:
             return await handle_prompt_safe_output_slash(
@@ -610,11 +602,21 @@ class _TerminalFocusLoop:
                 )
                 self.start_read_task()
                 return None
+            expanded, mention_error = _prepare_submission(
+                text,
+                runtime=self.runtime,
+                working_dir=self.working_dir,
+                transcript=self.transcript,
+            )
+            if expanded is None:
+                self._push_system_message(mention_error)
+                self.start_read_task()
+                return None
             self.transcript.push_message(
                 ChatMessage(kind=MessageKind.USER, sender="you", body=text),
                 render=False,
             )
-            await self.start_turn(text, image_paths=list(self.composer.image_paths))
+            await self.start_turn(expanded, image_paths=list(self.composer.image_paths))
         except KeyboardInterrupt:
             if await _confirm_terminal_exit(console=self.console, overlay=self.overlay):
                 self.console.print(
@@ -751,6 +753,7 @@ async def _run_terminal_focus_async(
             Text(f"(editor: {message})", style=token_rich_style(StyleToken.ERROR))
         ),
         working_dir=working_dir,
+        workspace_roots=_workspace_roots_for(runtime, working_dir),
         animation=animation,
         progress=progress,
     )
