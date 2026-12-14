@@ -281,9 +281,11 @@ same session. The runner is registered with the channel supervisor, so inbound
 receipts are enqueued through the existing controlplane inbox/outbox owner and
 processed by its workers; there is no second receipt table in the adapter.
 Outbound text is split and mention-safe; unknown sends are persisted and never
-retried automatically on 5xx. Media downloads, reactions, approvals,
-slash-command expansion, voice, stage/forum channels, sharding, HTTP
-interactions and multi-tenant operation are later slices.
+retried automatically on 5xx. A guild-scoped `/openminion` command group maps
+`pair`, `status`, `new`, `stop` and `help` interactions to the existing
+controlplane command/inbox path; the interaction is deferred before enqueue.
+Media downloads, reactions, approvals, voice, stage/forum channels, sharding,
+HTTP interactions and multi-tenant operation are later slices.
 
 ## Example surfaces
 

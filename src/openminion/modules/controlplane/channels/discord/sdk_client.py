@@ -16,9 +16,29 @@ from openminion.modules.controlplane.channels.discord.delivery import (
 )
 
 
+def _interaction_event(interaction: Any) -> dict[str, Any]:
+    return {
+        "t": "INTERACTION_CREATE",
+        "d": {
+            "id": str(interaction.id),
+            "token": str(interaction.token),
+            "type": int(interaction.type),
+            "channel_id": str(interaction.channel_id or ""),
+            "guild_id": str(interaction.guild_id or ""),
+            "member": {"user": {"id": str(interaction.user.id)}},
+            "data": dict(interaction.data or {}),
+        },
+    }
+
+
 class DiscordSdkClient:
     def __init__(
-        self, *, token: str, application_id: str = "", request_members: bool = False
+        self,
+        *,
+        token: str,
+        application_id: str = "",
+        request_members: bool = False,
+        guild_ids: tuple[str, ...] = (),
     ) -> None:
         try:
             import discord
@@ -32,6 +52,9 @@ class DiscordSdkClient:
             intents.members = True
         self._discord = discord
         self._client = discord.Client(intents=intents, application_id=None)
+        self._guild_ids = guild_ids
+        self._tree = discord.app_commands.CommandTree(self._client)
+        self._register_commands(discord)
         self._token = token
         self._queue: queue.Queue[dict[str, Any]] = queue.Queue()
         self._loop = asyncio.new_event_loop()
@@ -40,12 +63,27 @@ class DiscordSdkClient:
         self._bot_user_id: str | None = None
         self._connected = False
         self._connection_error: str | None = None
+        self._startup_error: str | None = None
+        self._interactions: dict[str, Any] = {}
 
         @self._client.event  # type: ignore[untyped-decorator]
         async def on_ready() -> None:
             self._connected = True
             self._bot_user_id = str(self._client.user.id) if self._client.user else None
+            try:
+                for guild_id in self._guild_ids:
+                    guild = discord.Object(id=int(guild_id))
+                    self._tree.add_command(self._group, guild=guild)
+                    await self._tree.sync(guild=guild)
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._startup_error = f"slash command registration failed: {exc}"
+                self._connected = False
             self._ready.set()
+
+        @self._client.event  # type: ignore[untyped-decorator]
+        async def on_interaction(interaction: Any) -> None:
+            self._interactions[str(interaction.id)] = interaction
+            self._queue.put(_interaction_event(interaction))
 
         @self._client.event  # type: ignore[untyped-decorator]
         async def on_message(message: Any) -> None:
@@ -81,6 +119,35 @@ class DiscordSdkClient:
                     },
                 }
             )
+
+    def _register_commands(self, discord: Any) -> None:
+        group = discord.app_commands.Group(
+            name="openminion", description="OpenMinion session control"
+        )
+
+        async def _pair(interaction: Any, code: str) -> None:
+            del interaction, code
+
+        async def _noop(interaction: Any) -> None:
+            del interaction
+
+        group.add_command(
+            discord.app_commands.Command(
+                name="pair", description="Pair this Discord account", callback=_pair
+            )
+        )
+        for name, description in (
+            ("status", "Show connection status"),
+            ("new", "Start a new session"),
+            ("stop", "Stop the active profile"),
+            ("help", "Show commands"),
+        ):
+            group.add_command(
+                discord.app_commands.Command(
+                    name=name, description=description, callback=_noop
+                )
+            )
+        self._group = group
 
     @property
     def message_content_intent(self) -> bool:
@@ -166,6 +233,8 @@ class DiscordSdkClient:
             if self._thread is not None:
                 self._thread.join(timeout=5)
             raise DiscordStartupError(self._connection_error)
+        if self._startup_error:
+            raise DiscordStartupError(self._startup_error)
 
     def recv(self, timeout: float = 1.0) -> dict[str, Any] | None:
         try:
@@ -215,7 +284,64 @@ class DiscordSdkClient:
                 unknown=isinstance(exc, TimeoutError),
             ) from exc
 
+    def defer_interaction(self, interaction_id: str, token: str) -> None:
+        del token
+        interaction = self._interactions.get(str(interaction_id))
+        if interaction is None:
+            raise DiscordTransportError(
+                status=0, message="interaction is not cached", unknown=True
+            )
+
+        async def _defer() -> None:
+            await interaction.response.defer(thinking=True)
+
+        try:
+            asyncio.run_coroutine_threadsafe(_defer(), self._loop).result(10)
+        except (
+            self._discord.HTTPException,
+            OSError,
+            RuntimeError,
+            TimeoutError,
+            ValueError,
+        ) as exc:
+            self._interactions.pop(str(interaction_id), None)
+            raise DiscordTransportError(
+                status=0, message=str(exc), unknown=True
+            ) from exc
+
+    def send_interaction_followup(
+        self, interaction_id: str, token: str, text: str
+    ) -> None:
+        del token
+        interaction = self._interactions.get(str(interaction_id))
+        if interaction is None:
+            raise DiscordTransportError(
+                status=0, message="interaction is not cached", unknown=True
+            )
+
+        async def _followup() -> None:
+            await interaction.followup.send(content=text)
+
+        try:
+            asyncio.run_coroutine_threadsafe(_followup(), self._loop).result(10)
+        except (
+            self._discord.HTTPException,
+            OSError,
+            RuntimeError,
+            TimeoutError,
+            ValueError,
+        ) as exc:
+            raise DiscordTransportError(
+                status=0, message=str(exc), unknown=True
+            ) from exc
+        finally:
+            self._interactions.pop(str(interaction_id), None)
+
+    def discard_interaction(self, interaction_id: str) -> None:
+        self._interactions.pop(str(interaction_id), None)
+
     def close(self) -> None:
+        self._interactions.clear()
         loop = self._loop
         if loop.is_closed():
             return

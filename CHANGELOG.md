@@ -27,6 +27,10 @@ This file tracks package-facing release notes for `openminion`.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
 
+- Add guild-scoped `/openminion pair|status|new|stop|help` interactions to
+  the Discord text adapter, deferred and routed through the existing
+  controlplane command/inbox path (Refs #1145).
+
 
 - Add the first text-only Discord Gateway adapter slice with an optional
   `openminion[discord]` extra, secret-referenced bot tokens, Message Content

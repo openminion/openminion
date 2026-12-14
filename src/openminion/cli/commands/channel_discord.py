@@ -75,6 +75,7 @@ def _build_runner(
         token=token,
         application_id=discord_cfg.application_id,
         request_members=discord_cfg.request_members_intent,
+        guild_ids=discord_cfg.guild_ids,
     )
     state = DiscordStateStore(discord_cfg.state_sqlite_path)
     pairing_service = ControlPlanePairingService(

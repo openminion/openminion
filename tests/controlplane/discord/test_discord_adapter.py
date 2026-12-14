@@ -48,6 +48,9 @@ class FakeClient:
         self.queue_depth = 0
         self.events: list[dict[str, Any]] = []
         self.sent: list[dict[str, Any]] = []
+        self.followups: list[dict[str, Any]] = []
+        self.discarded: list[str] = []
+        self.fail_followup = False
         self.closed = False
 
     def connect(self) -> None:
@@ -69,6 +72,16 @@ class FakeClient:
     ) -> dict[str, Any]:
         self.sent.append({"channel_id": channel_id, "text": text, "reply_to": reply_to})
         return {"message_id": f"sent-{len(self.sent)}"}
+
+    def send_interaction_followup(
+        self, interaction_id: str, token: str, text: str
+    ) -> None:
+        if self.fail_followup:
+            raise DiscordTransportError(0, unknown=True)
+        self.followups.append({"id": interaction_id, "token": token, "text": text})
+
+    def discard_interaction(self, interaction_id: str) -> None:
+        self.discarded.append(interaction_id)
 
     def close(self) -> None:
         self.closed = True
@@ -821,12 +834,38 @@ def _fake_discord_module(*, start_error: BaseException | None) -> Any:
         def default() -> Any:
             return SimpleNamespace(message_content=True, members=False)
 
+    class _Group:
+        def __init__(self, *, name: str, description: str) -> None:
+            del name, description
+            self.commands: list[Any] = []
+
+        def add_command(self, command: Any) -> None:
+            self.commands.append(command)
+
+    class _Command:
+        def __init__(self, *, name: str, description: str, callback: Any) -> None:
+            del name, description, callback
+
+    class _Tree:
+        def __init__(self, client: Any) -> None:
+            del client
+            self.synced: list[Any] = []
+            self.added: list[Any] = []
+
+        def add_command(self, command: Any, *, guild: Any = None) -> None:
+            self.added.append((command, guild))
+
+        async def sync(self, *, guild: Any = None) -> None:
+            self.synced.append(guild)
+
     return SimpleNamespace(
         Intents=Intents,
         Client=Client,
         DiscordException=DiscordException,
         HTTPException=DiscordException,
         MessageReference=SimpleNamespace,
+        Object=lambda *, id: SimpleNamespace(id=id),
+        app_commands=SimpleNamespace(CommandTree=_Tree, Group=_Group, Command=_Command),
     )
 
 
@@ -985,8 +1024,29 @@ def test_sdk_healthy_close_stops_loop_and_is_repeatable(
         def default() -> Any:
             return SimpleNamespace(message_content=True, members=False)
 
-    class DiscordException(Exception):
+    class DiscordException(Exception):  # noqa: N818 - mirrors discord.py name
         pass
+
+    class _Group:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+        def add_command(self, command: Any) -> None:
+            del command
+
+    class _Command:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+
+    class _Tree:
+        def __init__(self, client: Any) -> None:
+            del client
+
+        def add_command(self, command: Any, *, guild: Any = None) -> None:
+            del command, guild
+
+        async def sync(self, *, guild: Any = None) -> None:
+            del guild
 
     fake = SimpleNamespace(
         Intents=Intents,
@@ -994,6 +1054,8 @@ def test_sdk_healthy_close_stops_loop_and_is_repeatable(
         DiscordException=DiscordException,
         HTTPException=DiscordException,
         MessageReference=SimpleNamespace,
+        Object=lambda *, id: SimpleNamespace(id=id),
+        app_commands=SimpleNamespace(CommandTree=_Tree, Group=_Group, Command=_Command),
     )
     monkeypatch.setitem(sys.modules, "discord", fake)
     client = DiscordSdkClient(token="test")  # noqa: S106
@@ -1004,3 +1066,315 @@ def test_sdk_healthy_close_stops_loop_and_is_repeatable(
     assert client._loop.is_closed() is True
     assert client._thread is not None and not client._thread.is_alive()
     client.close()
+
+
+class SlashClient(FakeClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.deferred: list[tuple[str, str]] = []
+
+    def defer_interaction(self, interaction_id: str, token: str) -> None:
+        self.deferred.append((interaction_id, token))
+
+
+def _slash_event(
+    interaction_id: str = "i1",
+    *,
+    command: str = "status",
+    guild_id: str | None = "guild-1",
+    channel_id: str = "c1",
+    user_id: str = "user-1",
+    option: str = "",
+) -> dict[str, Any]:
+    options = [{"name": command, "type": 1}]
+    if option:
+        options[0]["options"] = [{"name": "code", "type": 3, "value": option}]
+    return {
+        "t": "INTERACTION_CREATE",
+        "d": {
+            "id": interaction_id,
+            "token": "interaction-token",
+            "type": 2,
+            "guild_id": guild_id,
+            "channel_id": channel_id,
+            "member": {"user": {"id": user_id}},
+            "data": {"name": "openminion", "options": options},
+        },
+    }
+
+
+def test_slash_normalization_and_handling(tmp_path: Path) -> None:
+    client = SlashClient()
+    runtime = FakeRuntime()
+    state = DiscordStateStore(tmp_path / "state.db")
+    pairing = FakePairing()
+    pairing.paired = True
+    store = FakeStore()
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=runtime,
+        client=client,
+        state=state,
+        store=store,
+        pairing=pairing,
+    )
+    client.events = [_slash_event("i1", command="status")]
+    runner.start(_StopAfter(client))
+    assert client.deferred == [("i1", "interaction-token")]
+    assert len(runtime.calls) == 1
+    assert client.followups[-1]["text"] == "reply to /status"
+
+
+def test_slash_rejects_empty_guild_allowlist(tmp_path: Path) -> None:
+    client = SlashClient()
+    runtime = FakeRuntime()
+    state = DiscordStateStore(tmp_path / "state.db")
+    pairing = FakePairing()
+    pairing.paired = True
+    runner = DiscordRunner(
+        config=_config(tmp_path, guild_ids=()),
+        runtime=runtime,
+        client=client,
+        state=state,
+        pairing=pairing,
+    )
+    client.events = [_slash_event("i1", guild_id="guild-1")]
+    runner.start(_StopAfter(client))
+    assert client.deferred == []
+    assert runtime.calls == []
+
+
+def test_slash_pair_uses_shared_pairing_adapter(tmp_path: Path) -> None:
+    client = SlashClient()
+    state = DiscordStateStore(tmp_path / "state.db")
+    pairing = FakePairing()
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=FakeRuntime(),
+        client=client,
+        state=state,
+        pairing=pairing,
+    )
+    client.events = [
+        _slash_event(
+            "i1", command="pair", option="CODE", guild_id=None, channel_id="dm-1"
+        )
+    ]
+    runner.start(_StopAfter(client))
+    assert pairing.paired is True
+    assert pairing.attempts
+    assert client.followups[-1]["text"] == "Paired."
+
+
+def test_slash_requires_shared_pairing_for_non_pair_commands(tmp_path: Path) -> None:
+    client = SlashClient()
+    state = DiscordStateStore(tmp_path / "state.db")
+    pairing = FakePairing()
+    store = FakeStore()
+    runtime = FakeRuntime()
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=runtime,
+        client=client,
+        state=state,
+        store=store,
+        pairing=pairing,
+    )
+    client.events = [_slash_event("i1", command="status")]
+    runner.start(_StopAfter(client))
+    assert store.inbox == {}
+    assert runtime.calls == []
+    assert client.discarded == ["i1"]
+
+
+def test_slash_dm_pairing_disabled_is_refused(tmp_path: Path) -> None:
+    client = SlashClient()
+    state = DiscordStateStore(tmp_path / "state.db")
+    pairing = FakePairing()
+    pairing.paired = True
+    store = FakeStore()
+    runner = DiscordRunner(
+        config=_config(tmp_path, dm_pairing_enabled=False),
+        runtime=FakeRuntime(),
+        client=client,
+        state=state,
+        store=store,
+        pairing=pairing,
+    )
+    client.events = [
+        _slash_event("i1", command="status", guild_id=None, channel_id="dm-1")
+    ]
+    runner.start(_StopAfter(client))
+    assert store.inbox == {}
+    assert client.deferred == []
+    assert client.discarded == ["i1"]
+
+
+def test_unrecognized_interaction_is_discarded(tmp_path: Path) -> None:
+    client = SlashClient()
+    pairing = FakePairing()
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=FakeRuntime(),
+        client=client,
+        state=DiscordStateStore(tmp_path / "state.db"),
+        store=FakeStore(),
+        pairing=pairing,
+    )
+    event = _slash_event("i9")
+    event["d"]["data"] = {"name": "other", "options": []}
+    client.events = [event]
+    runner.start(_StopAfter(client))
+    assert client.discarded == ["i9"]
+    assert client.followups == []
+
+
+def test_slash_pair_handler_failure_responds_without_crash(tmp_path: Path) -> None:
+    client = SlashClient()
+    pairing = FakePairing()
+    pairing.paired = True
+
+    class _FailingPair(FakePairing):
+        def handle_attempt(self, inbound: Any) -> str | None:
+            raise RuntimeError("pair store unavailable")
+
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=FakeRuntime(),
+        client=client,
+        state=DiscordStateStore(tmp_path / "state.db"),
+        store=FakeStore(),
+        pairing=_FailingPair(),
+    )
+    client.events = [
+        _slash_event(
+            "i2", command="pair", option="CODE", guild_id=None, channel_id="dm-1"
+        )
+    ]
+    runner.start(_StopAfter(client))
+    assert client.followups[-1]["text"] == "Pairing failed. Try again."
+
+
+def test_slash_followup_failure_is_reported_not_retried(tmp_path: Path) -> None:
+    client = SlashClient()
+    client.fail_followup = True
+    pairing = FakePairing()
+    pairing.paired = True
+    runtime = FakeRuntime()
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=runtime,
+        client=client,
+        state=DiscordStateStore(tmp_path / "state.db"),
+        store=FakeStore(),
+        pairing=pairing,
+    )
+    client.events = [_slash_event("i3", command="status")]
+    runner.start(_StopAfter(client))
+    assert len(runtime.calls) == 1
+    assert client.followups == []
+
+
+def _sdk_with_interaction(monkeypatch: pytest.MonkeyPatch, interaction: Any) -> Any:
+    import asyncio
+    from types import SimpleNamespace
+
+    from openminion.modules.controlplane.channels.discord import sdk_client
+    from openminion.modules.controlplane.channels.discord.sdk_client import (
+        DiscordSdkClient,
+    )
+
+    class HTTPException(Exception):  # noqa: N818 - mirrors discord.py name
+        pass
+
+    class _Done:
+        def __init__(self, error: BaseException | None) -> None:
+            self._error = error
+
+        def result(self, timeout: int) -> None:
+            del timeout
+            if self._error is not None:
+                raise self._error
+
+    def fake_run(coro: Any, loop: Any) -> _Done:
+        del loop
+        try:
+            asyncio.run(coro)
+        except BaseException as exc:  # noqa: BLE001 - captures SDK coroutine result
+            return _Done(exc)
+        return _Done(None)
+
+    monkeypatch.setattr(sdk_client.asyncio, "run_coroutine_threadsafe", fake_run)
+    client = object.__new__(DiscordSdkClient)
+    client._discord = SimpleNamespace(HTTPException=HTTPException)
+    client._loop = object()
+    client._interactions = {"i1": interaction}
+    return client
+
+
+def test_sdk_interaction_http_failures_raise_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    client = _sdk_with_interaction(monkeypatch, None)
+    http_error = client._discord.HTTPException
+
+    class _Response:
+        async def defer(self, **kwargs: Any) -> None:
+            del kwargs
+            raise http_error("defer rejected")
+
+    class _Followup:
+        async def send(self, **kwargs: Any) -> None:
+            del kwargs
+            raise http_error("followup rejected")
+
+    interaction = SimpleNamespace(response=_Response(), followup=_Followup())
+    client._interactions["i1"] = interaction
+    with pytest.raises(DiscordTransportError):
+        client.defer_interaction("i1", "token")
+    assert "i1" not in client._interactions
+
+    client._interactions["i1"] = interaction
+    with pytest.raises(DiscordTransportError):
+        client.send_interaction_followup("i1", "token", "reply")
+    assert "i1" not in client._interactions
+
+
+def test_interaction_failure_audit_preserves_identity_and_outcome(
+    tmp_path: Path,
+) -> None:
+    class _Audit:
+        def __init__(self) -> None:
+            self.events: list[dict[str, Any]] = []
+
+        def emit(self, event: str, **payload: Any) -> None:
+            self.events.append({"event": event, **payload})
+
+    audit = _Audit()
+    client = SlashClient()
+    client.fail_followup = True
+    pairing = FakePairing()
+    pairing.paired = True
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=FakeRuntime(),
+        client=client,
+        state=DiscordStateStore(tmp_path / "state.db"),
+        store=FakeStore(),
+        pairing=pairing,
+        audit_logger=audit,
+    )
+    client.events = [_slash_event("i7", command="status")]
+    runner.start(_StopAfter(client))
+    failures = [
+        event
+        for event in audit.events
+        if event["event"] == "cp.discord.interaction.failed"
+    ]
+    assert failures
+    assert failures[-1]["outcome"] == "error"
+    assert failures[-1]["severity"] == "error"
+    assert failures[-1]["details"]["message_id"] == "i7"
+    assert failures[-1]["details"]["interaction_id"] == "i7"

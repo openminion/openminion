@@ -20,7 +20,7 @@ from openminion.modules.controlplane.interfaces import CONTROLPLANE_INTERFACE_VE
 
 
 @dataclass(frozen=True)
-class DiscordTransportError(Exception):
+class DiscordTransportError(RuntimeError):
     status: int
     retry_after: float | None = None
     message: str = "discord transport failed"

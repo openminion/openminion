@@ -27,6 +27,10 @@ from openminion.modules.controlplane.channels.discord.normalization import (
     inbound_from_envelope,
     normalize_message,
 )
+from openminion.modules.controlplane.channels.discord.slash import (
+    inbound_from_slash,
+    slash_from_event,
+)
 from openminion.modules.controlplane.channels.discord.state import DiscordStateStore
 from openminion.modules.controlplane.contracts.models import DeliveryContext
 from openminion.modules.controlplane.interfaces import CONTROLPLANE_INTERFACE_VERSION
@@ -111,6 +115,9 @@ class DiscordRunner:
             if event_type in {"RESUMED", "RECONNECT"}:
                 self._state.mark_reconnect()
             return
+        if event_type == "INTERACTION_CREATE":
+            self._handle_slash(data)
+            return
         if event_type != "MESSAGE_CREATE":
             self._audit_event(f"cp.discord.event.{event_type.lower()}", data=data)
             return
@@ -134,6 +141,125 @@ class DiscordRunner:
                 self._handle_pairing(envelope)
             return
         self._process_inbound(inbound_from_envelope(envelope), envelope)
+
+    def _handle_slash(self, data: dict[str, Any]) -> None:
+        envelope = slash_from_event(data)
+        if envelope is None:
+            self._discard_interaction(str(data.get("id") or ""))
+            return
+        access = DiscordAccessPolicy(self._config).evaluate_slash(
+            guild_id=envelope.guild_id, channel_id=envelope.channel_id
+        )
+        if not access.allowed:
+            self._audit_event("cp.access.deny", data=data, reason=access.reason)
+            self._discard_interaction(envelope.interaction_id)
+            return
+        inbound = inbound_from_slash(envelope)
+        paired = bool(
+            self._pairing is not None
+            and self._pairing.is_paired(
+                user_id=envelope.user_id, channel_id=envelope.channel_id
+            )
+        )
+        if envelope.command not in {"pair", "help"} and not paired:
+            if not envelope.guild_id:
+                if self._defer_interaction(envelope):
+                    self._respond_interaction(
+                        envelope,
+                        "Pair this account before using OpenMinion commands.",
+                    )
+            else:
+                self._discard_interaction(envelope.interaction_id)
+            return
+        if not self._defer_interaction(envelope):
+            return
+        if envelope.command == "pair":
+            if self._pairing is None:
+                self._respond_interaction(envelope, "Pairing is unavailable.")
+                return
+            try:
+                reply = self._pairing.handle_attempt(inbound)
+            except (OSError, RuntimeError, ValueError) as exc:
+                self._log.warning("discord slash pairing failed: %s", exc)
+                self._respond_interaction(envelope, "Pairing failed. Try again.")
+                return
+            self._respond_interaction(
+                envelope, reply or "Pairing attempt was not handled."
+            )
+            return
+        try:
+            payload = self._runtime.handle_inbound(inbound)
+            reply_text = (
+                str((payload or {}).get("text", "") or "")
+                if isinstance(payload, dict)
+                else ""
+            )
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._log.warning("discord slash dispatch failed: %s", exc)
+            self._respond_interaction(
+                envelope, "The command failed. Check the local runner log."
+            )
+            return
+        self._respond_interaction(envelope, reply_text or "Command completed.")
+
+    def _defer_interaction(self, envelope: Any) -> bool:
+        defer = getattr(self._client, "defer_interaction", None)
+        if not callable(defer):
+            self._audit_event(
+                "cp.discord.interaction.failed",
+                data={"id": envelope.interaction_id},
+                interaction_id=envelope.interaction_id,
+                reason="defer_unavailable",
+                outcome="error",
+                severity="error",
+            )
+            self._discard_interaction(envelope.interaction_id)
+            return False
+        try:
+            defer(envelope.interaction_id, envelope.interaction_token)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._log.warning("discord interaction defer failed: %s", exc)
+            self._audit_event(
+                "cp.discord.interaction.failed",
+                data={"id": envelope.interaction_id},
+                interaction_id=envelope.interaction_id,
+                reason="defer_failed",
+                outcome="error",
+                severity="error",
+            )
+            self._discard_interaction(envelope.interaction_id)
+            return False
+        return True
+
+    def _respond_interaction(self, envelope: Any, text: str) -> None:
+        responder = getattr(self._client, "send_interaction_followup", None)
+        if not callable(responder):
+            self._audit_event(
+                "cp.discord.interaction.failed",
+                data={"id": envelope.interaction_id},
+                interaction_id=envelope.interaction_id,
+                reason="followup_unavailable",
+                outcome="error",
+                severity="error",
+            )
+            return
+        try:
+            responder(envelope.interaction_id, envelope.interaction_token, text)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self._log.warning("discord interaction follow-up failed: %s", exc)
+            self._audit_event(
+                "cp.discord.interaction.failed",
+                data={"id": envelope.interaction_id},
+                interaction_id=envelope.interaction_id,
+                reason="followup_failed",
+                outcome="error",
+                severity="error",
+            )
+
+    def _discard_interaction(self, interaction_id: str) -> None:
+        discard = getattr(self._client, "discard_interaction", None)
+        if callable(discard) and interaction_id:
+            discard(interaction_id)
 
     def _handle_pairing(self, envelope: DiscordInboundEnvelope) -> None:
         if self._pairing is None:
@@ -196,12 +322,22 @@ class DiscordRunner:
             self._log.warning("discord send failed: %s", exc)
 
     def _audit_event(
-        self, event_type: str, *, data: dict[str, Any] | None = None, **details: Any
+        self,
+        event_type: str,
+        *,
+        data: dict[str, Any] | None = None,
+        outcome: str = "ok",
+        severity: str = "info",
+        **details: Any,
     ) -> None:
         if self._audit is None:
             return
         payload = dict(details)
         if data is not None:
-            payload["message_id"] = str(data.get("id") or "")
+            payload["message_id"] = str(
+                data.get("id") or data.get("interaction_id") or ""
+            )
         if hasattr(self._audit, "emit"):
-            self._audit.emit(event_type, outcome="ok", severity="info", details=payload)
+            self._audit.emit(
+                event_type, outcome=outcome, severity=severity, details=payload
+            )
