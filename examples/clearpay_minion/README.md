@@ -1,7 +1,9 @@
 # ClearPay Minion — Pre-Settlement Verification & Compliance Gate
 
-- **Public Source Repository:** https://github.com/ramanarolla1-source/clearpay-minion
-- **Committed Receipt Artifacts:** `CLEARANCE-RECEIPT.json` and `CLEARANCE-RECEIPT.md` in `ramanarolla1-source/clearpay-minion` (`main` branch; see repository root commits for immutable artifact state)
+- **Immutable Repository Snapshot:** https://github.com/ramanarolla1-source/clearpay-minion/tree/a051be35ff1c27a2fea9eeed9cfa6fcb559ec45562c4c9fea77361193e5352d5
+- **Immutable Receipt JSON Artifact:** https://github.com/ramanarolla1-source/clearpay-minion/blob/a051be35ff1c27a2fea9eeed9cfa6fcb559ec45562c4c9fea77361193e5352d5/CLEARANCE-RECEIPT.json
+- **Immutable Receipt Markdown Artifact:** https://github.com/ramanarolla1-source/clearpay-minion/blob/a051be35ff1c27a2fea9eeed9cfa6fcb559ec45562c4c9fea77361193e5352d5/CLEARANCE-RECEIPT.md
+- **Artifact Run Provenance:** The committed `CLEARANCE-RECEIPT.json` and `CLEARANCE-RECEIPT.md` files reflect the `--offline` deterministic replay output (run-mode provenance is not separately attested in the artifact headers, and the SHA-256 packet digest verifies input fixture integrity rather than external model execution).
 - **Demo Video (2:09):** https://youtu.be/CnlbHSM8MEU
 - **SDK Version Tested:** `openminion` `0.1.26` (Python on Windows `win32`)
 
@@ -22,7 +24,7 @@ ClearPay Minion evaluates employee payroll runs and B2B vendor invoice packets l
 Running `python disbursement_gate.py examples/enterprise_batch --mode batch --offline` evaluates a 5-line enterprise payout packet ($18,200.00 total) and writes local receipt artifacts:
 - **Cleared ($7,200.00):** `PAY-001` ($4,800.00 with approved overtime ref `OT-2026-88`) and `INV-501` ($2,400.00 backed by `deliverables/kinetix_audit_report.md`).
 - **Held ($11,000.00):** `PAY-002` (payout account hash mismatch), `PAY-003` (`TERMINATED` employee status), and `INV-502` (missing deliverable `deliverables/missing_dataset.parquet`).
-- **Committed Output Artifacts:** `CLEARANCE-RECEIPT.json` and `CLEARANCE-RECEIPT.md` in `ramanarolla1-source/clearpay-minion` (Evidence SHA-256: `c87a7e206933caa16e52f86ba2c37ef30706d9d81a71d35417ca2508d2c12c41`; digest verifies input packet integrity rather than external model execution).
+- **Input Packet Digest:** Evidence SHA-256 `c87a7e206933caa16e52f86ba2c37ef30706d9d81a71d35417ca2508d2c12c41` (verifies input packet integrity only; does not prove live model execution).
 
 ---
 
@@ -33,7 +35,8 @@ Running `python disbursement_gate.py examples/enterprise_batch --mode batch --of
 
 ---
 
-### 4. Bounded Observations (Contributor Environment: `openminion` `0.1.26`, Windows `win32`)
+### 4. Contributor-Attributed Bounded Observations (`openminion` `0.1.26`, Windows `win32`)
+*(Single-environment contributor observations on `openminion` `0.1.26` under Windows `win32`; not established general SDK defects.)*
 
 #### Observation 1: Assistant Text Output with `@tool` Schemas on Gemini OpenAI-Compatible Endpoint
 - **Configuration:** `providers.openai` in `.openminion/agents.json` configured with `base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"` and `model: "gemini-2.5-flash"`, with `Agent(..., tools=[inspect_payroll_packet])`.
