@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from asyncio import CancelledError
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
 
 from openminion.modules.brain.constants import (
     BRAIN_ACT_PROFILE_CODING,
+    BRAIN_STATE_ACTIVE,
     BRAIN_STATE_DONE,
     BRAIN_STATE_ERROR,
     BRAIN_STATE_JOB_PENDING,
@@ -79,6 +81,7 @@ from openminion.modules.brain.runtime.reconciliation import (
 from openminion.modules.brain.schemas import (
     ActionError,
     ActionResult,
+    AskUserCommand,
     AdaptiveBudgetConfig,
     BudgetCounters,
     IntentExecutionState,
@@ -87,6 +90,7 @@ from openminion.modules.brain.schemas import (
     new_uuid,
 )
 from openminion.modules.brain.schemas.closure import ClosureJudgment
+from openminion.modules.brain.schemas.plan import Plan
 from openminion.modules.brain.trailers import EXPECTED_TRAILERS_METADATA_KEY
 from openminion.modules.context.compress.eligibility import (
     DefaultCompactionEligibility,
@@ -786,6 +790,104 @@ def test_context_adapter_fallback_has_no_profile_dependency() -> None:
     assert adaptive_modes._tool_result_scratchpad(None) == {
         "telemetry.structural_tool_results": False
     }
+
+
+def test_context_adapter_advance_fact_is_invocation_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _ctx()
+    adapter = _AdaptiveLoopContextAdapter(ctx)
+    result = ActionResult(command_id=new_uuid(), status="success", summary="ok")
+    advance = MagicMock(side_effect=["missing_plan", None])
+    monkeypatch.setattr(ctx.command_executor, "advance_after_action", advance)
+
+    assert adapter.advance_outcome is None
+    adapter.advance_after_action(action_result=result)
+    assert adapter.advance_outcome == "missing_plan"
+    assert _AdaptiveLoopContextAdapter(ctx).advance_outcome is None
+    adapter.advance_after_action(action_result=result)
+    assert adapter.advance_outcome is None
+    assert advance.call_count == 2
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, CancelledError])
+def test_context_adapter_clears_fact_before_failed_advance(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[BaseException]
+) -> None:
+    ctx = _ctx()
+    adapter = _AdaptiveLoopContextAdapter(ctx)
+    adapter.advance_outcome = "missing_plan"
+    error = error_type("interrupted")
+
+    def fail_advance(**kwargs: Any) -> None:
+        assert adapter.advance_outcome is None
+        raise error
+
+    monkeypatch.setattr(ctx.command_executor, "advance_after_action", fail_advance)
+    with pytest.raises(error_type) as caught:
+        adapter.advance_after_action(
+            action_result=ActionResult(command_id=new_uuid(), status="success")
+        )
+    assert caught.value is error
+    assert adapter.advance_outcome is None
+
+
+@pytest.mark.parametrize("path", ["direct", "prepared", "prepare_outcome"])
+@pytest.mark.parametrize("replacement", ["none", "policy_denied", "clarify", "confirm"])
+def test_context_adapter_clears_only_superseded_fact(
+    monkeypatch: pytest.MonkeyPatch, path: str, replacement: str
+) -> None:
+    command = ToolCommand(title="read", tool_name="file.read", args={"path": "x"})
+    approved: ToolCommand | AskUserCommand = command
+    result = ActionResult(command_id=command.command_id, status="success")
+    if replacement in {"policy_denied", "clarify"}:
+        approved = AskUserCommand(
+            title="Choose action",
+            question="Choose another action.",
+            disposition=(
+                "policy_denied" if replacement == "policy_denied" else "clarify"
+            ),
+        )
+    elif replacement == "confirm":
+        result = ActionResult(
+            command_id=command.command_id,
+            status="needs_user",
+            error=ActionError(code="CONFIRM_REQUIRED", message="Confirm."),
+        )
+    outcome = CommandExecutionOutcome(approved_command=approved, action_result=result)
+    ctx = _ctx(command_executor=_FakeCommandExecutor(outcome=outcome))
+    adapter = _AdaptiveLoopContextAdapter(ctx)
+    adapter.advance_outcome = "missing_plan"
+    if path == "direct":
+        adapter.execute_command(command=command)
+    elif path == "prepared":
+        prepared = adapter.prepare_tool_dispatch(command=command)
+        raw = adapter.execute_prepared_tool_dispatch(prepared_dispatch=prepared)
+        monkeypatch.setattr(
+            ctx.command_executor,
+            "finalize_tool_result",
+            MagicMock(return_value=outcome),
+        )
+        adapter.finalize_tool_result(prepared_dispatch=prepared, raw_result=raw)
+    else:
+        adapter.finalize_prepare_outcome(
+            prepare_outcome=PrepareOutcome(
+                approved_command=approved,
+                original_command=command,
+                command_id=str(command.command_id),
+                tool_name=command.tool_name,
+                disposition="prepared",
+                action_result=result,
+            )
+        )
+    assert adapter.advance_outcome == (
+        "missing_plan" if replacement == "none" else None
+    )
+    if replacement != "none":
+        assert ctx.state.post_action_user_message
+    assert (ctx.state.pending_confirmation_command is not None) == (
+        replacement in {"clarify", "confirm"}
+    )
 
 
 def test_context_adapter_dispatch_fallbacks_and_confirmation_paths() -> None:
@@ -1598,28 +1700,71 @@ def test_finalize_success_self_compaction_is_idempotent_for_same_state_hash() ->
     assert ctx.state.session_work_summary == "Checkpoint 1"
 
 
-def test_finalize_seeded_success_disposition_paths(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    mode = ActLoopMode()
-    monkeypatch.setattr(adaptive_modes, "transition", lambda *args, **kwargs: None)
-    for disposition, expected_status in [
+@pytest.mark.parametrize("advance_outcome", [None, "missing_plan"])
+@pytest.mark.parametrize(
+    ("disposition", "expected_status"),
+    [
         ("close", BRAIN_STATE_DONE),
         ("continue", BRAIN_STATE_WAITING_USER),
-        ("replan", BRAIN_STATE_DONE),
+        ("replan", BRAIN_STATE_ACTIVE),
         ("ask_user", BRAIN_STATE_WAITING_USER),
-    ]:
-        services = _FakeServices(disposition=disposition)
-        ctx = _ctx(services=services, state=_state(status=BRAIN_STATE_DONE))
-        outcome = _outcome(
-            ADAPTIVE_TERM_FINAL_TEXT,
-            final_text="done",
-            action_result=ActionResult(
-                command_id=new_uuid(), status="success", summary="ok"
-            ),
+    ],
+)
+def test_finalize_seeded_success_disposition_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    advance_outcome: Literal["missing_plan"] | None,
+    disposition: str,
+    expected_status: str,
+) -> None:
+    mode = ActLoopMode()
+    services = _FakeServices(disposition=disposition)
+    ctx = _ctx(
+        services=services,
+        state=_state(
+            status=BRAIN_STATE_WAITING_USER if advance_outcome else BRAIN_STATE_DONE
+        ),
+    )
+
+    def apply_judgment(*, state: WorkingState, judgment: ClosureJudgment) -> str:
+        assert state.status == BRAIN_STATE_DONE
+        assert judgment is evaluate.return_value
+        state.status = {
+            "close": BRAIN_STATE_DONE,
+            "continue": BRAIN_STATE_ACTIVE,
+            "replan": BRAIN_STATE_ACTIVE,
+            "ask_user": BRAIN_STATE_WAITING_USER,
+        }[disposition]
+        return services.disposition
+
+    transition = MagicMock(wraps=adaptive_modes.transition)
+    evaluate = MagicMock(
+        return_value=ClosureJudgment(
+            satisfied=disposition == "close",
+            next_action="close" if disposition == "ask_user" else disposition,
+            reason="next",
         )
-        result = mode._finalize_seeded_success(ctx, loop_outcome=outcome)
-        assert result.status == expected_status
+    )
+    apply = MagicMock(side_effect=apply_judgment)
+    monkeypatch.setattr(adaptive_modes, "transition", transition)
+    monkeypatch.setattr(services, "evaluate_turn_closure", evaluate)
+    monkeypatch.setattr(services, "apply_closure_judgment", apply)
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        final_text="done",
+        action_result=ActionResult(
+            command_id=new_uuid(), status="success", summary="ok"
+        ),
+    )
+    result = mode._finalize_seeded_success(
+        ctx, loop_outcome=outcome, advance_outcome=advance_outcome
+    )
+    assert result.status == expected_status
+    evaluate.assert_called_once()
+    apply.assert_called_once()
+    completed = [
+        call for call in transition.call_args_list if call.args[1] == "task_completed"
+    ]
+    assert len(completed) == int(advance_outcome is not None)
 
 
 def test_single_failed_tool_and_waiting_helpers() -> None:
@@ -1662,4 +1807,25 @@ def test_single_failed_tool_and_waiting_helpers() -> None:
             post_action_user_message="I no longer have an active plan for that result.",
         )
     )
-    assert _waiting_without_plan_can_close(ctx=ctx, remaining_ids=[])
+    assert not _waiting_without_plan_can_close(
+        ctx=ctx, remaining_ids=[], advance_outcome=None
+    )
+
+
+@pytest.mark.parametrize("message", ["", "Different guidance."])
+@pytest.mark.parametrize("veto", [None, "plan", "remaining_intent", "status"])
+def test_waiting_without_plan_requires_fact_and_structural_predicates(
+    message: str, veto: str | None
+) -> None:
+    ctx = _ctx(
+        state=_state(status=BRAIN_STATE_WAITING_USER, post_action_user_message=message)
+    )
+    if veto == "plan":
+        ctx.state.plan = Plan(objective="remaining work", steps=[])
+    elif veto == "status":
+        ctx.state.status = BRAIN_STATE_DONE
+    assert _waiting_without_plan_can_close(
+        ctx=ctx,
+        remaining_ids=["pending"] if veto == "remaining_intent" else [],
+        advance_outcome="missing_plan",
+    ) is (veto is None)

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
 from openminion.modules.brain.execution.advance import advance_after_action
 from openminion.modules.brain.execution.post_action import apply_post_action_judgment
 from openminion.modules.brain.schemas import (
@@ -112,7 +114,7 @@ def test_advance_after_action_auto_advances_successful_policy_replay_commands() 
         ),
     )
 
-    advance_after_action(
+    outcome = advance_after_action(
         runner,
         state=state,
         action_result=ActionResult(
@@ -123,5 +125,32 @@ def test_advance_after_action_auto_advances_successful_policy_replay_commands() 
         logger=None,
     )
 
+    assert outcome is None
     assert state.status == "active"
     assert state.cursor == 1
+
+
+@pytest.mark.parametrize("force_replan", [False, True])
+def test_advance_missing_plan_reports_only_after_replan_precedence(
+    force_replan: bool,
+) -> None:
+    state = _state(status="active")
+    runner = SimpleNamespace(options=SimpleNamespace(max_replans=1))
+
+    outcome = advance_after_action(
+        runner,
+        state=state,
+        action_result=ActionResult(command_id="result-1", status="success"),
+        force_replan=force_replan,
+    )
+
+    if force_replan:
+        assert outcome is None
+        assert state.replans_used == 1
+        assert state.post_action_user_message == ""
+    else:
+        assert outcome == "missing_plan"
+        assert state.status == "waiting_user"
+        assert state.post_action_user_message == (
+            "I no longer have an active plan for that result, so I need guidance."
+        )
