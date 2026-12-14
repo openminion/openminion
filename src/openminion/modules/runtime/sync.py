@@ -11,11 +11,42 @@ from typing import Any, TypeVar
 _T = TypeVar("_T")
 
 
+class TurnCancelledError(RuntimeError):
+    """A turn was cancelled through its cancel_event.
+
+    ``session_id`` and ``thread_id`` are the identity the gateway resolved for
+    this admission, or ``None`` when cancellation arrived before routing.
+    """
+
+    def __init__(
+        self,
+        message: str = "Turn cancelled.",
+        *,
+        session_id: str | None = None,
+        thread_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+        self.thread_id = thread_id
+
+
 _turn_cancellations: ContextVar[tuple[Event, ...]] = ContextVar(
     "turn_cancellations", default=()
 )
 
 _turn_deadline: ContextVar[float | None] = ContextVar("turn_deadline", default=None)
+
+_turn_identity: ContextVar[dict[str, str | None] | None] = ContextVar(
+    "turn_identity", default=None
+)
+
+
+def bind_turn_identity(session: object, thread_id: str) -> str:
+    """Publish the gateway-resolved session and thread of the turn being admitted."""
+    identity = _turn_identity.get()
+    if identity is not None:
+        identity.update(session_id=getattr(session, "id", None), thread_id=thread_id)
+    return thread_id
 
 
 def remaining_turn_timeout(timeout_s: float) -> float:
@@ -51,7 +82,11 @@ async def _await_cancellable(
     try:
         while True:
             if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("Turn cancelled.")
+                identity = _turn_identity.get() or {}
+                raise TurnCancelledError(
+                    session_id=identity.get("session_id"),
+                    thread_id=identity.get("thread_id"),
+                )
             raise_if_cancelled()
             if task.done():
                 return task.result()
@@ -74,6 +109,7 @@ async def await_with_cancel(
     )
     events = (stopped,) if cancel_event is None else (stopped, cancel_event)
     token = _turn_cancellations.set((*_turn_cancellations.get(), *events))
+    identity_token = _turn_identity.set({})
     try:
         async with asyncio.timeout(timeout_s):
             return await _await_cancellable(awaitable, cancel_event)
@@ -84,6 +120,7 @@ async def await_with_cancel(
     finally:
         stopped.set()
         _turn_cancellations.reset(token)
+        _turn_identity.reset(identity_token)
         _turn_deadline.reset(deadline_token)
 
 
@@ -109,9 +146,11 @@ def run_async_compat(coro: Coroutine[Any, Any, _T]) -> _T:
 
 
 __all__ = [
+    "TurnCancelledError",
     "await_with_cancel",
     "is_turn_deadline_elapsed",
     "raise_if_cancelled",
+    "bind_turn_identity",
     "remaining_turn_timeout",
     "run_async_compat",
 ]
