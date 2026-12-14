@@ -1,21 +1,49 @@
-- **Problem & Goal:** Automated treasury and B2B payout workflows often process payment batches without checking HR rosters, purchase orders, payout destination hashes, or local deliverable files before generating clearance receipts.
-- **Submission & Artifacts:** Adds `examples/clearpay_minion/README.md` documenting ClearPay Minion (`ramanarolla1-source/clearpay-minion`), a local-first receipt-generation example built on `openminion` `0.1.26` with a 2:09 demo walkthrough (`https://youtu.be/CnlbHSM8MEU`) and bounded contributor observations.
+# ClearPay Minion — Pre-Settlement Verification & Compliance Gate
 
-### Self-review evidence
-- Reviewed head and base: `ramanarolla1-source:main` against `openminion:dev`.
-- Changed files or groups, actual caller/owner, naming/pattern examples followed, and contracts preserved: Added `examples/clearpay_minion/README.md` only; no core SDK modules, CLI entrypoints, or runtime contracts modified.
-- Simplicity findings resolved; rationale for any non-obvious retained layer or defense: Docs-only showcase entry linking to the standalone external repository (`ramanarolla1-source/clearpay-minion`) to keep the core repository diff minimal.
-- Regression control and relevant unchanged neighbors; limitations or deferred work: Core Python unit/e2e test suites were not rerun locally because no `.py` files were added or modified in `openminion/openminion`.
+- **Public Source Repository:** https://github.com/ramanarolla1-source/clearpay-minion
+- **Committed Receipt Artifacts:** `CLEARANCE-RECEIPT.json` and `CLEARANCE-RECEIPT.md` in `ramanarolla1-source/clearpay-minion` (`main` branch; see repository root commits for immutable artifact state)
+- **Demo Video (2:09):** https://youtu.be/CnlbHSM8MEU
+- **SDK Version Tested:** `openminion` `0.1.26` (Python on Windows `win32`)
 
-### Validation
-- `openminion doctor` -> passed environment and provider diagnostics on `openminion` `0.1.26` (Python on Windows `win32`).
-- `python disbursement_gate.py examples/enterprise_batch --mode batch --offline --auto-approve` -> deterministic local replay completed (`PARTIAL_HOLD`, `$7,200.00` cleared, `$11,000.00` held), writing `CLEARANCE-RECEIPT.json` and `CLEARANCE-RECEIPT.md`.
-- `python disbursement_gate.py examples/enterprise_batch --mode batch` -> contributor-reported live `openminion.Agent` run against Gemini OpenAI-compatible endpoint (`gemini-2.5-flash`) generated local receipt artifacts (`CLEARANCE-RECEIPT.json` and `CLEARANCE-RECEIPT.md`, committed in `ramanarolla1-source/clearpay-minion`).
+---
 
-### Contributor review
-- [x] I completed the required self-review on the full final diff and each new delta, including comments/docstrings in source, tests and scripts.
-- [x] I used the smallest clear change in the existing owner, justified new structure or defenses against actual callers/failures, and preserved affected behavior and boundary contracts.
-- [x] Every changed name, including variables, parameters, functions, classes and tests, follows the established owner conventions; brain/core scope and design are explicitly accepted where applicable.
-- [x] My controls exercise the affected path; I did not weaken assertions, add skips/xfails, retry failures or raise quality ceilings to obtain a green result.
-- [x] I updated affected public guidance and release notes, kept unrelated cleanup out, and labelled historical evidence accurately.
-- [x] For a broad cleanup claim, I linked the live inventory, per-file dispositions and remaining work; otherwise I explained why it does not apply.
+### 1. OpenMinion SDK Workflow Overview
+ClearPay Minion evaluates employee payroll runs and B2B vendor invoice packets locally before writing clearance receipt artifacts:
+1. **Deterministic Evidence Collection (`@tool` with `min_scope="READ_ONLY"`):** `inspect_payroll_packet` and `inspect_invoice_packet` audit local JSON fixtures (`hr_roster.json`, `payroll_run.json`, `purchase_orders.json`, `invoices.json`, and local deliverable files), classifying items as `PARTIAL_HOLD`, `FULL_HOLD`, or `CLEARED_FOR_SETTLEMENT` in a local audit report.
+2. **Modular Domain Policy (`skills/payroll_and_b2b_clearance/SKILL.md`):** Defines HR roster continuity, over-15% overtime approval checks, payout destination hash checks, and three-way PO/invoice/deliverable matching separately from Python runtime code.
+3. **Report Synthesis (`--offline` Replay vs. `openminion.Agent`):**
+   - **Deterministic `--offline` mode:** Generates `CLEARANCE-RECEIPT.json` and `CLEARANCE-RECEIPT.md` locally without external model calls.
+   - **Contributor-reported live `Agent` mode:** Runs an isolated `openminion.Agent` session (`config_path=".openminion/agents.json"`, `agent_id="default"`, `tools=[]`) to format the hashed audit ledger into `CLEARANCE-RECEIPT.md`.
+4. **Approval Gate (`[y/N]` Default / `--auto-approve`):** Interactive operator confirmation (`[y/N]`) is the default behavior before writing local receipt files (`CLEARANCE-RECEIPT.json` and `CLEARANCE-RECEIPT.md`), and can be bypassed with `--auto-approve` for non-interactive batch runs.
+
+---
+
+### 2. Working Example (`examples/enterprise_batch`)
+Running `python disbursement_gate.py examples/enterprise_batch --mode batch --offline` evaluates a 5-line enterprise payout packet ($18,200.00 total) and writes local receipt artifacts:
+- **Cleared ($7,200.00):** `PAY-001` ($4,800.00 with approved overtime ref `OT-2026-88`) and `INV-501` ($2,400.00 backed by `deliverables/kinetix_audit_report.md`).
+- **Held ($11,000.00):** `PAY-002` (payout account hash mismatch), `PAY-003` (`TERMINATED` employee status), and `INV-502` (missing deliverable `deliverables/missing_dataset.parquet`).
+- **Committed Output Artifacts:** `CLEARANCE-RECEIPT.json` and `CLEARANCE-RECEIPT.md` in `ramanarolla1-source/clearpay-minion` (Evidence SHA-256: `c87a7e206933caa16e52f86ba2c37ef30706d9d81a71d35417ca2508d2c12c41`; digest verifies input packet integrity rather than external model execution).
+
+---
+
+### 3. Building Blocks Used
+- `@tool(min_scope="READ_ONLY", idempotent=True, tags=...)` for read-only local fixture auditing and metadata tagging.
+- `openminion.Agent` configured with explicit `config_path`, `agent_id`, `session_id`, and `tools=[]` for narrative report formatting.
+- `openminion doctor` for environment/provider diagnostics alongside `--offline` deterministic local execution.
+
+---
+
+### 4. Bounded Observations (Contributor Environment: `openminion` `0.1.26`, Windows `win32`)
+
+#### Observation 1: Assistant Text Output with `@tool` Schemas on Gemini OpenAI-Compatible Endpoint
+- **Configuration:** `providers.openai` in `.openminion/agents.json` configured with `base_url: "https://generativelanguage.googleapis.com/v1beta/openai/"` and `model: "gemini-2.5-flash"`, with `Agent(..., tools=[inspect_payroll_packet])`.
+- **Observed Behavior:** Rather than invoking the Python function through the OpenAI adapter, the assistant response returned fenced JSON text (`{"tool_calls": [...]}`) in plain text output.
+- **Local Mitigation in Example:** Separated deterministic `READ_ONLY` Python audit execution from an `Agent(..., tools=[])` synthesis call (`disbursement_gate.py`).
+
+#### Observation 2: `openminion doctor` vs. `Agent` Startup When `agents` Map Is Empty
+- **Configuration:** `.openminion/agents.json` containing a valid `providers.openai` entry and an empty `agents: {}` dictionary.
+- **Observed Behavior:** `openminion doctor` completed provider checks without error, while instantiating `Agent(config_path=".openminion/agents.json", agent_id="default")` raised `ConfigValidationError: OpenMinionConfig.agents is empty`.
+
+#### Observation 3: `@tool` Runtime Type-Hint Inspection with `from __future__ import annotations`
+- **Configuration:** Python module defining `@tool`-decorated functions with `from __future__ import annotations` enabled under Python on `win32`.
+- **Observed Behavior:** Decorator registration failed during runtime type-hint inspection when annotations were postponed as strings; removing `from __future__ import annotations` in the tool module allowed registration to succeed.
