@@ -25,10 +25,6 @@ from openminion.modules.controlplane.channels.discord.models import (
 from openminion.modules.controlplane.channels.discord.normalization import (
     inbound_from_envelope,
     normalize_message,
-    user_key,
-)
-from openminion.modules.controlplane.channels.discord.pairing import (
-    DiscordPairingService,
 )
 from openminion.modules.controlplane.channels.discord.state import DiscordStateStore
 from openminion.modules.controlplane.contracts.models import DeliveryContext
@@ -47,7 +43,7 @@ class DiscordRunner:
         client: Any,
         state: DiscordStateStore | None = None,
         store: Any | None = None,
-        pairing: DiscordPairingService | None = None,
+        pairing: Any | None = None,
         delivery: DiscordDeliveryService | None = None,
         audit_logger: Any | None = None,
         logger: logging.Logger | None = None,
@@ -57,11 +53,7 @@ class DiscordRunner:
         self._client = client
         self._state = state or DiscordStateStore(config.state_sqlite_path)
         self._store = store
-        self._pairing = pairing or DiscordPairingService(
-            state=self._state,
-            token_ttl_seconds=config.pairing.token_ttl_seconds,
-            allow_in_groups=config.pairing.allow_in_groups,
-        )
+        self._pairing = pairing
         self._delivery = delivery or DiscordDeliveryService(
             client=client, delivery_config=config.delivery, state_store=self._state
         )
@@ -125,16 +117,20 @@ class DiscordRunner:
         if not access.allowed:
             self._audit_event("cp.access.deny", data=data, reason=access.reason)
             return
-        if envelope.is_dm and not self._pairing.is_paired(user_key(envelope.user_id)):
-            self._handle_pairing(envelope)
+        if self._pairing is None:
             return
-        if not envelope.is_dm and not self._pairing.is_paired(
-            user_key(envelope.user_id)
-        ):
+        paired = self._pairing.is_paired(
+            user_id=envelope.user_id, channel_id=envelope.channel_id
+        )
+        if not paired:
+            if envelope.is_dm:
+                self._handle_pairing(envelope)
             return
         self._process_inbound(inbound_from_envelope(envelope), envelope)
 
     def _handle_pairing(self, envelope: DiscordInboundEnvelope) -> None:
+        if self._pairing is None:
+            return
         reply = self._pairing.handle_attempt(inbound_from_envelope(envelope))
         if reply is None:
             reply = (
@@ -159,14 +155,7 @@ class DiscordRunner:
                     "metadata": dict(inbound.metadata or {}),
                 },
             )
-            if not inserted:
-                return
-            if self._dispatch(inbound, envelope):
-                self._store.ack_inbox(inbox_id)
-            else:
-                self._store.mark_inbox_retry(
-                    inbox_id, error="discord runtime dispatch failed"
-                )
+            del inserted, inbox_id
             return
         self._dispatch(inbound, envelope)
 

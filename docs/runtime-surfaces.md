@@ -275,12 +275,13 @@ reference and refuses raw tokens. A bot without the Message Content Intent
 fails at startup with an explicit message instead of connecting silently.
 Access requires a configured nonempty guild allowlist, plus the optional
 channel allowlist and `mention_only`; a paired user cannot dispatch from an
-unlisted guild. DM pairing issues one-time codes and thread messages continue
-the same session. Inbound receipts are enqueued through the existing
-controlplane inbox/outbox owner, acknowledged only after a successful dispatch
-and marked for retry on failure; there is no second receipt table in the
-adapter. Outbound text is split and mention-safe; unknown sends are persisted
-and never retried automatically on 5xx. Media downloads, reactions, approvals,
+unlisted guild. Pairing uses the shared controlplane pairing owner and
+`channel discord pair` issues its one-time token; thread messages continue the
+same session. The runner is registered with the channel supervisor, so inbound
+receipts are enqueued through the existing controlplane inbox/outbox owner and
+processed by its workers; there is no second receipt table in the adapter.
+Outbound text is split and mention-safe; unknown sends are persisted and never
+retried automatically on 5xx. Media downloads, reactions, approvals,
 slash-command expansion, voice, stage/forum channels, sharding, HTTP
 interactions and multi-tenant operation are later slices.
 

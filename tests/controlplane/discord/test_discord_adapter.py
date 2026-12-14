@@ -117,6 +117,23 @@ class FakeStore:
                 row["error"] = error
 
 
+class FakePairing:
+    def __init__(self) -> None:
+        self.paired = False
+        self.attempts: list[str] = []
+
+    def is_paired(self, *, user_id: str, channel_id: str) -> bool:
+        del user_id, channel_id
+        return self.paired
+
+    def handle_attempt(self, inbound: Any) -> str | None:
+        self.attempts.append(inbound.text)
+        if "pair CODE" in inbound.text:
+            self.paired = True
+            return "Paired."
+        return None
+
+
 class FailingRuntime(FakeRuntime):
     def __init__(self) -> None:
         super().__init__()
@@ -265,11 +282,6 @@ def test_access_allows_only_allowlisted_mentioned_guild_messages(
 def test_durable_dedupe_and_pairing_state(tmp_path: Path) -> None:
     state = DiscordStateStore(tmp_path / "state.db")
     try:
-        state.issue_pair_code("ABC")
-        assert state.consume_pair_code("ABC") is True
-        assert state.consume_pair_code("ABC") is False
-        state.mark_paired("discord:u1")
-        assert state.is_paired("discord:u1") is True
         state.remember_sent("o1", None, unknown=True)
         assert state.unknown_sends() == [{"outbox_id": "o1", "message_id": None}]
         state.reconcile_sent("o1", "m9")
@@ -317,7 +329,7 @@ def test_runner_dm_pairing_dispatch_and_durable_dedupe(tmp_path: Path) -> None:
     client = FakeClient()
     runtime = FakeRuntime()
     state = DiscordStateStore(tmp_path / "state.db")
-    state.issue_pair_code("CODE")
+    pairing = FakePairing()
     store = FakeStore()
     runner = DiscordRunner(
         config=_config(tmp_path),
@@ -325,6 +337,7 @@ def test_runner_dm_pairing_dispatch_and_durable_dedupe(tmp_path: Path) -> None:
         client=client,
         state=state,
         store=store,
+        pairing=pairing,
     )
     client.events = [
         _message("m1", text="pair CODE"),
@@ -334,7 +347,8 @@ def test_runner_dm_pairing_dispatch_and_durable_dedupe(tmp_path: Path) -> None:
     ]
     runner.start(_StopAfter(client))
     assert client.sent[0]["text"] == "Paired."
-    assert [call.text for call in runtime.calls] == ["hello", "hi"]
+    assert runtime.calls == []
+    assert len(store.inbox) == 2
     assert client.closed is True
 
 
@@ -355,9 +369,14 @@ def test_runner_ignores_unmentioned_guild_and_counts_reconnect(tmp_path: Path) -
     client = FakeClient()
     runtime = FakeRuntime()
     state = DiscordStateStore(tmp_path / "state.db")
-    state.mark_paired("discord:user-1")
+    pairing = FakePairing()
+    pairing.paired = True
     runner = DiscordRunner(
-        config=_config(tmp_path), runtime=runtime, client=client, state=state
+        config=_config(tmp_path),
+        runtime=runtime,
+        client=client,
+        state=state,
+        pairing=pairing,
     )
     client.events = [
         _message("m1", guild_id="guild-1", channel_id="c1", text="hello"),
@@ -370,8 +389,12 @@ def test_runner_ignores_unmentioned_guild_and_counts_reconnect(tmp_path: Path) -
 
 
 def test_cli_status_and_pair(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("OPENMINION_DATA_ROOT", str(tmp_path / "data"))
     config_path = tmp_path / "config.json"
     base = OpenMinionConfig()
     base.channels = {
@@ -387,14 +410,15 @@ def test_cli_status_and_pair(
     status = capsys.readouterr().out
     assert "application_id: app" in status
     assert main(["--config", str(config_path), "channel", "discord", "pair"]) == 0
-    assert "Pairing code:" in capsys.readouterr().out
+    assert "Pairing token:" in capsys.readouterr().out
 
 
-def test_runner_marks_failed_inbox_for_retry(tmp_path: Path) -> None:
+def test_runner_leaves_new_inbox_for_worker_when_store_is_wired(tmp_path: Path) -> None:
     client = FakeClient()
-    runtime = FailingRuntime()
+    runtime = FakeRuntime()
     state = DiscordStateStore(tmp_path / "state.db")
-    state.mark_paired("discord:user-1")
+    pairing = FakePairing()
+    pairing.paired = True
     store = FakeStore()
     runner = DiscordRunner(
         config=_config(tmp_path),
@@ -402,12 +426,12 @@ def test_runner_marks_failed_inbox_for_retry(tmp_path: Path) -> None:
         client=client,
         state=state,
         store=store,
+        pairing=pairing,
     )
     client.events = [_message("m1", text="hello")]
     runner.start(_StopAfter(client))
     assert runtime.calls == []
-    assert next(iter(store.inbox.values()))["status"] == "retry"
-    assert "controlled failure" not in next(iter(store.inbox.values()))["error"]
+    assert next(iter(store.inbox.values()))["status"] == "new"
 
 
 def test_status_redacts_raw_token_reference(
@@ -437,3 +461,49 @@ def test_sdk_readiness_failure_raises() -> None:
     client._client = None
     with pytest.raises(DiscordStartupError, match="did not become ready"):
         client._await_ready(timeout=0)
+
+
+class FakePairingStore:
+    def __init__(self, *, status: str = "active") -> None:
+        self.status = status
+
+    def resolve_principal(self, *, channel: str, subject_id: str) -> str | None:
+        del channel, subject_id
+        return "principal-1"
+
+    def get_channel_subject(
+        self, *, channel: str, subject_id: str
+    ) -> dict[str, str] | None:
+        del channel, subject_id
+        return {"status": self.status}
+
+
+def test_shared_pairing_adapter_and_binding_contract() -> None:
+    from openminion.modules.controlplane.channels.discord.pairing import (
+        ControlPlaneDiscordPairing,
+        DiscordPairingAdapter,
+    )
+    from openminion.modules.controlplane.contracts.models import InboundMessage
+
+    adapter = DiscordPairingAdapter()
+    inbound = InboundMessage(
+        user_key="discord:u1",
+        chat_key="discord:g1:c1",
+        text="/openminion pair TOKEN",
+        channel="discord",
+        user_id="u1",
+        chat_id="c1",
+        metadata={"guild_id": "g1"},
+    )
+    attempt = adapter.extract_pairing_attempt(inbound)
+    assert attempt is not None
+    assert attempt.token == "TOKEN"  # noqa: S105 - one-time code fixture
+    assert attempt.account_id == "discord:u1"
+    assert attempt.chat_type == "channel"
+
+    pairing = ControlPlaneDiscordPairing(service=object(), store=FakePairingStore())
+    assert pairing.is_paired(user_id="u1", channel_id="c1") is True
+    denied = ControlPlaneDiscordPairing(
+        service=object(), store=FakePairingStore(status="inactive")
+    )
+    assert denied.is_paired(user_id="u1", channel_id="c1") is False

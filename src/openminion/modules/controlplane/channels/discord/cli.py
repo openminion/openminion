@@ -4,23 +4,41 @@ from __future__ import annotations
 
 import argparse
 import json
-import secrets
 import sys
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from openminion.base.config import OpenMinionConfig, resolve_config_path, save_config
-from openminion.cli.config import load_cli_config
+from openminion.cli.config import load_cli_config, resolve_cli_roots
 from openminion.modules.controlplane.channels.discord.config import (
     DiscordConfigError,
     load_config,
 )
+from openminion.modules.controlplane.channels.discord.pairing import (
+    DiscordPairingAdapter,
+)
 from openminion.modules.controlplane.channels.discord.state import DiscordStateStore
+from openminion.modules.controlplane.config import (
+    from_base_config as controlplane_from_base_config,
+)
+from openminion.modules.controlplane.pairing import (
+    ControlPlanePairingService,
+    ControlPlanePairingStore,
+    PairingPolicy,
+)
+from openminion.modules.controlplane.storage.sqlite import SQLiteControlPlaneStore
 
 
-def run_discord_channel(args: argparse.Namespace) -> int:
+def run_discord_channel(
+    args: argparse.Namespace,
+    *,
+    runner_builder: Callable[[str | None], Any] | None = None,
+) -> int:
     action = str(getattr(args, "discord_command", "") or "").strip()
+    if action == "run":
+        return discord_run(args, runner_builder=runner_builder)
     handlers: dict[str, Callable[[argparse.Namespace], int]] = {
         "setup": discord_setup,
         "status": discord_status,
@@ -156,17 +174,74 @@ def discord_test(args: argparse.Namespace) -> int:
 
 
 def discord_pair(args: argparse.Namespace) -> int:
-    cfg = load_config(_config_path(args)).discord
-    state = DiscordStateStore(cfg.state_sqlite_path)
+    config_path = _config_path(args)
+    cfg = load_config(config_path).discord
+    base = load_cli_config(config_path)
+    roots = resolve_cli_roots(config_path=config_path)
+    cp_cfg = controlplane_from_base_config(
+        base_config=base,
+        home_root=roots.home_root,
+        data_root=roots.data_root,
+    )
+    store = SQLiteControlPlaneStore(cp_cfg.sqlite_path, wal=cp_cfg.wal)
     try:
-        code = secrets.token_hex(4).upper()
-        state.issue_pair_code(code, ttl_seconds=cfg.pairing.token_ttl_seconds)
+        service = ControlPlanePairingService(
+            policy=PairingPolicy.from_config(cfg.pairing),
+            store=ControlPlanePairingStore(store),
+            adapter=DiscordPairingAdapter(),
+            bridge_store=store,
+        )
+        user_id = str(getattr(args, "user_id", "") or "").strip()
+        channel_id = str(getattr(args, "channel_id", "") or "").strip()
+        guild_id = str(getattr(args, "guild_id", "") or "").strip()
+        expected_account_id = f"discord:{user_id}" if user_id else None
+        expected_chat_key = (
+            f"discord:{guild_id}:{channel_id}"
+            if channel_id and guild_id
+            else (f"discord:{channel_id}" if channel_id else None)
+        )
+        result = service.issue_token(
+            expected_account_id=expected_account_id,
+            expected_chat_key=expected_chat_key,
+            token_ttl_seconds=int(getattr(args, "ttl_seconds", 0) or 0)
+            or cfg.pairing.token_ttl_seconds,
+            scopes=_parse_scopes(getattr(args, "scopes", None)),
+        )
     finally:
-        state.close()
-    print(f"Pairing code: {code}")
-    print(f"Expires in {cfg.pairing.token_ttl_seconds // 60} minutes.")
-    print("Send it with: /openminion pair <code>")
+        store.close()
+    print(f"Pairing token: {result.token}")
+    print(f"Hint: {result.token_hint}")
+    print("Send it with: /openminion pair <token>")
     return 0
+
+
+def discord_run(
+    args: argparse.Namespace,
+    *,
+    runner_builder: Callable[[str | None], Any] | None = None,
+) -> int:
+    if runner_builder is None:
+        print("openminion: Discord runner builder is not available.", file=sys.stderr)
+        return 2
+    runner = runner_builder(_config_path(args))
+    stop = threading.Event()
+    try:
+        runner.start(stop_event=stop)
+    except KeyboardInterrupt:
+        stop.set()
+    finally:
+        stop.set()
+        stop_runner = getattr(runner, "stop", None)
+        if callable(stop_runner):
+            stop_runner()
+    return 0
+
+
+def _parse_scopes(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    scopes = [part.strip() for part in str(raw).split(",") if part.strip()]
+    return scopes or None
 
 
 def register_discord_subcommands(
@@ -182,7 +257,8 @@ def register_discord_subcommands(
         "setup": "Configure the Discord channel",
         "status": "Show Discord adapter state",
         "test": "Check token, intent and optional dependency",
-        "pair": "Create a one-time pairing code",
+        "pair": "Create a one-time pairing token",
+        "run": "Run the Discord text adapter",
     }.items():
         parser = sub.add_parser(name, help=help_text)
         parser.add_argument(
@@ -201,3 +277,9 @@ def register_discord_subcommands(
             )
         if name in {"status", "test"}:
             parser.add_argument("--json", action="store_true")
+        if name == "pair":
+            parser.add_argument("--user-id", default="")
+            parser.add_argument("--channel-id", default="")
+            parser.add_argument("--guild-id", default="")
+            parser.add_argument("--ttl-seconds", type=int, default=0)
+            parser.add_argument("--scopes", default=None)
