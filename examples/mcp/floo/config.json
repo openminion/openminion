@@ -1,0 +1,24 @@
+{
+  "agents": {
+    "default": {
+      "mcp_exposure": {
+        "include_servers": [
+          "floo"
+        ]
+      }
+    }
+  },
+  "runtime": {
+    "mcp_servers": [
+      {
+        "authorization": {
+          "bearer_token_ref": "secret://mcp/floo",
+          "mode": "bearer"
+        },
+        "name": "floo",
+        "transport": "streamable_http",
+        "url": "https://api.getfloo.com/mcp"
+      }
+    ]
+  }
+}
