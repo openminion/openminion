@@ -101,6 +101,15 @@ def _normalized_allowed_tool_names(
     return [name.strip() for name in allowed_tool_names or [] if name.strip()]
 
 
+def _recorded_parser_plugin_selection(response: LLMResponse) -> list[str] | None:
+    """Return the adapter's behavior-profile parser selection, if it recorded one."""
+    normalization = (response.telemetry or {}).get("normalization")
+    if not isinstance(normalization, dict):
+        return None
+    selection = normalization.get("tool_call_parser_plugin_selection")
+    return [str(name) for name in selection] if isinstance(selection, list) else None
+
+
 def _response_with_inline_tool_calls(
     normalized: LLMResponse,
     *,
@@ -115,6 +124,7 @@ def _response_with_inline_tool_calls(
         provider_name=provider,
         model_name=model,
         allowed_tool_names=allowed_names,
+        parser_plugin_selection=_recorded_parser_plugin_selection(normalized),
     )
     if normalized_fallback and normalized_fallback.calls:
         telemetry = dict(normalized.telemetry or {})

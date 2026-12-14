@@ -3,12 +3,16 @@ from collections.abc import Iterable, Sequence
 
 from openminion.modules.llm.providers.tool_calling.base import ToolCallParseResult
 from openminion.modules.llm.providers.tool_calling.models import (
+    GemmaCallToolCallParser,
     JsonFallbackToolCallParser,
     MinimaxBracketToolCallParser,
     MinimaxXmlToolCallParser,
     OpenAINativeToolCallParser,
     PlainCliToolCommandParser,
     PlainToolDirectiveParser,
+)
+from openminion.modules.llm.providers.tool_calling.models.gemma_call import (
+    is_gemma_model,
 )
 from openminion.modules.llm.providers.tool_calling.providers import (
     OpenRouterEnvelopeParser,
@@ -31,6 +35,8 @@ _STRUCTURED_MODEL_HANDLERS = [
         name="json_schema",
     ),
 ]
+# Model-scoped: only Gemma models get the Gemma call-syntax parser.
+_GEMMA_HANDLER = GemmaCallToolCallParser()
 _PROVIDER_ENVELOPE_HANDLERS = {
     "openrouter": [OpenRouterEnvelopeParser()],
 }
@@ -41,9 +47,18 @@ _PARSER_HANDLERS_BY_NAME = {
         *_NATIVE_HANDLERS,
         *_MODEL_HANDLERS,
         *_STRUCTURED_MODEL_HANDLERS,
+        _GEMMA_HANDLER,
         *_PROVIDER_ENVELOPE_HANDLERS["openrouter"],
     )
 }
+
+
+def _model_handlers(
+    handlers: list[Any], model_name: str | None, model_family: str = ""
+) -> list[Any]:
+    if is_gemma_model(model_name, model_family):
+        return [_GEMMA_HANDLER, *handlers]
+    return handlers
 
 
 def resolve_fallback_parser_plugins(
@@ -51,6 +66,7 @@ def resolve_fallback_parser_plugins(
     provider_name: str | None = None,
     model_name: str | None = None,
     fallback_parser_policy: str = "full",
+    model_family: str = "",
 ) -> tuple[str, ...]:
     plugin_names: list[str] = []
     provider = str(provider_name or "").strip().lower()
@@ -61,7 +77,9 @@ def resolve_fallback_parser_plugins(
 
     structured_only = str(fallback_parser_policy or "").strip().lower() == "structured"
     handlers = _STRUCTURED_MODEL_HANDLERS if structured_only else _MODEL_HANDLERS
-    plugin_names.extend(handler.name for handler in handlers)
+    plugin_names.extend(
+        handler.name for handler in _model_handlers(handlers, model_name, model_family)
+    )
     return tuple(plugin_names)
 
 
@@ -130,7 +148,8 @@ def parse_fallback_tool_calls(
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)
         if result.metadata:
             collected_metadata.update(result.metadata)
-        if result.calls:
+        # A handler that owns the reply and rejects it stops the chain.
+        if result.calls or result.errors:
             if collected_metadata and result.metadata is not collected_metadata:
                 result.metadata = dict(collected_metadata)
             return result
@@ -165,7 +184,8 @@ def parse_structured_tool_call_envelopes(
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)
         if result.metadata:
             collected_metadata.update(result.metadata)
-        if result.calls:
+        # A handler that owns the reply and rejects it stops the chain.
+        if result.calls or result.errors:
             if collected_metadata and result.metadata is not collected_metadata:
                 result.metadata = dict(collected_metadata)
             return result

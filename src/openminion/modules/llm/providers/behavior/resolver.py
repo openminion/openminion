@@ -98,6 +98,7 @@ def resolve_behavior_profile(
         provider_name=provider_name,
         model_name=model_name,
         fallback_parser_policy=fallback_parser_policy,
+        model_family=resolved_identity.model_family if resolved_identity else "",
     )
 
     if _uses_cortensor_portal(resolved_identity):

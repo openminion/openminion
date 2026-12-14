@@ -181,6 +181,21 @@ class TestParserRoutingOutcomes:
         )
         assert len(plugins) == 5
 
+    def test_gemma_model_adds_gemma_call_handler_only_for_gemma(self) -> None:
+        plugins = resolve_fallback_parser_plugins(
+            provider_name="openrouter",
+            model_name="google/gemma-4-31b-it",
+            fallback_parser_policy=DEFAULT_FALLBACK_PARSER_POLICY,
+        )
+        other = resolve_fallback_parser_plugins(
+            provider_name="openrouter",
+            model_name="gpt-4",
+            fallback_parser_policy=DEFAULT_FALLBACK_PARSER_POLICY,
+        )
+        assert "gemma_call" in plugins
+        assert "gemma_call" not in other
+        assert len(plugins) == len(other) + 1
+
     def test_structured_policy_returns_fewer_handlers(self) -> None:
         plugins = resolve_fallback_parser_plugins(
             provider_name="openai",
