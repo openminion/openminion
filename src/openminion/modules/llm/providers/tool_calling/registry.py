@@ -35,7 +35,6 @@ _STRUCTURED_MODEL_HANDLERS = [
         name="json_schema",
     ),
 ]
-# Model-scoped: only Gemma models get the Gemma call-syntax parser.
 _GEMMA_HANDLER = GemmaCallToolCallParser()
 _PROVIDER_ENVELOPE_HANDLERS = {
     "openrouter": [OpenRouterEnvelopeParser()],
@@ -148,7 +147,6 @@ def parse_fallback_tool_calls(
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)
         if result.metadata:
             collected_metadata.update(result.metadata)
-        # A handler that owns the reply and rejects it stops the chain.
         if result.calls or result.errors:
             if collected_metadata and result.metadata is not collected_metadata:
                 result.metadata = dict(collected_metadata)
@@ -184,7 +182,6 @@ def parse_structured_tool_call_envelopes(
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)
         if result.metadata:
             collected_metadata.update(result.metadata)
-        # A handler that owns the reply and rejects it stops the chain.
         if result.calls or result.errors:
             if collected_metadata and result.metadata is not collected_metadata:
                 result.metadata = dict(collected_metadata)
