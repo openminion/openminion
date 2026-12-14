@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Documented how `runtime.mcp_publish` selects tools: an omitted or empty
+  `include_tools` behaves like `["*"]` and publishes every eligible runtime
+  tool, `exclude_tools` wins over `include_tools`, and nothing is published
+  while `enabled` is false. Publication behavior and defaults are unchanged
+  (Refs #1005).
+
 - `TurnResponse.telemetry.tokens_in` / `tokens_out` now read from the turn's `RunStats`,
   the same authoritative totals projected into `TurnResponse.stats`, instead of
   `usage_prompt_tokens` / `usage_completion_tokens` metadata keys that have no in-tree
