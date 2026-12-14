@@ -507,3 +507,112 @@ def test_shared_pairing_adapter_and_binding_contract() -> None:
         service=object(), store=FakePairingStore(status="inactive")
     )
     assert denied.is_paired(user_id="u1", channel_id="c1") is False
+
+
+def test_state_supports_cross_thread_supervisor_access(tmp_path: Path) -> None:
+    state = DiscordStateStore(tmp_path / "state.db")
+    errors: list[Exception] = []
+
+    def worker() -> None:
+        try:
+            state.remember_sent("o1", "m1")
+            assert state.reconnect_count() == 0
+        except Exception as exc:  # pragma: no cover - assertion path captured
+            errors.append(exc)
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join()
+    assert errors == []
+    state.close()
+
+
+def test_delivery_preserves_canonical_outbox_identity(tmp_path: Path) -> None:
+    from openminion.modules.controlplane.contracts.models import DeliveryContext
+
+    client = FakeClient()
+    state = DiscordStateStore(tmp_path / "state.db")
+    service = DiscordDeliveryService(client=client, state_store=state)
+    result = service.deliver(
+        {"text": "hello"},
+        DeliveryContext(
+            channel="discord", chat_id="c1", reply_to="m1", outbox_id="canonical-1"
+        ),
+    )
+    assert result.outbox_id == "canonical-1"
+    state.close()
+
+
+class _UnknownChannel:
+    contract_version = "1"
+    channel_id = "discord"
+
+    def deliver(self, payload: object, ctx: object) -> object:
+        del payload, ctx
+        from openminion.modules.controlplane.channels.discord.models import (
+            DiscordDeliveryResult,
+        )
+
+        return DiscordDeliveryResult(ok=False, unknown=True)
+
+
+class _OutboxStore:
+    def __init__(self) -> None:
+        self.retried: list[str] = []
+        self.sent: list[str] = []
+
+    def claim_outbox(self, *, lock_owner: str) -> dict[str, object]:
+        del lock_owner
+        return {
+            "outbox_id": "canonical-1",
+            "channel": "discord",
+            "chat_id": "c1",
+            "thread_id": None,
+            "reply_to": None,
+            "payload_json": '{"text": "hello"}',
+        }
+
+    def mark_outbox_retry(
+        self, outbox_id: str, *, error: str, max_attempts: int, max_backoff_s: int
+    ) -> str:
+        del error, max_attempts, max_backoff_s
+        self.retried.append(outbox_id)
+        return "dead"
+
+    def mark_outbox_sent(self, outbox_id: str) -> None:
+        self.sent.append(outbox_id)
+
+
+class _Registry:
+    contract_version = "v1"
+
+    def register(self, adapter: object) -> None:
+        del adapter
+
+    def get(self, channel_id: str) -> object:
+        del channel_id
+        return _UnknownChannel()
+
+    def start_all(self) -> dict[str, object]:
+        return {}
+
+    def stop_all(self) -> dict[str, object]:
+        return {}
+
+    def health(self) -> dict[str, object]:
+        return {}
+
+    def list(self) -> list[str]:
+        return ["discord"]
+
+
+def test_outbox_worker_does_not_mark_unknown_delivery_sent() -> None:
+    from openminion.modules.controlplane.runtime.worker.outbox import OutboxWorker
+
+    store = _OutboxStore()
+    worker = OutboxWorker(store=store, registry=_Registry(), max_attempts=1)
+    result = worker.run_once()
+    assert result is not None
+    assert result["status"] == "dead"
+    assert store.retried == ["canonical-1"]
+    assert store.sent == []

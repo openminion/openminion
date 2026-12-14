@@ -85,7 +85,7 @@ class DiscordDeliveryService:
             if isinstance(payload, dict)
             else getattr(payload, "text", "")
         )
-        outbox_id = f"discord:{uuid.uuid4().hex[:16]}"
+        outbox_id = _outbox_id(ctx)
         chunks = split_text(sanitize_mentions(text), self._config.max_message_chars)
         last_id: str | None = None
         for index, chunk in enumerate(chunks):
@@ -137,6 +137,14 @@ class DiscordDeliveryService:
             except (OSError, RuntimeError, TimeoutError):
                 return {"unknown": True}
         return {"unknown": True}
+
+
+def _outbox_id(ctx: DeliveryContext | DiscordReplyTarget | dict[str, Any]) -> str:
+    if isinstance(ctx, DeliveryContext) and ctx.outbox_id:
+        return str(ctx.outbox_id)
+    if isinstance(ctx, dict) and ctx.get("outbox_id"):
+        return str(ctx["outbox_id"])
+    return f"discord:{uuid.uuid4().hex[:16]}"
 
 
 def _resolve_target(

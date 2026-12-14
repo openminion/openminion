@@ -22,6 +22,9 @@ class DiscordForegroundRuntime:
         event = stop_event or threading.Event()
         self._supervisor.start()
         while not event.is_set():
+            status = self._supervisor.status()
+            if status.state in {"failed", "degraded"} and status.last_error:
+                raise RuntimeError(f"discord supervisor failed: {status.last_error}")
             event.wait(0.2)
 
     def stop(self) -> None:

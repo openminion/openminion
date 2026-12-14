@@ -12,6 +12,9 @@ from openminion.modules.controlplane.channels.discord.client import (
     DiscordStartupError,
     MissingDiscordDependencyError,
 )
+from openminion.modules.controlplane.channels.discord.delivery import (
+    DiscordTransportError,
+)
 
 
 class DiscordSdkClient:
@@ -151,7 +154,22 @@ class DiscordSdkClient:
             message = await channel.send(content=text, reference=reference)
             return {"message_id": str(message.id)}
 
-        return asyncio.run_coroutine_threadsafe(_send(), self._loop).result(30)
+        try:
+            return asyncio.run_coroutine_threadsafe(_send(), self._loop).result(30)
+        except (
+            self._discord.HTTPException,
+            OSError,
+            RuntimeError,
+            TimeoutError,
+            ValueError,
+        ) as exc:
+            status = int(getattr(exc, "status", 0) or 0)
+            retry_after = getattr(exc, "retry_after", None)
+            raise DiscordTransportError(
+                status=status,
+                retry_after=float(retry_after) if retry_after is not None else None,
+                message=str(exc),
+            ) from exc
 
     def close(self) -> None:
         with contextlib.suppress(Exception):
