@@ -78,6 +78,11 @@ COMMAND_SPECS = (
     CommandSpec("plugins", "openminion.cli.commands.plugins", "Plugin operations"),
     CommandSpec("doctor", "openminion.cli.commands.doctor", "Run diagnostics"),
     CommandSpec(
+        "docs",
+        "openminion.cli.commands.docs",
+        "Read the package documentation locally",
+    ),
+    CommandSpec(
         "status", "openminion.cli.commands.status", "Inspect run/task lifecycle status"
     ),
     CommandSpec(
