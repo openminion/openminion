@@ -102,6 +102,15 @@ class DiscordDeliveryService:
                     outbox_id=outbox_id,
                     chunks_sent=index + 1,
                     unknown=True,
+                    error_code=str(result.get("error_code") or "delivery_unknown"),
+                )
+            if result.get("ok") is False:
+                return DiscordDeliveryResult(
+                    ok=False,
+                    outbox_id=outbox_id,
+                    chunks_sent=index + 1,
+                    retryable=bool(result.get("retryable")),
+                    error_code=str(result.get("error_code") or "delivery_rejected"),
                 )
             last_id = str(result.get("message_id") or "") or last_id
         if self._state is not None:
@@ -127,15 +136,27 @@ class DiscordDeliveryService:
                 )
                 return dict(result)
             except DiscordTransportError as exc:
-                if exc.status != 429:
-                    # A 5xx may have completed remotely; retrying would duplicate
-                    # the send. Persist the unknown outcome for reconciliation.
-                    return {"unknown": True, "status": exc.status}
-                if attempt >= attempts:
-                    return {"unknown": True, "status": exc.status}
-                self._sleep(float(exc.retry_after or min(2.0, 0.25 * (2**attempt))))
+                if exc.status == 429:
+                    if attempt >= attempts:
+                        return {
+                            "ok": False,
+                            "retryable": True,
+                            "error_code": "rate_limited",
+                        }
+                    self._sleep(float(exc.retry_after or min(2.0, 0.25 * (2**attempt))))
+                    continue
+                if exc.status >= 500:
+                    return {
+                        "unknown": True,
+                        "error_code": f"http_{exc.status}",
+                    }
+                return {
+                    "ok": False,
+                    "retryable": False,
+                    "error_code": f"http_{exc.status}" if exc.status else "transport",
+                }
             except (OSError, RuntimeError, TimeoutError):
-                return {"unknown": True}
+                return {"unknown": True, "error_code": "transport"}
         return {"unknown": True}
 
 

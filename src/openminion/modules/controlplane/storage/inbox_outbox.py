@@ -294,6 +294,28 @@ class InboxOutboxStore:
             (outbox_id,),
         )
 
+    def mark_outbox_unknown(
+        self, outbox_id: str, *, error: str = "delivery_unknown"
+    ) -> None:
+        self._update(
+            """
+            UPDATE cp_outbox
+            SET status='unknown', last_error=?, lock_owner=NULL, locked_at=NULL
+            WHERE outbox_id=?
+            """,
+            (error[:2000], outbox_id),
+        )
+
+    def mark_outbox_dead(self, outbox_id: str, *, error: str) -> None:
+        self._update(
+            """
+            UPDATE cp_outbox
+            SET status='dead', last_error=?, lock_owner=NULL, locked_at=NULL
+            WHERE outbox_id=?
+            """,
+            (error[:2000], outbox_id),
+        )
+
     def mark_outbox_retry(
         self,
         outbox_id: str,

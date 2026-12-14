@@ -32,7 +32,8 @@ This file tracks package-facing release notes for `openminion`.
   `openminion[discord]` extra, secret-referenced bot tokens, Message Content
   Intent startup detection, explicit guild/channel/mention access, DM pairing,
   thread sessions, controlplane inbox/outbox receipts with retry-on-failure,
-  and persisted unknown-send accounting without runtime changes (Refs #1145).
+  and an explicit delivery-outcome contract for unknown and rejected sends
+  (Refs #1145).
 
 ## Current package line - 2026-12-14
 

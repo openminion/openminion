@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from openminion.modules.controlplane.contracts.delivery import DeliveryOutcome
+
 
 @dataclass(frozen=True)
 class DiscordInboundEnvelope:
@@ -27,12 +29,10 @@ class DiscordReplyTarget:
 
 
 @dataclass(frozen=True)
-class DiscordDeliveryResult:
-    ok: bool
+class DiscordDeliveryResult(DeliveryOutcome):  # type: ignore[misc]
     message_id: str | None = None
     chunks_sent: int = 0
     outbox_id: str = ""
-    unknown: bool = False
     retry_after: float | None = None
 
 

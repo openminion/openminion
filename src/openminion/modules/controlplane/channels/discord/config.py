@@ -119,11 +119,6 @@ def load_config(
 def _from_dict(
     raw: Mapping[str, Any], *, data_root: Path, env: Mapping[str, str]
 ) -> DiscordChannelConfig:
-    scope = str(raw.get("command_scope") or raw.get("commandScope") or "guild")
-    if scope not in {"guild", "global"}:
-        raise DiscordConfigError(
-            "channels.discord.command_scope must be guild or global"
-        )
     state_path = str(
         raw.get("stateSqlitePath")
         or raw.get("state_sqlite_path")

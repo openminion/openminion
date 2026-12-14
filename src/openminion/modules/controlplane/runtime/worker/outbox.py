@@ -3,17 +3,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
+from ...contracts.delivery import DeliveryOutcome
 from ...contracts.models import DeliveryContext
 from ...interfaces import ensure_controlplane_component_compatibility
 from ..audit import emit_audit_event
-
-
-def _unknown_delivery(result: Any) -> bool:
-    if isinstance(result, dict):
-        return bool(result.get("unknown"))
-    return (
-        bool(getattr(result, "unknown", False)) or getattr(result, "ok", True) is False
-    )
 
 
 @dataclass
@@ -50,21 +43,32 @@ class OutboxWorker:
             result, route_reason = self._deliver(
                 payload=payload, delivery_ctx=delivery_ctx
             )
-            if _unknown_delivery(result):
-                state = self.store.mark_outbox_retry(  # type: ignore[attr-defined]
-                    outbox_id,
-                    error="delivery_unknown",
-                    max_attempts=1,
-                    max_backoff_s=0,
-                )
-                self._audit(
-                    "cp.delivery.unknown",
-                    outbox_id=outbox_id,
-                    channel=delivery_ctx.channel,
-                    chat_id=delivery_ctx.chat_id,
-                    reason="delivery_unknown",
-                )
-                return {"status": state, "outbox_id": outbox_id}
+            if isinstance(result, DeliveryOutcome):
+                if result.unknown:
+                    self.store.mark_outbox_unknown(  # type: ignore[attr-defined]
+                        outbox_id, error=result.error_code or "delivery_unknown"
+                    )
+                    self._audit(
+                        "cp.delivery.unknown",
+                        outbox_id=outbox_id,
+                        channel=delivery_ctx.channel,
+                        chat_id=delivery_ctx.chat_id,
+                        reason=result.error_code or "delivery_unknown",
+                    )
+                    return {"status": "unknown", "outbox_id": outbox_id}
+                if not result.ok:
+                    if result.retryable:
+                        state = self.store.mark_outbox_retry(  # type: ignore[attr-defined]
+                            outbox_id,
+                            error=result.error_code or "delivery_failed",
+                            max_attempts=self.max_attempts,
+                            max_backoff_s=self.max_backoff_s,
+                        )
+                        return {"status": state, "outbox_id": outbox_id}
+                    self.store.mark_outbox_dead(  # type: ignore[attr-defined]
+                        outbox_id, error=result.error_code or "delivery_rejected"
+                    )
+                    return {"status": "dead", "outbox_id": outbox_id}
             self._audit(
                 "cp.route.outbox.selected",
                 outbox_id=outbox_id,

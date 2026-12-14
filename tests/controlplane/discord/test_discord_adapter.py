@@ -105,17 +105,6 @@ class FakeStore:
         self.inbox[key] = {"inbox_id": inbox_id, "status": "new", "error": ""}
         return inbox_id, True
 
-    def ack_inbox(self, inbox_id: str) -> None:
-        for row in self.inbox.values():
-            if row["inbox_id"] == inbox_id:
-                row["status"] = "done"
-
-    def mark_inbox_retry(self, inbox_id: str, *, error: str) -> None:
-        for row in self.inbox.values():
-            if row["inbox_id"] == inbox_id:
-                row["status"] = "retry"
-                row["error"] = error
-
 
 class FakePairing:
     def __init__(self) -> None:
@@ -132,18 +121,6 @@ class FakePairing:
             self.paired = True
             return "Paired."
         return None
-
-
-class FailingRuntime(FakeRuntime):
-    def __init__(self) -> None:
-        super().__init__()
-        self.fail = True
-
-    def handle_inbound(self, inbound: Any) -> dict[str, Any]:
-        if self.fail:
-            self.fail = False
-            raise RuntimeError("controlled failure")
-        return super().handle_inbound(inbound)
 
 
 def _message(
@@ -616,3 +593,97 @@ def test_outbox_worker_does_not_mark_unknown_delivery_sent() -> None:
     assert result["status"] == "dead"
     assert store.retried == ["canonical-1"]
     assert store.sent == []
+
+
+def test_real_outbox_store_persists_unknown_and_healthy_neighbor(
+    tmp_path: Path,
+) -> None:
+    from openminion.modules.controlplane.interfaces import (
+        CONTROLPLANE_INTERFACE_VERSION,
+    )
+    from openminion.modules.controlplane.runtime.channels import ChannelRegistry
+    from openminion.modules.controlplane.runtime.worker.outbox import OutboxWorker
+    from openminion.modules.controlplane.storage.sqlite import SQLiteControlPlaneStore
+
+    class OutcomeChannel:
+        contract_version = CONTROLPLANE_INTERFACE_VERSION
+        channel_id = "discord"
+
+        def __init__(self) -> None:
+            self.outcome: Any = None
+
+        def start(self, stop_event: Any | None = None) -> None:
+            del stop_event
+
+        def stop(self) -> None:
+            return None
+
+        def deliver(self, payload: dict[str, Any], ctx: Any) -> Any:
+            del payload, ctx
+            return self.outcome
+
+        def health(self) -> dict[str, Any]:
+            return {"ok": True}
+
+    store = SQLiteControlPlaneStore(str(tmp_path / "controlplane.db"))
+    channel = OutcomeChannel()
+    registry = ChannelRegistry()
+    registry.register(channel)
+    unknown_id = store.enqueue_outbox(
+        channel="discord", chat_id="c1", payload={"text": "a"}
+    )
+    channel.outcome = __import__(
+        "openminion.modules.controlplane.channels.discord.models",
+        fromlist=["DiscordDeliveryResult"],
+    ).DiscordDeliveryResult(ok=False, unknown=True, error_code="http_503")
+    worker = OutboxWorker(store=store, registry=registry)
+    result = worker.run_once()
+    assert result is not None and result["status"] == "unknown"
+    row = store.get_outbox(unknown_id)
+    assert row is not None
+    assert row["status"] == "unknown"
+    assert "http_503" in str(row["last_error"])
+
+    healthy_id = store.enqueue_outbox(
+        channel="discord", chat_id="c1", payload={"text": "b"}
+    )
+    channel.outcome = __import__(
+        "openminion.modules.controlplane.channels.discord.models",
+        fromlist=["DiscordDeliveryResult"],
+    ).DiscordDeliveryResult(ok=True, message_id="m2")
+    result = worker.run_once()
+    assert result is not None and result["status"] == "sent"
+    healthy = store.get_outbox(healthy_id)
+    assert healthy is not None
+    assert healthy["status"] == "sent"
+    store.close()
+
+
+def test_delivery_distinguishes_rejection_rate_limit_and_unknown() -> None:
+    rejection = FakeClient()
+
+    def forbidden(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise DiscordTransportError(403)
+
+    rejection.send_message = forbidden  # type: ignore[method-assign]
+    rejected = DiscordDeliveryService(client=rejection).deliver(
+        {"text": "x"}, {"channel_id": "c1"}
+    )
+    assert rejected.ok is False
+    assert rejected.unknown is False
+    assert rejected.retryable is False
+    assert rejected.error_code == "http_403"
+
+    limited = FakeClient()
+
+    def rate_limited(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise DiscordTransportError(429, retry_after=0.0)
+
+    limited.send_message = rate_limited  # type: ignore[method-assign]
+    rate = DiscordDeliveryService(client=limited, sleep_fn=lambda _: None).deliver(
+        {"text": "x"}, {"channel_id": "c1"}
+    )
+    assert rate.ok is False
+    assert rate.unknown is False
+    assert rate.retryable is True
+    assert rate.error_code == "rate_limited"
