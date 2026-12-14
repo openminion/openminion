@@ -230,7 +230,10 @@ claim in-flight steering after a restart.
 
 Delegated Sophiagraph access is an additive internal integration surface.
 `SubagentRunContext.memory_posture` accepts the closed values `none` and
-`read_only_bounded`; serialized string compatibility is retained. The
+`read_only_bounded` in its serialized type, for forward compatibility;
+`openminion.api.subagent(...)` binds only `none` in v1 and raises
+`ValueError("developer subagent memory grants are not bound in v1")` for any
+other value. The
 OpenMinion policy store remains authoritative for issue, use, expiry, and
 revocation. Untrusted delegated callers never receive a raw Sophiagraph store.
 This surface requires the package baseline `sophiagraph>=0.0.10`, which
