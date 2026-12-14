@@ -27,7 +27,9 @@ class DiscordAccessPolicy:
             if not self._config.dm_pairing_enabled:
                 return DiscordAccessDecision(False, "dm_pairing_disabled")
             return DiscordAccessDecision(True)
-        if self._config.guild_ids and envelope.guild_id not in self._config.guild_ids:
+        if not self._config.guild_ids:
+            return DiscordAccessDecision(False, "guild_allowlist_missing")
+        if envelope.guild_id not in self._config.guild_ids:
             return DiscordAccessDecision(False, "guild_not_allowed")
         if (
             self._config.channel_ids

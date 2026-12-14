@@ -45,10 +45,6 @@ def _load_base(args: argparse.Namespace) -> tuple[OpenMinionConfig, Path]:
     return base, resolve_config_path(config_path)
 
 
-def _write_config(path: Path, base: OpenMinionConfig) -> None:
-    save_config(base, str(path), home_root=None)
-
-
 def discord_setup(args: argparse.Namespace) -> int:
     base, path = _load_base(args)
     raw = dict((base.channels or {}).get("discord") or {})
@@ -83,12 +79,19 @@ def discord_setup(args: argparse.Namespace) -> int:
         raw["mention_only"] = bool(args.mention_only)
     base.channels = dict(base.channels or {})
     base.channels["discord"] = raw
-    _write_config(path, base)
+    save_config(base, str(path), home_root=None)
     print(f"Discord configuration written to {path}")
     print(
         "Store the bot token in the secret store; no token was written to the config."
     )
     return 0
+
+
+def _token_ref_state(ref: str) -> str:
+    value = str(ref or "").strip()
+    if value.startswith(("$SECRET:", "secret://")) and value.split(":", 1)[-1].strip():
+        return "configured"
+    return "invalid"
 
 
 def discord_status(args: argparse.Namespace) -> int:
@@ -99,7 +102,7 @@ def discord_status(args: argparse.Namespace) -> int:
         payload = {
             "enabled": cfg.enabled,
             "application_id": cfg.application_id,
-            "token_ref": cfg.bot_token_ref,
+            "token_ref": _token_ref_state(cfg.bot_token_ref),
             "connected": False,
             "reconnects": state.reconnect_count(),
             "state_path": str(state_path),

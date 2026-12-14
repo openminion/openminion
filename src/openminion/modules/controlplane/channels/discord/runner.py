@@ -46,6 +46,7 @@ class DiscordRunner:
         runtime: Any,
         client: Any,
         state: DiscordStateStore | None = None,
+        store: Any | None = None,
         pairing: DiscordPairingService | None = None,
         delivery: DiscordDeliveryService | None = None,
         audit_logger: Any | None = None,
@@ -55,6 +56,7 @@ class DiscordRunner:
         self._runtime = runtime
         self._client = client
         self._state = state or DiscordStateStore(config.state_sqlite_path)
+        self._store = store
         self._pairing = pairing or DiscordPairingService(
             state=self._state,
             token_ttl_seconds=config.pairing.token_ttl_seconds,
@@ -109,7 +111,6 @@ class DiscordRunner:
             self._connected = True
             if event_type in {"RESUMED", "RECONNECT"}:
                 self._state.mark_reconnect()
-                self._reconcile_unknown_sends()
             return
         if event_type != "MESSAGE_CREATE":
             self._audit_event(f"cp.discord.event.{event_type.lower()}", data=data)
@@ -118,8 +119,6 @@ class DiscordRunner:
             data, bot_user_id=getattr(self._client, "bot_user_id", None)
         )
         if envelope is None:
-            return
-        if not self._state.mark_message_seen(envelope.message_id):
             return
         self._last_event = envelope.message_id
         access = DiscordAccessPolicy(self._config).evaluate(envelope)
@@ -133,7 +132,7 @@ class DiscordRunner:
             user_key(envelope.user_id)
         ):
             return
-        self._dispatch(inbound_from_envelope(envelope), envelope)
+        self._process_inbound(inbound_from_envelope(envelope), envelope)
 
     def _handle_pairing(self, envelope: DiscordInboundEnvelope) -> None:
         reply = self._pairing.handle_attempt(inbound_from_envelope(envelope))
@@ -144,13 +143,40 @@ class DiscordRunner:
             )
         self._send_text(envelope.channel_id, reply, reply_to=envelope.message_id)
 
-    def _dispatch(self, inbound: Any, envelope: DiscordInboundEnvelope) -> None:
+    def _process_inbound(self, inbound: Any, envelope: DiscordInboundEnvelope) -> None:
+        if self._store is not None and hasattr(self._store, "enqueue_inbox"):
+            inbox_id, inserted = self._store.enqueue_inbox(
+                channel=CHANNEL_ID,
+                chat_id=envelope.channel_id,
+                channel_message_id=envelope.message_id,
+                user_id=envelope.user_id,
+                thread_id=envelope.thread_id,
+                inbound_id=f"{CHANNEL_ID}:{envelope.message_id}",
+                payload={
+                    "text": inbound.text,
+                    "user_key": inbound.user_key,
+                    "chat_key": inbound.chat_key,
+                    "metadata": dict(inbound.metadata or {}),
+                },
+            )
+            if not inserted:
+                return
+            if self._dispatch(inbound, envelope):
+                self._store.ack_inbox(inbox_id)
+            else:
+                self._store.mark_inbox_retry(
+                    inbox_id, error="discord runtime dispatch failed"
+                )
+            return
+        self._dispatch(inbound, envelope)
+
+    def _dispatch(self, inbound: Any, envelope: DiscordInboundEnvelope) -> bool:
         try:
             payload = self._runtime.handle_inbound(inbound)
         except (OSError, RuntimeError, ValueError) as exc:
             self._log.warning("discord runtime dispatch failed: %s", exc)
             self._audit_event("cp.discord.dispatch.failed")
-            return
+            return False
         if isinstance(payload, dict):
             self._delivery.deliver(
                 payload,
@@ -161,20 +187,7 @@ class DiscordRunner:
                     reply_to=envelope.message_id,
                 ),
             )
-
-    def _reconcile_unknown_sends(self) -> None:
-        fetch = getattr(self._client, "fetch_message", None)
-        if not callable(fetch):
-            return
-        for row in self._state.unknown_sends():
-            outbox_id = str(row["outbox_id"])
-            message_id = str(row.get("message_id") or "")
-            try:
-                found = fetch(message_id) if message_id else None
-            except (OSError, RuntimeError, TimeoutError):
-                continue
-            if isinstance(found, dict) and found.get("id"):
-                self._state.reconcile_sent(outbox_id, str(found["id"]))
+        return True
 
     def _send_text(
         self, channel_id: str, text: str, *, reply_to: str | None = None

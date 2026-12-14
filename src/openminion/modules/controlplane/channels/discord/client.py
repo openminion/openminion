@@ -35,3 +35,7 @@ class MissingDiscordDependencyError(RuntimeError):
 
 class DiscordContentIntentMissingError(RuntimeError):
     """Raised when the bot cannot read message content."""
+
+
+class DiscordStartupError(RuntimeError):
+    """Raised when the Discord gateway never becomes ready."""

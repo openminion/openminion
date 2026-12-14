@@ -9,6 +9,7 @@ import threading
 from typing import Any
 
 from openminion.modules.controlplane.channels.discord.client import (
+    DiscordStartupError,
     MissingDiscordDependencyError,
 )
 
@@ -107,7 +108,18 @@ class DiscordSdkClient:
             target=lambda: self._loop.run_until_complete(_run()), daemon=True
         )
         self._thread.start()
-        self._ready.wait(timeout=30)
+        self._await_ready()
+
+    def _await_ready(self, timeout: float = 30) -> None:
+        if not self._ready.wait(timeout=timeout):
+            with contextlib.suppress(Exception):
+                asyncio.run_coroutine_threadsafe(
+                    self._client.close(), self._loop
+                ).result(10)
+            raise DiscordStartupError(
+                "Discord gateway did not become ready; check the token and gateway "
+                "connection before accepting traffic."
+            )
 
     def recv(self, timeout: float = 1.0) -> dict[str, Any] | None:
         try:
@@ -129,7 +141,14 @@ class DiscordSdkClient:
             channel = self._client.get_channel(int(channel_id))
             if channel is None:
                 raise RuntimeError("discord channel not found")
-            message = await channel.send(content=text)
+            reference = None
+            if reply_to:
+                reference = self._discord.MessageReference(
+                    message_id=int(reply_to),
+                    channel_id=channel.id,
+                    fail_if_not_exists=False,
+                )
+            message = await channel.send(content=text, reference=reference)
             return {"message_id": str(message.id)}
 
         return asyncio.run_coroutine_threadsafe(_send(), self._loop).result(30)

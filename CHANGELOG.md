@@ -30,9 +30,9 @@ This file tracks package-facing release notes for `openminion`.
 
 - Add the first text-only Discord Gateway adapter slice with an optional
   `openminion[discord]` extra, secret-referenced bot tokens, Message Content
-  Intent startup detection, guild/channel/mention access, DM pairing, thread
-  sessions, durable message-id dedupe and persisted unknown-send accounting
-  without runtime changes (Refs #1145).
+  Intent startup detection, explicit guild/channel/mention access, DM pairing,
+  thread sessions, controlplane inbox/outbox receipts with retry-on-failure,
+  and persisted unknown-send accounting without runtime changes (Refs #1145).
 
 ## Current package line - 2026-12-14
 

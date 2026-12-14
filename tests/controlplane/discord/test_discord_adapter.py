@@ -14,6 +14,7 @@ from openminion.cli.main import main
 from openminion.modules.controlplane.channels.discord.access import DiscordAccessPolicy
 from openminion.modules.controlplane.channels.discord.client import (
     DiscordContentIntentMissingError,
+    DiscordStartupError,
 )
 from openminion.modules.controlplane.channels.discord.config import (
     DiscordChannelConfig,
@@ -33,6 +34,7 @@ from openminion.modules.controlplane.channels.discord.normalization import (
     normalize_message,
 )
 from openminion.modules.controlplane.channels.discord.runner import DiscordRunner
+from openminion.modules.controlplane.channels.discord.sdk_client import DiscordSdkClient
 from openminion.modules.controlplane.channels.discord.state import DiscordStateStore
 
 
@@ -78,6 +80,53 @@ class FakeRuntime:
     def handle_inbound(self, inbound: Any) -> dict[str, Any]:
         self.calls.append(inbound)
         return {"text": f"reply to {inbound.text}"}
+
+
+class FakeStore:
+    def __init__(self) -> None:
+        self.inbox: dict[tuple[str, str, str], dict[str, str]] = {}
+
+    def enqueue_inbox(
+        self,
+        *,
+        channel: str,
+        chat_id: str,
+        channel_message_id: str,
+        user_id: str,
+        payload: dict[str, Any],
+        thread_id: str | None = None,
+        inbound_id: str | None = None,
+    ) -> tuple[str, bool]:
+        del user_id, payload, thread_id
+        key = (channel, chat_id, channel_message_id)
+        inbox_id = inbound_id or channel_message_id
+        if key in self.inbox:
+            return inbox_id, False
+        self.inbox[key] = {"inbox_id": inbox_id, "status": "new", "error": ""}
+        return inbox_id, True
+
+    def ack_inbox(self, inbox_id: str) -> None:
+        for row in self.inbox.values():
+            if row["inbox_id"] == inbox_id:
+                row["status"] = "done"
+
+    def mark_inbox_retry(self, inbox_id: str, *, error: str) -> None:
+        for row in self.inbox.values():
+            if row["inbox_id"] == inbox_id:
+                row["status"] = "retry"
+                row["error"] = error
+
+
+class FailingRuntime(FakeRuntime):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail = True
+
+    def handle_inbound(self, inbound: Any) -> dict[str, Any]:
+        if self.fail:
+            self.fail = False
+            raise RuntimeError("controlled failure")
+        return super().handle_inbound(inbound)
 
 
 def _message(
@@ -206,16 +255,16 @@ def test_access_allows_only_allowlisted_mentioned_guild_messages(
         guild_id="guild-2",
         mentioned_bot=True,
     )
+    empty_policy = DiscordAccessPolicy(_config(tmp_path, guild_ids=()))
     assert policy.evaluate(allowed).allowed is True
     assert policy.evaluate(denied).reason == "mention_required"
     assert policy.evaluate(other).reason == "guild_not_allowed"
+    assert empty_policy.evaluate(allowed).reason == "guild_allowlist_missing"
 
 
 def test_durable_dedupe_and_pairing_state(tmp_path: Path) -> None:
     state = DiscordStateStore(tmp_path / "state.db")
     try:
-        assert state.mark_message_seen("m1") is True
-        assert state.mark_message_seen("m1") is False
         state.issue_pair_code("ABC")
         assert state.consume_pair_code("ABC") is True
         assert state.consume_pair_code("ABC") is False
@@ -269,8 +318,13 @@ def test_runner_dm_pairing_dispatch_and_durable_dedupe(tmp_path: Path) -> None:
     runtime = FakeRuntime()
     state = DiscordStateStore(tmp_path / "state.db")
     state.issue_pair_code("CODE")
+    store = FakeStore()
     runner = DiscordRunner(
-        config=_config(tmp_path), runtime=runtime, client=client, state=state
+        config=_config(tmp_path),
+        runtime=runtime,
+        client=client,
+        state=state,
+        store=store,
     )
     client.events = [
         _message("m1", text="pair CODE"),
@@ -334,3 +388,52 @@ def test_cli_status_and_pair(
     assert "application_id: app" in status
     assert main(["--config", str(config_path), "channel", "discord", "pair"]) == 0
     assert "Pairing code:" in capsys.readouterr().out
+
+
+def test_runner_marks_failed_inbox_for_retry(tmp_path: Path) -> None:
+    client = FakeClient()
+    runtime = FailingRuntime()
+    state = DiscordStateStore(tmp_path / "state.db")
+    state.mark_paired("discord:user-1")
+    store = FakeStore()
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=runtime,
+        client=client,
+        state=state,
+        store=store,
+    )
+    client.events = [_message("m1", text="hello")]
+    runner.start(_StopAfter(client))
+    assert runtime.calls == []
+    assert next(iter(store.inbox.values()))["status"] == "retry"
+    assert "controlled failure" not in next(iter(store.inbox.values()))["error"]
+
+
+def test_status_redacts_raw_token_reference(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    config_path = tmp_path / "config.json"
+    base = OpenMinionConfig()
+    base.channels = {
+        "discord": {
+            "enabled": False,
+            "application_id": "app",
+            "bot_token_ref": "not-a-secret-reference",
+            "state_sqlite_path": str(tmp_path / "state.db"),
+        }
+    }
+    save_config(base, str(config_path))
+    assert main(["--config", str(config_path), "channel", "discord", "status"]) == 0
+    output = capsys.readouterr().out
+    assert "not-a-secret-reference" not in output
+    assert "token_ref: invalid" in output
+
+
+def test_sdk_readiness_failure_raises() -> None:
+    client = object.__new__(DiscordSdkClient)
+    client._ready = threading.Event()
+    client._loop = None
+    client._client = None
+    with pytest.raises(DiscordStartupError, match="did not become ready"):
+        client._await_ready(timeout=0)

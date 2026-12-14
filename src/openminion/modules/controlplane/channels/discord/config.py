@@ -13,8 +13,6 @@ from openminion.base.config.parse import _as_bool, _as_int, split_comma_tokens
 from openminion.modules.controlplane.channels.discord.constants import (
     DEFAULT_STATE_DB_NAME,
     DEFAULT_TOKEN_TTL_SECONDS,
-    MAX_BUTTONS_PER_ROW,
-    MAX_EMBEDS,
     MAX_MESSAGE_CHARS,
 )
 
@@ -33,8 +31,6 @@ class DiscordPairingConfig:
 @dataclass(frozen=True)
 class DiscordDeliveryConfig:
     max_message_chars: int = MAX_MESSAGE_CHARS
-    max_embeds: int = MAX_EMBEDS
-    max_buttons_per_row: int = MAX_BUTTONS_PER_ROW
 
 
 @dataclass(frozen=True)
@@ -46,7 +42,6 @@ class DiscordChannelConfig:
     channel_ids: tuple[str, ...] = ()
     dm_pairing_enabled: bool = True
     mention_only: bool = True
-    command_scope: str = "guild"
     request_members_intent: bool = False
     state_sqlite_path: str = ""
     pairing: DiscordPairingConfig = field(default_factory=DiscordPairingConfig)
@@ -150,7 +145,6 @@ def _from_dict(
         mention_only=_as_bool(
             raw.get("mention_only", raw.get("mentionOnly")), default=True
         ),
-        command_scope=scope,
         request_members_intent=_as_bool(
             raw.get("request_members_intent", raw.get("requestMembersIntent")),
             default=False,
@@ -200,17 +194,6 @@ def _delivery_from_dict(raw: Mapping[str, Any]) -> DiscordDeliveryConfig:
             _as_int(
                 raw.get("maxMessageChars") or raw.get("max_message_chars"),
                 default=MAX_MESSAGE_CHARS,
-            ),
-        ),
-        max_embeds=max(
-            1,
-            _as_int(raw.get("maxEmbeds") or raw.get("max_embeds"), default=MAX_EMBEDS),
-        ),
-        max_buttons_per_row=max(
-            1,
-            _as_int(
-                raw.get("maxButtonsPerRow") or raw.get("max_buttons_per_row"),
-                default=MAX_BUTTONS_PER_ROW,
             ),
         ),
     )

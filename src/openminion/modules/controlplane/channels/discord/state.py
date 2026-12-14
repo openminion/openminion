@@ -16,27 +16,6 @@ class DiscordStateStore:
         self._conn.row_factory = sqlite3.Row
         self._migrate()
 
-    def mark_message_seen(self, message_id: str) -> bool:
-        """Durably record a message before dispatch.
-
-        The message id stays in the table so a reconnect or a second adapter
-        process cannot execute the same inbound event twice. There is no TTL
-        deletion on this table.
-        """
-
-        value = str(message_id or "").strip()
-        if not value:
-            return False
-        try:
-            self._conn.execute(
-                "INSERT INTO discord_seen(message_id, seen_at) VALUES (?, ?)",
-                (value, time.time()),
-            )
-            self._conn.commit()
-        except sqlite3.IntegrityError:
-            return False
-        return True
-
     def issue_pair_code(self, code: str, *, ttl_seconds: int = 600) -> None:
         now = time.time()
         self._conn.execute(
@@ -115,10 +94,6 @@ class DiscordStateStore:
     def _migrate(self) -> None:
         self._conn.executescript(
             """
-            CREATE TABLE IF NOT EXISTS discord_seen (
-                message_id TEXT PRIMARY KEY,
-                seen_at REAL NOT NULL
-            );
             CREATE TABLE IF NOT EXISTS discord_pair_codes (
                 code_hash TEXT PRIMARY KEY,
                 created_at REAL NOT NULL,

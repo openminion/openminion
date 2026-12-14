@@ -13,9 +13,6 @@ from openminion.modules.controlplane.channels.discord.config import DiscordChann
 from openminion.modules.controlplane.channels.discord.delivery import (
     DiscordDeliveryService,
 )
-from openminion.modules.controlplane.channels.discord.pairing import (
-    DiscordPairingService,
-)
 from openminion.modules.controlplane.channels.discord.runner import DiscordRunner
 from openminion.modules.controlplane.channels.discord.sdk_client import DiscordSdkClient
 from openminion.modules.controlplane.channels.discord.state import DiscordStateStore
@@ -27,7 +24,8 @@ def build_discord_runner(
     runtime: Any,
     client: DiscordClientAPI | None = None,
     state: DiscordStateStore | None = None,
-    pairing: DiscordPairingService | None = None,
+    store: Any | None = None,
+    pairing: Any | None = None,
     delivery: DiscordDeliveryService | None = None,
     audit_logger: Any | None = None,
     logger: logging.Logger | None = None,
@@ -42,6 +40,7 @@ def build_discord_runner(
         runtime=runtime,
         client=client,
         state=state,
+        store=store,
         pairing=pairing,
         delivery=delivery,
         audit_logger=audit_logger,
