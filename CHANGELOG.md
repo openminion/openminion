@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Documented how `runtime.mcp_publish` selects tools: an omitted or empty
+  `include_tools` behaves like `["*"]` and publishes every eligible runtime
+  tool, `exclude_tools` wins over `include_tools`, and nothing is published
+  while `enabled` is false. Publication behavior and defaults are unchanged
+  (Refs #1005).
+
 - `Handoff` now accepts optional keyword-only `timeout_seconds` and `approval_callback`
   controls forwarded by `build_delegate_tool` to each delegated `target.run()` call. A
   positive `timeout_seconds` tightens without widening an existing
