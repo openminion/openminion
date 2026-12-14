@@ -24,6 +24,7 @@ class ToolCallSourceResolution:
     skipped_fallback_sources: list[str] = field(default_factory=list)
     native_call_count: int = 0
     parse_metadata: dict[str, Any] = field(default_factory=dict)
+    parser_plugin_selection: tuple[str, ...] = ()
 
     def as_metadata(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -36,6 +37,10 @@ class ToolCallSourceResolution:
         }
         if self.parse_metadata:
             payload["tool_call_parse_metadata"] = dict(self.parse_metadata)
+        if self.parser_plugin_selection:
+            payload["tool_call_parser_plugin_selection"] = list(
+                self.parser_plugin_selection
+            )
         return payload
 
 
@@ -52,6 +57,7 @@ def resolve_tool_call_source_precedence(
     fallback_mode: str = "full",
 ) -> ToolCallSourceResolution:
     normalized_allowed_tool_names = list(allowed_tool_names or [])
+    selection = tuple(parser_plugin_selection or ())
     normalized_fallback_sources = [
         ToolCallFallbackSource(
             source=candidate.source.strip() or "fallback",
@@ -68,6 +74,7 @@ def resolve_tool_call_source_precedence(
     )
     if native_result.calls:
         return ToolCallSourceResolution(
+            parser_plugin_selection=selection,
             calls=list(native_result.calls),
             selected_source="native",
             skipped_fallback_sources=[
@@ -105,18 +112,21 @@ def resolve_tool_call_source_precedence(
                 collected_metadata.update(fallback_result.metadata)
             if fallback_result.calls:
                 return ToolCallSourceResolution(
+                    parser_plugin_selection=selection,
                     calls=list(fallback_result.calls),
                     selected_source=candidate.source,
                     attempted_fallback_sources=list(attempted_fallback_sources),
                     parse_metadata=dict(collected_metadata),
                 )
         return ToolCallSourceResolution(
+            parser_plugin_selection=selection,
             selected_source="none",
             attempted_fallback_sources=list(attempted_fallback_sources),
             parse_metadata=dict(collected_metadata),
         )
 
     return ToolCallSourceResolution(
+        parser_plugin_selection=selection,
         selected_source="none",
         skipped_fallback_sources=[
             candidate.source for candidate in normalized_fallback_sources

@@ -142,7 +142,7 @@ def parse_fallback_tool_calls(
             and not hasattr(_PARSER_HANDLERS_BY_NAME[name], "parse_envelope")
         ]
     else:
-        model_handlers = _model_handlers(_MODEL_HANDLERS, model_name)
+        model_handlers = _MODEL_HANDLERS
 
     for handler in model_handlers:
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)
@@ -166,7 +166,7 @@ def parse_structured_tool_call_envelopes(
     allowed_tool_names: Iterable[str] | None = None,
     parser_plugin_selection: Sequence[str] | None = None,
 ) -> ToolCallParseResult:
-    del provider_name
+    del provider_name, model_name
     collected_metadata: dict[str, Any] = {}
     parser_names = tuple(parser_plugin_selection or ())
     if parser_names:
@@ -178,7 +178,7 @@ def parse_structured_tool_call_envelopes(
             and not hasattr(_PARSER_HANDLERS_BY_NAME[name], "parse_envelope")
         ]
     else:
-        handlers = _model_handlers(_STRUCTURED_MODEL_HANDLERS, model_name)
+        handlers = _STRUCTURED_MODEL_HANDLERS
 
     for handler in handlers:
         result = handler.parse_text(text, allowed_tool_names=allowed_tool_names)

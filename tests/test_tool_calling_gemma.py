@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import pytest
 
+from openminion.modules.llm.providers.behavior.resolver import resolve_behavior_profile
+from openminion.modules.llm.runtime.client import _response_with_inline_tool_calls
+from openminion.modules.llm.schemas import LLMResponse
 from openminion.modules.llm.providers.normalization import normalize_provider_response
-from openminion.modules.llm.providers.tool_calling import (
-    extract_fallback_tool_calls_from_text,
+from openminion.modules.llm.providers.tool_calling.registry import (
+    parse_fallback_tool_calls,
 )
 
 GEMMA = "google/gemma-4-31b-it"
@@ -39,6 +42,14 @@ CAPTURED = [
 ]
 
 
+def _selection(model: str = GEMMA, identity: dict | None = None) -> list[str]:
+    return list(
+        resolve_behavior_profile(
+            provider="openrouter", model=model, provider_identity=identity
+        ).parser_plugin_selection
+    )
+
+
 def _normalize(text: str, model: str = GEMMA):
     return normalize_provider_response(
         {
@@ -47,7 +58,7 @@ def _normalize(text: str, model: str = GEMMA):
             "usage": {"prompt_tokens": 1, "completion_tokens": 1},
             "tool_calls": [],
             "finish_reason": "stop",
-            "normalization": {},
+            "normalization": {"tool_call_parser_plugin_selection": _selection(model)},
         },
         provider_name="openrouter",
         model_name=model,
@@ -56,9 +67,13 @@ def _normalize(text: str, model: str = GEMMA):
 
 
 def _calls(text: str, model: str = GEMMA, allowed=("respond",)):
-    return extract_fallback_tool_calls_from_text(
-        text, model_name=model, allowed_tool_names=set(allowed)
-    )
+    return parse_fallback_tool_calls(
+        text,
+        provider_name="openrouter",
+        model_name=model,
+        allowed_tool_names=list(allowed),
+        parser_plugin_selection=_selection(model),
+    ).calls
 
 
 @pytest.mark.parametrize(("text", "arguments"), CAPTURED)
@@ -162,27 +177,8 @@ def test_non_gemma_models_do_not_execute_gemma_syntax(model: str) -> None:
 
 
 def test_rejected_gemma_reply_is_not_rescued_by_a_later_parser() -> None:
-    from openminion.modules.llm.providers.behavior.resolver import (
-        resolve_behavior_profile,
-    )
-    from openminion.modules.llm.providers.tool_calling.registry import (
-        parse_fallback_tool_calls,
-    )
-
     text = 'call:respond{answer:}{"name":"respond","arguments":{"answer":"fallback"}}'
-    selection = resolve_behavior_profile(
-        provider="openrouter", model=GEMMA
-    ).parser_plugin_selection
-    result = parse_fallback_tool_calls(
-        text,
-        provider_name="openrouter",
-        model_name=GEMMA,
-        allowed_tool_names=["respond"],
-        parser_plugin_selection=selection,
-    )
 
-    assert result.calls == []
-    assert result.metadata["fallback_parse_mode"] == "gemma_call"
     assert _calls(text) == []
     assert _normalize(text).tool_calls == []
 
@@ -204,17 +200,117 @@ def test_json_tool_call_reply_from_gemma_still_uses_json_fallback() -> None:
     ]
 
 
-def test_gemma_selection_follows_model_family() -> None:
-    from openminion.modules.llm.config import resolve_model_family
-    from openminion.modules.llm.providers.tool_calling.registry import (
-        resolve_fallback_parser_plugins,
+def test_out_of_range_number_is_rejected_without_raising() -> None:
+    text = "call:respond{answer: " + "9" * 5000 + "}"
+
+    assert _calls(text) == []
+    assert _normalize(text).tool_calls == []
+    assert _calls("call:respond{answer: 12345678901234567890}")[0].arguments == {
+        "answer": 12345678901234567890
+    }
+
+
+EXPLICIT_GEMMA = {
+    "transport_adapter": "openai",
+    "wire_protocol_family": "openai_chat",
+    "service_vendor": "local",
+    "model_family": "gemma",
+}
+EXPLICIT_GEMINI = {
+    **EXPLICIT_GEMMA,
+    "service_vendor": "openrouter",
+    "model_family": "gemini",
+}
+
+
+@pytest.mark.parametrize(
+    ("model", "identity", "selected"),
+    [
+        (GEMMA, None, True),
+        ("openai/gpt-4.1-mini", None, False),
+        ("google/gemini-3.1-flash-lite", None, False),
+        ("local-alias", EXPLICIT_GEMMA, True),
+        (GEMMA, EXPLICIT_GEMINI, False),
+    ],
+)
+def test_behavior_profile_is_the_only_gemma_selection(
+    model: str, identity: dict | None, selected: bool
+) -> None:
+    selection = _selection(model, identity)
+    response = LLMResponse(
+        ok=True,
+        provider="openrouter",
+        model=model,
+        output_text="call:respond{answer: 'ok'}",
+        telemetry={"normalization": {"tool_call_parser_plugin_selection": selection}},
     )
 
-    assert resolve_model_family(GEMMA) == "gemma"
-    assert resolve_model_family("google/gemini-3.1-flash-lite") == "gemini"
-    assert "gemma_call" in resolve_fallback_parser_plugins(
-        model_name="my-local-model", model_family="gemma"
+    runtime = _response_with_inline_tool_calls(
+        response, provider="openrouter", model=model, allowed_names=["respond"]
     )
-    assert "gemma_call" not in resolve_fallback_parser_plugins(
-        model_name="google/gemini-3.1-flash-lite"
+    normalized = normalize_provider_response(
+        {
+            "text": response.output_text,
+            "model": model,
+            "tool_calls": [],
+            "normalization": {"tool_call_parser_plugin_selection": selection},
+        },
+        provider_name="openrouter",
+        model_name=model,
+        allowed_tool_names=["respond"],
     )
+
+    assert ("gemma_call" in selection) is selected
+    assert bool(runtime.tool_calls) is selected
+    assert bool(normalized.tool_calls) is selected
+
+
+def test_model_name_alone_does_not_select_gemma() -> None:
+    text = "call:respond{answer: 'ok'}"
+    response = LLMResponse(
+        ok=True, provider="openrouter", model=GEMMA, output_text=text
+    )
+
+    runtime = _response_with_inline_tool_calls(
+        response, provider="openrouter", model=GEMMA, allowed_names=["respond"]
+    )
+
+    assert runtime.tool_calls == []
+    assert runtime.output_text == text
+
+
+def test_openrouter_adapter_records_selection_for_the_runtime_parser() -> None:
+    from unittest.mock import patch
+
+    from openminion.modules.llm.providers.adapters import OpenRouterProvider
+    from openminion.modules.llm.schemas import LLMRequest
+
+    from tests.llm.test_openrouter_full_chain import (
+        _FakeHTTPResponse,
+        _config,
+        _openrouter_json_response,
+    )
+
+    request = LLMRequest.model_validate(
+        {
+            "messages": [{"role": "user", "content": "x"}],
+            "tools": [{"name": "respond", "input_schema": {"type": "object"}}],
+        }
+    )
+    payload = _openrouter_json_response(
+        "<|tool_call>call:respond{answer: 'ok'}<tool_call|>", model=GEMMA
+    )
+    with patch(
+        "openminion.modules.llm.providers.adapters.urllib_request.urlopen",
+        return_value=_FakeHTTPResponse(payload),
+    ):
+        adapted = OpenRouterProvider().complete(request, _config(model=GEMMA))
+
+    runtime = _response_with_inline_tool_calls(
+        adapted, provider="openrouter", model=GEMMA, allowed_names=["respond"]
+    )
+
+    assert [(call.name, call.arguments) for call in runtime.tool_calls] == [
+        ("respond", {"answer": "ok"})
+    ]
+    assert runtime.output_text == ""

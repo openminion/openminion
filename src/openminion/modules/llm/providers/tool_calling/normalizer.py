@@ -50,6 +50,7 @@ class ToolCallNormalizer:
         provider_name: str | None = None,
         model_name: str | None = None,
         allowed_tool_names: Iterable[str] | None = None,
+        parser_plugin_selection: Sequence[str] | None = None,
     ) -> NormalizedToolCallResult:
         normalized_allowed = (
             list(allowed_tool_names) if allowed_tool_names is not None else None
@@ -80,6 +81,7 @@ class ToolCallNormalizer:
                 provider_name=provider_name,
                 model_name=model_name,
                 allowed_tool_names=normalized_allowed,
+                parser_plugin_selection=parser_plugin_selection,
             )
 
         if fallback_result.calls:
@@ -138,6 +140,7 @@ def normalize_tool_calls(
     provider_name: str | None = None,
     model_name: str | None = None,
     allowed_tool_names: Iterable[str] | None = None,
+    parser_plugin_selection: Sequence[str] | None = None,
 ) -> NormalizedToolCallResult:
     """Module-level convenience for the default normalizer."""
 
@@ -147,6 +150,7 @@ def normalize_tool_calls(
         provider_name=provider_name,
         model_name=model_name,
         allowed_tool_names=allowed_tool_names,
+        parser_plugin_selection=parser_plugin_selection,
     )
 
 

@@ -157,7 +157,10 @@ class _GemmaCallReader:
         number = _GEMMA_NUMBER_RE.match(self.text, self.pos)
         if number is not None:
             self.pos = number.end()
-            return json.loads(number.group(0))
+            try:
+                return json.loads(number.group(0))
+            except ValueError as exc:
+                raise _GemmaCallError("number out of range") from exc
         for literal, value in _GEMMA_LITERALS.items():
             if self._startswith(literal):
                 self.pos += len(literal)

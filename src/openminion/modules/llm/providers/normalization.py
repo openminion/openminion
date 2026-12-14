@@ -12,7 +12,6 @@ from openminion.modules.llm.providers.base import (
 )
 from openminion.modules.llm.constants import DEFAULT_FINISH_REASON_ALIASES
 from openminion.modules.llm.providers.tool_calling.models.gemma_call import (
-    is_gemma_model,
     starts_with_gemma_call,
 )
 from openminion.modules.llm.providers.tool_calling import (
@@ -196,11 +195,16 @@ def _normalize_fallback_tool_markup(
     model_name: str,
     allowed_tool_names: Sequence[str] | None,
 ) -> tuple[str, list[ProviderToolCall], str]:
+    selection = normalization.get("tool_call_parser_plugin_selection")
+    parser_plugin_selection = selection if isinstance(selection, list) else None
     has_markup = (
         detect_raw_envelope(text)
         or detect_raw_tool_markup(text)
         or detect_raw_xml_tool_wrapper(text)
-        or (is_gemma_model(model_name) and starts_with_gemma_call(text))
+        or (
+            "gemma_call" in (parser_plugin_selection or ())
+            and starts_with_gemma_call(text)
+        )
     )
     if not text or tool_calls or not has_markup:
         return text, tool_calls, finish_reason
@@ -210,6 +214,7 @@ def _normalize_fallback_tool_markup(
         provider_name=provider_name,
         model_name=model_name,
         allowed_tool_names=allowed_tool_names,
+        parser_plugin_selection=parser_plugin_selection,
     )
     for key, value in parse_result.metadata.items():
         normalization.setdefault(key, value)
