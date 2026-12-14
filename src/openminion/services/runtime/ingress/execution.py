@@ -381,6 +381,4 @@ def execute_gateway_turn_impl(
             timeout=float(timeout_seconds),
         )
     except asyncio.TimeoutError as exc:
-        raise TurnTimeoutError(
-            f"Turn execution timed out after {timeout_seconds:.2f} seconds."
-        ) from exc
+        raise TurnTimeoutError.for_timeout(exc, timeout_seconds) from exc

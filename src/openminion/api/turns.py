@@ -1,6 +1,7 @@
 from typing import Any, Callable
 
 from openminion.api.runtime import APIRuntime
+from openminion.modules.runtime.sync import TurnCancelledError
 import openminion.services.runtime.ingress.orchestrator as _request_orchestrator
 
 TurnRequestError = _request_orchestrator.TurnRequestError
@@ -36,6 +37,7 @@ def run_turn(
 
 
 __all__ = [
+    "TurnCancelledError",
     "TurnRequestError",
     "TurnTimeoutError",
     "run_turn",
