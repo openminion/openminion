@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import datetime
+from dataclasses import asdict
 import os
 from pathlib import Path
 import tempfile
@@ -123,6 +124,61 @@ def store(request: pytest.FixtureRequest, tmp_path: Path):
         with admin_engine.begin() as conn:
             conn.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
         admin_engine.dispose()
+
+
+def test_resuperseding_a_superseded_record_raises_invalid_argument(store) -> None:
+    ids = ("r-old", "r-new", "r-newer")
+    for rid in ids:
+        store.put(_record(rid, key=f"k_{rid}"))
+    store.supersede_by_contradiction("r-old", "r-new")
+    before = {rid: store.get(rid) for rid in ids}
+
+    # Stale source and stale target both fail with the public error type, not a
+    # raw backend IntegrityError, and leave the rows and the link untouched.
+    with pytest.raises(InvalidArgumentError, match="records are stale"):
+        store.supersede_by_contradiction("r-old", "r-newer")
+    with pytest.raises(InvalidArgumentError, match="records are stale"):
+        store.supersede_by_contradiction("r-newer", "r-old")
+
+    assert {rid: store.get(rid) for rid in ids} == before
+    assert before["r-old"].superseded_by_id == "r-new"
+    assert before["r-new"].supersedes_id == "r-old"
+    assert before["r-newer"].supersedes_id is None
+
+    # expected_scope neighbors: exact replay stays idempotent, a stale pair
+    # keeps the consolidation error.
+    replay = store._supersede_consolidation_hint(
+        "r-old", "r-new", expected_scope="session:s1"
+    )
+    assert replay.id == "r-new"
+    with pytest.raises(InvalidArgumentError, match="consolidation"):
+        store._supersede_consolidation_hint(
+            "r-old", "r-newer", expected_scope="session:s1"
+        )
+    assert {rid: store.get(rid) for rid in ids} == before
+
+
+@pytest.mark.parametrize("action", ["delete", "invalidate"])
+@pytest.mark.parametrize("side", ["source", "target"])
+def test_supersession_refuses_deleted_or_invalidated_records(
+    store, action: str, side: str
+) -> None:
+    past = (
+        datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)
+    ).isoformat()
+    for rid in ("r-old", "r-new"):
+        store.put(_record(rid, key=f"k_{rid}"))
+    stale_id = "r-old" if side == "source" else "r-new"
+    if action == "delete":
+        store.delete(stale_id)
+    else:
+        store.invalidate(stale_id, valid_to=past, reason="test")
+    before = {rid: asdict(store.get(rid)) for rid in ("r-old", "r-new")}
+
+    with pytest.raises(InvalidArgumentError, match="records are stale"):
+        store.supersede_by_contradiction("r-old", "r-new")
+
+    assert {rid: asdict(store.get(rid)) for rid in ("r-old", "r-new")} == before
 
 
 def test_non_search_conformance_round_trip(store) -> None:
