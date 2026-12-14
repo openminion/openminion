@@ -9,10 +9,14 @@ def _format_duration_ms(duration_ms: int) -> str:
     if duration_ms <= 0:
         return "0.0s"
     seconds = duration_ms / 1000.0
-    if seconds < 60:
+    # Compare the rounded display value so 59.96s does not render as "60.0s".
+    if float(f"{seconds:.1f}") < 60:
         return f"{seconds:.1f}s"
     minutes = int(seconds // 60)
     remainder = seconds - (minutes * 60)
+    if float(f"{remainder:.1f}") >= 60:
+        minutes += 1
+        remainder = 0.0
     return f"{minutes}m {remainder:.1f}s"
 
 
