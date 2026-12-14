@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Documented how Cortensor Router session ids resolve from configuration and
+  that the doctor session check does not establish session ownership or
+  reachability. Session behavior is unchanged (Refs #1133).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published
