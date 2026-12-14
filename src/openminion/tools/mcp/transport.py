@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import queue
 import selectors
 import subprocess
 import threading
@@ -40,6 +41,16 @@ from .transport_protocol import (
 )
 
 
+def _stdout_needs_reader_thread() -> bool:
+    """Windows ``select()`` accepts sockets only, so a pipe cannot be registered with a selector there."""
+    return os.name == "nt"
+
+
+# The reader thread holds at most this many unread chunks (64 KiB each); past that it waits, as a writer does
+# on a full pipe, so a server that floods stdout cannot grow memory without bound.
+_STDOUT_QUEUE_CHUNKS = 16
+
+
 class StdioMCPTransport:
     """Minimal synchronous JSON-RPC-over-stdio transport for MCP."""
 
@@ -59,6 +70,10 @@ class StdioMCPTransport:
         self._stderr_condition = threading.Condition(self._stderr_lock)
         self._stderr_thread: threading.Thread | None = None
         self._stderr_stop = threading.Event()
+        self._stdout_queue: queue.Queue[bytes | OSError] | None = None
+        self._stdout_thread: threading.Thread | None = None
+        self._stdout_stop = threading.Event()
+        self._stdout_end: bytes | OSError | None = None
         self._write_lock = threading.Lock()
         self._read_lock = threading.Lock()
         self._response_condition = threading.Condition()
@@ -109,7 +124,22 @@ class StdioMCPTransport:
         self._stderr_stop.clear()
         self._selector.close()
         self._selector = selectors.DefaultSelector()
-        self._selector.register(process.stdout, selectors.EVENT_READ)
+        self._stdout_end = None
+        if _stdout_needs_reader_thread():
+            # Each start gets its own queue and stop event, so a thread left from an earlier process can only
+            # write to its own generation's queue.
+            self._stdout_stop = threading.Event()
+            self._stdout_queue = queue.Queue(maxsize=_STDOUT_QUEUE_CHUNKS)
+            self._stdout_thread = threading.Thread(
+                target=self._pump_stdout,
+                args=(process, self._stdout_queue, self._stdout_stop),
+                name=f"mcp-stdout-{self.server_name}",
+                daemon=True,
+            )
+            self._stdout_thread.start()
+        else:
+            self._stdout_queue = None
+            self._selector.register(process.stdout, selectors.EVENT_READ)
         self._stderr_thread = threading.Thread(
             target=self._drain_stderr,
             name=f"mcp-stderr-{self.server_name}",
@@ -340,9 +370,15 @@ class StdioMCPTransport:
         finally:
             self._selector.close()
             self._stderr_stop.set()
+            self._stdout_stop.set()
             if self._stderr_thread is not None:
                 self._stderr_thread.join(timeout=1)
             self._stderr_thread = None
+            if self._stdout_thread is not None:
+                self._stdout_thread.join(timeout=1)
+            self._stdout_thread = None
+            self._stdout_queue = None
+            self._stdout_end = None
             self._process = None
             self._read_buffer.clear()
             with self._response_condition:
@@ -494,22 +530,48 @@ class StdioMCPTransport:
                 details=self._error_details(),
             )
 
-        events = self._selector.select(timeout=remaining)
-        if not events:
-            raise MCPTimeoutError(
-                f"MCP server '{self.server_name}' did not reply before timeout.",
-                reason_code="mcp_timeout",
-                details=self._error_details(),
-            )
+        if self._stdout_queue is not None:
+            item: bytes | OSError | None
+            if self._stdout_end is not None:
+                # EOF and a broken pipe stay final, as repeated reads of a closed pipe do on POSIX.
+                item = self._stdout_end
+            else:
+                try:
+                    item = self._stdout_queue.get(timeout=remaining)
+                except queue.Empty:
+                    item = None
+                if isinstance(item, OSError) or item == b"":
+                    self._stdout_end = item
+            if item is None:
+                raise MCPTimeoutError(
+                    f"MCP server '{self.server_name}' did not reply before timeout.",
+                    reason_code="mcp_timeout",
+                    details=self._error_details(),
+                )
+            if isinstance(item, OSError):
+                raise MCPServerUnavailableError(
+                    f"MCP server '{self.server_name}' stdout is unavailable.",
+                    reason_code="mcp_server_unavailable",
+                    details=self._error_details(),
+                ) from item
+            chunk = item
+        else:
+            events = self._selector.select(timeout=remaining)
+            if not events:
+                raise MCPTimeoutError(
+                    f"MCP server '{self.server_name}' did not reply before timeout.",
+                    reason_code="mcp_timeout",
+                    details=self._error_details(),
+                )
 
-        try:
-            chunk = os.read(process.stdout.fileno(), 65536)
-        except OSError as exc:
-            raise MCPServerUnavailableError(
-                f"MCP server '{self.server_name}' stdout is unavailable.",
-                reason_code="mcp_server_unavailable",
-                details=self._error_details(),
-            ) from exc
+            try:
+                chunk = os.read(process.stdout.fileno(), 65536)
+            except OSError as exc:
+                raise MCPServerUnavailableError(
+                    f"MCP server '{self.server_name}' stdout is unavailable.",
+                    reason_code="mcp_server_unavailable",
+                    details=self._error_details(),
+                ) from exc
         if not chunk:
             raise MCPServerUnavailableError(
                 f"MCP server '{self.server_name}' closed its stdout pipe.",
@@ -530,6 +592,38 @@ class StdioMCPTransport:
     def _error_details(self) -> dict[str, Any]:
         tail = self.stderr_tail()
         return {"mcp_stderr_tail": tail} if tail else {}
+
+    @staticmethod
+    def _pump_stdout(
+        process: subprocess.Popen[bytes],
+        sink: queue.Queue[bytes | OSError],
+        stop: threading.Event,
+    ) -> None:
+        """Move stdout chunks onto a bounded queue; ``b""`` marks EOF, an ``OSError`` a broken pipe.
+
+        The thread ends at EOF (``close()`` terminates the process first, which closes the pipe), on a read
+        error, or when ``stop`` is set while it waits for room in the queue.
+        """
+        stdout = process.stdout
+        while True:
+            item: bytes | OSError
+            if stdout is None:
+                item = b""
+            else:
+                try:
+                    item = os.read(stdout.fileno(), 65536)
+                except OSError as exc:
+                    item = exc
+            while True:
+                if stop.is_set():
+                    return
+                try:
+                    sink.put(item, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+            if isinstance(item, OSError) or not item:
+                return
 
     def _drain_stderr(self) -> None:
         process = self._process
