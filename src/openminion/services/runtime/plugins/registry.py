@@ -1,5 +1,6 @@
 import logging
 from collections.abc import Callable, Iterable
+from pathlib import Path
 
 from openminion.base.config import OpenMinionConfig
 from openminion.base.config.runtime.capability import resolve_plugin_runtime_policy
@@ -113,12 +114,15 @@ def build_default_plugin_registry(
     config: OpenMinionConfig,
     logger: logging.Logger,
     event_sink: Callable[[str, dict[str, object]], None] | None = None,
+    *,
+    home_root: Path | None = None,
 ) -> PluginRegistry:
     return _build_default_plugin_registry(
         config=config,
         logger=logger,
         on_before_activate=None,
         event_sink=event_sink,
+        home_root=home_root,
     )
 
 
@@ -128,6 +132,7 @@ def _build_default_plugin_registry(
     logger: logging.Logger,
     on_before_activate: Callable[[PluginManifest], None] | None,
     event_sink: Callable[[str, dict[str, object]], None] | None,
+    home_root: Path | None = None,
 ) -> PluginRegistry:
     registry = PluginRegistry(hook_runner=PluginHookRunner(event_sink=event_sink))
     enabled = _normalize_enabled_plugins(
@@ -150,7 +155,9 @@ def _build_default_plugin_registry(
         builtin_lookup[plugin_key] = (plugin_class, manifest)
         builtin_lookup[manifest.id] = (plugin_class, manifest)
 
-    discovered = discover_plugin_manifests(resolve_services_plugin_paths(None))
+    discovered = discover_plugin_manifests(
+        resolve_services_plugin_paths(None, home_root=home_root)
+    )
     custom_lookup = _build_custom_lookup(
         discovered_plugins=discovered,
         reserved_lookup_keys=set(builtin_lookup.keys()),
@@ -216,12 +223,14 @@ def build_default_plugin_registry_with_activation_guard(
     logger: logging.Logger,
     on_before_activate: Callable[[PluginManifest], None] | None = None,
     event_sink: Callable[[str, dict[str, object]], None] | None = None,
+    home_root: Path | None = None,
 ) -> PluginRegistry:
     return _build_default_plugin_registry(
         config=config,
         logger=logger,
         on_before_activate=on_before_activate,
         event_sink=event_sink,
+        home_root=home_root,
     )
 
 
