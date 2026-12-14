@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Add a read-only `openminion import claude-code --dry-run` planner that
+  reports Claude Code skill, memory and project-instruction migration actions
+  with `openminion.import.v1` JSON, secret/UTF-8/size/symlink safety and no
+  catalog or memory writes (Refs #1121).
+
 - Documented how `runtime.mcp_publish` selects tools: an omitted or empty
   `include_tools` behaves like `["*"]` and publishes every eligible runtime
   tool, `exclude_tools` wins over `include_tools`, and nothing is published

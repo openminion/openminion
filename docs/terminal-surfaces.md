@@ -125,6 +125,24 @@ gearspin while executing, orbitnodes while reviewing, scanline while verifying,
 fillsweep while evaluating completion, and cascade while saving context. An
 explicitly selected or saved animation remains fixed instead.
 
+## Import planning
+
+`openminion import claude-code --dry-run` reads a Claude Code home and prints a
+migration plan without writing anything. It plans personal `CLAUDE.md`
+sections as staged `user_preference` memory candidates, auto-memory
+`MEMORY.md` sections as `fact` candidates, and personal `skills/*/SKILL.md`
+files as `draft` skills with `untrusted_local` trust. Project `CLAUDE.md` files
+are reported as present but not imported; whether project context is loaded is
+outside this planner. `settings.json`,
+`~/.claude.json`, credentials, `agents/` and `commands/` are reported as not
+imported and are never read.
+
+The planner applies 64 KiB per-Markdown and 1 MiB total limits, strict UTF-8,
+secret-pattern skipping and source-root containment for symlinks. Plan reasons
+are `new`, `skipped:invalid`, `skipped:secret`, `skipped:too_large` and
+`skipped:unsupported`; `--json` uses `openminion.import.v1`. There is no
+network call and no catalog or memory write; `--apply` is a later slice.
+
 ## Local plugins
 
 Preview a local plugin before installing it, then check its runtime health:
