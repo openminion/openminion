@@ -430,8 +430,112 @@ def _validate_catalog() -> None:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class ModelMetadata:
+    """Curated model facts for the read-only models view.
+
+    ``None`` means the value is not known for that model. Callers must not infer
+    a value from the provider name, the model name or a failed call.
+    """
+
+    context_window: int | None = None
+    max_output_tokens: int | None = None
+    input_cost_per_1k: float | None = None
+    output_cost_per_1k: float | None = None
+    cached_input_cost_per_1k: float | None = None
+    reasoning: bool | None = None
+    supports_tools: bool | None = None
+    supports_vision: bool | None = None
+    supports_json: bool | None = None
+    supports_streaming: bool | None = None
+    supports_prompt_caching: bool | None = None
+    source: str = ""
+    reviewed_at: str = ""
+
+
+_CURATED_MODEL_METADATA: dict[str, ModelMetadata] = {
+    "openai:gpt-4.1-mini": ModelMetadata(
+        context_window=1_047_576,
+        max_output_tokens=32_768,
+        input_cost_per_1k=0.0004,
+        output_cost_per_1k=0.0016,
+        cached_input_cost_per_1k=0.0001,
+        reasoning=False,
+        supports_tools=True,
+        supports_vision=True,
+        supports_json=True,
+        supports_streaming=True,
+        supports_prompt_caching=True,
+        source="https://platform.openai.com/docs/models/gpt-4.1-mini",
+        reviewed_at="2026-12-12",
+    ),
+    "openrouter:openai/gpt-4.1-mini": ModelMetadata(
+        context_window=1_047_576,
+        max_output_tokens=32_768,
+        input_cost_per_1k=0.0004,
+        output_cost_per_1k=0.0016,
+        cached_input_cost_per_1k=0.0001,
+        reasoning=False,
+        supports_tools=True,
+        supports_vision=True,
+        supports_json=True,
+        supports_streaming=True,
+        supports_prompt_caching=True,
+        source="https://openrouter.ai/openai/gpt-4.1-mini",
+        reviewed_at="2026-12-12",
+    ),
+    "ollama:llama3.1": ModelMetadata(
+        context_window=131_072,
+        max_output_tokens=4_096,
+        input_cost_per_1k=0.0,
+        output_cost_per_1k=0.0,
+        cached_input_cost_per_1k=0.0,
+        reasoning=False,
+        supports_tools=True,
+        supports_vision=False,
+        supports_json=True,
+        supports_streaming=True,
+        supports_prompt_caching=False,
+        source="https://ollama.com/library/llama3.1",
+        reviewed_at="2026-12-12",
+    ),
+    "groq:llama-3.3-70b-versatile": ModelMetadata(
+        context_window=131_072,
+        max_output_tokens=32_768,
+        input_cost_per_1k=0.00059,
+        output_cost_per_1k=0.00079,
+        reasoning=False,
+        supports_tools=True,
+        supports_vision=False,
+        supports_json=True,
+        supports_streaming=True,
+        supports_prompt_caching=False,
+        source="https://console.groq.com/docs/models",
+        reviewed_at="2026-12-12",
+    ),
+}
+
+
+def model_metadata(provider: str, model: str) -> ModelMetadata | None:
+    """Return curated facts for one configured provider deployment.
+
+    Curated values are keyed by ``provider:model`` exactly. A model name alone
+    is not provenance: the same spelling can be a local Ollama deployment or a
+    hosted provider with different limits and costs. Unknown pairs return
+    ``None`` and callers render them as unavailable instead of inferring facts.
+    """
+
+    normalized_provider = provider.strip().lower()
+    normalized_model = model.strip().lower()
+    if not normalized_provider or not normalized_model:
+        return None
+    return _CURATED_MODEL_METADATA.get(f"{normalized_provider}:{normalized_model}")
+
+
 __all__ = [
     "ModelChoiceResult",
+    "ModelMetadata",
+    "model_metadata",
     "ProviderSetupPreset",
     "SetupCatalogError",
     "first_screen_presets",
