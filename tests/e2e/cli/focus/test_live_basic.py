@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Sequence
 
 import pytest
 
@@ -22,6 +23,26 @@ from tests.e2e.cli.focus.harness.probe import active_turn_busy
 from tests.e2e.cli.focus.harness.scenarios import BASE_LIVE_SCENARIOS
 
 pytestmark = [pytest.mark.e2e, pytest.mark.timeout(300)]
+
+
+def _assert_input_below_tip(rows: Sequence[str]) -> None:
+    tip_row = next(index for index, row in enumerate(rows) if row.startswith("Tip: "))
+    input_row = rows.index("❯ hi")
+    between = tuple(rows[tip_row + 1 : input_row])
+    if between and between[0].startswith("loaded project context from "):
+        between = between[1:]
+    assert between == ("",), "\n".join(
+        f"{index}: {row!r}" for index, row in enumerate(rows)
+    )
+
+
+def test_focus_transcript_spacing_with_optional_project_context() -> None:
+    _assert_input_below_tip(["Tip: commands", "", "❯ hi"])
+    _assert_input_below_tip(
+        ("Tip: commands", "loaded project context from AGENTS.md", "", "❯ hi")
+    )
+    with pytest.raises(AssertionError):
+        _assert_input_below_tip(["Tip: commands", "unexpected", "", "❯ hi"])
 
 
 def test_live_focus_transcript_stays_top_down_during_minimax_turn(
@@ -66,24 +87,13 @@ def test_live_focus_transcript_stays_top_down_during_minimax_turn(
             raise AssertionError(
                 "MiniMax turn never exposed submitted input and active footer"
             )
-        tip_row = next(
-            index for index, row in enumerate(rows) if row.startswith("Tip: ")
-        )
-        input_row = rows.index("❯ hi")
-        assert input_row == tip_row + 2, "\n".join(
-            f"{index}: {row!r}" for index, row in enumerate(rows)
-        )
+        _assert_input_below_tip(rows)
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
             rows = session.screen_lines
             if any("Done in" in row for row in rows):
                 break
-            tip_row = next(
-                index for index, row in enumerate(rows) if row.startswith("Tip: ")
-            )
-            assert rows.index("❯ hi") == tip_row + 2, "\n".join(
-                f"{index}: {row!r}" for index, row in enumerate(rows)
-            )
+            _assert_input_below_tip(rows)
             time.sleep(0.1)
         else:
             raise AssertionError("MiniMax turn did not complete")
