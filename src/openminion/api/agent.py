@@ -287,17 +287,32 @@ class Agent(Generic[InputT, OutputT]):
                 return cast(OutputT, self.output_type.model_validate_json(text))
             except ValidationError as exc:
                 error = exc
-                # Some providers wrap JSON answers in prose; recover the first
-                # balanced object before failing validation.
-                stripped = _extract_json_object(text)
-                if stripped:
+                # Some providers wrap a single JSON answer in prose or cite an
+                # unrelated JSON snippet earlier in the reply. Only recover when
+                # exactly one top-level JSON object validates against output_type;
+                # never guess between multiple schema-valid objects.
+                matches: list[OutputT] = []
+                for candidate in _extract_json_objects(text):
                     try:
-                        return cast(
-                            OutputT,
-                            self.output_type.model_validate_json(stripped),
+                        matches.append(
+                            cast(
+                                OutputT,
+                                self.output_type.model_validate_json(candidate),
+                            )
                         )
                     except ValidationError as recovered_exc:
                         error = recovered_exc
+                if len(matches) == 1:
+                    return matches[0]
+                if len(matches) > 1:
+                    raise AgentOutputValidationError(
+                        (
+                            "Reply contained multiple JSON objects matching "
+                            f"{self.output_type.__name__}"
+                        ),
+                        raw_text=text,
+                        validation_error=error,
+                    )
                 raise AgentOutputValidationError(
                     f"Reply did not validate against {self.output_type.__name__}: {error}",
                     raw_text=text,
@@ -492,17 +507,23 @@ class Agent(Generic[InputT, OutputT]):
         self.close()
 
 
-def _extract_json_object(text: str) -> str | None:
-    """Return the first decodable JSON object span from ``text``."""
+def _extract_json_objects(text: str) -> list[str]:
+    """Return top-level decodable JSON object spans from ``text`` in order."""
 
     decoder = json.JSONDecoder()
-    for start, character in enumerate(text):
-        if character != "{":
-            continue
+    spans: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        start = text.find("{", index)
+        if start == -1:
+            break
         try:
             value, end = decoder.raw_decode(text[start:])
         except json.JSONDecodeError:
+            index = start + 1
             continue
         if isinstance(value, dict):
-            return text[start : start + end]
-    return None
+            spans.append(text[start : start + end])
+        index = start + end
+    return spans

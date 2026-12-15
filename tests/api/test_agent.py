@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from dataclasses import fields
 from threading import Event
 from typing import Any
@@ -14,7 +15,7 @@ from openminion.api.agent import (
     Agent,
     AgentOutputValidationError,
     AgentRunResult,
-    _extract_json_object,
+    _extract_json_objects,
 )
 from openminion.modules.controlplane.constants import (
     CALLER_HANDLES_DELIVERY_METADATA_KEY,
@@ -714,11 +715,40 @@ def test_agent_rejects_invalid_result_facts_before_output_validation() -> None:
         Agent(output_type=_ReplyModel, runtime=_MalformedRuntime()).run("hello")
 
 
-def test_extract_json_object_handles_nested_braces() -> None:
+def test_extract_json_objects_handles_nested_braces() -> None:
     text = 'prefix {"a": {"b": 1}} suffix'
-    assert _extract_json_object(text) == '{"a": {"b": 1}}'
+    assert _extract_json_objects(text) == ['{"a": {"b": 1}}']
 
 
-def test_extract_json_object_returns_none_when_no_object() -> None:
-    assert _extract_json_object("no braces here") is None
-    assert _extract_json_object("") is None
+def test_extract_json_objects_returns_empty_when_no_object() -> None:
+    assert _extract_json_objects("no braces here") == []
+    assert _extract_json_objects("") == []
+
+
+def test_agent_extracts_matching_json_after_earlier_json_snippet() -> None:
+    reply = (
+        'Checked config {"env": "prod"} and produced the report:\n'
+        '```json\n{"sentiment": "positive", "summary": "all checks passed"}\n```'
+    )
+    result = Agent(output_type=_ReplyModel, runtime=_FakeRuntime(reply)).run("evaluate")
+
+    assert result.output.sentiment == "positive"
+    assert result.output.summary == "all checks passed"
+
+
+def test_agent_rejects_ambiguous_multiple_schema_valid_json_objects() -> None:
+    reply = (
+        'Example passing reply: {"sentiment": "positive", "summary": "PASS"}\n'
+        'Actual reply: {"sentiment": "negative", "summary": "FAIL"}'
+    )
+    with pytest.raises(AgentOutputValidationError, match="multiple JSON objects"):
+        Agent(output_type=_ReplyModel, runtime=_FakeRuntime(reply)).run("evaluate")
+
+
+def test_agent_does_not_unwrap_unexecuted_respond_tool_call_envelope() -> None:
+    inner = '{"sentiment": "neutral", "summary": "from envelope"}'
+    reply = json.dumps(
+        {"tool_calls": [{"name": "respond", "arguments": {"answer": inner}}]}
+    )
+    with pytest.raises(AgentOutputValidationError):
+        Agent(output_type=_ReplyModel, runtime=_FakeRuntime(reply)).run("evaluate")
