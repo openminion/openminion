@@ -1,11 +1,15 @@
 from __future__ import annotations
 
-import pytest
 from unittest.mock import patch
 
+from pydantic import BaseModel
+import pytest
+
+from openminion.modules.brain.schemas.closure import ClosureJudgment
 from openminion.modules.llm.providers.bridge import (
     LLMCTLBridgeProvider,
     _bridge_usage_payload,
+    _normalize_bridge_submit_output_arguments,
 )
 from openminion.modules.llm.providers.base import (
     ProviderHistoryMessage,
@@ -764,3 +768,211 @@ async def test_llm_bridge_override_retry_can_be_disabled_via_metadata() -> None:
         )
 
     assert client.calls == 1
+
+
+class _ResultContainerModel(BaseModel):
+    result: dict[str, int]
+    label: str
+
+
+class _UnionTextOrDictModel(BaseModel):
+    value: str | dict[str, int]
+    meta: dict[str, int] | None = None
+
+
+class _FakeCustomSubmitOutputResponse:
+    def __init__(self, tool_calls: list[_FakeToolCall]) -> None:
+        self.ok = True
+        self.error = None
+        self.output_text = ""
+        self.model = "bridge-model"
+        self.usage = _FakeUsage(input_tokens=7, output_tokens=5, total_tokens=12)
+        self.tool_calls = tool_calls
+        self.finish_reason = "tool_calls"
+        self.provider_raw = {"choices": [{"finish_reason": "tool_calls"}]}
+
+
+def test_bridge_preserves_constrained_schema_arguments_verbatim() -> None:
+    result_args = {"result": {"x": 1}, "label": "retained"}
+    normalized_result = _normalize_bridge_submit_output_arguments(
+        "submit_output",
+        result_args,
+        input_schema=_ResultContainerModel.model_json_schema(),
+    )
+    validated_result = _ResultContainerModel.model_validate(normalized_result)
+    assert validated_result.result == {"x": 1}
+    assert validated_result.label == "retained"
+    assert normalized_result is not result_args
+
+    missing_label_args = {"result": {"x": 1}}
+    assert (
+        _normalize_bridge_submit_output_arguments(
+            "submit_output",
+            missing_label_args,
+            input_schema=_ResultContainerModel.model_json_schema(),
+        )
+        == missing_label_args
+    )
+
+    union_args = {"value": '{"x":1}', "meta": '{"k":2}'}
+    assert (
+        _normalize_bridge_submit_output_arguments(
+            "submit_output",
+            union_args,
+            input_schema=_UnionTextOrDictModel.model_json_schema(),
+        )
+        == union_args
+    )
+
+    pattern_schema = {
+        "type": "object",
+        "properties": {"meta": {"type": "object"}},
+        "patternProperties": {"^text": {"type": "string"}},
+    }
+    pattern_args = {"text_answer": '{"x":1}', "meta": "{}"}
+    assert (
+        _normalize_bridge_submit_output_arguments(
+            "submit_output", pattern_args, input_schema=pattern_schema
+        )
+        == pattern_args
+    )
+
+    all_of_schema = {
+        "type": "object",
+        "allOf": [
+            {
+                "properties": {"result": {}, "count": {"type": "integer"}},
+                "required": ["result", "count"],
+            }
+        ],
+    }
+    all_of_args = {"result": {"result": 1, "count": 2}}
+    assert (
+        _normalize_bridge_submit_output_arguments(
+            "submit_output", all_of_args, input_schema=all_of_schema
+        )
+        == all_of_args
+    )
+
+    for schema in (
+        {"type": "object", "properties": {}, "additionalProperties": False},
+        {"type": "object", "$ref": "#/$defs/Missing"},
+        {"type": "bogus"},
+        {"type": "string"},
+        {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "patternProperties": {"^res": {"type": "object"}},
+            "required": ["label"],
+        },
+    ):
+        raw = {"decision": '{"mode":"respond"}', "result": {"label": "hijacked"}}
+        assert (
+            _normalize_bridge_submit_output_arguments(
+                "submit_output", raw, input_schema=schema
+            )
+            == raw
+        )
+
+
+def test_bridge_preserves_unconstrained_legacy_normalization() -> None:
+    for schema in (
+        None,
+        {},
+        {"type": "object"},
+        {"type": "object", "properties": {}},
+        {"type": "object", "properties": {}, "additionalProperties": True},
+        {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object"},
+    ):
+        assert _normalize_bridge_submit_output_arguments(
+            "submit_output",
+            {"decision": '{"mode":"respond","answer":"hi"}'},
+            input_schema=schema,
+        ) == {"mode": "respond", "answer": "hi"}
+        assert _normalize_bridge_submit_output_arguments(
+            "write_note",
+            {"body": '{"a":1}'},
+            input_schema=schema,
+        ) == {"body": {"a": 1}}
+
+
+@pytest.mark.asyncio
+async def test_llm_bridge_generate_preserves_constrained_schema_strings() -> None:
+    raw_object_text = '{"ok":true,"items":["a"]}'
+    raw_array_text = '["a","b"]'
+    fake_response = _FakeCustomSubmitOutputResponse(
+        [
+            _FakeToolCall(
+                name="submit_output",
+                arguments={
+                    "satisfied": True,
+                    "reason": '{"note":"verified"}',
+                    "next_action": "close",
+                    "final_answer": raw_object_text,
+                },
+                call_id="call-judge",
+            ),
+            _FakeToolCall(
+                name="file.write",
+                arguments={"path": "out.json", "content": raw_array_text},
+                call_id="call-write",
+            ),
+        ]
+    )
+
+    class _FakeCustomClient:
+        def complete(self, **kwargs):
+            del kwargs
+            return fake_response
+
+    class _FakeCustomLLMCTL:
+        @classmethod
+        def from_config(cls, config):
+            del config
+            return cls()
+
+        def client(self, profile):
+            del profile
+            return _FakeCustomClient()
+
+    with patch(
+        "openminion.modules.llm.providers.bridge._import_openminion_llm",
+        return_value=(_FakeAgentProfile, _FakeCustomLLMCTL, _FakeToolPolicy),
+    ):
+        bridge = LLMCTLBridgeProvider(
+            provider_name="openai",
+            model="gpt-oss-120b",
+            provider_config={"api_key": "test-key"},
+        )
+
+    response = await bridge.generate(
+        ProviderRequest(
+            user_message="judge",
+            system_prompt="Return structured output.",
+            tools=[
+                ProviderToolSpec(
+                    name="submit_output",
+                    description="Submit output.",
+                    parameters=ClosureJudgment.model_json_schema(),
+                ),
+                ProviderToolSpec(
+                    name="file.write",
+                    description="Write file.",
+                    parameters={
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                        },
+                        "required": ["path", "content"],
+                    },
+                ),
+            ],
+        )
+    )
+
+    by_name = {tc.name: tc.arguments for tc in response.tool_calls}
+    validated = ClosureJudgment.model_validate(by_name["submit_output"])
+    assert validated.final_answer == raw_object_text
+    assert validated.reason == '{"note":"verified"}'
+    assert by_name["file.write"] == {"path": "out.json", "content": raw_array_text}
