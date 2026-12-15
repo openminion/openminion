@@ -958,10 +958,3 @@ async def _run_shell_escape(
             tool_result=combined,
         )
     )
-
-
-def _build_ctrl_o_handler(*, transcript: Any, console: Console) -> Callable[[], None]:
-    def _handle_ctrl_o() -> None:
-        copy_latest_message(transcript, console)
-
-    return _handle_ctrl_o

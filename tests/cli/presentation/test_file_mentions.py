@@ -127,3 +127,59 @@ def test_render_and_size_format() -> None:
     rendered = render_referenced_files((item,))
     assert rendered.startswith("Referenced files:\n- src/app.py (12.1 KB, sha256:")
     assert "```python\n  print('x')" in rendered
+
+
+def test_added_root_resolution_and_first_root_precedence(tmp_path: Path) -> None:
+    primary = tmp_path / "primary"
+    extra = tmp_path / "extra"
+    _write(primary / "shared.txt", "primary\n")
+    _write(extra / "shared.txt", "extra\n")
+    _write(extra / "only-extra.txt", "extra only\n")
+    only_extra = resolve_file_mentions(
+        "@only-extra.txt", workspace_roots=(primary, extra)
+    )
+    assert only_extra.files[0].content == "extra only\n"
+    ambiguous = resolve_file_mentions("@shared.txt", workspace_roots=(primary, extra))
+    assert ambiguous.files[0].content == "primary\n"
+    assert ambiguous.files[0].path == "shared.txt"
+
+
+def test_binary_probe_covers_whole_read_and_read_bound(tmp_path: Path) -> None:
+    _write(tmp_path / "late.txt", b"a" * 20_000 + b"\x00" + b"b" * 100)
+    binary = resolve_file_mentions("@late.txt", workspace_roots=(tmp_path,))
+    assert binary.files == ()
+    assert binary.errors[0].code == "binary"
+    assert binary.blocked is True
+
+    too_big = tmp_path / "huge.bin"
+    with too_big.open("wb") as handle:
+        handle.truncate(2 * 1024 * 1024)
+    bounded = resolve_file_mentions("@huge.bin", workspace_roots=(tmp_path,))
+    assert bounded.files == ()
+    assert bounded.errors[0].code == "too_large"
+    assert "read bound" in bounded.errors[0].message
+
+
+def test_nonregular_and_unreadable_paths_are_refused(tmp_path: Path) -> None:
+    import os
+    import stat as stat_module
+
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    nonregular = resolve_file_mentions("@pipe", workspace_roots=(tmp_path,))
+    assert nonregular.files == ()
+    assert nonregular.errors[0].code == "not_regular"
+    assert nonregular.blocked is True
+
+    if os.geteuid() != 0:
+        locked = _write(tmp_path / "locked.txt", "secret\n")
+        locked.chmod(0)
+        try:
+            unreadable = resolve_file_mentions(
+                "@locked.txt", workspace_roots=(tmp_path,)
+            )
+        finally:
+            locked.chmod(stat_module.S_IRUSR | stat_module.S_IWUSR)
+        assert unreadable.files == ()
+        assert unreadable.errors[0].code == "unreadable"
+        assert unreadable.blocked is True

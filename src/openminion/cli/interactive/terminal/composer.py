@@ -1,12 +1,12 @@
-from collections.abc import Callable, Iterable, Iterator
 import logging
 import os
-from pathlib import Path
 import shlex
 import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Iterable, Iterator
+from pathlib import Path
 from typing import Any
 
 from prompt_toolkit import PromptSession
@@ -44,7 +44,6 @@ from openminion.cli.presentation.styles import (
     is_color_enabled,
 )
 from openminion.cli.ux.input_normalization import normalize_multiline_input_text
-
 
 _LOGGER = logging.getLogger(__name__)
 _PROMPT_FRESH = "❯ "
@@ -563,6 +562,7 @@ class TerminalComposer:
 
     def manage_images(self, command: str, *, working_dir: str) -> str:
         import shlex
+
         from openminion.cli.transport.images import read_selected_images
 
         parts = shlex.split(command)[1:]
