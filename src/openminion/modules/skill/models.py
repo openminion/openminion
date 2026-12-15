@@ -318,11 +318,6 @@ class SkillPackage:
     evidence_expectations: list[str] = field(default_factory=list)
     resources: list[dict[str, Any]] = field(default_factory=list)
 
-    def has_verification(self) -> bool:
-        return bool(
-            self.verification_rules or (self.recipe and self.recipe.verification)
-        )
-
     def to_catalog_summary(self) -> dict[str, Any]:
         title = str(self.display_name or self.name or "").strip() or self.name
         raw_summary = str(self.short_description or self.summary or "").strip()

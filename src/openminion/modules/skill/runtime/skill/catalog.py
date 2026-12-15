@@ -299,7 +299,8 @@ class SkillCatalogMixin:
         if lint_errors and normalized_status in {"verified", "blessed"}:
             raise SkillError(
                 "SKILL_ADMISSION_VALIDATION_FAILED",
-                "Skill version is not ready for admission.",
+                "Skill version is not ready for admission: "
+                + "; ".join(issue.message for issue in lint_errors),
                 {
                     "skill_id": skill_id,
                     "version_hash": version_hash,

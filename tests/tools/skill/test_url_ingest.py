@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import io
-from types import SimpleNamespace
 from typing import Any
 from urllib import error as urllib_error
 
@@ -241,9 +240,6 @@ def test_url_ingest_passes_agent_and_withholds_pending_snippet(
 
         def get_skill_version_state(self, **_kwargs: Any):
             return {"admission_state": "pending", "active_version_hash": None}
-
-        def get_skill(self, *_args: Any):
-            return SimpleNamespace(has_verification=lambda: True)
 
         def render_snippet(self, **_kwargs: Any):
             raise AssertionError("pending versions must not render")

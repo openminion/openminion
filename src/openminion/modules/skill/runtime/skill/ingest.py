@@ -709,7 +709,10 @@ class SkillIngestMixin:
                 )
             )
 
-        has_verification = package.has_verification()
+        has_verification = bool(
+            package.verification_rules
+            or (package.recipe and package.recipe.verification)
+        )
 
         if package.risk_class in HIGH_RISK_CLASSES and not has_verification:
             issues.append(
@@ -725,7 +728,11 @@ class SkillIngestMixin:
                 LintIssue(
                     severity="error",
                     code="status.requires_verification",
-                    message="verified/blessed skills require verification evidence",
+                    message=(
+                        "verified/blessed skills require verification rules in the "
+                        "skill, or verification evidence the operator supplies at "
+                        "admission (check, result, evidence ref)"
+                    ),
                 )
             )
 
