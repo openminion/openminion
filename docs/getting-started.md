@@ -312,6 +312,14 @@ resolves only to this direct path.
 openminion setup --provider cortensor-router --agent cortensor-router --no-focus
 ```
 
+In Router completion mode, `providers.cortensor.session_id` defaults to `1`,
+and `session_ids`, `dedicated_session_ids` and `ephemeral_session_ids` list
+further pre-created sessions. The doctor check `provider.cortensor.session_id`
+reads these configured values in that order, keeps each positive id once, and
+fails only when none remain, so a default `1` and an explicit `1` pass alike.
+The check does not establish that a session exists, belongs to you, or is
+reachable.
+
 The local `ollama` preset needs no credential and defaults to the local Ollama
 endpoint.
 After choosing the endpoint, setup can optionally list installed models from
