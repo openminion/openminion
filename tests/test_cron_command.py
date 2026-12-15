@@ -384,6 +384,54 @@ class CronCommandTests(unittest.TestCase):
         self.assertEqual(tool_call.name, "task.run_now")
         self.assertEqual(tool_call.arguments, {"task_id": "job-123"})
 
+    def _run_cron_run(self, app, *, json_output: bool) -> tuple[int, str]:
+        args = Namespace(
+            cron_command="run",
+            job_id="job-123",
+            agent_id="ops",
+            session="cron-cli",
+            json=json_output,
+        )
+        selector = mock.Mock()
+        selector.runtime_binding_policy_metadata.return_value = {}
+        with (
+            mock.patch(
+                "openminion.cli.commands.task_tools.ToolSelectionService",
+                return_value=selector,
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+        ):
+            code = run_cron(args, app)
+        return code, stdout.getvalue()
+
+    def test_run_cron_run_says_when_the_daemon_is_not_running(self) -> None:
+        app = self._mock_app(ok=True, data={"run_id": "run-123", "state": "queued"})
+        app.scheduler_readiness.return_value = {
+            "state": "unreachable",
+            "reason": "daemon_unreachable",
+        }
+
+        code, text = self._run_cron_run(app, json_output=False)
+        self.assertEqual(code, 0)
+        self.assertIn("Scheduled task queued", text)
+        self.assertIn("run-123", text)
+        self.assertIn("Start it with: openminion daemon start", text)
+
+        code, raw = self._run_cron_run(app, json_output=True)
+        self.assertEqual(code, 0)
+        data = json.loads(raw)["data"]
+        self.assertEqual(data["run_id"], "run-123")
+        self.assertEqual(data["state"], "queued")
+        self.assertIn("openminion daemon start", data["scheduler_note"])
+
+    def test_run_cron_run_note_says_ready_when_the_daemon_is_ready(self) -> None:
+        app = self._mock_app(ok=True, data={"run_id": "run-123"})
+
+        code, text = self._run_cron_run(app, json_output=False)
+        self.assertEqual(code, 0)
+        self.assertIn("daemon scheduler is ready", text)
+        self.assertNotIn("openminion daemon start", text)
+
     def test_run_cron_create_json_error_returns_nonzero(self) -> None:
         app = self._mock_app(ok=False, data={}, error="task.schedule failed")
         args = Namespace(

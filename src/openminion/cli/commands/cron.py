@@ -8,6 +8,7 @@ from openminion.cli.parser.flags import (
     add_tool_session_arg,
 )
 from openminion.cli.presentation.json_output import print_json_payload
+from openminion.tools.task.scheduled_task.views import _scheduler_note
 from .task_tools import build_schedule_payload, execute_task_tool
 
 
@@ -208,6 +209,12 @@ def _cron_run(app: APIRuntime, args) -> int:
         payload={"task_id": job_id},
         owner="cron",
     )
+    scheduler_note = ""
+    data = output.get("data")
+    if output["ok"] and isinstance(data, dict):
+        state = str(dict(app.scheduler_readiness()).get("state") or "unavailable")
+        scheduler_note = _scheduler_note("Run", paused=False, state=state)
+        data["scheduler_note"] = scheduler_note
     if bool(getattr(args, "json", False)):
         print_json_payload(output)
         return 0 if output["ok"] else 1
@@ -217,6 +224,8 @@ def _cron_run(app: APIRuntime, args) -> int:
     print("Scheduled task queued")
     print(f"  task_id: {job_id}")
     print(f"  run_id: {output['data'].get('run_id')}")
+    if scheduler_note:
+        print(f"  note: {scheduler_note}")
     return 0
 
 
