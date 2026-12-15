@@ -104,7 +104,12 @@ class DiscordDeliveryService:
                     chunks_sent=index,
                     completed_chunks=index,
                     unknown=True,
-                    error_code=_error_code(result, sent=index),
+                    error_code=(
+                        f"partial_after_{index}_chunks:"
+                        f"{result.get('error_code') or 'delivery_unknown'}"
+                        if index
+                        else str(result.get("error_code") or "delivery_unknown")
+                    ),
                 )
             if result.get("ok") is False:
                 code = str(result.get("error_code") or "delivery_rejected")
@@ -179,11 +184,6 @@ class DiscordDeliveryService:
             except (OSError, RuntimeError, TimeoutError):
                 return {"unknown": True, "error_code": "transport"}
         return {"unknown": True}
-
-
-def _error_code(result: dict[str, Any], *, sent: int) -> str:
-    code = str(result.get("error_code") or "delivery_unknown")
-    return f"partial_after_{sent}_chunks:{code}" if sent else code
 
 
 def _outbox_id(ctx: DeliveryContext | DiscordReplyTarget | dict[str, Any]) -> str:

@@ -40,6 +40,7 @@ class DiscordSdkClient:
         self._ready = threading.Event()
         self._bot_user_id: str | None = None
         self._connected = False
+        self._connection_error: str | None = None
 
         @self._client.event  # type: ignore[untyped-decorator]
         async def on_ready() -> None:
@@ -107,11 +108,32 @@ class DiscordSdkClient:
         async def _run() -> None:
             await self._client.start(self._token)
 
-        self._thread = threading.Thread(
-            target=lambda: self._loop.run_until_complete(_run()), daemon=True
-        )
+        def _run_gateway() -> None:
+            errors = (
+                OSError,
+                RuntimeError,
+                TimeoutError,
+                ValueError,
+                getattr(self._discord, "DiscordException", RuntimeError),
+            )
+            try:
+                self._loop.run_until_complete(_run())
+            except errors as exc:
+                self._record_connection_error(exc)
+            finally:
+                with contextlib.suppress(*errors):
+                    self._loop.run_until_complete(self._client.close())
+
+        self._thread = threading.Thread(target=_run_gateway, daemon=True)
         self._thread.start()
         self._await_ready()
+
+    def _record_connection_error(self, exc: BaseException) -> None:
+        message = f"discord gateway failed: {exc}"
+        self._connection_error = message
+        self._connected = False
+        self._queue.put({"t": "CONNECTION_ERROR", "d": {"error": message}})
+        self._ready.set()
 
     def _await_ready(self, timeout: float = 30) -> None:
         if not self._ready.wait(timeout=timeout):
@@ -123,6 +145,10 @@ class DiscordSdkClient:
                 "Discord gateway did not become ready; check the token and gateway "
                 "connection before accepting traffic."
             )
+        if self._connection_error:
+            if self._thread is not None:
+                self._thread.join(timeout=5)
+            raise DiscordStartupError(self._connection_error)
 
     def recv(self, timeout: float = 1.0) -> dict[str, Any] | None:
         try:

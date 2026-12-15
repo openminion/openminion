@@ -9,6 +9,7 @@ from typing import Any
 from openminion.modules.controlplane.channels.discord.access import DiscordAccessPolicy
 from openminion.modules.controlplane.channels.discord.client import (
     DiscordContentIntentMissingError,
+    DiscordStartupError,
 )
 from openminion.modules.controlplane.channels.discord.config import DiscordChannelConfig
 from openminion.modules.controlplane.channels.discord.constants import (
@@ -72,6 +73,12 @@ class DiscordRunner:
             while not event.is_set():
                 payload = self._client.recv(timeout=1.0)
                 if payload is not None:
+                    if str(payload.get("t") or "") == "CONNECTION_ERROR":
+                        error = str(
+                            (payload.get("d") or {}).get("error")
+                            or "discord gateway connection failed"
+                        )
+                        raise DiscordStartupError(error)
                     self._handle(payload)
         finally:
             self._client.close()

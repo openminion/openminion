@@ -435,6 +435,7 @@ def test_status_redacts_raw_token_reference(
 def test_sdk_readiness_failure_raises() -> None:
     client = object.__new__(DiscordSdkClient)
     client._ready = threading.Event()
+    client._connection_error = None
     client._loop = None
     client._client = None
     with pytest.raises(DiscordStartupError, match="did not become ready"):
@@ -788,3 +789,155 @@ def test_foreground_runtime_surfaces_listener_failure_and_stops() -> None:
         runtime.start()
     runtime.stop()
     assert channels.adapter.stopped is True
+
+
+def _fake_discord_module(*, start_error: BaseException | None) -> Any:
+    from types import SimpleNamespace
+
+    class DiscordException(Exception):  # noqa: N818 - mirrors discord.py name
+        pass
+
+    class Client:
+        def __init__(self, *, intents: Any, application_id: Any) -> None:
+            del application_id
+            self.intents = intents
+            self.user = SimpleNamespace(id=1)
+            self.guilds: list[Any] = []
+            self.closed = False
+
+        def event(self, fn: Any) -> Any:
+            return fn
+
+        async def start(self, token: str) -> None:
+            del token
+            if start_error is not None:
+                raise start_error
+
+        async def close(self) -> None:
+            self.closed = True
+
+    class Intents:
+        @staticmethod
+        def default() -> Any:
+            return SimpleNamespace(message_content=True, members=False)
+
+    return SimpleNamespace(
+        Intents=Intents,
+        Client=Client,
+        DiscordException=DiscordException,
+        HTTPException=DiscordException,
+        MessageReference=SimpleNamespace,
+    )
+
+
+def test_sdk_connect_propagates_worker_thread_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    fake = _fake_discord_module(start_error=RuntimeError("bad gateway token"))
+    monkeypatch.setitem(sys.modules, "discord", fake)
+    client = DiscordSdkClient(token="not-a-token")  # noqa: S106
+    with pytest.raises(DiscordStartupError, match="bad gateway token"):
+        client.connect()
+    assert client._client.closed is True
+
+
+def test_runner_propagates_connection_error_and_closes(tmp_path: Path) -> None:
+    client = FakeClient()
+    client.events = [{"t": "CONNECTION_ERROR", "d": {"error": "gateway closed"}}]
+    state = DiscordStateStore(tmp_path / "state.db")
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=FakeRuntime(),
+        client=client,
+        state=state,
+        pairing=FakePairing(),
+    )
+    with pytest.raises(DiscordStartupError, match="gateway closed"):
+        runner.start(threading.Event())
+    assert client.closed is True
+
+
+def test_foreground_cli_cleans_up_failed_sdk_runner(tmp_path: Path) -> None:
+    from openminion.cli.commands.channel_discord import DiscordForegroundRuntime
+    from openminion.services.runtime.channel_supervisor import (
+        ChannelRuntimeSupervisor,
+    )
+
+    client = FakeClient()
+    client.events = [{"t": "CONNECTION_ERROR", "d": {"error": "gateway closed"}}]
+    state = DiscordStateStore(tmp_path / "state.db")
+    runner = DiscordRunner(
+        config=_config(tmp_path),
+        runtime=FakeRuntime(),
+        client=client,
+        state=state,
+        pairing=FakePairing(),
+    )
+
+    class Channels:
+        def names(self) -> list[str]:
+            return ["discord"]
+
+        def get(self, channel_id: str) -> Any:
+            del channel_id
+            return runner
+
+    supervisor = ChannelRuntimeSupervisor(channels=Channels(), channel_ids=["discord"])
+    foreground = DiscordForegroundRuntime(supervisor=supervisor)
+    with pytest.raises(RuntimeError, match="gateway closed"):
+        foreground.start()
+    foreground.stop()
+    assert client.closed is True
+
+
+def test_legacy_dict_success_and_inmemory_unknown_outcomes(tmp_path: Path) -> None:
+    from openminion.modules.controlplane.interfaces import (
+        CONTROLPLANE_INTERFACE_VERSION,
+    )
+    from openminion.modules.controlplane.runtime.channels import ChannelRegistry
+    from openminion.modules.controlplane.runtime.store import InMemoryControlPlaneStore
+    from openminion.modules.controlplane.runtime.worker.outbox import OutboxWorker
+    from openminion.modules.controlplane.storage.sqlite import SQLiteControlPlaneStore
+
+    class LegacyChannel:
+        contract_version = CONTROLPLANE_INTERFACE_VERSION
+        channel_id = "discord"
+
+        def start(self, stop_event: Any | None = None) -> None:
+            del stop_event
+
+        def stop(self) -> None:
+            return None
+
+        def deliver(self, payload: dict[str, Any], ctx: Any) -> Any:
+            del payload, ctx
+            return {"message_id": "legacy-1"}
+
+        def health(self) -> dict[str, Any]:
+            return {"ok": True}
+
+    store = SQLiteControlPlaneStore(str(tmp_path / "legacy.db"))
+    registry = ChannelRegistry()
+    registry.register(LegacyChannel())
+    legacy_id = store.enqueue_outbox(
+        channel="discord", chat_id="c1", payload={"text": "x"}
+    )
+    worker = OutboxWorker(store=store, registry=registry)
+    result = worker.run_once()
+    assert result is not None and result["status"] == "sent"
+    assert store.get_outbox(legacy_id)["status"] == "sent"
+    store.close()
+
+    memory = InMemoryControlPlaneStore()
+    memory_id = memory.enqueue_outbox(
+        channel="discord", chat_id="c1", payload={"text": "x"}
+    )
+    memory.mark_outbox_unknown(memory_id, error="http_503")
+    assert memory.get_outbox(memory_id)["status"] == "unknown"
+    dead_id = memory.enqueue_outbox(
+        channel="discord", chat_id="c1", payload={"text": "y"}
+    )
+    memory.mark_outbox_dead(dead_id, error="http_403")
+    assert memory.get_outbox(dead_id)["status"] == "dead"
