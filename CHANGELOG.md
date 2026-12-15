@@ -26,6 +26,9 @@ This file tracks package-facing release notes for `openminion`.
   preserving unknowns and excluding matched status-only failure receipts.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
+- Session event storage writes `datetime` and `date` values as ISO 8601
+  strings, so a turn whose tool call carries a coerced `datetime` argument
+  reaches the handler instead of failing; other non-JSON values still raise.
 
 ## Current package line - 2026-12-14
 
