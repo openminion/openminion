@@ -35,6 +35,7 @@ from ..message_payloads import (
     _resolve_tool_names,
     _resolve_timeout_seconds,
     _http_json_post,
+    _with_config_headers,
 )
 from ..transport.sse import iter_sse_post_lines
 from ..behavior import ProviderBehaviorProfile, resolve_behavior_profile
@@ -63,7 +64,7 @@ def _headers(
     }
     if stream:
         headers["accept"] = "text/event-stream"
-    return headers
+    return _with_config_headers(config, headers)
 
 
 def _resolve_max_tokens(request: LLMRequest, config: Dict[str, Any]) -> int:

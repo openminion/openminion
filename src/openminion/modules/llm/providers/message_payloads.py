@@ -8,6 +8,7 @@ import re
 from typing import Any, Dict, List, Mapping
 
 from openminion.base.config.paths import resolve_home_root
+from ..config import validate_provider_headers
 from ..errors import LLMCtlError
 from ..schemas import ImageContentPart, LLMRequest, Message, ToolCall, UsageInfo
 from ..schemas import TextContentPart
@@ -35,6 +36,19 @@ _SCHEMA_ONLY_SUBMIT_OUTPUT_NATIVE_INSTRUCTION = (
 )
 
 _VISIBLE_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>([\s\S]*?)</think>", re.IGNORECASE)
+
+
+def _with_config_headers(
+    config: Mapping[str, Any], adapter_headers: Mapping[str, str]
+) -> dict[str, str]:
+    """Add configured headers; every adapter-owned name wins ignoring case."""
+    owned = {name.lower() for name in adapter_headers}
+    configured = validate_provider_headers(config.get("headers"))
+    merged = {
+        name: value for name, value in configured.items() if name.lower() not in owned
+    }
+    merged.update(adapter_headers)
+    return merged
 
 
 def _resolve_timeout_seconds(

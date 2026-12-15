@@ -7,6 +7,21 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- The `headers` mapping of an `llmctl.yaml` provider section is now validated
+  and sent by the OpenAI, Groq, Cerebras, OpenRouter, Anthropic, Ollama and
+  Cortensor adapters on complete and stream requests; before, it was accepted
+  and never sent. The mapping is checked exactly as written, before any
+  coercion or trimming: it must be a mapping, names must be HTTP field names,
+  values must be printable ASCII strings without leading or trailing
+  whitespace, and names must be unique ignoring case. A malformed mapping fails
+  with `INVALID_ARGUMENT` when the LLM provider config is built and again before
+  any request is sent; the error names the header or its position, never the
+  value. Headers the adapter sets itself (credentials, `Content-Type`,
+  `Accept`, the Anthropic version and OpenRouter app headers when configured)
+  win over a configured header of the same name ignoring case. Request traces
+  keep the existing credential-name redaction. Root `agents.json` provider
+  sections do not carry `headers` yet (Refs #912).
+
 ## Current package line - 2026-12-14
 
 - Carry missing-plan outcomes through the Brain execution loop as typed results
