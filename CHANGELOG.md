@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `Agent._coerce_output` skips non-matching earlier JSON snippets when a single
+  top-level JSON object validates against `output_type`, and rejects replies
+  containing multiple schema-valid JSON objects rather than selecting an earlier
+  match (Refs #1168).
+
 ## Current package line - 2026-12-14
 
 - Carry missing-plan outcomes through the Brain execution loop as typed results
