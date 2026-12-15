@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- When skill admission refuses a version that declares no verification,
+  the error message now says that it needs verification rules in the skill or
+  verification evidence the operator supplies at admission. The admit command
+  printed by skill ingest and the admission rules are unchanged (Refs #1159).
+
 - Documented how Cortensor Router session ids resolve from configuration and
   that the doctor session check does not establish session ownership or
   reachability. Session behavior is unchanged (Refs #1133).

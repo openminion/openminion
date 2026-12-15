@@ -728,7 +728,11 @@ class SkillIngestMixin:
                 LintIssue(
                     severity="error",
                     code="status.requires_verification",
-                    message="verified/blessed skills require verification evidence",
+                    message=(
+                        "verified/blessed skills require verification rules in the "
+                        "skill, or verification evidence the operator supplies at "
+                        "admission (check, result, evidence ref)"
+                    ),
                 )
             )
 

@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import argparse
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from openminion.cli.commands.skill_admission import (
+    register_skill_admission_subcommands,
+    skill_verification_evidence_from_args,
+)
 from openminion.modules.brain.adapters.tool import ToolAdapter
 from openminion.modules.skill.config import SkillConfig
 from openminion.modules.skill.errors import SkillError
@@ -17,6 +23,7 @@ from openminion.modules.tool.contracts.model_ids import (
 )
 from openminion.modules.tool.registry import ToolRegistry
 from openminion.modules.tool.runtime.policy_defaults import DEFAULT_POLICY
+from openminion.tools.skill import url_ingest
 from openminion.tools.skill.plugin import _h_skill_ingest, register
 from openminion.tools.skill.registrar import REGISTRAR
 
@@ -438,3 +445,102 @@ def test_missing_canonical_stage_fails_without_success_event(
 
     assert excinfo.value.code == "INGEST_NOT_DURABLE"
     assert not any(name == "skill.ingested" for name, _payload in events)
+
+
+def _ingest_url(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, markdown: str
+) -> tuple[Skill, dict[str, Any]]:
+    monkeypatch.setattr(
+        url_ingest,
+        "fetch_skill_markdown_from_url",
+        lambda url: {
+            "ok": True,
+            "content": markdown,
+            "suggested_name": "confirmed-save",
+            "final_url": url,
+        },
+    )
+    skill = _skill(tmp_path, [])
+    staged = url_ingest.ingest_skill_url(
+        skill,
+        url="https://example.com/confirmed-save.md",
+        authority=SkillIngestAuthority.runtime(
+            surface="tool.skill.ingest_url", source_kind="remote"
+        ),
+    )
+    assert staged["ok"] is True
+    return skill, staged
+
+
+def _admit_with_printed_command(
+    skill: Skill, command: str, *extra: str
+) -> dict[str, Any]:
+    parser = argparse.ArgumentParser(prog="openminion skill")
+    register_skill_admission_subcommands(
+        parser.add_subparsers(),
+        handler=lambda *_args, **_kwargs: 0,
+        add_config_arg=lambda _parser: None,
+    )
+    argv = shlex.split(command)
+    assert argv[:3] == ["openminion", "skill", "admit"]
+    args = parser.parse_args([*argv[2:], *extra])
+    expected = str(args.expected_active_version_hash)
+    return skill.admit_skill_version(
+        skill_id=args.skill_id,
+        version_hash=args.version_hash,
+        expected_active_version_hash=None if expected == "none" else expected,
+        target_status=args.target_status,
+        reason=args.reason,
+        authority=SkillIngestAuthority.local_operator(
+            surface="cli.skill.admit", principal_id="local:test"
+        ),
+        verification_evidence=skill_verification_evidence_from_args(args),
+    )
+
+
+def test_url_ingest_command_admits_skill_with_declared_verification(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    skill, staged = _ingest_url(tmp_path, monkeypatch, _MARKDOWN)
+    try:
+        admitted = _admit_with_printed_command(
+            skill, staged["operator_admission_command"]
+        )
+    finally:
+        skill.close()
+
+    assert "--verification-" not in staged["operator_admission_command"]
+    assert admitted["active_version_hash"] == staged["version_hash"]
+
+
+def test_url_ingest_command_without_verification_needs_operator_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    markdown = _MARKDOWN.split("# Verification")[0].rstrip() + "\n"
+    skill, staged = _ingest_url(tmp_path, monkeypatch, markdown)
+    command = staged["operator_admission_command"]
+    try:
+        with pytest.raises(SkillError) as refused:
+            _admit_with_printed_command(skill, command)
+        still_pending = skill.get_skill_version_state(
+            skill_id=staged["skill_id"], version_hash=staged["version_hash"]
+        )
+        admitted = _admit_with_printed_command(
+            skill,
+            command,
+            "--verification-check",
+            "manual-run",
+            "--verification-result",
+            "passed",
+            "--verification-evidence-ref",
+            "notes:run-1",
+        )
+    finally:
+        skill.close()
+
+    assert "--verification-" not in command
+    assert refused.value.code == "SKILL_ADMISSION_VALIDATION_FAILED"
+    assert refused.value.details["blockers"] == ["status.requires_verification"]
+    assert "verification evidence the operator supplies" in refused.value.message
+    assert still_pending["admission_state"] == "pending"
+    assert admitted["active_version_hash"] == staged["version_hash"]
