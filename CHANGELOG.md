@@ -1,23 +1,25 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-09
+Last updated: 2026-12-14
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Documented how Cortensor Router session ids resolve from configuration and
-  that the doctor session check does not establish session ownership or
-  reachability. Session behavior is unchanged (Refs #1133).
+## Current package line - 2026-12-14
 
-- Documented how `runtime.mcp_publish` selects tools: an omitted or empty
-  `include_tools` behaves like `["*"]` and publishes every eligible runtime
-  tool, `exclude_tools` wins over `include_tools`, and nothing is published
-  while `enabled` is false. Publication behavior and defaults are unchanged
-  (Refs #1005).
+- Carry missing-plan outcomes through the Brain execution loop as typed results
+  instead of matching error prose, so recovery and termination use the actual
+  failure state.
 
-## Current package line - 2026-12-09
+- Clarify Cortensor Router session-id resolution and the limits of the doctor
+  session check; session behavior is unchanged (Refs #1133).
+
+- Clarify MCP tool publication include/exclude selection and the disabled
+  boundary; publication behavior is unchanged (Refs #1005).
+
+## 0.1.26 - 2026-12-09
 
 - Task schedule, watch, and memory-consolidation confirmations distinguish
   ready, unavailable, and paused dispatch states before creating jobs.
