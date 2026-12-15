@@ -27,6 +27,7 @@ from ..message_payloads import (
     _resolve_timeout_seconds,
     _resolve_tool_names,
     _usage_from_openai_like,
+    _with_config_headers,
 )
 from ..openai.adapter import (
     OpenAIProvider,
@@ -130,7 +131,7 @@ class OpenRouterProvider(OpenAIProvider):
         response_payload = _http_json_post(
             url=f"{base_url}/chat/completions",
             payload=payload,
-            headers=headers,
+            headers=_with_config_headers(config, headers),
             timeout_seconds=_resolve_timeout_seconds(config, metadata=request.metadata),
             provider_name=self.name,
             trace_metadata=request.metadata,
@@ -341,7 +342,7 @@ class OpenRouterProvider(OpenAIProvider):
         lines = iter_sse_post_lines(
             url=f"{base_url}/chat/completions",
             payload=payload,
-            headers=headers,
+            headers=_with_config_headers(config, headers),
             timeout_seconds=timeout_seconds,
             provider_name=self.name,
             trace_metadata=request.metadata,

@@ -26,6 +26,7 @@ from ..message_payloads import (
     _resolve_model,
     _resolve_tool_names,
     _usage_from_openai_like,
+    _with_config_headers,
 )
 from ..transport.client import ProviderHTTPClient, http_client_for_config
 from ..tool_calling import (
@@ -261,7 +262,7 @@ class CortensorProvider:
         return self._post_with_retries(
             url=self._resolve_openai_chat_url(base_url),
             payload=payload,
-            headers=headers,
+            headers=_with_config_headers(config, headers),
             timeout_seconds=timeout_seconds,
             result_wait_attempts=self._resolve_positive_int(
                 request.metadata.get("result_wait_attempts"),
@@ -334,7 +335,7 @@ class CortensorProvider:
                     return self._post_with_retries(
                         url=url,
                         payload=payload,
-                        headers=headers,
+                        headers=_with_config_headers(config, headers),
                         timeout_seconds=timeout_seconds,
                         result_wait_attempts=result_wait_attempts,
                         result_wait_interval_seconds=result_wait_interval_seconds,
