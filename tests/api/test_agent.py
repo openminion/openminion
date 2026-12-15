@@ -684,6 +684,15 @@ def test_agent_context_manager_closes_owned_runtime() -> None:
         assert fake.closed is True
 
 
+def test_agent_context_manager_leaves_supplied_runtime_open() -> None:
+    runtime = _FakeRuntime()
+
+    with Agent(runtime=runtime) as agent:
+        agent.run("hello")
+
+    assert runtime.closed is False
+
+
 @pytest.mark.parametrize("raw", [None, "reply", {"text": "alias"}, {"reply": "alias"}])
 def test_agent_rejects_noncanonical_runtime_result(raw: object) -> None:
     class _MalformedRuntime(_FakeRuntime):

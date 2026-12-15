@@ -1,15 +1,25 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-09
+Last updated: 2026-12-14
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-No unreleased package changes recorded yet.
+## Current package line - 2026-12-14
 
-## Current package line - 2026-12-09
+- Carry missing-plan outcomes through the Brain execution loop as typed results
+  instead of matching error prose, so recovery and termination use the actual
+  failure state.
+
+- Clarify Cortensor Router session-id resolution and the limits of the doctor
+  session check; session behavior is unchanged (Refs #1133).
+
+- Clarify MCP tool publication include/exclude selection and the disabled
+  boundary; publication behavior is unchanged (Refs #1005).
+
+## 0.1.26 - 2026-12-09
 
 - Task schedule, watch, and memory-consolidation confirmations distinguish
   ready, unavailable, and paused dispatch states before creating jobs.

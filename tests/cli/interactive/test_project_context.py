@@ -58,6 +58,7 @@ def test_build_project_context_metadata_uses_string_values(tmp_path: Path) -> No
 
 
 def test_build_init_template_prefills_from_readme(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
     (tmp_path / "README.md").write_text(
         "# Title\n\nThis project builds widgets.\n\nMore text.",
         encoding="utf-8",
@@ -82,9 +83,10 @@ def test_write_init_template_refuses_when_context_exists(tmp_path: Path) -> None
 
 
 def test_write_init_template_creates_openminion_md(tmp_path: Path) -> None:
+    (tmp_path / ".git").mkdir()
     target = write_init_template(working_dir=tmp_path, agent_id="alpha")
 
-    assert target.name == "OPENMINION.md"
+    assert target == tmp_path / "OPENMINION.md"
     assert target.is_file()
     assert "Default agent: alpha" in target.read_text(encoding="utf-8")
 
