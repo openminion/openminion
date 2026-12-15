@@ -86,6 +86,33 @@ def test_action_policy_wildcard_rule_fails_as_non_exact() -> None:
         )
 
 
+@pytest.mark.parametrize("raw_mode", [None, "", "   "])
+def test_action_policy_mode_omitted_or_blank_defaults_to_auto(raw_mode: object) -> None:
+    assert _build_action_policy_config({"mode": raw_mode}).mode == "auto"
+
+
+@pytest.mark.parametrize(
+    ("raw_mode", "expected"),
+    [("ask", "ask"), ("AUTO", "auto"), (" bypass ", "bypass")],
+)
+def test_action_policy_mode_accepts_valid_user_modes(
+    raw_mode: str, expected: str
+) -> None:
+    assert _build_action_policy_config({"mode": raw_mode}).mode == expected
+
+
+@pytest.mark.parametrize("raw_mode", ["yolo", "strict", "disabled", "off"])
+def test_action_policy_mode_rejects_unknown_string(raw_mode: str) -> None:
+    with pytest.raises(ConfigError, match="action_policy.mode is invalid"):
+        _build_action_policy_config({"mode": raw_mode})
+
+
+@pytest.mark.parametrize("raw_mode", [123, True, ["ask"], {"mode": "ask"}])
+def test_action_policy_mode_rejects_non_string(raw_mode: object) -> None:
+    with pytest.raises(ConfigError, match="action_policy.mode must be a string"):
+        _build_action_policy_config({"mode": raw_mode})
+
+
 def _ops_invocation(plan_id: str = "plan-1", plan_hash: str = "a" * 64) -> dict:
     return {
         "tool": "ops.command",

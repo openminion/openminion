@@ -52,26 +52,27 @@ def _parse_action_policy_rule(raw_rule: Any, index: int) -> ActionPolicyRuleConf
 
 
 def _build_action_policy_config(payload: dict[str, Any]) -> ActionPolicyConfig:
-    raw_rules = payload.get("rules", [])
+    raw_rules, raw_mode = payload.get("rules", []), payload.get("mode")
     if not isinstance(raw_rules, list):
         raise ConfigError("action_policy.rules must be a list")
-    defaults = ActionPolicyConfig()
-    get = payload.get
-    parse_rule = _parse_action_policy_rule
+    if raw_mode is not None and not isinstance(raw_mode, str):
+        raise ConfigError("action_policy.mode must be a string")
+    mode = normalize_action_policy_mode_override(raw_mode)
+    if mode is None and raw_mode and raw_mode.strip():
+        raise ConfigError(f"action_policy.mode is invalid: {raw_mode!r}")
+    defaults, get = ActionPolicyConfig(), payload.get
     return ActionPolicyConfig(
-        mode=normalize_action_policy_mode_override(get("mode")) or "auto",
+        mode=mode or "auto",
         default_action=_normalize_default_action(get("default_action")),
         allow_read_only_without_prompt=_as_bool(
             get("allow_read_only_without_prompt"), True
         ),
-        rules=[parse_rule(rule, index) for index, rule in enumerate(raw_rules)],
+        rules=[_parse_action_policy_rule(r, i) for i, r in enumerate(raw_rules)],
         affirmative_tokens=_as_token_list(
-            get("affirmative_tokens"),
-            defaults.affirmative_tokens,
+            get("affirmative_tokens"), defaults.affirmative_tokens
         ),
         negative_tokens=_as_token_list(
-            get("negative_tokens"),
-            defaults.negative_tokens,
+            get("negative_tokens"), defaults.negative_tokens
         ),
     )
 
@@ -85,12 +86,11 @@ def _action_policy_to_payload(config: OpenMinionConfig) -> dict[str, Any]:
         "rules": [
             {
                 "match": dict(
-                    tool_name=rule.match.tool_name,
-                    min_risk_class=rule.match.min_risk_class,
+                    tool_name=r.match.tool_name, min_risk_class=r.match.min_risk_class
                 ),
-                "mode": rule.mode,
+                "mode": r.mode,
             }
-            for rule in policy.rules
+            for r in policy.rules
         ],
         "affirmative_tokens": list(policy.affirmative_tokens),
         "negative_tokens": list(policy.negative_tokens),
