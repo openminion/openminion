@@ -183,3 +183,20 @@ def test_nonregular_and_unreadable_paths_are_refused(tmp_path: Path) -> None:
         assert unreadable.files == ()
         assert unreadable.errors[0].code == "unreadable"
         assert unreadable.blocked is True
+
+
+def test_read_bound_refuses_overflow_after_stat(tmp_path: Path, monkeypatch) -> None:
+    from openminion.cli.presentation import file_mentions
+
+    target = tmp_path / "grown.txt"
+    target.write_bytes(b"x" * (1024 * 1024 + 1))
+    monkeypatch.setattr(
+        file_mentions,
+        "_resolve_candidate",
+        lambda token, roots, *, max_read_bytes: (target, None),
+    )
+    resolution = resolve_file_mentions("@grown.txt", workspace_roots=(tmp_path,))
+    assert resolution.files == ()
+    assert resolution.errors[0].code == "too_large"
+    assert "read bound" in resolution.errors[0].message
+    assert resolution.blocked is True

@@ -9,6 +9,7 @@ from openminion.cli.presentation.file_mentions import (
     MentionError,
     resolve_file_mentions,
 )
+from openminion.cli.presentation.models import ChatMessage, MessageKind
 
 
 def workspace_roots_for(runtime: Any, working_dir: str) -> tuple[Path, ...]:
@@ -33,15 +34,21 @@ def mention_block_message(errors: tuple[MentionError, ...]) -> str:
     return "\n".join(lines)
 
 
-def prepare_user_turn(loop: Any, text: str) -> str | None:
+def prepare_user_turn(text: str, runtime: Any, transcript: Any) -> str | None:
+    working_dir = str(getattr(runtime, "working_dir", "") or "")
     resolution = resolve_file_mentions(
         text,
-        workspace_roots=workspace_roots_for(loop.runtime, loop.working_dir),
+        workspace_roots=workspace_roots_for(runtime, working_dir),
     )
     if resolution.blocked:
-        loop._push_system_message(mention_block_message(resolution.errors))
-        loop.start_read_task()
+        transcript.push_message(
+            ChatMessage(
+                kind=MessageKind.SYSTEM,
+                sender="system",
+                body=mention_block_message(resolution.errors),
+            )
+        )
         return None
     if resolution.files:
-        loop.transcript.render_attached_files(resolution.files)
+        transcript.render_attached_files(resolution.files)
     return str(resolution.expanded_text())

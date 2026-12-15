@@ -15,7 +15,7 @@ except ImportError:  # pragma: no cover - POSIX-only terminal interrupt support.
 from rich.console import Console
 from rich.text import Text
 from openminion.cli.presentation.animation import AnimationResolution
-from . import mention_submit as _mention_submit
+from . import mention_submit as _mentions
 from openminion.cli.presentation.models import ChatMessage, MessageKind
 from openminion.cli.presentation.queue import (
     is_queue_command,
@@ -611,14 +611,15 @@ class _TerminalFocusLoop:
                 )
                 self.start_read_task()
                 return None
-            expanded = _mention_submit.prepare_user_turn(self, text)
-            if expanded is None:
+            turn = _mentions.prepare_user_turn(text, self.runtime, self.transcript)
+            if turn is None:
+                self.start_read_task()
                 return None
             self.transcript.push_message(
                 ChatMessage(kind=MessageKind.USER, sender="you", body=text),
                 render=False,
             )
-            await self.start_turn(expanded, image_paths=list(self.composer.image_paths))
+            await self.start_turn(turn, image_paths=list(self.composer.image_paths))
         except KeyboardInterrupt:
             if await _confirm_terminal_exit(console=self.console, overlay=self.overlay):
                 self.console.print(
@@ -755,7 +756,7 @@ async def _run_terminal_focus_async(
             Text(f"(editor: {message})", style=token_rich_style(StyleToken.ERROR))
         ),
         working_dir=working_dir,
-        workspace_roots=_mention_submit.workspace_roots_for(runtime, working_dir),
+        workspace_roots=_mentions.workspace_roots_for(runtime, working_dir),
         animation=animation,
         progress=progress,
     )

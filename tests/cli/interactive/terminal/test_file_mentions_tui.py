@@ -66,6 +66,7 @@ def _loop(tmp_path: Path, *, output: io.StringIO):
         runtime=SimpleNamespace(
             api_runtime=SimpleNamespace(turn_input_queue=TurnInputQueue()),
             added_workspace_roots=(),
+            working_dir=str(tmp_path),
         ),
         console=console,
         transcript=transcript,
@@ -129,6 +130,7 @@ def test_submit_resolves_file_offered_from_added_root(tmp_path: Path) -> None:
         runtime=SimpleNamespace(
             api_runtime=SimpleNamespace(turn_input_queue=TurnInputQueue()),
             added_workspace_roots=(str(extra),),
+            working_dir=str(primary),
         ),
         console=console,
         transcript=TerminalTranscript(console, plain_spinner=True),

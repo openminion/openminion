@@ -157,59 +157,43 @@ def _resolve_candidate(
     roots: tuple[Path, ...],
     *,
     max_read_bytes: int,
-) -> tuple[Path | None, int | None, MentionError | None]:
+) -> tuple[Path | None, MentionError | None]:
     resolved = _resolve_path(token.text, roots)
     if resolved is None:
-        return (
-            None,
-            None,
-            MentionError("not_found", token.raw, token.text, "path cannot be resolved"),
+        return None, MentionError(
+            "not_found", token.raw, token.text, "path cannot be resolved"
         )
     if not any(_is_inside(resolved, root) for root in roots):
-        return (
-            None,
-            None,
-            MentionError(
-                "outside_workspace",
-                token.raw,
-                token.text,
-                "path resolves outside the workspace roots",
-            ),
+        return None, MentionError(
+            "outside_workspace",
+            token.raw,
+            token.text,
+            "path resolves outside the workspace roots",
         )
     try:
         info = resolved.stat()
     except FileNotFoundError:
-        return (
-            None,
-            None,
-            MentionError("not_found", token.raw, token.text, "file does not exist"),
+        return None, MentionError(
+            "not_found", token.raw, token.text, "file does not exist"
         )
     except OSError:
-        return (
-            None,
-            None,
-            MentionError("unreadable", token.raw, token.text, "file is unreadable"),
+        return None, MentionError(
+            "unreadable", token.raw, token.text, "file is unreadable"
         )
     if stat.S_ISDIR(info.st_mode):
-        return None, None, None
+        return None, None
     if not stat.S_ISREG(info.st_mode):
-        return (
-            None,
-            None,
-            MentionError("not_regular", token.raw, token.text, "not a regular file"),
+        return None, MentionError(
+            "not_regular", token.raw, token.text, "not a regular file"
         )
     if info.st_size > max_read_bytes:
-        return (
-            None,
-            None,
-            MentionError(
-                "too_large",
-                token.raw,
-                token.text,
-                f"file exceeds the {max_read_bytes}-byte read bound",
-            ),
+        return None, MentionError(
+            "too_large",
+            token.raw,
+            token.text,
+            f"file exceeds the {max_read_bytes}-byte read bound",
         )
-    return resolved, int(info.st_size), None
+    return resolved, None
 
 
 def _relative_display(resolved: Path, roots: tuple[Path, ...]) -> str:
@@ -228,17 +212,29 @@ def _preview(text: str) -> str:
 def _read_reference(
     token: _MentionToken,
     resolved: Path,
-    size: int,
     roots: tuple[Path, ...],
     *,
     max_file_bytes: int,
+    max_read_bytes: int,
 ) -> tuple[ReferencedFile | None, MentionError | None, int]:
     try:
-        data = resolved.read_bytes()
+        with resolved.open("rb") as handle:
+            data = handle.read(max_read_bytes + 1)
     except OSError:
         return (
             None,
             MentionError("unreadable", token.raw, token.text, "file is unreadable"),
+            0,
+        )
+    if len(data) > max_read_bytes:
+        return (
+            None,
+            MentionError(
+                "too_large",
+                token.raw,
+                token.text,
+                f"file exceeds the {max_read_bytes}-byte read bound",
+            ),
             0,
         )
     size = len(data)
@@ -302,7 +298,7 @@ def resolve_file_mentions(
     seen: set[Path] = set()
     total_content_bytes = 0
     for token in tokens:
-        resolved, size, error = _resolve_candidate(
+        resolved, error = _resolve_candidate(
             token, roots, max_read_bytes=max_read_bytes
         )
         if error is not None:
@@ -310,7 +306,7 @@ def resolve_file_mentions(
             if error.code != "not_found":
                 removals.append((token.start, token.end))
             continue
-        if resolved is None or size is None:
+        if resolved is None:
             continue
         if resolved in seen:
             removals.append((token.start, token.end))
@@ -326,7 +322,11 @@ def resolve_file_mentions(
             )
             continue
         reference, read_error, counted = _read_reference(
-            token, resolved, size, roots, max_file_bytes=max_file_bytes
+            token,
+            resolved,
+            roots,
+            max_file_bytes=max_file_bytes,
+            max_read_bytes=max_read_bytes,
         )
         if read_error is not None:
             errors.append(read_error)
