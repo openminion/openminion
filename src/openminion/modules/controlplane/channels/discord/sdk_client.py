@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import queue
 import threading
 from typing import Any
@@ -114,37 +113,55 @@ class DiscordSdkClient:
                 RuntimeError,
                 TimeoutError,
                 ValueError,
-                getattr(self._discord, "DiscordException", RuntimeError),
+                self._discord.DiscordException,
             )
+            failure: BaseException | None = None
             try:
                 self._loop.run_until_complete(_run())
             except errors as exc:
-                self._record_connection_error(exc)
+                failure = exc
             finally:
-                with contextlib.suppress(*errors):
+                try:
                     self._loop.run_until_complete(self._client.close())
+                except errors as exc:
+                    if failure is None:
+                        failure = exc
+            if failure is not None:
+                message = f"discord gateway failed: {failure}"
+                self._connection_error = message
+                self._connected = False
+                self._queue.put({"t": "CONNECTION_ERROR", "d": {"error": message}})
+                self._ready.set()
 
         self._thread = threading.Thread(target=_run_gateway, daemon=True)
         self._thread.start()
         self._await_ready()
 
-    def _record_connection_error(self, exc: BaseException) -> None:
-        message = f"discord gateway failed: {exc}"
-        self._connection_error = message
-        self._connected = False
-        self._queue.put({"t": "CONNECTION_ERROR", "d": {"error": message}})
-        self._ready.set()
-
     def _await_ready(self, timeout: float = 30) -> None:
         if not self._ready.wait(timeout=timeout):
-            with contextlib.suppress(Exception):
-                asyncio.run_coroutine_threadsafe(
-                    self._client.close(), self._loop
-                ).result(10)
+            close_error: BaseException | None = None
+            loop = self._loop
+            client = self._client
+            if (
+                loop is not None
+                and client is not None
+                and not loop.is_closed()
+                and loop.is_running()
+            ):
+                try:
+                    asyncio.run_coroutine_threadsafe(client.close(), loop).result(10)
+                except (
+                    self._discord.HTTPException,
+                    OSError,
+                    RuntimeError,
+                    TimeoutError,
+                    ValueError,
+                ) as exc:
+                    close_error = exc
             raise DiscordStartupError(
                 "Discord gateway did not become ready; check the token and gateway "
                 "connection before accepting traffic."
-            )
+            ) from close_error
         if self._connection_error:
             if self._thread is not None:
                 self._thread.join(timeout=5)
@@ -199,8 +216,26 @@ class DiscordSdkClient:
             ) from exc
 
     def close(self) -> None:
-        with contextlib.suppress(Exception):
-            asyncio.run_coroutine_threadsafe(self._client.close(), self._loop).result(
-                10
-            )
-        self._loop.call_soon_threadsafe(self._loop.stop)
+        loop = self._loop
+        if loop.is_closed():
+            return
+        thread = self._thread
+        failure: BaseException | None = None
+        if thread is not None and thread.is_alive() and loop.is_running():
+            try:
+                asyncio.run_coroutine_threadsafe(self._client.close(), loop).result(10)
+            except (
+                self._discord.HTTPException,
+                OSError,
+                RuntimeError,
+                TimeoutError,
+                ValueError,
+            ) as exc:
+                failure = exc
+        if thread is not None and thread.is_alive():
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=10)
+        if not loop.is_running() and not loop.is_closed():
+            loop.close()
+        if failure is not None:
+            raise failure

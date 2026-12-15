@@ -841,6 +841,10 @@ def test_sdk_connect_propagates_worker_thread_failure(
     with pytest.raises(DiscordStartupError, match="bad gateway token"):
         client.connect()
     assert client._client.closed is True
+    assert client._loop.is_closed() is False
+    client.close()
+    assert client._loop.is_closed() is True
+    client.close()
 
 
 def test_runner_propagates_connection_error_and_closes(tmp_path: Path) -> None:
@@ -941,3 +945,62 @@ def test_legacy_dict_success_and_inmemory_unknown_outcomes(tmp_path: Path) -> No
     )
     memory.mark_outbox_dead(dead_id, error="http_403")
     assert memory.get_outbox(dead_id)["status"] == "dead"
+
+
+def test_sdk_healthy_close_stops_loop_and_is_repeatable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import sys
+    from types import SimpleNamespace
+
+    class Client:
+        def __init__(self, *, intents: Any, application_id: Any) -> None:
+            del intents, application_id
+            self.user = SimpleNamespace(id=1)
+            self.guilds: list[Any] = []
+            self.closed = False
+            self._close_event: asyncio.Event | None = None
+            self._ready_handlers: list[Any] = []
+
+        def event(self, fn: Any) -> Any:
+            self._ready_handlers.append(fn)
+            return fn
+
+        async def start(self, token: str) -> None:
+            del token
+            self._close_event = asyncio.Event()
+            for handler in self._ready_handlers:
+                if handler.__name__ == "on_ready":
+                    await handler()
+            await self._close_event.wait()
+
+        async def close(self) -> None:
+            self.closed = True
+            if self._close_event is not None:
+                self._close_event.set()
+
+    class Intents:
+        @staticmethod
+        def default() -> Any:
+            return SimpleNamespace(message_content=True, members=False)
+
+    class DiscordException(Exception):
+        pass
+
+    fake = SimpleNamespace(
+        Intents=Intents,
+        Client=Client,
+        DiscordException=DiscordException,
+        HTTPException=DiscordException,
+        MessageReference=SimpleNamespace,
+    )
+    monkeypatch.setitem(sys.modules, "discord", fake)
+    client = DiscordSdkClient(token="test")  # noqa: S106
+    client.connect()
+    assert client._client.closed is False
+    client.close()
+    assert client._client.closed is True
+    assert client._loop.is_closed() is True
+    assert client._thread is not None and not client._thread.is_alive()
+    client.close()
