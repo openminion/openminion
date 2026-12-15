@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Documented `import_bundle()` as a planning helper that writes no memory and
+  named `MemoryService.import_bundle_snapshot` as the entrypoint that applies a
+  bundle snapshot. Import behavior is unchanged (Refs #1132).
+
 ## Current package line - 2026-12-14
 
 - Carry missing-plan outcomes through the Brain execution loop as typed results
