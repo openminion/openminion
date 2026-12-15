@@ -1,10 +1,22 @@
 import inspect
+import sys
 import types
-from typing import Any, Optional, cast, get_type_hints, overload
+from typing import Any, ForwardRef, Optional, cast, get_type_hints, overload
 from collections.abc import Callable, Mapping
 
 from pydantic import BaseModel, ConfigDict, create_model
 from pydantic.fields import FieldInfo
+
+
+def _signature(func: Callable[..., Any]) -> inspect.Signature:
+    """Inspect signature without failing on unexposed PEP 649 forward refs."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return inspect.signature(
+            func, annotation_format=annotationlib.Format.FORWARDREF
+        )
+    return inspect.signature(func)
 
 
 def _exposed_parameters(signature: inspect.Signature) -> dict[str, inspect.Parameter]:
@@ -31,9 +43,13 @@ def _resolve_postponed_annotations(
     raises instead of producing an args model that pydantic cannot build.
     """
     postponed = {
-        name: param.annotation
+        name: (
+            param.annotation.__forward_arg__
+            if isinstance(param.annotation, ForwardRef)
+            else param.annotation
+        )
         for name, param in parameters.items()
-        if isinstance(param.annotation, str)
+        if isinstance(param.annotation, (str, ForwardRef))
     }
     if not postponed:
         return {}
@@ -51,7 +67,7 @@ def _resolve_postponed_annotations(
 
 
 def _build_args_model(func: Callable[..., Any], model_name: str) -> type[BaseModel]:
-    signature = inspect.signature(func)
+    signature = _signature(func)
     parameters = _exposed_parameters(signature)
     resolved_annotations = _resolve_postponed_annotations(func, parameters)
     fields: dict[str, Any] = {}
@@ -123,7 +139,7 @@ def _infer_description(func: Callable[..., Any]) -> str:
     subject = words[0].capitalize()
     parameters = [
         param
-        for name, param in inspect.signature(func).parameters.items()
+        for name, param in _signature(func).parameters.items()
         if name not in {"self", "cls"}
         and param.kind
         not in {
@@ -199,7 +215,7 @@ def _decorate(
     args_model = _build_args_model(func, f"{resolved_name.replace('.', '_')}Args")
 
     validate_args = _alias_or_name_validator(args_model)
-    signature = inspect.signature(func)
+    signature = _signature(func)
     positional_fields = tuple(
         name
         for name, param in signature.parameters.items()

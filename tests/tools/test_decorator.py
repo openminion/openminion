@@ -511,3 +511,47 @@ def test_decorator_handler_accepts_nested_alias_model_mappings() -> None:
     assert report.tool_decl.handler({"inner": {"external": 2}, "label": "x"}) == (
         "2:none:x"
     )
+
+
+def test_decorator_ignores_unresolvable_return_and_variadic_annotations_without_future() -> None:
+    """Unexposed return/variadic annotations must stay unevaluated (including PEP 649 on 3.14+)."""
+    import sys
+
+    namespace: dict[str, object] = {"tool": tool, "BaseModel": BaseModel}
+    ann = "_TypeCheckingOnlyReturn" if sys.version_info >= (3, 14) else "'_TypeCheckingOnlyReturn'"
+    source = (
+        "import typing\n"
+        "if typing.TYPE_CHECKING:\n"
+        "    class _TypeCheckingOnlyReturn:\n"
+        "        pass\n"
+        "def _define():\n"
+        "    class _LocalInput(BaseModel):\n"
+        "        count: int\n"
+        "    @tool(min_scope='READ_ONLY', idempotent=True)\n"
+        "    def inspect_item(\n"
+        "        item: _LocalInput,\n"
+        f"        *extra: {ann},\n"
+        f"        **kwargs: {ann},\n"
+        f"    ) -> {ann}:\n"
+        "        return {'count': item.count}\n"
+        "    return inspect_item\n"
+    )
+    exec(compile(source, "<test>", "exec", dont_inherit=True), namespace)
+    fn = namespace["_define"]()  # type: ignore[operator]
+    assert fn.tool_decl.handler({"item": {"count": 4}}) == {"count": 4}
+
+
+def test_decorator_raises_type_error_for_unresolvable_exposed_annotation_without_future() -> None:
+    """Exposed parameter annotations that cannot resolve still raise a clear TypeError."""
+    import sys
+
+    namespace: dict[str, object] = {"tool": tool}
+    ann = "_MissingExposedArg" if sys.version_info >= (3, 14) else "'_MissingExposedArg'"
+    source = (
+        "@tool\n"
+        f"def broken(value: {ann}) -> str:\n"
+        "    return str(value)\n"
+    )
+    with pytest.raises(TypeError, match="could not resolve the argument annotations"):
+        exec(compile(source, "<test>", "exec", dont_inherit=True), namespace)
+
