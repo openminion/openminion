@@ -76,9 +76,17 @@ application and orchestration tools for the turn. Explicit `handoffs` add their
 transfer tools to the list. Forced tool requests do not override an empty
 allowlist. Internal structured-output schemas may still be used for runtime
 reasoning; they cannot dispatch application tools.
-Its `run_stream()` method is a synchronous turn with a progress callback. For
-iterator streaming, cancellation, or explicit approval resolution, call
-`APIRuntime.submit_turn()` and use the returned `RuntimeTurnHandle`.
+Its `run_stream()` method is a synchronous turn with a progress callback. The
+callback receives phase progress for the turn, in the current runtime a
+`PhaseStatus` per phase change such as planning, tool use, or answering. It
+does not receive model tokens, and it is not the turn-chunk stream.
+For iterator streaming, cancellation, or explicit approval resolution, call
+`APIRuntime.submit_turn()` and use the returned `RuntimeTurnHandle`. Its
+`stream()` yields `TurnChunk` objects: one turn event per chunk, such as status,
+approval, or final_text, ordered by `sequence`, with the additive kind set
+described in `docs/building-agentic-applications.md`. Chunks report turn events
+and state transitions rather than model tokens, so treat them as progress and
+read the answer from `handle.result()` or the `final_text` chunk.
 `examples/sdk/submitted_stream.py` shows that lifecycle using public imports.
 For an application boundary, identity mapping, stream semantics, restart
 limits, and plugin guidance, see `docs/building-agentic-applications.md`.
