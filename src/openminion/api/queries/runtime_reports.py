@@ -27,24 +27,25 @@ def build_tool_inventory_report(
 ) -> list[dict[str, Any]]:
     registry = _tool_registry_for_agent(runtime, agent_id=agent_id, profile=profile)
     provider_specs, dispatch_map = get_visible_tool_specs_and_dispatch_map(registry)
-    runtime_tools = _tool_runtime_lookup(registry)
+    tool_lookup = _tool_runtime_lookup(registry)
     dependency_fields = _dependency_fields(runtime, registry, readiness=readiness)
     inventory: list[dict[str, Any]] = []
     for spec in provider_specs:
         mapping = dict(dispatch_map.get(spec.name, {}) or {})
         runtime_tool_name = str(mapping.get("runtime_tool_name", "") or "").strip()
-        runtime_tool = runtime_tools.get(runtime_tool_name)
-        runtime_tool = runtime_tool or runtime_tools.get(spec.name)
+        runtime_tool = tool_lookup.get(runtime_tool_name or spec.name)
         item = {
             "name": spec.name,
             "description": spec.description,
             "parameters": dict(spec.parameters),
             "enabled": True,
             "policy_allowed": True,
-            "runtime_binding_id": str(
-                mapping.get("runtime_binding_id", "") or ""
-            ).strip(),
+            "runtime_binding_id": str(mapping.get("runtime_binding_id") or "").strip(),
             "runtime_tool_name": runtime_tool_name,
+            "risk": registry.policy_for(runtime_tool_name or spec.name).risk,
+            "dangerous": getattr(runtime_tool, "dangerous", None),
+            "idempotent": getattr(runtime_tool, "idempotent", None),
+            "sandbox_kind": str(getattr(runtime_tool, "sandbox_kind", "") or ""),
             "source": _tool_source_label(
                 model_tool_name=str(spec.name or "").strip(),
                 runtime_tool_name=runtime_tool_name,
@@ -396,9 +397,7 @@ def _tool_runtime_lookup(registry: Any) -> dict[str, Any]:
         listed = registry.list()
     except Exception:
         return {}
-    if not isinstance(listed, dict):
-        return {}
-    return dict(listed)
+    return dict(listed) if isinstance(listed, dict) else {}
 
 
 def _tool_registry_for_agent(

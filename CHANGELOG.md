@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion tools list --verbose` now shows each tool's risk, idempotent,
+  dangerous and sandbox_kind metadata, and the inventory JSON includes the
+  same fields. Risk comes from the policy owner; unresolved bindings leave
+  idempotent and dangerous unknown rather than defaulted (Refs #932).
+
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
