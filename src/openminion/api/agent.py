@@ -461,22 +461,17 @@ class Agent(Generic[InputT, OutputT]):
     ) -> AgentRunResult[OutputT]:
         """Run one turn while forwarding phase progress to ``on_delta``.
 
-        The callback receives this turn's progress events. In the current
-        runtime those are ``PhaseStatus`` values, so a caller learns which phase
-        the turn is in (planning, tool use, answering), not the text the model
-        produces while it produces it.
+        ``on_delta`` receives this turn's progress events; in the current
+        runtime those are ``PhaseStatus`` values, so a caller learns which
+        phase the turn is in rather than what the model is producing.
 
-        Turn chunks are a separate surface with a different guarantee.
-        ``TurnChunk`` wraps one turn event per chunk, such as status, approval,
-        or final_text, ordered by ``sequence``; its kind set is additive, so
-        consumers ignore kinds they do not use. Chunks carry turn events, not
-        model tokens. They come from ``RuntimeTurnHandle.stream()``, which the
-        ``Agent`` facade does not expose: a caller who needs them submits the
-        turn with ``APIRuntime.submit_turn()`` and iterates the returned handle.
-
-        The call is synchronous and returns the finished ``AgentRunResult`` once
-        the turn ends. ``resume=True`` behaves like :meth:`run` (CLI
+        The call is synchronous and returns the finished ``AgentRunResult``
+        once the turn ends. ``resume=True`` behaves like :meth:`run` (CLI
         ``--resume`` parity).
+
+        For the turn-event stream, submitted turns and the ``TurnChunk``
+        contract, see :mod:`openminion.api.runtime` and
+        ``docs/building-agentic-applications.md``.
         """
         return self._run_once(
             message,
