@@ -20,6 +20,10 @@ This file tracks package-facing release notes for `openminion`.
   retry instead of losing its remote workspace identity.
 - Failed Daytona session starts attempt workspace cleanup once, preserving the
   original error and reporting the workspace identity if cleanup also fails.
+- Daytona root-lookup failures after allocation attempt cleanup once and retain
+  ownership when deletion fails; no live-provider qualification is implied.
+- Turn-cost reports include failed-response usage and supported token aliases,
+  preserving unknowns and excluding matched status-only failure receipts.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
 
