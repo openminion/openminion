@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `docs/telemetry-export-quickstarts.md` now states the local trace-artifact contract:
+  opt-in recording under `<data_root>/traces`, the `0700`/`0600` protected layout, the
+  raw `json_body` next to a parsed `json` with redaction limited to URL and headers, the
+  absence of an artifact export path in the current source, and invocation-scoped
+  deletion that is not an operator command and has no time-to-live. (Refs #642)
+
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
