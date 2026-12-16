@@ -605,7 +605,9 @@ def _records_from_llm_event(
             cache_write_tokens=_first_token_int(usage, CACHE_WRITE_TOKEN_KEYS),
         ),
     )
-    return tuple(record for record in records if record.has_tokens)
+    return tuple(
+        record for record in records if record.has_tokens or record.cost_source
+    )
 
 
 def _cost_from_payload(payload: Mapping[str, Any]) -> tuple[float, TokenCostSource]:

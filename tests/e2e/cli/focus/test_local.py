@@ -442,13 +442,13 @@ def test_focus_pty_renders_durable_token_report(
             "/tokens",
             marker="Token usage",
         )
-        assert "No model calls in this session yet." in transcript
+        assert "No recorded model events in this session yet." in transcript
         history = focus_probe.run_slash(
             session,
             "/tokens recent 3",
             marker="Token history",
         )
-        assert "No model calls in the newest" in history
+        assert "No recorded model events in the newest" in history
         telemetry = focus_probe.run_slash(
             session,
             "/telemetry",
@@ -503,9 +503,9 @@ def test_focus_pty_inspects_telemetry_after_a_turn(
 
     assert "agent.invocation.completed" in events
     assert "status: completed" in telemetry
-    assert "No model calls in this session yet." not in tokens
-    assert "Calls:" in tokens
-    assert "sessions with model calls" in history
+    assert "No recorded model events in this session yet." not in tokens
+    assert "Model events:" in tokens
+    assert "sessions with model events" in history
     write_transcript(
         artifact_root(tmp_path),
         "local-telemetry-post-turn",
