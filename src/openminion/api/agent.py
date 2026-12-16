@@ -461,7 +461,30 @@ class Agent(Generic[InputT, OutputT]):
     ) -> AgentRunResult[OutputT]:
         """Run one turn while forwarding progress events to ``on_delta``.
 
-        ``resume=True`` behaves like in :meth:`run` (CLI ``--resume`` parity).
+        ``on_delta`` receives the runtime's progress events for this turn. In
+        the current runtime those are ``PhaseStatus`` values, so the callback
+        reports which phase the turn is in (planning, tool use, answering).
+        They are not model tokens.
+
+        Token-level streaming is a different channel. ``TurnChunk`` objects
+        come from ``RuntimeTurnHandle.stream()`` on the runtime ingress
+        handle; the ``Agent`` facade does not expose that iterator, so a
+        caller who needs chunks works with the handle rather than with
+        ``run_stream``.
+
+        The call is synchronous and returns the finished
+        ``AgentRunResult`` once the turn ends. ``resume=True`` behaves like
+        :meth:`run` (CLI ``--resume`` parity).
+
+        Example, counting progress events instead of expecting tokens::
+
+            seen: list[str] = []
+
+            def on_delta(event: object) -> None:
+                seen.append(type(event).__name__)
+
+            result = agent.run_stream("summarise today's logs", on_delta=on_delta)
+            print(len(seen), "progress events")
         """
         return self._run_once(
             message,
