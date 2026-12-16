@@ -19,9 +19,8 @@ def _normalize_default_action(raw_value: Any) -> str:
 
 
 def _as_token_list(raw_value: Any, fallback: list[str]) -> list[str]:
-    if not isinstance(raw_value, list):
-        return list(fallback)
-    tokens = [str(item).strip().lower() for item in raw_value if str(item).strip()]
+    values = raw_value if isinstance(raw_value, list) else []
+    tokens = [str(item).strip().lower() for item in values if str(item).strip()]
     return tokens or list(fallback)
 
 
@@ -52,29 +51,29 @@ def _parse_action_policy_rule(raw_rule: Any, index: int) -> ActionPolicyRuleConf
 
 
 def _build_action_policy_config(payload: dict[str, Any]) -> ActionPolicyConfig:
-    raw_rules, raw_mode = payload.get("rules", []), payload.get("mode")
+    raw_rules = payload.get("rules", [])
     if not isinstance(raw_rules, list):
         raise ConfigError("action_policy.rules must be a list")
+    raw_mode = payload.get("mode")
     if raw_mode is not None and not isinstance(raw_mode, str):
         raise ConfigError("action_policy.mode must be a string")
     mode = normalize_action_policy_mode_override(raw_mode)
     if mode is None and raw_mode and raw_mode.strip():
         raise ConfigError(f"action_policy.mode is invalid: {raw_mode!r}")
-    defaults, get = ActionPolicyConfig(), payload.get
-    return ActionPolicyConfig(
-        mode=mode or "auto",
-        default_action=_normalize_default_action(get("default_action")),
-        allow_read_only_without_prompt=_as_bool(
-            get("allow_read_only_without_prompt"), True
-        ),
-        rules=[_parse_action_policy_rule(r, i) for i, r in enumerate(raw_rules)],
-        affirmative_tokens=_as_token_list(
-            get("affirmative_tokens"), defaults.affirmative_tokens
-        ),
-        negative_tokens=_as_token_list(
-            get("negative_tokens"), defaults.negative_tokens
-        ),
+    policy = ActionPolicyConfig(mode=mode or "auto")
+    policy.default_action = _normalize_default_action(payload.get("default_action"))
+    policy.allow_read_only_without_prompt = _as_bool(
+        payload.get("allow_read_only_without_prompt"), True
     )
+    for index, rule in enumerate(raw_rules):
+        policy.rules.append(_parse_action_policy_rule(rule, index))
+    policy.affirmative_tokens = _as_token_list(
+        payload.get("affirmative_tokens"), policy.affirmative_tokens
+    )
+    policy.negative_tokens = _as_token_list(
+        payload.get("negative_tokens"), policy.negative_tokens
+    )
+    return policy
 
 
 def _action_policy_to_payload(config: OpenMinionConfig) -> dict[str, Any]:
@@ -86,11 +85,12 @@ def _action_policy_to_payload(config: OpenMinionConfig) -> dict[str, Any]:
         "rules": [
             {
                 "match": dict(
-                    tool_name=r.match.tool_name, min_risk_class=r.match.min_risk_class
+                    tool_name=rule.match.tool_name,
+                    min_risk_class=rule.match.min_risk_class,
                 ),
-                "mode": r.mode,
+                "mode": rule.mode,
             }
-            for r in policy.rules
+            for rule in policy.rules
         ],
         "affirmative_tokens": list(policy.affirmative_tokens),
         "negative_tokens": list(policy.negative_tokens),

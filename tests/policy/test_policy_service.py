@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from openminion.base.config import ActionPolicyConfig, OpenMinionConfig
 from openminion.base.config.base import ConfigError
 from openminion.base.config.parser.action import _build_action_policy_config
 
@@ -86,31 +87,79 @@ def test_action_policy_wildcard_rule_fails_as_non_exact() -> None:
         )
 
 
-@pytest.mark.parametrize("raw_mode", [None, "", "   "])
-def test_action_policy_mode_omitted_or_blank_defaults_to_auto(raw_mode: object) -> None:
-    assert _build_action_policy_config({"mode": raw_mode}).mode == "auto"
-
-
+@pytest.mark.parametrize("agent_id", [None, "worker"])
 @pytest.mark.parametrize(
-    ("raw_mode", "expected"),
-    [("ask", "ask"), ("AUTO", "auto"), (" bypass ", "bypass")],
+    ("settings", "expected"),
+    [
+        pytest.param({}, "auto", id="absent"),
+        ({"mode": None}, "auto"),
+        ({"mode": ""}, "auto"),
+        ({"mode": "   "}, "auto"),
+        ({"mode": " AsK "}, "ask"),
+        ({"mode": " AUTO "}, "auto"),
+        ({"mode": " ByPass "}, "bypass"),
+    ],
 )
-def test_action_policy_mode_accepts_valid_user_modes(
-    raw_mode: str, expected: str
+def test_action_policy_mode_round_trip(
+    agent_id: str | None, settings: dict, expected: str
 ) -> None:
-    assert _build_action_policy_config({"mode": raw_mode}).mode == expected
+    rule = {"match": {"tool_name": "file.write"}, "mode": "block"}
+    payload = {
+        "action_policy": {
+            **settings,
+            "rules": [rule],
+            "affirmative_tokens": [" YES "],
+            "negative_tokens": None,
+        }
+    }
+    if agent_id:
+        payload = {"agents": {agent_id: payload}, "action_policy": {"mode": "ask"}}
+
+    config = OpenMinionConfig.from_dict(payload)
+    for parsed in (config, OpenMinionConfig.from_dict(config.to_dict())):
+        policy = (
+            parsed.agents[agent_id].action_policy if agent_id else parsed.action_policy
+        )
+        assert policy is not None
+        assert policy.mode == expected
+        assert policy.rules[0].match.tool_name == "file.write"
+        assert policy.rules[0].mode == "block"
+        assert policy.affirmative_tokens == ["yes"]
+        assert policy.negative_tokens == ActionPolicyConfig().negative_tokens
+        if agent_id:
+            assert parsed.action_policy.mode == "ask"
 
 
-@pytest.mark.parametrize("raw_mode", ["yolo", "strict", "disabled", "off"])
-def test_action_policy_mode_rejects_unknown_string(raw_mode: str) -> None:
-    with pytest.raises(ConfigError, match="action_policy.mode is invalid"):
-        _build_action_policy_config({"mode": raw_mode})
+@pytest.mark.parametrize("agent_id", [None, "worker"])
+@pytest.mark.parametrize(
+    "raw_mode",
+    [
+        "yolo",
+        "strict",
+        "disabled",
+        "off",
+        False,
+        0,
+        [],
+        {},
+        123,
+        True,
+        [1],
+        {"a": 1},
+        ["ask"],
+        {"mode": "ask"},
+    ],
+)
+def test_action_policy_rejects_invalid_mode(
+    agent_id: str | None, raw_mode: object
+) -> None:
+    payload = {"action_policy": {"mode": raw_mode}}
+    if agent_id:
+        payload = {"agents": {agent_id: payload}}
 
-
-@pytest.mark.parametrize("raw_mode", [123, True, ["ask"], {"mode": "ask"}])
-def test_action_policy_mode_rejects_non_string(raw_mode: object) -> None:
-    with pytest.raises(ConfigError, match="action_policy.mode must be a string"):
-        _build_action_policy_config({"mode": raw_mode})
+    message = "is invalid" if isinstance(raw_mode, str) else "must be a string"
+    with pytest.raises(ConfigError, match=rf"action_policy\.mode {message}"):
+        OpenMinionConfig.from_dict(payload)
 
 
 def _ops_invocation(plan_id: str = "plan-1", plan_hash: str = "a" * 64) -> dict:

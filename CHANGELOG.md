@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Reject unknown strings and non-string values for global and per-agent
+  `action_policy.mode` with `ConfigError`. Omitted, null and blank modes
+  still default to `auto` (Refs #1189).
+
 ## Current package line - 2026-12-14
 
 - Carry missing-plan outcomes through the Brain execution loop as typed results
