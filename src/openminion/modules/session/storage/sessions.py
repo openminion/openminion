@@ -232,3 +232,18 @@ class SessionLifecycleHelper:
 
     def archive_session(self, session_id: str) -> None:
         self.update_session(session_id, {"status": "archived"})
+
+    def set_title_if_absent(self, session_id: str, title: str) -> None:
+        """Set the first title only when the current row has no chosen title."""
+        with self._lock, self._record_store.transaction():
+            current = self.get_session(session_id)
+            if current is None:
+                raise ValueError(f"session not found: {session_id}")
+            meta = dict(current.get("meta") or {})
+            if (
+                str(current.get("title") or "").strip()
+                or str(meta.get("name") or "").strip()
+            ):
+                return
+            meta["name"] = title
+            self.update_session(session_id, {"title": title, "meta": meta})
