@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-04
+Last updated: 2026-12-14
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -13,6 +13,29 @@ This file tracks package-facing release notes for `openminion`.
   key; admitted work, including work admitted by `--force`, still requires the
   model and keeps the `consolidation model unavailable` exit 2. Memory store
   errors are reported before any provider is built (Refs #969).
+
+## Current package line - 2026-12-14
+
+- Carry missing-plan outcomes through the Brain execution loop as typed results
+  instead of matching error prose, so recovery and termination use the actual
+  failure state.
+
+- Clarify Cortensor Router session-id resolution and the limits of the doctor
+  session check; session behavior is unchanged (Refs #1133).
+
+- Clarify MCP tool publication include/exclude selection and the disabled
+  boundary; publication behavior is unchanged (Refs #1005).
+
+## 0.1.26 - 2026-12-09
+
+- Task schedule, watch, and memory-consolidation confirmations distinguish
+  ready, unavailable, and paused dispatch states before creating jobs.
+
+- Identity startup and profile edits keep atomic YAML synchronization,
+  file-scoped upserts, inherited profile refresh, and generated-lock integrity.
+
+- MCP tool publication preserves exact scope, destructive posture, and
+  idempotency, with standard annotations for outward consumers.
 
 - The `--demo` help text and the getting-started guide now describe what the
   flag does: on a bare `openminion` launch it skips the setup checks and starts
@@ -71,7 +94,7 @@ This file tracks package-facing release notes for `openminion`.
   new thread; pending-approval and replay handling on the resumed thread are
   unchanged (Refs #941).
 
-## Current package line - 2026-12-02
+## 0.1.25 - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
   through the existing controlplane `cp_audit_events` store via a durable

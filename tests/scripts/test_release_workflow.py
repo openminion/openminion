@@ -7,6 +7,7 @@ import pytest
 
 from scripts.ci.release_event import (
     MILESTONE_CONTRACT_MARKERS,
+    RECOVERY_VERSION,
     release_target,
     source_version,
     validate_milestone_contract,
@@ -60,12 +61,21 @@ def test_manual_publication_requires_main_and_rejects_generic_pypi():
 
 
 def test_one_time_recovery_keeps_tagged_source_and_full_gates(tmp_path):
+    version_owner = tmp_path / "src/openminion/base"
+    version_owner.mkdir(parents=True)
+    (version_owner / "version.py").write_text(
+        f'OPENMINION_VERSION = "{RECOVERY_VERSION}"\n'
+    )
+    for path, marker in MILESTONE_CONTRACT_MARKERS.items():
+        target = tmp_path / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(marker)
     assert (
         release_target(
             event_name="workflow_dispatch",
             ref="refs/heads/main",
             requested_target="pypi-recovery",
-            repository=ROOT,
+            repository=tmp_path,
         )
         == "pypi"
     )
@@ -81,8 +91,6 @@ def test_one_time_recovery_keeps_tagged_source_and_full_gates(tmp_path):
     )
     assert "needs: [validate-release-request, build]" in RELEASE_WORKFLOW
 
-    version_owner = tmp_path / "src/openminion/base"
-    version_owner.mkdir(parents=True)
     (version_owner / "version.py").write_text('OPENMINION_VERSION = "0.0.99"\n')
     with pytest.raises(ValueError, match="unsupported manual release target"):
         release_target(
