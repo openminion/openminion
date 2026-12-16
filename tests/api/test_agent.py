@@ -722,3 +722,4 @@ def test_extract_json_object_handles_nested_braces() -> None:
 def test_extract_json_object_returns_none_when_no_object() -> None:
     assert _extract_json_object("no braces here") is None
     assert _extract_json_object("") is None
+
