@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-14
+Last updated: 2026-12-16
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -14,8 +14,12 @@ This file tracks package-facing release notes for `openminion`.
   qualification or shared remote workspace support.
 - Usage summaries retain reported zero cost even when all token counts are zero,
   without treating missing cost as free.
+- Token reports label recorded-event coverage separately from unique provider
+  calls, without changing usage totals or JSON fields.
 - Failed Daytona session clear operations retain the session record for an explicit
   retry instead of losing its remote workspace identity.
+- Failed Daytona session starts attempt workspace cleanup once, preserving the
+  original error and reporting the workspace identity if cleanup also fails.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
 

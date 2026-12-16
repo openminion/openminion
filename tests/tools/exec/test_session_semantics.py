@@ -11,6 +11,7 @@ import pytest
 from openminion.modules.tool.runtime import RuntimeContext
 from openminion.modules.tool.runtime.policy import Policy
 from openminion.modules.runtime.sandboxes.daytona import (
+    DaytonaClientError,
     DaytonaRunner,
     DaytonaTransportError,
 )
@@ -246,6 +247,53 @@ def _runner() -> DaytonaRunner:
             transport=_FakeSessionTransport(),
         )
     )
+
+
+@pytest.mark.parametrize("malformed_response", [False, True])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_sandbox_failed_start_rolls_back_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    malformed_response: bool,
+    cleanup_fails: bool,
+) -> None:
+    runner = _runner()
+    ctx = _ctx(tmp_path, sandbox_runner=runner)
+    transport = runner._client._transport  # noqa: SLF001
+    start_error = DaytonaClientError(
+        code="SANDBOX_NETWORK_DENIED",
+        message="start denied",
+    )
+    start = (
+        Mock(return_value={}) if malformed_response else Mock(side_effect=start_error)
+    )
+    destroy = Mock(
+        wraps=transport.destroy_workspace,
+        side_effect=(
+            DaytonaTransportError(code="UNAVAILABLE", message="delete denied")
+            if cleanup_fails
+            else None
+        ),
+    )
+    monkeypatch.setattr(transport, "start_session", start)
+    monkeypatch.setattr(transport, "destroy_workspace", destroy)
+
+    result = _h_exec_run({"command": "echo ok", "background": True}, ctx)
+
+    assert result["error"]["code"] == "EXEC_ERROR"
+    message = result["error"]["message"]
+    assert ("missing session_id" if malformed_response else "start denied") in message
+    start.assert_called_once()
+    destroy.assert_called_once_with("ws-1")
+    assert len(transport.workspaces) == 1
+    assert runner.session_manager.list(agent_id="default", include_exited=True) == []
+    assert transport.sessions == {}
+    assert transport.destroyed == ([] if cleanup_fails else ["ws-1"])
+    if cleanup_fails:
+        assert "ws-1" in message
+        assert "delete denied" in message
+    else:
+        assert "cleanup failed" not in message
 
 
 def test_sandbox_background_session_polls_to_exit(tmp_path: Path) -> None:

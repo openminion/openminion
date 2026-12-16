@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import shlex
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from openminion.base.runtime.sandbox import ExecSpec, ExecutionSandboxSpec
 from openminion.modules.runtime.sandboxes.daytona import (
+    DaytonaClient,
+    DaytonaClientError,
     DaytonaConfig,
+    DaytonaRunner,
     DaytonaSdkTransport,
     DaytonaTransportError,
 )
@@ -153,3 +158,83 @@ def test_sdk_transport_retains_workspace_when_cleanup_fails(
     with pytest.raises(DaytonaTransportError, match="sandbox-1"):
         transport.close()
     assert transport._workspaces["sandbox-1"] is sandbox  # noqa: SLF001
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+@pytest.mark.parametrize("unsupported_session", [False, True])
+def test_sdk_failed_session_start_preserves_error_and_cleanup_ownership(
+    monkeypatch: pytest.MonkeyPatch, cleanup_fails: bool, unsupported_session: bool
+) -> None:
+    _fake_sdk(monkeypatch)
+    transport = DaytonaSdkTransport()
+    client = DaytonaClient(
+        config=DaytonaConfig(endpoint="https://daytona.example/api", api_key="secret"),
+        transport=transport,
+    )
+    client.open()
+    runner = DaytonaRunner(client=client)
+    sandbox = _Daytona.instances[-1].sandbox
+    destroy = Mock(
+        wraps=sandbox.delete,
+        side_effect=RuntimeError("delete denied") if cleanup_fails else None,
+    )
+    monkeypatch.setattr(sandbox, "delete", destroy)
+    details = {"phase": "start"}
+    start_error = DaytonaClientError(
+        code="SANDBOX_RESOURCE_LIMIT",
+        message="start timed out",
+        retryable=True,
+        details=details,
+    )
+    start = (
+        Mock(wraps=transport.start_session)
+        if unsupported_session
+        else Mock(side_effect=start_error)
+    )
+    monkeypatch.setattr(transport, "start_session", start)
+
+    with pytest.raises(DaytonaClientError) as caught:
+        runner.session_manager.start(
+            agent_id="owner",
+            command="echo ok",
+            cwd="/home/daytona",
+            env={},
+            use_pty=False,
+            timeout_s=1,
+            host="sandbox",
+            shell_family="posix",
+            exec_spec=ExecSpec(cmd=["echo", "ok"]),
+            sandbox=ExecutionSandboxSpec(workspace_root="/home/daytona"),
+        )
+
+    if unsupported_session:
+        assert caught.value.code == "SANDBOX_UNAVAILABLE"
+        assert caught.value.retryable is False
+        assert caught.value.details is None
+        message = "Daytona session transport is not configured"
+    else:
+        assert caught.value is start_error
+        assert start_error.code == "SANDBOX_RESOURCE_LIMIT"
+        assert start_error.retryable is True
+        assert start_error.details is details
+        assert details == {"phase": "start"}
+        message = "start timed out"
+    assert runner.session_manager.list(agent_id="owner", include_exited=True) == []
+    start.assert_called_once()
+    destroy.assert_called_once_with(wait=True)
+    if cleanup_fails:
+        assert message in caught.value.message
+        assert "sandbox-1" in caught.value.message
+        assert "delete denied" in caught.value.message
+        assert transport._workspaces["sandbox-1"] is sandbox  # noqa: SLF001
+        with pytest.raises(DaytonaClientError, match="sandbox-1"):
+            runner.close()
+        assert client.connected is True
+        assert transport._workspaces["sandbox-1"] is sandbox  # noqa: SLF001
+    else:
+        assert caught.value.message == message
+        assert sandbox.deleted is True
+        assert transport._workspaces == {}  # noqa: SLF001
+        runner.close()
+        assert client.connected is False
+    destroy.assert_called_once_with(wait=True)

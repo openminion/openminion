@@ -60,7 +60,7 @@ def format_interactive_token_summary(summary: TokenUsageSummary) -> str:
         return "\n".join(
             (
                 "Token usage",
-                "No model calls in this session yet.",
+                "No recorded model events in this session yet.",
                 "Next: send a prompt, then run /tokens.",
                 f"History: /tokens recent {DEFAULT_RECENT_SESSIONS}",
             )
@@ -72,7 +72,7 @@ def format_interactive_token_summary(summary: TokenUsageSummary) -> str:
                 f"Session: {_short_label(summary.session_id)}",
                 "Tokens: unavailable from the provider",
                 (
-                    f"Calls: {observed} observed · {unmetered} unmetered · "
+                    f"Model events: {observed} observed · {unmetered} unmetered · "
                     f"{failed} failed"
                 ),
                 f"History: /tokens recent {DEFAULT_RECENT_SESSIONS}",
@@ -100,7 +100,7 @@ def format_interactive_token_summary(summary: TokenUsageSummary) -> str:
         ),
         f"Cost: {_cost_label(summary)}",
         (
-            f"Calls: {summary.coverage.llm_call_events} metered · "
+            f"Model events: {summary.coverage.llm_call_events} metered · "
             f"{summary.coverage.unmetered_llm_call_events} unmetered"
         ),
         f"History: /tokens recent {DEFAULT_RECENT_SESSIONS}",
@@ -119,7 +119,7 @@ def format_interactive_cost_summary(summary: TokenUsageSummary) -> str:
         return "\n".join(
             (
                 "Cost",
-                "No model calls in this session yet.",
+                "No recorded model events in this session yet.",
                 "Next: send a prompt, then run /cost.",
             )
         )
@@ -131,7 +131,7 @@ def format_interactive_cost_summary(summary: TokenUsageSummary) -> str:
             f"Amount: {_cost_label(summary)}",
             (
                 f"Usage: {format_token_count(total_tokens)} tokens · "
-                f"{observed} observed · {unmetered} unmetered · {failed} failed"
+                f"{observed} observed model events · {unmetered} unmetered · {failed} failed"
             ),
         )
     )
@@ -157,7 +157,7 @@ def format_interactive_token_history(
         return "\n".join(
             (
                 "Token history",
-                f"No model calls in the newest {len(summaries)} sessions.",
+                f"No recorded model events in the newest {len(summaries)} sessions.",
                 "Next: complete a model turn, then run /tokens recent 10.",
             )
         )
@@ -168,7 +168,7 @@ def format_interactive_token_history(
         summary.totals_by_surface.get(SURFACE_CONTEXT_PACK, 0) for summary in used
     )
     lines = [
-        f"Token history · {len(used)} of {len(summaries)} sessions with model calls",
+        f"Token history · {len(used)} of {len(summaries)} sessions with model events",
         (
             f"Totals: {format_token_count(total)} model · "
             f"{format_token_count(context)} context estimated · "
@@ -194,7 +194,7 @@ def format_interactive_token_history(
             else:
                 totals[2] += record.output_tokens
     if daily:
-        lines.append("By day (UTC, metered model calls):")
+        lines.append("By day (UTC, metered model events):")
         for day, (total, input_tokens, output_tokens) in sorted(
             daily.items(), reverse=True
         ):
@@ -313,13 +313,15 @@ def _history_call_coverage(summaries: tuple[TokenUsageSummary, ...]) -> str:
     observed = sum(summary.coverage.observed_llm_call_events for summary in summaries)
     unmetered = sum(summary.coverage.unmetered_llm_call_events for summary in summaries)
     failed = sum(summary.coverage.failed_llm_call_events for summary in summaries)
-    return f"Calls: {observed} observed · {unmetered} unmetered · {failed} failed"
+    return (
+        f"Model events: {observed} observed · {unmetered} unmetered · {failed} failed"
+    )
 
 
 def _unmetered_history_detail(summary: TokenUsageSummary) -> str:
     observed, unmetered, failed = _call_counts(summary)
     return (
-        f"    tokens unavailable · {observed} observed · "
+        f"    tokens unavailable · {observed} observed model events · "
         f"{unmetered} unmetered · {failed} failed"
     )
 
