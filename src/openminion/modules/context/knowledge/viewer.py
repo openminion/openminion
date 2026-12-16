@@ -6,6 +6,7 @@ import importlib
 from pathlib import Path
 from typing import Any, Mapping, cast
 
+from openminion.base.memory_scope import session_scope
 from openminion.base.config import OpenMinionConfig
 from openminion.cli.config import CLIRoots
 from openminion.modules.context.knowledge.config import (
@@ -453,7 +454,7 @@ def _scope_values(request: GraphViewerRequest) -> tuple[str, ...]:
     session_id = request.session_id.strip()
     agent_id = request.agent_id.strip()
     if session_id:
-        scopes.append(f"session:{session_id}")
+        scopes.append(session_scope(session_id))
     if agent_id:
         scopes.append(f"agent:{agent_id}")
     return tuple(dict.fromkeys(scopes))

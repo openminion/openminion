@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, cast
 
+from openminion.base.memory_scope import session_scope
 from openminion.services.config import resolve_services_env, resolve_services_path
 from openminion.services.bootstrap.paths import (
     SERVICES_STATE_DB_FILENAME,
@@ -60,7 +61,7 @@ class CompactedEpisodeRetriever:
             k=k,
             strategy="contextual",
             filters={
-                "scope_keys": [f"session:{normalized_session_id}"],
+                "scope_keys": [session_scope(normalized_session_id)],
                 "types": ["episode"],
             },
         )

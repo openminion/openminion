@@ -4,6 +4,8 @@ from typing import Any, Protocol, runtime_checkable
 
 from ..errors import ToolRuntimeError
 
+from openminion.base.memory_scope import session_scope
+
 
 @dataclass(frozen=True, slots=True)
 class MemoryAccessContext:
@@ -20,7 +22,7 @@ class MemoryAccessContext:
             candidate
             for candidate in (
                 f"agent:{self.agent_id}" if self.agent_id else "",
-                f"session:{self.session_id}" if self.session_id else "",
+                session_scope(self.session_id) if self.session_id else "",
             )
             if candidate
         }

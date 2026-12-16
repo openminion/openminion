@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from openminion.base.memory_scope import session_scope
 from openminion.modules.brain.constants import DEFAULT_MEMORY_DB_FILENAME
 from openminion.modules.context.memory_client import (
     SESSION_START_RECALL_TYPES,
@@ -99,7 +100,7 @@ class BridgeMemoryClient:
             )
             return scopes
         if session_id:
-            return [f"session:{session_id}"]
+            return [session_scope(session_id)]
         return ["global:default"]
 
     def _session_start_recall_scopes(self, *, agent_id: str) -> list[str]:

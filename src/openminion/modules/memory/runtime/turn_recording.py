@@ -1,6 +1,7 @@
 import sqlite3
 from typing import Any, NoReturn, cast
 
+from openminion.base.memory_scope import session_scope as _session_scope
 from openminion.base.time import utc_now_iso
 from openminion.modules.memory.errors import MemctlError, StoreWriteError
 from openminion.modules.memory.models import MemoryPatchResult, MemoryRecord
@@ -133,7 +134,7 @@ class TurnRecordingMixin:
             return False
 
     def _record_session_facts(self, *, facts: list[str], session_id: str) -> int:
-        session_scope = f"session:{session_id}"
+        session_scope = _session_scope(session_id)
         facts_added = 0
         for fact_text in facts:
             self._write_record(
@@ -217,7 +218,7 @@ class TurnRecordingMixin:
             )
 
     def _record_session_todos(self, *, todos_add: list[str], session_id: str) -> int:
-        session_scope = f"session:{session_id}"
+        session_scope = _session_scope(session_id)
         todos_added = 0
         for todo_text in todos_add:
             self._write_record(
@@ -239,7 +240,7 @@ class TurnRecordingMixin:
 
     def _complete_session_todos(self, *, todos_done: list[str], session_id: str) -> int:
         completed = 0
-        session_scope = f"session:{session_id}"
+        session_scope = _session_scope(session_id)
         for done_text in todos_done:
             try:
                 results = self._service.search(

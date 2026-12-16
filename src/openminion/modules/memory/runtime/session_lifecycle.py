@@ -7,6 +7,7 @@ from contextvars import copy_context
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
+from openminion.base.memory_scope import session_scope
 from openminion.modules.telemetry.trace.phase_timing import active_chat_phase
 from openminion.modules.memory.runtime.gc import (
     apply_confidence_decay,
@@ -47,7 +48,7 @@ class SessionLifecycleMixin:
     ) -> list[str]:
         scopes: list[str] = []
         if session_id:
-            scopes.append(f"session:{session_id}")
+            scopes.append(session_scope(session_id))
         scopes.append(f"agent:{self._agent_id}")
         if self._project_id:
             scopes.append(f"project:{self._project_id}")

@@ -1,6 +1,7 @@
 import logging
 from typing import TYPE_CHECKING, Any, Callable, Protocol, cast
 
+from openminion.base.memory_scope import session_scope
 from openminion.modules.prompting.context_blocks import DYNAMIC_MEMORY_BLOCK_HEADER
 from openminion.modules.memory.errors import MemoryQueryUnavailableError
 
@@ -112,7 +113,7 @@ class RetrievalPipeline:
         agent_id: str | None = None,
         project_id: str | None = None,
     ) -> list[str]:
-        keys = [f"session:{session_id}", f"agent:{agent_id or self._agent_id}"]
+        keys = [session_scope(session_id), f"agent:{agent_id or self._agent_id}"]
         if project_id:
             keys.append(f"project:{project_id}")
         return keys

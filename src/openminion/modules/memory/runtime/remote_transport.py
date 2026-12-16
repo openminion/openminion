@@ -8,6 +8,7 @@ import urllib.request
 from typing import Any, Callable
 from uuid import uuid4
 
+from openminion.base.memory_scope import session_scope
 from openminion.modules.memory.constants import MEMORY_CANDIDATE_STATUS_PROPOSED
 from openminion.modules.memory.models import (
     ArtifactRef,
@@ -249,7 +250,7 @@ class RemoteMemoryStore:
                     continue
         scope = str(payload.get("scope", "session:remote"))
         if ":" not in scope:
-            scope = f"session:{scope or 'remote'}"
+            scope = session_scope(scope or "remote")
         record_type = str(payload.get("type", "fact"))
         if not record_type:
             record_type = "fact"
@@ -319,7 +320,7 @@ class RemoteMemoryStore:
     def _parse_candidate(self, payload: dict[str, Any]) -> MemoryCandidate:
         scope = str(payload.get("proposed_scope", "session:remote"))
         if ":" not in scope:
-            scope = f"session:{scope or 'remote'}"
+            scope = session_scope(scope or "remote")
         candidate_type = str(payload.get("type", "fact"))
         if not candidate_type:
             candidate_type = "fact"

@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Mapping
 from uuid import uuid4
 
+from openminion.base.memory_scope import session_scope
 from openminion.base.time import utc_now_iso
 from openminion.modules.memory.submissions.envelope import (
     SUBMISSION_ENVELOPE_SCHEMA_VERSION,
@@ -150,7 +151,7 @@ def _envelope_scope(envelope: SubmissionEnvelope) -> str:
     """Derive a default scope from the envelope namespace."""
     ns = envelope.namespace
     if ns.session_id:
-        return f"session:{ns.session_id}"
+        return session_scope(ns.session_id)
     if ns.agent_id:
         return f"agent:{ns.agent_id}"
     if ns.project_id:

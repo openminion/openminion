@@ -16,6 +16,7 @@ from .schemas import (
     iso_now,
 )
 from .payloads import _dedupe_keep_order
+from openminion.base.memory_scope import session_scope
 from openminion.base.constants import STATE_KEY_ACTIVE
 
 
@@ -415,7 +416,7 @@ def _stage_memory_candidates(
         evidence = intent.evidence_refs or fallback_evidence
         try:
             record_id = self._memctl.stage_candidate(
-                scope=f"session:{session_id}",
+                scope=session_scope(session_id),
                 record_type=intent.intent_type,
                 title=intent.title,
                 content=intent.content,

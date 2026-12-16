@@ -3,6 +3,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from openminion.base.memory_scope import session_scope as _session_scope
 from openminion.modules.memory.diagnostics.introspection import build_memory_snapshot
 from openminion.modules.memory.storage.base import ListQueryOptions
 
@@ -20,7 +21,7 @@ def export_memory_debug(adapter: Any, output_dir: Path, *, session_id: str) -> P
     out_dir.mkdir(parents=True, exist_ok=True)
 
     agent_scope = f"agent:{adapter._agent_id}"  # noqa: SLF001
-    session_scope = f"session:{session_id}"
+    session_scope = _session_scope(session_id)
 
     def _to_dicts(records: list[Any]) -> list[dict]:
         result = []
