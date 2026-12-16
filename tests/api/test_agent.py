@@ -221,10 +221,11 @@ def test_agent_run_result_keeps_its_positional_field_order() -> None:
         {"tokens_in": 3},
     )
 
-    # thread_id follows the existing fields and defaults to None.
+    # thread_id and brain_status follow the existing fields and default to None.
     assert tuple(item.name for item in fields(AgentRunResult)) == (
         *_RESULT_FIELDS,
         "thread_id",
+        "brain_status",
     )
     assert (result.id, result.metadata, result.stats) == (
         "result-1",
@@ -232,6 +233,7 @@ def test_agent_run_result_keeps_its_positional_field_order() -> None:
         {"tokens_in": 3},
     )
     assert result.thread_id is None
+    assert result.brain_status is None
 
 
 @pytest.mark.parametrize("method", ["run", "run_stream"])
@@ -722,3 +724,27 @@ def test_extract_json_object_handles_nested_braces() -> None:
 def test_extract_json_object_returns_none_when_no_object() -> None:
     assert _extract_json_object("no braces here") is None
     assert _extract_json_object("") is None
+
+
+@pytest.mark.parametrize(
+    ("returned", "expected"),
+    [
+        ({"brain_status": "waiting_user"}, "waiting_user"),
+        ({"brain_status": " error "}, "error"),
+        ({"brain_status": ""}, None),
+        ({}, None),
+    ],
+    ids=["waiting-user", "error", "blank", "missing"],
+)
+def test_agent_run_result_brain_status_comes_from_the_returned_metadata(
+    returned: dict[str, str], expected: str | None
+) -> None:
+    runtime = _MetadataRuntime({"request_id": "req-1", **returned})
+    runtime.run_state = "completed"
+
+    result = Agent(runtime=runtime).run("yes")
+
+    # run_state stays as the runtime reported it; brain_status tells callers
+    # whether a "completed" turn finished or stopped waiting or in error.
+    assert result.run_state == "completed"
+    assert result.brain_status == expected
