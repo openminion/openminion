@@ -216,7 +216,11 @@ observable manual effect is the idle gate. `--json` emits the typed cycle facts.
 `--model` overrides the configured `consolidation.consolidation_model`, which
 otherwise falls back to the configured primary runtime model. Missing or invalid
 configuration is reported before provider construction; the command does not
-substitute default credentials, model or routing.
+substitute default credentials, model or routing. The model is resolved only
+after the eligibility checker admits work: an idle run (for example
+`NO_RECENT_ROLLOUT` or `IDLE_GATE_NOT_MET`) reports its gate without a model or
+provider key, while admitted work still requires one and fails with
+`consolidation model unavailable` when it is missing.
 
 Each invocation uses a fresh in-memory working state and writes no durable
 marker. Repeated runs re-read the store and are not deduplicated by
