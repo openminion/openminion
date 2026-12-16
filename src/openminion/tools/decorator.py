@@ -1,7 +1,7 @@
 import inspect
 import sys
 import types
-from typing import Any, ForwardRef, Optional, cast, get_type_hints, overload
+from typing import Any, Optional, cast, get_type_hints, overload
 from collections.abc import Callable, Mapping
 
 from pydantic import BaseModel, ConfigDict, create_model
@@ -9,7 +9,7 @@ from pydantic.fields import FieldInfo
 
 
 def _signature(func: Callable[..., Any]) -> inspect.Signature:
-    """Inspect signature without failing on unexposed PEP 649 forward refs."""
+    """Evaluate resolvable annotations and preserve missing names as forward refs on 3.14+."""
     if sys.version_info >= (3, 14):
         import annotationlib
 
@@ -33,27 +33,15 @@ def _exposed_parameters(signature: inspect.Signature) -> dict[str, inspect.Param
 def _resolve_postponed_annotations(
     func: Callable[..., Any], parameters: Mapping[str, inspect.Parameter]
 ) -> dict[str, Any]:
-    """Resolve string annotations (PEP 563 or quoted) of exposed parameters.
-
-    Only the parameters that become args-model fields are evaluated, in the
-    function's module namespace. Return, self/cls and variadic annotations are
-    never consumed by the args model, so they are left unevaluated.
-    ``include_extras=True`` keeps ``Annotated`` metadata such as ``Field``
-    descriptions and constraints. An exposed name that cannot be resolved
-    raises instead of producing an args model that pydantic cannot build.
-    """
-    postponed = {
-        name: (
-            param.annotation.__forward_arg__
-            if isinstance(param.annotation, ForwardRef)
-            else param.annotation
-        )
+    """Resolve exposed types, including nested references, before building the schema."""
+    annotations = {
+        name: param.annotation
         for name, param in parameters.items()
-        if isinstance(param.annotation, (str, ForwardRef))
+        if param.annotation is not inspect.Parameter.empty
     }
-    if not postponed:
+    if not annotations:
         return {}
-    exposed = types.SimpleNamespace(__annotations__=postponed)
+    exposed = types.SimpleNamespace(__annotations__=annotations)
     globalns = getattr(inspect.unwrap(func), "__globals__", {})
     try:
         return get_type_hints(exposed, globalns=globalns, include_extras=True)

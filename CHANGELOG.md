@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Let Python 3.14 tools use unresolved return and variadic annotations.
+  Reject unresolved exposed parameter types, including nested references,
+  at decoration time (Refs #1188).
+
 ## Current package line - 2026-12-14
 
 - Carry missing-plan outcomes through the Brain execution loop as typed results
