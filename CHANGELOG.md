@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-09
+Last updated: 2026-12-14
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -17,13 +17,20 @@ This file tracks package-facing release notes for `openminion`.
   other wait. It is not persisted or inferred after a restart. `finish_reason`,
   `run_state` and the public `StepOutput` and decision schemas are unchanged
   (Refs #895, #718).
-- Documented how `runtime.mcp_publish` selects tools: an omitted or empty
-  `include_tools` behaves like `["*"]` and publishes every eligible runtime
-  tool, `exclude_tools` wins over `include_tools`, and nothing is published
-  while `enabled` is false. Publication behavior and defaults are unchanged
-  (Refs #1005).
 
-## Current package line - 2026-12-09
+## Current package line - 2026-12-14
+
+- Carry missing-plan outcomes through the Brain execution loop as typed results
+  instead of matching error prose, so recovery and termination use the actual
+  failure state.
+
+- Clarify Cortensor Router session-id resolution and the limits of the doctor
+  session check; session behavior is unchanged (Refs #1133).
+
+- Clarify MCP tool publication include/exclude selection and the disabled
+  boundary; publication behavior is unchanged (Refs #1005).
+
+## 0.1.26 - 2026-12-09
 
 - Task schedule, watch, and memory-consolidation confirmations distinguish
   ready, unavailable, and paused dispatch states before creating jobs.
