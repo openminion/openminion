@@ -222,11 +222,11 @@ class DaytonaSessionManager:
             self._refresh_locked(entry)
             if entry.exit_code is None:
                 return False, "cannot clear a running session"
-            self._sessions.pop(session_id, None)
             try:
                 self._client.destroy_workspace(entry.workspace_id)
             except DaytonaClientError:
                 return False, "failed to clear remote workspace"
+            self._sessions.pop(session_id, None)
             return True, "session cleared"
 
     def list(self, *, agent_id: str, include_exited: bool) -> list[dict[str, object]]:

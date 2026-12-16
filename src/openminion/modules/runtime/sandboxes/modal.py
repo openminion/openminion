@@ -51,7 +51,7 @@ class ModalSandboxAdapter:
         timeout_seconds: Optional[int] = None,
     ) -> SandboxExecResult:
         sandbox = self._ensure_sandbox()
-        process = sandbox.exec(*command, workdir=cwd, env=env)
+        process = sandbox.exec(*command, workdir=cwd, env=env, timeout=timeout_seconds)
         try:
             stdout = process.stdout.read()
             stderr = process.stderr.read()

@@ -7,6 +7,18 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
+  and `python -m openminion.modules.tool`, without changing policy decisions.
+- E2B command arguments retain shell quoting, and Modal commands forward the
+  requested timeout. These adapter corrections do not establish live provider
+  qualification or shared remote workspace support.
+- Usage summaries retain reported zero cost even when all token counts are zero,
+  without treating missing cost as free.
+- Failed Daytona session clear operations retain the session record for an explicit
+  retry instead of losing its remote workspace identity.
+- Documented first-match project instruction loading and the distinction
+  between conversation rewind and index-based file restore.
+
 ## Current package line - 2026-12-14
 
 - Carry missing-plan outcomes through the Brain execution loop as typed results
