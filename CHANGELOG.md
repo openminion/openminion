@@ -7,6 +7,15 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Preserve tool-call arguments verbatim in `llmctl_bridge` when the tool's
+  declared `input_schema` defines constraints beyond generic metadata, empty
+  `properties`/`$defs`/`definitions`, or `additionalProperties: true`, so
+  JSON-valued text fields (including `ClosureJudgment.final_answer`, `reason`,
+  `str | dict` unions, `patternProperties` strings, and `file.write.content`),
+  declared keys (including inside `allOf`), and validation failures stay
+  authoritative without envelope unwrapping or container coercion. Unconstrained
+  schemas keep legacy `submit_output` envelope unwrapping and JSON decoding
+  (Refs #1170, Refs #1087).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the

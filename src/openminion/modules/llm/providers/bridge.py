@@ -65,29 +65,64 @@ def _import_openminion_llm() -> tuple[Any, Any, Any]:
         return AgentProfile, LLMCTL, ToolPolicy
 
 
+_BRIDGE_UNCONSTRAINED_SCHEMA_KEYS = frozenset(
+    {"$schema", "$id", "title", "description"}
+)
+
+
+def _has_constrained_schema(input_schema: Mapping[str, Any] | None) -> bool:
+    if not isinstance(input_schema, Mapping):
+        return False
+    for key, value in input_schema.items():
+        if key in _BRIDGE_UNCONSTRAINED_SCHEMA_KEYS:
+            continue
+        if key == "type" and value == "object":
+            continue
+        if key in {"properties", "$defs", "definitions"} and value == {}:
+            continue
+        if key == "additionalProperties" and value is True:
+            continue
+        return True
+    return False
+
+
+def _bridge_tool_schemas(
+    tools: Sequence[Mapping[str, Any]],
+) -> dict[str, Mapping[str, Any]]:
+    schemas: dict[str, Mapping[str, Any]] = {}
+    for tool in tools:
+        name = str(tool.get("name", "")).strip()
+        input_schema = tool.get("input_schema")
+        if name and isinstance(input_schema, Mapping):
+            schemas[name] = input_schema
+    return schemas
+
+
 def _normalize_bridge_submit_output_arguments(
     tool_name: str,
     arguments: dict[str, Any],
+    *,
+    input_schema: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    if str(tool_name or "").strip() != "submit_output":
-        decoded = _decode_bridge_json_like(dict(arguments or {}))
-        return decoded if isinstance(decoded, dict) else dict(arguments or {})
     args = dict(arguments or {})
-    for key in ("decision", "Decision", "output", "result", "payload"):
-        raw = args.get(key)
-        if isinstance(raw, dict):
-            decoded = _decode_bridge_json_like(dict(raw))
-            return decoded if isinstance(decoded, dict) else dict(raw)
-        if isinstance(raw, str):
-            token = raw.strip()
-            if token.startswith("{"):
-                try:
-                    parsed = json.loads(token)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(parsed, dict):
-                    decoded = _decode_bridge_json_like(dict(parsed))
-                    return decoded if isinstance(decoded, dict) else dict(parsed)
+    if _has_constrained_schema(input_schema):
+        return args
+    if str(tool_name or "").strip() == "submit_output":
+        for key in ("decision", "Decision", "output", "result", "payload"):
+            raw = args.get(key)
+            if isinstance(raw, dict):
+                decoded = _decode_bridge_json_like(dict(raw))
+                return decoded if isinstance(decoded, dict) else dict(raw)
+            if isinstance(raw, str):
+                token = raw.strip()
+                if token.startswith("{"):
+                    try:
+                        parsed = json.loads(token)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(parsed, dict):
+                        decoded = _decode_bridge_json_like(dict(parsed))
+                        return decoded if isinstance(decoded, dict) else dict(parsed)
     decoded_args = _decode_bridge_json_like(args)
     return decoded_args if isinstance(decoded_args, dict) else args
 
@@ -323,9 +358,8 @@ class LLMCTLBridgeProvider(LLMProvider):
         )
         retry_override_id = completion_result.retry_override_id
         response = completion_result.response
-        allowed_tool_names = [
-            tool["name"] for tool in tools if str(tool.get("name", "")).strip()
-        ]
+        allowed_tool_names: list[str] = [str(tool["name"]) for tool in tools]
+        tool_schemas = _bridge_tool_schemas(tools)
         if not response.ok:
             error_code = str(getattr(response.error, "code", "") or "").strip()
             error_message = str(getattr(response.error, "message", "") or "").strip()
@@ -373,6 +407,7 @@ class LLMCTLBridgeProvider(LLMProvider):
                 else _normalize_bridge_submit_output_arguments(
                     name,
                     dict(call.arguments or {}),
+                    input_schema=tool_schemas.get(name),
                 )
             )
             tool_calls.append(
