@@ -9,8 +9,8 @@ This file tracks package-facing release notes for `openminion`.
 
 - `openminion cron run` adds the same scheduler note that `cron create`
   gives, in text and `--json` output, so a run queued while no daemon is
-  running says that it needs `openminion daemon start`. Existing fields are
-  unchanged.
+  running says that it needs `openminion daemon start`. The run stays queued,
+  not completed, and existing fields are unchanged (Refs #1221).
 
 - Send Ollama schema requests without a conflicting tool-call instruction.
   For the minimal agent or capability profile, let Ollama choose its thinking
