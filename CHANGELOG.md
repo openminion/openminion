@@ -11,6 +11,9 @@ This file tracks package-facing release notes for `openminion`.
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
+- Reject unknown strings and non-string values for global and per-agent
+  `action_policy.mode` with `ConfigError`. Omitted, null and blank modes
+  still default to `auto` (Refs #1189).
 - E2B command arguments retain shell quoting, and Modal commands forward the
   requested timeout. These adapter corrections do not establish live provider
   qualification or shared remote workspace support.
