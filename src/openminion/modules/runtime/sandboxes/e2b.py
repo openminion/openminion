@@ -1,6 +1,7 @@
 """E2B sandbox adapter."""
 
 from collections.abc import Mapping
+import shlex
 from typing import Any, Optional
 
 from openminion.base.config.env import EnvironmentConfig, resolve_environment_config
@@ -49,9 +50,7 @@ class E2BSandboxAdapter:
         timeout_seconds: Optional[int] = None,
     ) -> SandboxExecResult:
         sandbox = self._ensure_sandbox()
-        # E2B's API accepts a command string; quote args naively. Real
-        # production use would shlex-quote.
-        cmd_string = " ".join(command)
+        cmd_string = shlex.join(command)
         result = sandbox.commands.run(
             cmd_string,
             cwd=cwd,
