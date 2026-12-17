@@ -529,7 +529,9 @@ class SQLiteSessionStore(SessionStore):
             raise RuntimeError("Session store startup integrity violation")
 
     def _migrate(self) -> None:
-        with self._lock:
+        # One write transaction around the read of applied versions and the
+        # migrations, so a second starter waits instead of migrating again.
+        with self._lock, self._record_store.transaction():
             self._record_store.execute_count(
                 """
                 CREATE TABLE IF NOT EXISTS migrations (

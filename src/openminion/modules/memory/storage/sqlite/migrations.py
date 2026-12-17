@@ -1,6 +1,7 @@
 import datetime
 import logging
 import sqlite3
+import threading
 
 from .queries import (
     MIGRATION_V1,
@@ -10,6 +11,7 @@ from .queries import (
 )
 
 logger = logging.getLogger(__name__)
+_MIGRATE_LOCK = threading.RLock()
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str]:
@@ -175,7 +177,11 @@ MIGRATIONS = [
 def run_migrations(conn: sqlite3.Connection) -> None:
     """Run all pending SQLite migrations idempotently."""
 
-    with conn:
+    with _MIGRATE_LOCK, conn:
+        if not conn.in_transaction:
+            # Take the write lock before reading the applied versions, so a
+            # starter in another process waits instead of migrating again.
+            conn.execute("BEGIN IMMEDIATE")
         conn.execute(CREATE_MIGRATIONS_TABLE)
 
         cursor = conn.execute(GET_APPLIED_MIGRATIONS)

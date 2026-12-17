@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Runtimes and first turns that start together in one process on a new
+  SQLite file no longer fail with
+  `UNIQUE constraint failed: migrations.version`, `duplicate column name` or
+  `database is locked`; a second starter waits for the first one's
+  migrations (Refs #1223). Across processes, the runtime, session and memory
+  migrations also wait; module Alembic upgrades are still serialised only
+  within one process. PostgreSQL migrations are unchanged.
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
