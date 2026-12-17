@@ -255,6 +255,12 @@ install or start an OS service.
 exact task run-now contract. Raw cron HTTP trigger/delete operations reject
 task-owned rows. Run details include the isolated result session when one was
 created, and compatible Desktop builds can open that exact conversation.
+After a successful run request it prints the same scheduler note as `cron
+create`: a `note:` line in text output and an additive `data.scheduler_note`
+field in `--json` output. When the scheduler is not ready, the note says that
+the queued run executes only while the daemon is running (`openminion daemon
+start`); it does not report the run as completed, and other fields are
+unchanged.
 
 One-time tasks use the existing ten-minute lateness window by default. If the
 daemon is unavailable past that window, the task records `schedule_missed`
