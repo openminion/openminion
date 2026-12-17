@@ -260,6 +260,7 @@ def normalize_section_name(title: str) -> str:
         "usage": "when_to_use",
         "overview": "summary",
         "purpose": "summary",
+        "goal": "summary",
         "quick_reference": "summary",
         "quick_start": "procedure",
         "process": "procedure",
