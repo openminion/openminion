@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 from argparse import Namespace
 from pathlib import Path
 
@@ -62,6 +63,11 @@ def _args(tmp_path: Path, **values: object) -> Namespace:
         **values,
     }
     return Namespace(**payload)
+
+
+@pytest.fixture(autouse=True)
+def _discover_installed_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENMINION_PLUGIN_PATHS", str(tmp_path / "installed"))
 
 
 def test_plugin_preview_reports_dependencies_permissions_and_provenance(
@@ -134,7 +140,9 @@ def test_plugin_preview_reports_only_declared_config_requirements(
     assert "secret_name_only" not in plugin["declared_secret_config"]
 
 
-def test_plugin_install_requires_matching_staged_digest(tmp_path: Path, capsys) -> None:
+def test_plugin_install_requires_matching_staged_digest(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
     source = tmp_path / "source"
     _write_plugin(source)
     preview_plugin(_args(tmp_path, source=str(source)))
@@ -147,6 +155,10 @@ def test_plugin_install_requires_matching_staged_digest(tmp_path: Path, capsys) 
     assert (tmp_path / "installed" / "example.py").exists()
 
     other_root = tmp_path / "mismatch-installed"
+    monkeypatch.setenv(
+        "OPENMINION_PLUGIN_PATHS",
+        os.pathsep.join([str(tmp_path / "installed"), str(other_root)]),
+    )
     with pytest.raises(RuntimeError, match="digest mismatch"):
         install_plugin(
             _args(
@@ -475,3 +487,85 @@ def test_plugin_cli_lifecycle(tmp_path: Path, capsys) -> None:
 
     assert main([*base_args, "uninstall", "example.plugin", "--root", str(root)]) == 0
     assert json.loads(capsys.readouterr().out)["action"] == "uninstalled"
+
+
+def test_plugin_install_rejects_root_outside_discovery_without_mutation(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    _write_plugin(source)
+    outside_root = tmp_path / "outside-installed"
+    args = _args(tmp_path, source=str(source), root=str(outside_root))
+    config_before = Path(args.config).read_bytes()
+
+    with pytest.raises(RuntimeError, match="not in a plugin discovery path") as excinfo:
+        install_plugin(args)
+
+    assert "OPENMINION_PLUGIN_PATHS" in str(excinfo.value)
+    assert str(outside_root) in str(excinfo.value)
+    assert not outside_root.exists()
+    assert list(tmp_path.glob(".openminion-plugin-stage-*")) == []
+    assert Path(args.config).read_bytes() == config_before
+    assert "example.plugin" not in load_config(args.config).enabled_plugins
+
+
+def test_plugin_install_cli_rejects_root_outside_discovery(
+    tmp_path: Path, capsys
+) -> None:
+    source = tmp_path / "source"
+    _write_plugin(source)
+    config_path = tmp_path / "config.json"
+    save_config(OpenMinionConfig(), str(config_path))
+    config_before = config_path.read_bytes()
+    outside_root = tmp_path / "outside-installed"
+    base_args = [
+        "--config",
+        str(config_path),
+        "--home-root",
+        str(tmp_path),
+        "--data-root",
+        str(tmp_path / "data"),
+        "plugins",
+    ]
+
+    with pytest.raises(SystemExit) as excinfo:
+        main([*base_args, "install", str(source), "--root", str(outside_root)])
+
+    assert excinfo.value.code == 2
+    captured = capsys.readouterr()
+    assert "not in a plugin discovery path" in captured.err
+    assert "OPENMINION_PLUGIN_PATHS" in captured.err
+    assert not outside_root.exists()
+    assert list(tmp_path.glob(".openminion-plugin-stage-*")) == []
+    assert config_path.read_bytes() == config_before
+    assert "example.plugin" not in load_config(str(config_path)).enabled_plugins
+
+
+def test_plugin_install_defaults_to_discovery_root(tmp_path: Path, capsys) -> None:
+    source = tmp_path / "source"
+    _write_plugin(source)
+    args = _args(tmp_path, source=str(source), root="")
+
+    assert install_plugin(args) == 0
+    capsys.readouterr()
+
+    installed = tmp_path / "installed"
+    assert (installed / "example.py").exists()
+    assert "example.plugin" in load_config(args.config).enabled_plugins
+    assert [item.manifest.id for item in discover_plugin_manifests([installed])] == [
+        "example.plugin"
+    ]
+
+
+def test_plugin_install_accepts_nested_root_within_discovery_path(
+    tmp_path: Path, capsys
+) -> None:
+    source = tmp_path / "source"
+    _write_plugin(source)
+    nested = tmp_path / "installed" / "nested"
+
+    assert install_plugin(_args(tmp_path, source=str(source), root=str(nested))) == 0
+    capsys.readouterr()
+
+    assert (nested / "example.py").exists()
+    assert "example.plugin" in load_config(tmp_path / "config.json").enabled_plugins
