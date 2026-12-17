@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Runtime ingress timeout resolution now honors supported non-Cortensor provider
+  `timeout_seconds` values above the default 90-second chat turn budget without
+  overriding explicit per-request timeouts or intentionally shorter configured
+  `runtime.chat_turn_timeout_seconds` budgets.
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
