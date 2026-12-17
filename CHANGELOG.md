@@ -7,6 +7,8 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Invalid identity budget settings now report the configured path
+  `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
