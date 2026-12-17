@@ -194,7 +194,7 @@ def _summary_advisories(
         _add_advisory(
             advisories,
             "unmetered_llm_calls",
-            "some completed or failed LLM calls have no usage payload",
+            "some completed or failed LLM events have no usage payload",
         )
     if not summary.complete:
         _add_advisory(
@@ -275,7 +275,7 @@ def _format_coverage_health(summary: TokenUsageSummary) -> list[str]:
         llm_calls = coverage.llm_call_events
         parts.extend(
             [
-                f"llm_calls={coverage.observed_llm_call_events}",
+                f"llm_events={coverage.observed_llm_call_events}",
                 f"metered={llm_calls}/{coverage.observed_llm_call_events}",
                 f"unmetered={coverage.unmetered_llm_call_events}",
             ]
@@ -371,7 +371,7 @@ def _rollup_coverage_health(summaries: tuple[TokenUsageSummary, ...]) -> list[st
     if observed_llm_calls:
         parts.extend(
             [
-                f"llm_calls={observed_llm_calls}",
+                f"llm_events={observed_llm_calls}",
                 f"metered={llm_calls}/{observed_llm_calls}",
                 f"unmetered={unmetered_llm_calls}",
             ]
@@ -441,7 +441,7 @@ def _rollup_advisories(summaries: tuple[TokenUsageSummary, ...]) -> list[Advisor
         _add_advisory(
             advisories,
             "unmetered_llm_calls",
-            f"{unmetered_calls} completed or failed LLM call(s) have no usage payload",
+            f"{unmetered_calls} completed or failed LLM event(s) have no usage payload",
         )
     if derived:
         _add_advisory(
@@ -453,7 +453,7 @@ def _rollup_advisories(summaries: tuple[TokenUsageSummary, ...]) -> list[Advisor
         _add_advisory(
             advisories,
             "missing_provider_or_model_identity",
-            "some llm calls lack provider/model identity",
+            "some LLM events lack provider/model identity",
         )
     if source_events and run_ids < source_events:
         _add_advisory(
@@ -913,7 +913,7 @@ def format_token_summary(
     ]
     if not summary.records:
         lines.append("no token usage events")
-        lines.append("next: run a model turn if no model call is shown below")
+        lines.append("next: run a model turn if no recorded model event is shown below")
     else:
         lines.append(
             "totals: "
@@ -940,7 +940,7 @@ def format_token_summary(
         llm_calls = coverage.llm_call_events
         coverage_line = (
             "coverage: "
-            f"llm_calls={coverage.observed_llm_call_events} "
+            f"llm_events={coverage.observed_llm_call_events} "
             f"metered={llm_calls} "
             f"unmetered={coverage.unmetered_llm_call_events} "
             f"failed={coverage.failed_llm_call_events}"
