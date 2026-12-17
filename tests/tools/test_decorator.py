@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import Annotated
+import sys
+from typing import Annotated, Any
 
 import pytest
 from pydantic import BaseModel, Field, ValidationError
@@ -511,3 +512,96 @@ def test_decorator_handler_accepts_nested_alias_model_mappings() -> None:
     assert report.tool_decl.handler({"inner": {"external": 2}, "label": "x"}) == (
         "2:none:x"
     )
+
+
+def test_decorator_ignores_missing_return_and_variadic_types_without_future() -> None:
+    namespace: dict[str, Any] = {"tool": tool, "BaseModel": BaseModel}
+    annotation = (
+        "TypeCheckingOnly" if sys.version_info >= (3, 14) else "'TypeCheckingOnly'"
+    )
+    source = f"""
+import typing
+
+if typing.TYPE_CHECKING:
+    class TypeCheckingOnly:
+        pass
+
+def define_tool():
+    class LocalInput(BaseModel):
+        count: int
+
+    @tool(min_scope="READ_ONLY", idempotent=True)
+    def inspect_item(
+        item: LocalInput,
+        *extra: {annotation},
+        **kwargs: {annotation},
+    ) -> {annotation}:
+        return {{"count": item.count}}
+
+    return inspect_item
+"""
+    exec(compile(source, "<test>", "exec", dont_inherit=True), namespace)
+    inspect_item = namespace["define_tool"]()
+    assert inspect_item.tool_decl.handler({"item": {"count": 4}}) == {"count": 4}
+
+
+@pytest.mark.parametrize(
+    "annotation",
+    ["Missing", "list[Missing]", "Optional[Missing]", 'Annotated[Missing, "note"]'],
+)
+def test_decorator_rejects_unresolved_exposed_annotation_without_future(
+    annotation: str,
+) -> None:
+    if sys.version_info < (3, 14):
+        annotation = annotation.replace("Missing", "'Missing'")
+    source = f"""
+from typing import Annotated, Optional
+
+@tool
+def broken(value: {annotation}) -> str:
+    return str(value)
+"""
+    with pytest.raises(
+        TypeError, match="could not resolve the argument annotations.*Missing"
+    ):
+        exec(compile(source, "<test>", "exec", dont_inherit=True), {"tool": tool})
+
+
+def test_decorator_preserves_nested_local_types_without_future() -> None:
+    namespace: dict[str, Any] = {"tool": tool, "BaseModel": BaseModel, "Field": Field}
+    source = """
+from enum import Enum
+from typing import Annotated, Optional
+
+def define_tool():
+    class LocalEnum(Enum):
+        START = "start"
+
+    class LocalModel(BaseModel):
+        count: int
+
+    @tool
+    def describe(
+        steps: list[LocalEnum], /,
+        item: Optional[LocalModel],
+        limit: Annotated[int, Field(default=2, alias="maximum", ge=1)],
+    ) -> tuple:
+        return steps[0].value, item.count if item else None, limit
+
+    return describe
+"""
+    exec(compile(source, "<test>", "exec", dont_inherit=True), namespace)
+    describe = namespace["define_tool"]()
+    schema = describe.tool_args_model.model_json_schema()
+    assert set(schema["properties"]) == {"steps", "item", "maximum"}
+    assert schema["properties"]["maximum"]["minimum"] == 1
+    assert describe.tool_decl.handler({"steps": ["start"], "item": None}) == (
+        "start",
+        None,
+        2,
+    )
+    assert describe.tool_decl.handler(
+        {"steps": ["start"], "item": {"count": 4}, "maximum": 3}
+    ) == ("start", 4, 3)
+    with pytest.raises(ValidationError):
+        describe.tool_decl.handler({"steps": ["start"], "item": None, "maximum": 0})

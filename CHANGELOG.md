@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Let Python 3.14 tools use unresolved return and variadic annotations.
+  Reject unresolved exposed parameter types, including nested references,
+  at decoration time (Refs #1188).
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`

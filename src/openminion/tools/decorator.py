@@ -1,10 +1,22 @@
 import inspect
+import sys
 import types
 from typing import Any, Optional, cast, get_type_hints, overload
 from collections.abc import Callable, Mapping
 
 from pydantic import BaseModel, ConfigDict, create_model
 from pydantic.fields import FieldInfo
+
+
+def _signature(func: Callable[..., Any]) -> inspect.Signature:
+    """Evaluate resolvable annotations and preserve missing names as forward refs on 3.14+."""
+    if sys.version_info >= (3, 14):
+        import annotationlib
+
+        return inspect.signature(
+            func, annotation_format=annotationlib.Format.FORWARDREF
+        )
+    return inspect.signature(func)
 
 
 def _exposed_parameters(signature: inspect.Signature) -> dict[str, inspect.Parameter]:
@@ -21,23 +33,15 @@ def _exposed_parameters(signature: inspect.Signature) -> dict[str, inspect.Param
 def _resolve_postponed_annotations(
     func: Callable[..., Any], parameters: Mapping[str, inspect.Parameter]
 ) -> dict[str, Any]:
-    """Resolve string annotations (PEP 563 or quoted) of exposed parameters.
-
-    Only the parameters that become args-model fields are evaluated, in the
-    function's module namespace. Return, self/cls and variadic annotations are
-    never consumed by the args model, so they are left unevaluated.
-    ``include_extras=True`` keeps ``Annotated`` metadata such as ``Field``
-    descriptions and constraints. An exposed name that cannot be resolved
-    raises instead of producing an args model that pydantic cannot build.
-    """
-    postponed = {
+    """Resolve exposed types, including nested references, before building the schema."""
+    annotations = {
         name: param.annotation
         for name, param in parameters.items()
-        if isinstance(param.annotation, str)
+        if param.annotation is not inspect.Parameter.empty
     }
-    if not postponed:
+    if not annotations:
         return {}
-    exposed = types.SimpleNamespace(__annotations__=postponed)
+    exposed = types.SimpleNamespace(__annotations__=annotations)
     globalns = getattr(inspect.unwrap(func), "__globals__", {})
     try:
         return get_type_hints(exposed, globalns=globalns, include_extras=True)
@@ -51,7 +55,7 @@ def _resolve_postponed_annotations(
 
 
 def _build_args_model(func: Callable[..., Any], model_name: str) -> type[BaseModel]:
-    signature = inspect.signature(func)
+    signature = _signature(func)
     parameters = _exposed_parameters(signature)
     resolved_annotations = _resolve_postponed_annotations(func, parameters)
     fields: dict[str, Any] = {}
@@ -123,7 +127,7 @@ def _infer_description(func: Callable[..., Any]) -> str:
     subject = words[0].capitalize()
     parameters = [
         param
-        for name, param in inspect.signature(func).parameters.items()
+        for name, param in _signature(func).parameters.items()
         if name not in {"self", "cls"}
         and param.kind
         not in {
@@ -199,7 +203,7 @@ def _decorate(
     args_model = _build_args_model(func, f"{resolved_name.replace('.', '_')}Args")
 
     validate_args = _alias_or_name_validator(args_model)
-    signature = inspect.signature(func)
+    signature = _signature(func)
     positional_fields = tuple(
         name
         for name, param in signature.parameters.items()
