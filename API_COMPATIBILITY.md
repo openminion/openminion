@@ -91,11 +91,12 @@ keyword-only `thread_id`. A non-blank value is sent as the turn's
 `inbound_metadata["thread_id"]`, so the runtime resumes that thread, for
 example to answer a waiting confirmation; omitted or blank, the request is
 unchanged. `AgentRunResult.thread_id` is the returned metadata's `thread_id`,
-stripped, or `None`. It is the last dataclass field, so positional
+stripped, or `None`. It follows the existing fields, so positional
 construction keeps its meaning.
 
 Unreleased: `AgentRunResult.brain_status` is a convenience projection of
-`metadata["brain_status"]`, stripped, or `None`. It follows `thread_id`.
+`metadata["brain_status"]`, stripped, or `None`. It is the last dataclass
+field, after `thread_id`, so positional construction keeps its meaning.
 `run_state`, `metadata`, output validation and raised runtime failures are
 unchanged. `brain_status` reports the brain's state when the turn ended; it
 does not by itself show whether the requested work was accomplished
