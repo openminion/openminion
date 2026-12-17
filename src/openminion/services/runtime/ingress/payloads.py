@@ -6,6 +6,7 @@ _NO_INTENT_CATEGORY = "none"
 _INBOUND_META_SKIP = {
     "allowed_tools",
     "channel",
+    "target",
     "user",
     "timeout_seconds",
     "inbound_metadata",

@@ -213,7 +213,11 @@ def runtime_turn_request_from_manager_request(
         message=str(request.input_text or "").strip(),
         image_refs=parse_image_refs(request.image_refs),
         channel=str(meta.get("channel", "")).strip() or agent_profile.default_channel,
-        target=str(meta.get("user", "")).strip() or "api-user",
+        target=(
+            str(meta.get("target", "")).strip()
+            or str(meta.get("user", "")).strip()
+            or "api-user"
+        ),
         timeout_seconds=resolve_timeout_seconds(
             payload=timeout_payload,
             default_seconds=int(runtime.config.runtime.chat_turn_timeout_seconds),
@@ -333,7 +337,11 @@ def _lift_payload_fields(*, meta: dict[str, Any], payload: dict[str, Any]) -> No
             meta[key] = (
                 "true" if value is True else "false" if value is False else value
             )
-    for payload_key, meta_key in (("channel", "channel"), ("user", "user")):
+    for payload_key, meta_key in (
+        ("channel", "channel"),
+        ("target", "target"),
+        ("user", "user"),
+    ):
         value = _optional_text(payload.get(payload_key))
         if value:
             meta[meta_key] = value
