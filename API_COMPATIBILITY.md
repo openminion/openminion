@@ -94,11 +94,12 @@ unchanged. `AgentRunResult.thread_id` is the returned metadata's `thread_id`,
 stripped, or `None`. It is the last dataclass field, so positional
 construction keeps its meaning.
 
-Unreleased: `AgentRunResult.brain_status` is the returned metadata's
-`brain_status`, stripped, or `None`. It follows `thread_id`. `run_state` is
-unchanged and stays `completed` for a turn that ended waiting for the user or
-with a recovered brain error; `brain_status` (for example `waiting_user` or
-`error`) lets a caller tell those turns from finished work (Refs #1207).
+Unreleased: `AgentRunResult.brain_status` is a convenience projection of
+`metadata["brain_status"]`, stripped, or `None`. It follows `thread_id`.
+`run_state`, `metadata`, output validation and raised runtime failures are
+unchanged. `brain_status` reports the brain's state when the turn ended; it
+does not by itself show whether the requested work was accomplished
+(Refs #1207).
 
 ### Provider failures
 

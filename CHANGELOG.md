@@ -7,10 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- `AgentRunResult.brain_status` exposes the turn's brain status from the
-  returned metadata, so SDK callers can tell a turn that stopped waiting for
-  the user or in error from finished work; `run_state` is unchanged
-  (Refs #1207).
+- Add `AgentRunResult.brain_status`, a convenience projection of
+  `metadata["brain_status"]` for `run()` and `run_stream()`; `run_state` is
+  unchanged (Refs #1207).
 
 ## Current package line - 2026-12-14
 
