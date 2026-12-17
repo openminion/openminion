@@ -94,6 +94,29 @@ unchanged. `AgentRunResult.thread_id` is the returned metadata's `thread_id`,
 stripped, or `None`. It is the last dataclass field, so positional
 construction keeps its meaning.
 
+`session_id` blank handling is established behavior and is documented here
+rather than changed. `None` is the intentional generate/inherit choice: the
+constructor generates an ID and exposes it as `agent.session_id`, and a
+per-run `None` inherits that agent session. Explicit values are trimmed.
+An explicitly blank or whitespace value behaves like `None` on both
+surfaces — the constructor generates a fresh ID (available as
+`agent.session_id`, so the session stays resumable by passing that value
+back), and a per-run blank inherits the agent session instead of starting
+a new one. Callers who read the ID from config or an environment variable
+and want a blank value to fail fast should check for blank before
+constructing the agent or starting the run.
+
+| Input | Constructor `Agent(session_id=...)` | Per-run `run(..., session_id=...)` |
+|---|---|---|
+| omitted / `None` | generates an ID, exposed as `agent.session_id` | inherits `agent.session_id` |
+| explicit `"demo"` | `"demo"` | `"demo"` |
+| explicit `"  demo  "` | `"demo"` (trimmed) | `"demo"` (trimmed) |
+| explicit `""` | generates a fresh ID | inherits `agent.session_id` |
+| explicit `"   "` | generates a fresh ID | inherits `agent.session_id` |
+
+`run_stream()` shares the per-run column. Existing stored sessions, ID
+normalization, and the `thread_id` semantics above are unchanged.
+
 ### Provider failures
 
 After the configured retry budget is exhausted, `Agent.run()` and

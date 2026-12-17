@@ -137,3 +137,45 @@ def test_submitted_turn_idempotency_replays_exact_request(echo_runtime):
     ).result(timeout_s=30)
     assert [error.code for error in conflict.errors] == ["turn_failed"]
     assert "idempotency key conflicts" in conflict.errors[0].message
+
+
+def test_constructor_blank_session_id_generates_exposed_id():
+    generated = Agent(session_id="")
+    whitespace = Agent(session_id="   ")
+    omitted = Agent()
+
+    for agent in (generated, whitespace, omitted):
+        assert agent.session_id
+        assert agent.session_id == agent.session_id.strip()
+    assert len({generated.session_id, whitespace.session_id, omitted.session_id}) == 3
+    # The generated ID is the resumable handle: passing it back reuses it.
+    assert Agent(session_id=generated.session_id).session_id == generated.session_id
+
+
+def test_constructor_explicit_session_id_is_trimmed():
+    assert Agent(session_id="demo").session_id == "demo"
+    assert Agent(session_id="  demo  ").session_id == "demo"
+
+
+def test_per_run_blank_session_id_inherits_agent_session(echo_runtime):
+    with Agent(runtime=echo_runtime, session_id="sdk-blank-controls") as agent:
+        inherited = agent.run("blank override", session_id="")
+        whitespace = agent.run("whitespace override", session_id="   ")
+        streamed = agent.run_stream("streamed blank override", session_id="")
+
+    for result in (inherited, whitespace, streamed):
+        assert result.session_id == "sdk-blank-controls"
+    assert _session_run_ids(echo_runtime, "sdk-blank-controls") == {
+        inherited.run_id,
+        whitespace.run_id,
+        streamed.run_id,
+    }
+
+
+def test_per_run_explicit_session_id_is_trimmed(echo_runtime):
+    with Agent(runtime=echo_runtime, session_id="sdk-blank-controls") as agent:
+        explicit = agent.run("explicit override", session_id="sdk-explicit")
+        padded = agent.run("padded override", session_id="  sdk-padded  ")
+
+    assert explicit.session_id == "sdk-explicit"
+    assert padded.session_id == "sdk-padded"
