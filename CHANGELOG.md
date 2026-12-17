@@ -29,6 +29,10 @@ This file tracks package-facing release notes for `openminion`.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
 
+- Expand `@path` file mentions in the interactive CLI into verified
+  workspace file references with path, size, SHA-256 and bounded content,
+  refusing escapes, non-regular files and binary content.
+
 ## Current package line - 2026-12-14
 
 - Carry missing-plan outcomes through the Brain execution loop as typed results
