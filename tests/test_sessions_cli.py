@@ -581,6 +581,61 @@ def test_session_lifecycle_commands_use_existing_store(capsys) -> None:
     assert capsys.readouterr().out.count("Session sess-abc is now") == 3
 
 
+def test_session_expire_cli_rejects_invalid_at_and_preserves_state(
+    tmp_path, capsys
+) -> None:
+    db_path = tmp_path / "runtime.db"
+    runtime = build_runtime_storage(str(db_path))
+    try:
+        session = runtime.sessions.resolve_session(
+            agent_id="agent", channel="cli", target="expire-invalid"
+        )
+    finally:
+        runtime.close()
+
+    args = SimpleNamespace(
+        session_id=session.id,
+        lifecycle_action="expire",
+        at="not-a-date",
+        reason="ttl",
+    )
+    with patch.object(
+        sessions_command,
+        "_load_session_storage",
+        side_effect=lambda _args: build_runtime_storage(str(db_path)),
+    ):
+        assert sessions_command.run_sessions_update(args) == 1
+    assert "Invalid expires_at" in capsys.readouterr().err
+
+    inspected = build_runtime_storage(str(db_path))
+    try:
+        current = inspected.sessions.get_session(session.id)
+        assert current is not None
+        assert current.status == "active"
+        assert current.expires_at is None
+        assert current.closed_at is None
+    finally:
+        inspected.close()
+
+    args.at = "2026-03-17T00:00:00Z"
+    with patch.object(
+        sessions_command,
+        "_load_session_storage",
+        side_effect=lambda _args: build_runtime_storage(str(db_path)),
+    ):
+        assert sessions_command.run_sessions_update(args) == 0
+    assert f"Session {session.id} is now closed." in capsys.readouterr().out
+
+    inspected = build_runtime_storage(str(db_path))
+    try:
+        closed = inspected.sessions.get_session(session.id)
+        assert closed is not None
+        assert closed.status == "closed"
+        assert closed.expires_at == "2026-03-17T00:00:00Z"
+    finally:
+        inspected.close()
+
+
 def test_session_cli_share_retention_and_branch_commands(tmp_path, capsys) -> None:
     from openminion.modules.session.cli import main
 
