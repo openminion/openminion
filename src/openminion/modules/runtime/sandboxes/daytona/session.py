@@ -82,16 +82,23 @@ class DaytonaSessionManager:
                 "pty": use_pty,
             },
         )
-        started = self._client.start_session(
-            workspace_id=workspace.workspace_id,
-            command=list(exec_spec.cmd),
-            cwd=exec_spec.cwd,
-            env=env,
-            env_allowlist=sandbox.env_allowlist,
-            timeout_s=sandbox.timeout_s,
-            max_output_bytes=sandbox.max_output_bytes,
-            use_pty=use_pty,
-        )
+        try:
+            started = self._client.start_session(
+                workspace_id=workspace.workspace_id,
+                command=list(exec_spec.cmd),
+                cwd=exec_spec.cwd,
+                env=env,
+                env_allowlist=sandbox.env_allowlist,
+                timeout_s=sandbox.timeout_s,
+                max_output_bytes=sandbox.max_output_bytes,
+                use_pty=use_pty,
+            )
+        except DaytonaClientError as start_error:
+            try:
+                self._client.destroy_workspace(workspace.workspace_id)
+            except DaytonaClientError as cleanup_error:
+                start_error.message += f"; workspace {workspace.workspace_id} cleanup failed: {cleanup_error}"
+            raise
         record = DaytonaSessionRecord(
             session_id=session_id,
             remote_session_id=started.session_id,
@@ -222,11 +229,11 @@ class DaytonaSessionManager:
             self._refresh_locked(entry)
             if entry.exit_code is None:
                 return False, "cannot clear a running session"
-            self._sessions.pop(session_id, None)
             try:
                 self._client.destroy_workspace(entry.workspace_id)
             except DaytonaClientError:
                 return False, "failed to clear remote workspace"
+            self._sessions.pop(session_id, None)
             return True, "session cleared"
 
     def list(self, *, agent_id: str, include_exited: bool) -> list[dict[str, object]]:
