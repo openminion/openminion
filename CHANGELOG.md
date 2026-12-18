@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- An explicitly configured `brain.auto_fact_extraction.timeout_seconds` now
+  reaches the fact-extraction request. Configs that do not set it keep the
+  provider's own timeout, as before (Refs #1293).
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
