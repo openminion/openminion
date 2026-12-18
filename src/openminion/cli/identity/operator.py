@@ -10,8 +10,10 @@ def local_operator_id() -> str:
     try:
         return f"local:{getpass.getuser()}"
     except (KeyError, OSError):
-        # No passwd entry for this uid and no `USER` / `LOGNAME`, as under
-        # `docker run --user 1000`: KeyError up to Python 3.12, OSError from 3.13.
+        # Raised when this uid has no passwd entry and `USER` / `LOGNAME` are
+        # unset, as under `docker run --user 1000`: KeyError up to Python 3.12,
+        # OSError from 3.13. Any other OSError, such as PermissionError, also
+        # reaches this fallback.
         if not hasattr(os, "getuid"):
             raise
         return f"local:uid-{os.getuid()}"

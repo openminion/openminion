@@ -13,7 +13,8 @@ This file tracks package-facing release notes for `openminion`.
   operator no longer fail with `UNKNOWN` when the user id has no passwd entry
   and `USER` / `LOGNAME` are unset, as under `docker run --user 1000`. The
   operator is then recorded as `local:uid-<uid>`; existing user names are
-  unchanged.
+  unchanged. A user actually named `uid-<uid>` gets the same principal, and
+  any other `OSError` from the lookup takes the same fallback (Refs #1245).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
