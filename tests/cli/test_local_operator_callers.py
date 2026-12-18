@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import io
 import json
-import pwd
+import os
+import sys
 from argparse import Namespace
 from contextlib import redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,7 +43,12 @@ def named_user(request, monkeypatch) -> str:
     if request.param == "environment":
         monkeypatch.setenv("USER", "ci-operator")
         return "ci-operator"
-    monkeypatch.setattr(pwd, "getpwuid", lambda uid: ("passwd-operator",))
+    # getpass.getuser() imports pwd when it is called; give it a controlled one.
+    monkeypatch.setattr(os, "getuid", lambda: 4242, raising=False)
+    lookup = {4242: ("passwd-operator",)}
+    monkeypatch.setitem(
+        sys.modules, "pwd", SimpleNamespace(getpwuid=lookup.__getitem__)
+    )
     return "passwd-operator"
 
 
