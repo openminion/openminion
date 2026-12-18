@@ -33,6 +33,11 @@ class RpcUnavailableDetails(ClosedModel):
     operation: Literal["simulate", "receipt"]
 
 
+class RpcErrorResponseDetails(ClosedModel):
+    operation: Literal["simulate"]
+    rpc_error_code: int = Field(ge=-(2**31), lt=2**31)
+
+
 class ChainMismatchDetails(ClosedModel):
     expected_chain_id: int = Field(ge=1)
     observed_chain_id: int = Field(ge=1)
@@ -76,6 +81,7 @@ DebugErrorDetails = (
     | FeatureUnavailableDetails
     | InvalidArgumentDetails
     | RpcUnavailableDetails
+    | RpcErrorResponseDetails
     | ChainMismatchDetails
     | SimulationRevertedDetails
     | AbiDecodeFailedDetails
@@ -126,7 +132,7 @@ class DebugError(ClosedModel):
         ),
         "RPC_UNAVAILABLE": (
             "Blockchain RPC operation failed.",
-            RpcUnavailableDetails,
+            (RpcUnavailableDetails, RpcErrorResponseDetails),
         ),
         "CHAIN_MISMATCH": (
             "Configured and observed chain IDs differ.",
