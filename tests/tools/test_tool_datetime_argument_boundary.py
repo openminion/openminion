@@ -1,12 +1,4 @@
-"""A `@tool` parameter typed `datetime`, driven through `Agent.run` (#1220).
-
-The provider is an httpx transport patched in-process: no network, no key.
-It asks for `record_due` once with the arguments the test chooses, then
-answers in text. Each test goes through the real argument validation, the
-session event writes (`tool.call.requested`, then the executor's
-`tool.request` with the validated arguments) and handler dispatch, and reads
-the events back from the session store.
-"""
+"""A `datetime`-typed `@tool` argument through `Agent.run` (#1220); in-process httpx provider."""
 
 from __future__ import annotations
 
@@ -122,7 +114,6 @@ def _run(
     tool_fn: Any,
     arguments: dict[str, Any],
 ) -> tuple[Any, list[dict[str, Any]], list[dict[str, Any]], _Provider]:
-    """Run one turn; return the result, its events and the replay transcripts."""
     provider = _Provider(arguments)
     runtime = _runtime(tmp_path, monkeypatch, provider)
     try:
@@ -145,7 +136,6 @@ def _run(
 
 
 def _event_sessions(db_path: Path) -> list[str]:
-    """Sessions with events in a session-module database; [] for other files."""
     connection = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
         tables = connection.execute(
@@ -169,7 +159,6 @@ def _requested(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _requests(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """The executor's own `tool.request` events for `record_due`."""
     return [
         event
         for event in events
@@ -200,11 +189,9 @@ def test_datetime_argument_reaches_the_handler_typed_and_is_stored_as_iso_8601(
     assert result.run_state == "completed"
     assert result.text.endswith(REPLY_TEXT)
 
-    # The canonical requested event keeps the argument text the model sent.
     [requested] = _requested(events)
     arguments = requested["payload"]["sanitized_normalized_arguments"]
     assert arguments == {"due_at": "2026-11-20T09:00:00Z"}
-    # The executor's event holds the validated value; read back, it is ISO 8601.
     [request] = _requests(events)
     assert request["payload"]["args"] == {"due_at": "2026-11-20T09:00:00+00:00"}
     [completed] = [
@@ -214,7 +201,6 @@ def test_datetime_argument_reaches_the_handler_typed_and_is_stored_as_iso_8601(
         and event["parent_event_id"] == requested["event_id"]
     ]
     assert completed["payload"]["status"] == "success"
-    # Replay reads the same requested event back from the store.
     replayed = [
         event
         for transcript in transcripts
@@ -265,7 +251,6 @@ def test_invalid_datetime_is_refused_before_the_handler_with_a_typed_error(
         tmp_path, monkeypatch, record_due, {"due_at": "next tuesday-ish"}
     )
 
-    # The handler never runs; the call closes with a typed argument error.
     assert received == []
     [requested] = _requested(events)
     assert requested["payload"]["sanitized_normalized_arguments"] == {
@@ -279,7 +264,6 @@ def test_invalid_datetime_is_refused_before_the_handler_with_a_typed_error(
     ]
     assert blocked["payload"]["status"] == "error"
     assert blocked["payload"]["error"]["code"] == "INVALID_ARGUMENT"
-    # The executor records the text as received, never a coerced value.
     [request] = _requests(events)
     assert request["payload"]["args"] == {"due_at": "next tuesday-ish"}
     [completed] = [
