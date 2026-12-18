@@ -658,9 +658,8 @@ class CortensorProvider:
             request.metadata.get("max_tokens"), default_value=0
         )
         explicit_max_tokens = max(request_max_tokens, metadata_max_tokens)
-        resolved = (
-            explicit_max_tokens if explicit_max_tokens > 0 else configured_max_tokens
-        )
+        if explicit_max_tokens > 0:
+            return explicit_max_tokens
 
         min_tokens = self._DEFAULT_MAX_TOKENS_FLOOR
         input_estimate = self._resolve_positive_int(
@@ -671,7 +670,7 @@ class CortensorProvider:
         elif input_estimate >= 8000:
             min_tokens = max(min_tokens, 6144)
 
-        return max(resolved, min_tokens)
+        return max(configured_max_tokens, min_tokens)
 
     def _resolve_session_candidates(
         self, *, request: LLMRequest, config: dict[str, Any]
@@ -740,6 +739,8 @@ class CortensorProvider:
             code = error_payload.get("code")
             if isinstance(code, str) and code.strip():
                 return code.strip()
+        if self._response_has_text_or_tool_calls(payload):
+            return ""
         message_payload = payload.get("message")
         if isinstance(message_payload, str) and message_payload.strip():
             return message_payload.strip()

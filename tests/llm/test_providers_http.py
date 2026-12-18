@@ -3597,3 +3597,115 @@ class ProviderHTTPTests(unittest.TestCase):
         self.assertTrue(disabled_response.ok)
         self.assertIs(captured_clients[0], provider._http_client)
         self.assertIsNone(captured_clients[1])
+
+    def test_cortensor_provider_allows_benign_top_level_message_with_valid_choices(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        request = LLMRequest.model_validate(
+            {
+                "messages": [{"role": "user", "content": "ping"}],
+                "max_output_tokens": 256,
+            }
+        )
+        captured: dict[str, Any] = {}
+
+        def _fake_http_json_post(**kwargs: Any) -> dict[str, Any]:
+            captured["payload"] = kwargs.get("payload")
+            return {
+                "id": "cmpl-test-1",
+                "status": "ok",
+                "message": "completed",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "pong"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            }
+
+        with patch(
+            "openminion.modules.llm.providers.cortensor.adapter._http_json_post",
+            side_effect=_fake_http_json_post,
+        ):
+            response = provider.complete(
+                request,
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "http://localhost:8080/api/v2/completions",
+                    "api_mode": "cortensor_completion",
+                    "session_id": 1,
+                    "result_wait_attempts": 1,
+                },
+            )
+
+        self.assertTrue(response.ok)
+        self.assertEqual(response.output_text, "pong")
+        self.assertEqual(captured["payload"]["max_tokens"], 256)
+
+    def test_cortensor_provider_still_rejects_top_level_message_without_choices(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        request = LLMRequest.model_validate(
+            {
+                "messages": [{"role": "user", "content": "ping"}],
+            }
+        )
+
+        with (
+            patch(
+                "openminion.modules.llm.providers.cortensor.adapter._http_json_post",
+                return_value={"message": "session unavailable"},
+            ),
+            self.assertRaisesRegex(LLMCtlError, "Cortensor error: session unavailable"),
+        ):
+            provider.complete(
+                request,
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "http://localhost:8080/api/v2/completions",
+                    "api_mode": "cortensor_completion",
+                    "session_id": 1,
+                    "result_wait_attempts": 1,
+                    "empty_result_max_attempts": 1,
+                },
+            )
+
+    def test_cortensor_provider_still_rejects_explicit_error_with_choices(
+        self,
+    ) -> None:
+        provider = CortensorProvider()
+        request = LLMRequest.model_validate(
+            {
+                "messages": [{"role": "user", "content": "ping"}],
+            }
+        )
+
+        with (
+            patch(
+                "openminion.modules.llm.providers.cortensor.adapter._http_json_post",
+                return_value={
+                    "error": {"message": "router aborted"},
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "partial"},
+                        }
+                    ],
+                },
+            ),
+            self.assertRaisesRegex(LLMCtlError, "Cortensor error: router aborted"),
+        ):
+            provider.complete(
+                request,
+                {
+                    "model": "gpt-oss-20b",
+                    "base_url": "http://localhost:8080/api/v2/completions",
+                    "api_mode": "cortensor_completion",
+                    "session_id": 1,
+                    "result_wait_attempts": 1,
+                    "empty_result_max_attempts": 1,
+                },
+            )
