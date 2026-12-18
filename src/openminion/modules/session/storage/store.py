@@ -29,7 +29,7 @@ from .base import SessionStore
 from .component_wiring import build_store_components
 from .context import RunStore
 from .migrations import MIGRATIONS, list_migrations
-from .schema import _ensure_store_column
+from .schema import _ensure_store_column, _migration_applied, _recheck_column
 from .slices import (
     SliceLimits as SliceLimits,
     normalize_slice_limits,
@@ -529,9 +529,7 @@ class SQLiteSessionStore(SessionStore):
             raise RuntimeError("Session store startup integrity violation")
 
     def _migrate(self) -> None:
-        # One write transaction around the read of applied versions and the
-        # migrations, so a second starter waits instead of migrating again.
-        with self._lock, self._record_store.transaction():
+        with self._lock:
             self._record_store.execute_count(
                 """
                 CREATE TABLE IF NOT EXISTS migrations (
@@ -551,6 +549,8 @@ class SQLiteSessionStore(SessionStore):
                 if migration.version in applied:
                     continue
                 with self._record_store.transaction():
+                    if _migration_applied(self._record_store, migration.version):
+                        continue  # applied by another store while this one waited
                     for statement in migration.statements:
                         self._record_store.execute_count(statement)
                     self._record_store.execute_count(
@@ -572,7 +572,7 @@ class SQLiteSessionStore(SessionStore):
             )
 
     def _ensure_column(self, table: str, column: str, ddl_tail: str) -> None:
-        _ensure_store_column(
+        _recheck_column(
             self._record_store,
             table_name=table,
             column_name=column,

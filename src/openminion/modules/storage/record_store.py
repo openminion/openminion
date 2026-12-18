@@ -40,24 +40,6 @@ def _resolve_sqlite_target(
     return str(resolved), resolved
 
 
-def _enable_wal(connection: sqlite3.Connection, *, busy_timeout_ms: int) -> None:
-    """Switch to WAL, waiting while another connection opens the same new file.
-
-    SQLite can return "database is locked" for this pragma without calling
-    the busy handler, so it is retried here until the same busy timeout.
-    """
-
-    deadline = time.monotonic() + max(0, int(busy_timeout_ms)) / 1000
-    while True:
-        try:
-            connection.execute("PRAGMA journal_mode=WAL")
-            return
-        except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc) or time.monotonic() >= deadline:
-                raise
-            time.sleep(0.01)
-
-
 def configure_connection(
     connection: sqlite3.Connection,
     *,
@@ -68,10 +50,10 @@ def configure_connection(
 ) -> None:
     """Apply storagectl default pragmas to an existing SQLite connection."""
 
-    connection.execute(f"PRAGMA busy_timeout={max(0, int(busy_timeout_ms))}")
     if wal:
-        _enable_wal(connection, busy_timeout_ms=busy_timeout_ms)
+        connection.execute("PRAGMA journal_mode=WAL")
     connection.execute(f"PRAGMA synchronous={synchronous}")
+    connection.execute(f"PRAGMA busy_timeout={max(0, int(busy_timeout_ms))}")
     connection.execute("PRAGMA foreign_keys=ON")
     connection.execute(f"PRAGMA wal_autocheckpoint={max(1, int(autocheckpoint_pages))}")
 

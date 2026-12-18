@@ -1,13 +1,12 @@
 from __future__ import annotations
 
 import sqlite3
-import threading
 import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 
 from openminion.modules.storage.migrations.alembic import (
     discover_module_alembic_paths,
@@ -46,11 +45,6 @@ from openminion.modules.storage.telemetry import (
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection as SAConnection
     from sqlalchemy.engine import Engine
-
-
-# Alembic keeps its context in module globals, so two SQLite upgrades in one
-# process cannot overlap. PostgreSQL upgrades keep relying on database locks.
-_SQLITE_MIGRATE_LOCK = threading.RLock()
 
 
 class MigrationRunner:
@@ -252,10 +246,7 @@ class MigrationRunner:
         target: str,
         auto_rollback: bool,
     ) -> MigrationReport:
-        serial = (
-            nullcontext() if self.backend_type == "postgres" else _SQLITE_MIGRATE_LOCK
-        )
-        with serial, self._instrument_operation(operation) as telemetry:
+        with self._instrument_operation(operation) as telemetry:
             if self.backend_type == "postgres":
                 report = self._migrate_postgres(
                     target=target,

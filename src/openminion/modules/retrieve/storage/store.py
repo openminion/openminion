@@ -201,16 +201,10 @@ class _RetrieveStoreMixin:
         return updated
 
     def _ensure_column(self, table: str, column: str, ddl_tail: str) -> None:
-        table_columns = self._table_columns
-        columns = table_columns(table)
+        columns = self._table_columns(table)
         if not columns or column in columns:
             return
-        try:
-            self.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_tail}")
-        except StorageDomainError:
-            # Another runtime on the same file may have added it first.
-            if column not in table_columns(table):
-                raise
+        self.execute(f"ALTER TABLE {table} ADD COLUMN {column} {ddl_tail}")
 
     def _feedback_score_ddl_tail(self) -> str:
         return "REAL NOT NULL DEFAULT 0.0"

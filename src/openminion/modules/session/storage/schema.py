@@ -33,6 +33,38 @@ def _ensure_store_column(
     )
 
 
+def _recheck_column(
+    record_store: RecordStore,
+    *,
+    table_name: str,
+    column_name: str,
+    ddl_tail: str,
+) -> None:
+    """Add a missing column, checking again inside the write transaction.
+
+    Another store on the same file may add the column after the first check
+    and before this one gets the write transaction.
+    """
+    if column_name in _table_columns(record_store, table_name):
+        return
+    with record_store.transaction():
+        _ensure_store_column(
+            record_store,
+            table_name=table_name,
+            column_name=column_name,
+            ddl_tail=ddl_tail,
+        )
+
+
+def _migration_applied(record_store: RecordStore, version: int) -> bool:
+    """Read one ledger entry; inside a write transaction it is current."""
+    return bool(
+        record_store.query_dicts(
+            "SELECT 1 FROM migrations WHERE version = ?", (version,)
+        )
+    )
+
+
 BOOTSTRAP_SCHEMA: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS sessions (
