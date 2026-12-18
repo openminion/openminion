@@ -1,17 +1,33 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-09
+Last updated: 2026-12-16
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Documented how `runtime.mcp_publish` selects tools: an omitted or empty
-  `include_tools` behaves like `["*"]` and publishes every eligible runtime
-  tool, `exclude_tools` wins over `include_tools`, and nothing is published
-  while `enabled` is false. Publication behavior and defaults are unchanged
-  (Refs #1005).
+- Invalid identity budget settings now report the configured path
+  `context.identity_budget` and its affected fields (Refs #875).
+- Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
+  and `python -m openminion.modules.tool`, without changing policy decisions.
+- E2B command arguments retain shell quoting, and Modal commands forward the
+  requested timeout. These adapter corrections do not establish live provider
+  qualification or shared remote workspace support.
+- Usage summaries retain reported zero cost even when all token counts are zero,
+  without treating missing cost as free.
+- Token reports label recorded-event coverage separately from unique provider
+  calls, without changing usage totals or JSON fields.
+- Failed Daytona session clear operations retain the session record for an explicit
+  retry instead of losing its remote workspace identity.
+- Failed Daytona session starts attempt workspace cleanup once, preserving the
+  original error and reporting the workspace identity if cleanup also fails.
+- Daytona root-lookup failures after allocation attempt cleanup once and retain
+  ownership when deletion fails; no live-provider qualification is implied.
+- Turn-cost reports include failed-response usage and supported token aliases,
+  preserving unknowns and excluding matched status-only failure receipts.
+- Documented first-match project instruction loading and the distinction
+  between conversation rewind and index-based file restore.
 
 - `TurnResponse.telemetry.tokens_in` / `tokens_out` now read from the turn's `RunStats`,
   the same authoritative totals projected into `TurnResponse.stats`, instead of
@@ -21,7 +37,19 @@ This file tracks package-facing release notes for `openminion`.
   metadata is preserved unchanged, and empty or absent `RunStats` report 0 without
   falling back to metadata. (Refs #773)
 
-## Current package line - 2026-12-09
+## Current package line - 2026-12-14
+
+- Carry missing-plan outcomes through the Brain execution loop as typed results
+  instead of matching error prose, so recovery and termination use the actual
+  failure state.
+
+- Clarify Cortensor Router session-id resolution and the limits of the doctor
+  session check; session behavior is unchanged (Refs #1133).
+
+- Clarify MCP tool publication include/exclude selection and the disabled
+  boundary; publication behavior is unchanged (Refs #1005).
+
+## 0.1.26 - 2026-12-09
 
 - Task schedule, watch, and memory-consolidation confirmations distinguish
   ready, unavailable, and paused dispatch states before creating jobs.
