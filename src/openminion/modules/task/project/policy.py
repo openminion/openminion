@@ -1,12 +1,26 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
-from typing import cast
+import json
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
+from uuid import uuid4
+from typing import Any, cast
+
+from pydantic import ValidationError
+from openminion.modules.tool.errors import ToolRuntimeError
+from openminion.modules.tool.contracts.model_ids import MODEL_TASK_DELEGATE
+from .checkpoints import load_latest_project_checkpoint
+from .turn import project_workspace
 
 from openminion.modules.task.autonomy import now_ms
-from openminion.modules.task.runtime.lifecycle import TaskManager
+from openminion.modules.task.runtime.lifecycle import TaskLifecycleRecord, TaskManager
 
-from .constants import REPOSITORY_LIFECYCLE_PAYLOAD_KEY
+from .constants import (
+    REPOSITORY_LIFECYCLE_PAYLOAD_KEY,
+    SECURITY_REPAIR_TOOLS,
+    SECURITY_REPAIR_WRITE_TOOLS,
+)
 from .models import (
     ProjectBudgetPolicy,
     ProjectCheckpoint,
@@ -18,6 +32,162 @@ from .models import (
 
 
 _PROJECT_POLICY_METADATA_KEY = "project_policy"
+
+
+def code_bearing_project_inputs(
+    task_manager: TaskManager | None,
+    project_task_id: str,
+) -> tuple[Path, tuple[str, ...], int]:
+    if task_manager is None or not project_task_id:
+        raise ToolRuntimeError(
+            "DEPENDENCY_MISSING",
+            "Code-bearing delegation requires an approved project.",
+            {"reason_code": "project_context_unavailable"},
+        )
+    try:
+        checkpoint = load_latest_project_checkpoint(
+            task_manager,
+            task_id=project_task_id,
+        )
+    except ValidationError:
+        raise
+    except ValueError as exc:
+        raise ToolRuntimeError(
+            "DEPENDENCY_MISSING",
+            "Code-bearing delegation requires an approved project checkpoint.",
+            {"reason_code": "project_checkpoint_unavailable"},
+        ) from exc
+    if checkpoint is None:
+        raise ToolRuntimeError(
+            "DEPENDENCY_MISSING",
+            "Code-bearing delegation requires an approved project checkpoint.",
+            {"reason_code": "project_checkpoint_unavailable"},
+        )
+    if not repository_project_launch_approved(checkpoint):
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Code-bearing delegation requires an approved project.",
+            {"reason_code": "project_launch_unapproved"},
+        )
+    repository = project_workspace(checkpoint.project_run.workspace_ref)
+    if not (repository / ".git").exists():
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Code-bearing delegation requires an approved Git project.",
+            {"reason_code": "project_repository_unavailable"},
+        )
+    verification_commands = (
+        checkpoint.project_run.execution_selectors.verification_commands
+    )
+    if not verification_commands:
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Code-bearing delegation requires approved project verification.",
+            {"reason_code": "project_verifier_unavailable"},
+        )
+    return (
+        repository,
+        verification_commands,
+        checkpoint.project_run.execution_selectors.verification_timeout_seconds,
+    )
+
+
+def allowed_security_repair_tools(*, child: bool, readonly: bool) -> frozenset[str]:
+    tools = SECURITY_REPAIR_TOOLS
+    if child:
+        tools = tools - {MODEL_TASK_DELEGATE}
+    if readonly:
+        tools = tools - SECURITY_REPAIR_WRITE_TOOLS
+    return tools
+
+
+def security_repair_tool_names(
+    manager: TaskManager | None,
+    *,
+    task_id: str | None,
+    agent_id: str,
+    child_binding: str | None = None,
+) -> frozenset[str] | None:
+    binding = json.loads(child_binding) if child_binding else None
+    if binding is not None:
+        task_id = binding["task_id"]
+    if manager is None or not task_id:
+        return None
+    task = manager.get_task(task_id)
+    if task is None:
+        return None
+    latest = manager.get_latest_checkpoint(task_id)
+    if latest is None or "security_repair" not in latest[1].get("payload", {}):
+        return None
+    if binding is not None:
+        if not security_repair_child_matches(
+            task, latest[1]["checkpoint_id"], agent_id, binding
+        ):
+            return None
+        readonly = task.metadata["security_repair_child"]["readonly"]
+    else:
+        if task.agent_id != agent_id:
+            return None
+        readonly = True
+    return allowed_security_repair_tools(child=binding is not None, readonly=readonly)
+
+
+def security_repair_child_matches(
+    task: TaskLifecycleRecord,
+    checkpoint_id: str,
+    agent_id: str,
+    binding: Mapping[str, str],
+) -> bool:
+    active = task.metadata.get("security_repair_child")
+    return (
+        isinstance(active, dict)
+        and binding
+        == {
+            "task_id": task.task_id,
+            "binding_id": active["binding_id"],
+            "parent_agent_id": active["parent_agent_id"],
+            "target_agent_id": active["target_agent_id"],
+        }
+        and active["checkpoint_id"] == checkpoint_id
+        and active["target_agent_id"] == agent_id
+    )
+
+
+@contextmanager
+def security_repair_child_scope(
+    manager: TaskManager,
+    task_id: str,
+    parent_agent_id: str,
+    target_agent_id: str,
+    workspace: Path,
+    *,
+    readonly: bool = False,
+) -> Iterator[dict[str, str]]:
+    latest = manager.get_latest_checkpoint(task_id)
+    checkpoint = ProjectCheckpoint.model_validate(latest[1])
+    binding_id = uuid4().hex
+    active = {
+        "binding_id": binding_id,
+        "checkpoint_id": checkpoint.checkpoint_id,
+        "parent_agent_id": parent_agent_id,
+        "target_agent_id": target_agent_id,
+        "workspace": str(workspace.resolve()),
+        "readonly": readonly,
+    }
+    manager.mutate_task_metadata(
+        task_id=task_id,
+        mutate=lambda metadata: {**metadata, "security_repair_child": active},
+    )
+
+    def clear_binding(metadata: dict[str, Any]) -> dict[str, Any]:
+        if metadata.get("security_repair_child") == active:
+            metadata.pop("security_repair_child")
+        return metadata
+
+    try:
+        yield {"task_id": task_id, "binding_id": binding_id}
+    finally:
+        manager.mutate_task_metadata(task_id=task_id, mutate=clear_binding)
 
 
 def _repository_decision_approved(

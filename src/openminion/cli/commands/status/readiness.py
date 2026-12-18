@@ -148,6 +148,19 @@ def _provider_check(onboarding: OnboardingStatus) -> ReadinessCheck:
                 "credentials_ready": onboarding.credentials_ready,
             },
         )
+    if onboarding.state == OnboardingState.LOCAL_OLLAMA and onboarding.can_continue:
+        return ReadinessCheck(
+            id="provider",
+            status="unverified",
+            message="Ollama is configured; this status check did not verify the local server or model.",
+            safe_next_action="Run `openminion setup` to check the Ollama connection.",
+            details={
+                "state": onboarding.state.value,
+                "track": onboarding.track.value,
+                "provider_name": onboarding.provider_name,
+                "credentials_ready": onboarding.credentials_ready,
+            },
+        )
     status = "ready" if onboarding.can_continue else "blocked"
     action = "" if onboarding.can_continue else onboarding.remediation_command
     return ReadinessCheck(
@@ -262,7 +275,7 @@ def _overall_status(checks: list[ReadinessCheck]) -> str:
         return "blocked"
     if "demo" in statuses:
         return "demo"
-    if "not_configured" in statuses:
+    if "not_configured" in statuses or "unverified" in statuses:
         return "degraded"
     return "ready"
 

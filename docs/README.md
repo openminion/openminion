@@ -13,6 +13,7 @@ package source and release surface.
 | --- | --- |
 | Install the package from source and run local checks | [`getting-started.md`](getting-started.md) |
 | Understand supported CLI, Python, API, gateway, and runtime surfaces | [`runtime-surfaces.md`](runtime-surfaces.md) |
+| Build a product-shaped application on the public SDK | [`building-agentic-applications.md`](building-agentic-applications.md) |
 | Operate local diagnostics, status, evidence, and runtime tools | [`system-operations.md`](system-operations.md) |
 | Run bounded local Semgrep and Trivy audits | [`security-scanning.md`](security-scanning.md) |
 | Check and set up external tool dependencies | [`tool-dependency-readiness.md`](tool-dependency-readiness.md) |
@@ -24,6 +25,9 @@ package source and release surface.
 
 - [`terminal-surfaces.md`](terminal-surfaces.md): canonical terminal product,
   retired dashboard areas, and resource-command boundaries.
+- [`session-timeline.md`](session-timeline.md): the compact `sessions timeline`
+  command and `/timeline` slash, their message, reported tool result, approval,
+  and recorded outcome sources, and the entire `session` alias scope.
 - [`runtime-database-upgrades.md`](runtime-database-upgrades.md): coordinated
   upgrades for runtime migrations that add derived data and for new brain
   working state fields, backup and rollback of every database in a SQLite
@@ -37,6 +41,8 @@ package source and release surface.
   provider graph inspection through GraphFakos.
 - [`turn-budgets.md`](turn-budgets.md): turn limits, context-pack targets,
   token cost, and the automatic fact-extraction call.
+- [`retry-and-redispatch.md`](retry-and-redispatch.md): the three retry layers,
+  the `retryable` versus `idempotent` split, and which tools may be redispatched.
 - [`provider-capabilities.md`](provider-capabilities.md): explicit provider
   capability facts, request requirements, and deterministic pre-call routing.
 - [`configuration-compatibility.md`](configuration-compatibility.md): settings

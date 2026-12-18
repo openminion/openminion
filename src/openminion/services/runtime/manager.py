@@ -1,6 +1,7 @@
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
+import logging
 from queue import Empty, Queue
 from threading import Condition, Event, RLock, Thread
 from time import monotonic
@@ -11,6 +12,7 @@ from openminion.modules.brain.diagnostics.status import (
     phase_status_from_runtime,
     phase_status_payload,
 )
+from openminion.modules.runtime import audit as runtime_audit
 from openminion.base.runtime.constants import (
     RUNTIME_TURN_STATUS_CANCELLED,
     RUNTIME_TURN_STATUS_COMPLETED,
@@ -129,6 +131,7 @@ class AgentRuntimeManager:
         on_agent_create: AgentCreateHook | None = None,
         on_agent_evict: AgentEvictHook | None = None,
         telemetryctl: Any | None = None,
+        audit_log: runtime_audit.AuditLog | None = None,
     ) -> None:
         self._executor = turn_executor
         self._max_agents_hot = max(1, int(max_agents_hot))
@@ -139,6 +142,7 @@ class AgentRuntimeManager:
         self._on_agent_create = on_agent_create
         self._on_agent_evict = on_agent_evict
         self._telemetryctl = telemetryctl
+        self._audit_log = audit_log
 
         self._lock = RLock()
         self._instances: OrderedDict[str, _AgentInstance] = OrderedDict()
@@ -424,29 +428,66 @@ class AgentRuntimeManager:
         )
         return True
 
+    def _record_kill_audit(self, handles: list[TurnHandle], at: datetime) -> int:
+        events = runtime_audit.intervention_audit_events(
+            actor_ref="runtime.manager",
+            timestamp=at,
+            policy_ref="kill_switch",
+            targets=[(handle.trace_id, handle.session_id) for handle in handles],
+            aggregate_target_ref="runtime:manager",
+            aggregate_trace_id="runtime:manager:kill",
+            aggregate_session_id="runtime:manager",
+        )
+        if self._audit_log is None:
+            return 0
+        outcome = runtime_audit.record_audit_events_best_effort(
+            events, audit_log=self._audit_log
+        )
+        if outcome.failure is None:
+            return 0
+        logging.getLogger(__name__).warning(
+            "runtime.audit.persist.failed failed=%d error=%s",
+            outcome.failed,
+            outcome.failure,
+        )
+        self._emit(
+            "runtime.manager.audit_failed",
+            {"failed": outcome.failed, "error_type": outcome.failure},
+        )
+        return int(outcome.failed)
+
     def kill_switch(self, grace_s: float = 2.0) -> None:
         with self._lock:
             self._accepting = False
             self._stopped = True
-            traces = list(self._traces.keys())
-        for trace_id in traces:
-            self.cancel_turn(trace_id)
-        self._emit(
-            "runtime.manager.kill",
-            {
-                "active_traces": len(traces),
-                "at": _utc_now_iso(),
-                "native_lifecycle_emitted": True,
-            },
-        )
-        self._emit_lifecycle(
-            event_type="component.crashed",
-            component=self._runtime_manager_component(),
-            reason="kill_switch",
-            status=RUNTIME_TURN_STATUS_ERROR,
-            metrics={"active_traces": len(traces)},
-        )
-        self.shutdown(grace_s=grace_s)
+            handles = list(self._traces.values())
+        for handle in handles:
+            self.cancel_turn(handle.trace_id)
+        audit_failed: int | None = None
+        try:
+            audit_failed = self._record_kill_audit(handles, datetime.now(UTC))
+        finally:
+            # Cancellation and other control-flow exceptions still run the
+            # existing kill facts and shutdown before they escape.
+            try:
+                self._emit(
+                    "runtime.manager.kill",
+                    {
+                        "active_traces": len(handles),
+                        "at": _utc_now_iso(),
+                        "audit_failures": audit_failed,
+                        "native_lifecycle_emitted": True,
+                    },
+                )
+                self._emit_lifecycle(
+                    event_type="component.crashed",
+                    component=self._runtime_manager_component(),
+                    reason="kill_switch",
+                    status=RUNTIME_TURN_STATUS_ERROR,
+                    metrics={"active_traces": len(handles)},
+                )
+            finally:
+                self.shutdown(grace_s=grace_s)
 
     def _sweeper_loop(self) -> None:
         while not self._stop_event.is_set():

@@ -14,6 +14,17 @@ from .runtime import (
 )
 
 
+def _scheduler_note(name: str, *, paused: bool, state: str) -> str:
+    if paused:
+        return f"{name} scheduled. Dispatch is paused; resume it to allow runs."
+    if state == "ready":
+        return f"{name} scheduled. The OpenMinion daemon scheduler is ready."
+    return (
+        f"{name} scheduled. Runs will only execute while the OpenMinion daemon "
+        "is running. Start it with: openminion daemon start"
+    )
+
+
 def _render_schedule_summary(schedule: Mapping[str, Any]) -> str:
     normalized = normalize_schedule(schedule)
     kind = _safe_str(normalized, "kind")

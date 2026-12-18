@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from asyncio import CancelledError
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
@@ -67,6 +68,7 @@ class AuditEvent:
     artifact_refs: tuple[str, ...]
     redaction_mode: str
     immutable: bool
+    aggregate: bool = False
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,10 @@ class RetentionApplyResult:
 
 class AuditAppendOnlyViolation(RuntimeError):
     """Raised when a caller attempts to mutate or delete a recorded event."""
+
+
+class AuditRetentionUnsupportedError(RuntimeError):
+    """Raised when an audit-log adapter has no retention delete capability."""
 
 
 _SOURCE_TO_KIND: Mapping[AuditRuntimeSource, AuditEventKind] = MappingProxyType(
@@ -264,6 +270,90 @@ def record_audit_event(event: AuditEvent, *, audit_log: AuditLog) -> str:
     return audit_log.append(event)
 
 
+@dataclass(frozen=True, slots=True)
+class AuditAppendOutcome:
+    """Recorded and failed counts from one best-effort audit batch."""
+
+    recorded: int
+    failed: int
+    failure: str | None
+
+
+def intervention_audit_events(
+    *,
+    actor_ref: str,
+    timestamp: datetime,
+    policy_ref: str,
+    targets: Iterable[tuple[str, str]],
+    aggregate_target_ref: str,
+    aggregate_trace_id: str,
+    aggregate_session_id: str,
+) -> tuple[AuditEvent, ...]:
+    """Build one intervention event per ``(trace_id, session_id)`` plus an aggregate."""
+
+    events = [
+        AuditEvent(
+            kind="intervention_issued",
+            actor_ref=actor_ref,
+            target_ref=f"turn:{trace_id}",
+            timestamp=timestamp,
+            trace_id=trace_id,
+            session_id=session_id,
+            policy_ref=policy_ref,
+            artifact_refs=(),
+            redaction_mode="none",
+            immutable=True,
+        )
+        for trace_id, session_id in targets
+    ]
+    events.append(
+        AuditEvent(
+            kind="intervention_issued",
+            actor_ref=actor_ref,
+            target_ref=aggregate_target_ref,
+            timestamp=timestamp,
+            trace_id=aggregate_trace_id,
+            session_id=aggregate_session_id,
+            policy_ref=policy_ref,
+            artifact_refs=(),
+            redaction_mode="none",
+            immutable=True,
+            aggregate=True,
+        )
+    )
+    return tuple(events)
+
+
+def record_audit_events_best_effort(
+    events: Iterable[AuditEvent], *, audit_log: AuditLog
+) -> AuditAppendOutcome:
+    """Append every event, reporting sink failures instead of raising them.
+
+    The kill path must finish when the durable sink is unavailable. Ordinary
+    sink exceptions are counted; control-flow exceptions are re-raised.
+    """
+
+    recorded = 0
+    failed = 0
+    first_failure: str | None = None
+    for event in events:
+        try:
+            record_audit_event(event, audit_log=audit_log)
+        except (CancelledError, GeneratorExit, KeyboardInterrupt, SystemExit):
+            # A sink failure must not swallow interpreter or task control flow.
+            raise
+        except BaseException as exc:
+            failed += 1
+            first_failure = first_failure or type(exc).__name__
+        else:
+            recorded += 1
+    return AuditAppendOutcome(
+        recorded=recorded,
+        failed=failed,
+        failure=first_failure,
+    )
+
+
 def _matches(request: AuditQueryRequest, event: AuditEvent) -> bool:
     if request.kind and event.kind not in request.kind:
         return False
@@ -410,12 +500,14 @@ __all__ = [
     "AUDIT_EVENT_RECORDED_EVENT_TYPE",
     "AUDIT_RUNTIME_SOURCES",
     "AuditAppendOnlyViolation",
+    "AuditAppendOutcome",
     "AuditEvent",
     "AuditEventKind",
     "AuditLog",
     "AuditQueryRequest",
     "AuditQueryResult",
     "AuditRetentionPolicy",
+    "AuditRetentionUnsupportedError",
     "AuditRuntimeSource",
     "DEFAULT_AUDIT_RETENTION_POLICY",
     "FixedClock",
@@ -428,9 +520,11 @@ __all__ = [
     "audit_event_kind_for_source",
     "gdpr_erasure_access_query",
     "hipaa_sensitive_access_query",
+    "intervention_audit_events",
     "project_runtime_event_to_audit_event",
     "query_audit_events",
     "record_audit_event",
+    "record_audit_events_best_effort",
     "soc2_change_decision_query",
     "utcnow",
 ]

@@ -316,3 +316,30 @@ def test_retired_product_command_modules_are_deleted() -> None:
     assert not (command_dir / "chat.py").exists()
     assert not (command_dir / "tui.py").exists()
     assert not (command_dir / "aliases.py").exists()
+
+
+def test_demo_help_describes_the_bare_launch_only() -> None:
+    from openminion.cli.parser.base import build_parser
+
+    help_text = " ".join(build_parser().format_help().split())
+
+    assert (
+        "Bare `openminion` launch only: skip setup checks and start the "
+        "interactive session." in help_text
+    )
+    assert "Subcommands such as `run` ignore it" in help_text
+    assert "without external credentials" not in help_text
+
+
+def test_demo_does_not_change_the_run_subcommand(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    monkeypatch.setenv(OPENMINION_HOME_ENV, str(tmp_path / "home"))
+    monkeypatch.setenv(OPENMINION_DATA_ROOT_ENV, str(tmp_path / "data"))
+    monkeypatch.setenv(OPENMINION_GENERATED_ROOT_ENV, str(tmp_path / "generated"))
+
+    with pytest.raises(SystemExit) as exited:
+        cli_main(["--demo", "--no-interactive", "run", "Reply with OK"])
+
+    assert exited.value.code == 2
+    assert "config file not found" in capsys.readouterr().err

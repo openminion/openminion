@@ -670,20 +670,46 @@ class RuntimeSessionStoreLifecycle:
         after_id: int,
         high_water_id: int,
         limit: int = EVENT_PAGE_MAX,
+        event_type_prefix: str | None = None,
     ) -> list[EventRecord]:
         safe_limit = max(0, min(int(limit), EVENT_PAGE_MAX))
         if safe_limit == 0:
             return []
-        rows = self._backend.query_dicts(
-            f"""
-            SELECT {EVENT_COLUMNS}
-            FROM events
-            WHERE session_id = ? AND id > ? AND id <= ?
-            ORDER BY id ASC
-            LIMIT ?
-            """,
-            (session_id, max(0, int(after_id)), max(0, int(high_water_id)), safe_limit),
-        )
+        prefix = str(event_type_prefix or "").strip()
+        if prefix:
+            rows = self._backend.query_dicts(
+                f"""
+                SELECT {EVENT_COLUMNS}
+                FROM events
+                WHERE session_id = ? AND id > ? AND id <= ?
+                  AND event_type LIKE ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (
+                    session_id,
+                    max(0, int(after_id)),
+                    max(0, int(high_water_id)),
+                    f"{prefix}%",
+                    safe_limit,
+                ),
+            )
+        else:
+            rows = self._backend.query_dicts(
+                f"""
+                SELECT {EVENT_COLUMNS}
+                FROM events
+                WHERE session_id = ? AND id > ? AND id <= ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (
+                    session_id,
+                    max(0, int(after_id)),
+                    max(0, int(high_water_id)),
+                    safe_limit,
+                ),
+            )
         return [row_to_event(row) for row in rows]
 
     def touch_session_activity(

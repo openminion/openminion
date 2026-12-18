@@ -10,7 +10,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPERS_ROOT = REPO_ROOT / "tests" / "helpers"
 sys.path.insert(0, str(HELPERS_ROOT))
-sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from runtime_roots import isolate_runtime_roots  # noqa: E402
 

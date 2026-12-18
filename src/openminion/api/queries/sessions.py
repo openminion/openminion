@@ -1,7 +1,8 @@
 """Session query helpers for the developer API."""
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from datetime import datetime, timezone
+from typing import Any, Mapping, Sequence, cast
 
 from openminion.api.config import close_api_runtime_if_owned, resolve_api_runtime
 from openminion.api.runtime import APIRuntime
@@ -10,7 +11,17 @@ from openminion.modules.context.trace_inspection import (
     ContextTraceLookupError,
     list_context_traces,
 )
+from openminion.modules.session.approval import (
+    APPROVAL_EVENT_PREFIX,
+    approval_canonical_event_id,
+    approval_event_record,
+    approval_is_expired,
+    group_approval_events,
+)
 from openminion.modules.telemetry.usage import RunStats
+
+_APPROVAL_EVENT_PAGE_SIZE = 1000
+_APPROVAL_EVENT_MAX = 20000
 
 
 @dataclass
@@ -241,3 +252,285 @@ def list_session_context_traces(
         if own_trace_store and trace_store is not None:
             trace_store.close()
         close_api_runtime_if_owned(active_runtime, own_runtime=own_runtime)
+
+
+def list_approval_events(
+    config_path: str | None,
+    *,
+    session_id: str,
+    runtime: APIRuntime | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return this session's approval events and whether the read is complete."""
+    normalized_session_id = _required_session_id(session_id)
+    active_runtime, own_runtime = resolve_api_runtime(
+        config_path=config_path,
+        runtime=runtime,
+    )
+    try:
+        _require_session(active_runtime, normalized_session_id)
+        return _read_approval_events(active_runtime, normalized_session_id)
+    finally:
+        close_api_runtime_if_owned(active_runtime, own_runtime=own_runtime)
+
+
+def list_pending_approvals(
+    config_path: str | None,
+    *,
+    session_id: str,
+    agent_id: str | None = None,
+    runtime: APIRuntime | None = None,
+) -> dict[str, Any]:
+    """List unresolved, non-expired approval requests for one session.
+
+    `complete` is false when the bounded approval-event read stopped before the
+    session's high-water mark; callers must not treat the rows as full history.
+    """
+    normalized_session_id = _required_session_id(session_id)
+    active_runtime, own_runtime = resolve_api_runtime(
+        config_path=config_path,
+        runtime=runtime,
+    )
+    try:
+        session = _require_session(active_runtime, normalized_session_id)
+        events, complete = _read_approval_events(active_runtime, normalized_session_id)
+        pending = _pending_approval_rows(
+            events,
+            active_runtime=active_runtime,
+            manager=getattr(active_runtime, "runtime_manager", None),
+            session=session,
+            session_id=normalized_session_id,
+            agent_id=agent_id,
+            now=datetime.now(timezone.utc),
+        )
+        return {
+            "session_id": normalized_session_id,
+            "approvals": pending,
+            "count": len(pending),
+            "complete": complete,
+        }
+    finally:
+        close_api_runtime_if_owned(active_runtime, own_runtime=own_runtime)
+
+
+def load_approval_record(
+    config_path: str | None,
+    *,
+    session_id: str,
+    approval_id: str,
+    runtime: APIRuntime | None = None,
+) -> tuple[dict[str, dict[str, Any] | None], bool]:
+    """Return the authoritative requested/resolved record for one approval.
+
+    Canonical events are fetched by their exact logical key, so a resolution is
+    authoritative regardless of how many approval events the session holds.
+    Legacy events without a canonical id are read through the bounded page and
+    the `complete` flag reports whether that page is full history.
+    """
+    normalized_session_id = _required_session_id(session_id)
+    normalized_approval_id = str(approval_id or "").strip()
+    if not normalized_approval_id:
+        raise SessionQueryError("`approval_id` is required.", code="invalid_request")
+    active_runtime, own_runtime = resolve_api_runtime(
+        config_path=config_path,
+        runtime=runtime,
+    )
+    try:
+        _require_session(active_runtime, normalized_session_id)
+        requested = _get_canonical_approval_event(
+            active_runtime,
+            session_id=normalized_session_id,
+            approval_id=normalized_approval_id,
+            phase="requested",
+        )
+        resolved = _get_canonical_approval_event(
+            active_runtime,
+            session_id=normalized_session_id,
+            approval_id=normalized_approval_id,
+            phase="resolved",
+        )
+        if requested is not None:
+            return {"requested": requested, "resolved": resolved}, True
+        events, complete = _read_approval_events(active_runtime, normalized_session_id)
+        record = group_approval_events(events).get(
+            normalized_approval_id,
+            {"requested": None, "resolved": None},
+        )
+        if resolved is not None:
+            record["resolved"] = resolved
+        return record, complete
+    finally:
+        close_api_runtime_if_owned(active_runtime, own_runtime=own_runtime)
+
+
+def _read_approval_events(
+    active_runtime: Any,
+    session_id: str,
+) -> tuple[list[dict[str, Any]], bool]:
+    sessions = active_runtime.sessions
+    high_water_getter = getattr(sessions, "event_high_water", None)
+    page_getter = getattr(sessions, "list_events_after_id", None)
+    if not callable(high_water_getter) or not callable(page_getter):
+        return [], False
+    high_water_id = high_water_getter(session_id=session_id)
+    if not isinstance(high_water_id, int):
+        return [], False
+    after_id = 0
+    events: list[dict[str, Any]] = []
+    complete = True
+    while after_id < high_water_id:
+        remaining = _APPROVAL_EVENT_MAX - len(events)
+        if remaining <= 0:
+            page = page_getter(
+                session_id=session_id,
+                after_id=after_id,
+                high_water_id=high_water_id,
+                limit=1,
+                event_type_prefix=APPROVAL_EVENT_PREFIX,
+            )
+            complete = not bool(page)
+            break
+        page = page_getter(
+            session_id=session_id,
+            after_id=after_id,
+            high_water_id=high_water_id,
+            limit=min(_APPROVAL_EVENT_PAGE_SIZE, remaining),
+            event_type_prefix=APPROVAL_EVENT_PREFIX,
+        )
+        if not isinstance(page, (list, tuple)) or not page:
+            break
+        next_after_id = int(getattr(page[-1], "id", 0) or 0)
+        if next_after_id <= after_id:
+            complete = False
+            break
+        after_id = next_after_id
+        for record in page:
+            event = approval_event_record(record)
+            payload = event["payload"]
+            phase = str(payload.get("phase", "") or "").strip().lower()
+            approval_id = str(payload.get("approval_id", "") or "").strip()
+            if approval_id and phase in {"requested", "resolved"}:
+                events.append(event)
+    return events, complete
+
+
+def _get_canonical_approval_event(
+    active_runtime: Any,
+    *,
+    session_id: str,
+    approval_id: str,
+    phase: str,
+) -> dict[str, Any] | None:
+    getter = getattr(active_runtime.sessions, "get_event_by_canonical_id", None)
+    if not callable(getter):
+        return None
+    event = getter(approval_canonical_event_id(approval_id, phase))
+    if event is None or str(getattr(event, "session_id", "")) != session_id:
+        return None
+    payload = getattr(event, "payload", None)
+    if not isinstance(payload, Mapping):
+        return None
+    if str(payload.get("approval_id", "") or "").strip() != approval_id:
+        return None
+    if str(payload.get("phase", "") or "").strip().lower() != phase:
+        return None
+    return cast(dict[str, Any], approval_event_record(event))
+
+
+def _pending_approval_rows(
+    events: Sequence[Mapping[str, Any]],
+    *,
+    active_runtime: Any,
+    manager: Any,
+    session: Any,
+    session_id: str,
+    agent_id: str | None,
+    now: datetime,
+) -> list[dict[str, Any]]:
+    normalized_agent = str(agent_id or "").strip()
+    grouped = group_approval_events(events)
+    pending: list[dict[str, Any]] = []
+    for approval_id, entry in grouped.items():
+        requested = entry["requested"]
+        if requested is None or entry["resolved"] is not None:
+            continue
+        if (
+            _get_canonical_approval_event(
+                active_runtime,
+                session_id=session_id,
+                approval_id=approval_id,
+                phase="resolved",
+            )
+            is not None
+        ):
+            continue
+        request_payload = requested["payload"]
+        if approval_is_expired(request_payload, now=now):
+            continue
+        trace_id = str(request_payload.get("trace_id", "") or "").strip()
+        handle = (
+            manager.get_turn_handle(trace_id)
+            if manager is not None and trace_id
+            else None
+        )
+        live = _handle_owns_approval(
+            handle,
+            session_id=session_id,
+            approval_id=approval_id,
+        )
+        row_agent_id = str(request_payload.get("agent_id", "") or "").strip()
+        if not row_agent_id and live:
+            row_agent_id = str(getattr(handle, "agent_id", "") or "").strip()
+        if not row_agent_id:
+            row_agent_id = str(getattr(session, "owner_agent_id", "") or "").strip()
+        if normalized_agent and row_agent_id != normalized_agent:
+            continue
+        pending.append(
+            {
+                "approval_id": approval_id,
+                "session_id": session_id,
+                "trace_id": trace_id,
+                "agent_id": row_agent_id,
+                "tool_name": str(request_payload.get("tool_name", "") or ""),
+                "consent_preview": str(
+                    request_payload.get("consent_preview", "") or ""
+                ),
+                "requested_at": str(request_payload.get("requested_at", "") or ""),
+                "expires_at": str(request_payload.get("expires_at", "") or ""),
+                "status": "pending",
+                "expired": False,
+                "live": live,
+            }
+        )
+    return pending
+
+
+def _handle_owns_approval(
+    handle: Any,
+    *,
+    session_id: str,
+    approval_id: str,
+) -> bool:
+    if handle is None or str(getattr(handle, "session_id", "") or "") != session_id:
+        return False
+    pending = getattr(handle, "_pending_approval", None)
+    return bool(
+        pending is not None
+        and str(getattr(pending, "approval_id", "") or "") == approval_id
+    )
+
+
+def _require_session(active_runtime: Any, session_id: str) -> Any:
+    session = active_runtime.sessions.get_session(session_id)
+    if session is None:
+        raise SessionQueryError(
+            f"Session '{session_id}' was not found.",
+            code="session_not_found",
+        )
+    return session
+
+
+def _required_session_id(session_id: str) -> str:
+    normalized = str(session_id or "").strip()
+    if not normalized:
+        raise SessionQueryError("`session_id` is required.", code="invalid_request")
+    return normalized

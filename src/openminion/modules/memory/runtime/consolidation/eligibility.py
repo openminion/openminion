@@ -5,6 +5,7 @@ from typing import Any, Literal
 from collections.abc import Callable, Sequence
 
 from openminion.modules.memory.diagnostics.operability import parse_iso_utc
+from openminion.modules.memory.errors import StoreReadError
 from openminion.modules.memory.runtime.consolidation.coordinator import (
     ConsolidationConfig,
     _WORKING_STATE_MODULE_STATE_ATTR,
@@ -101,8 +102,12 @@ class ConsolidationEligibilityChecker:
                     )
                 )
             )
-        except Exception:
-            return []
+        except Exception as exc:
+            raise StoreReadError(
+                "failed to read consolidation candidates for "
+                f"session={str(session_id or '').strip()!r} "
+                f"agent={str(agent_id or '').strip()!r}: {exc}"
+            ) from exc
 
     def _remaining_rate_limit_percent(self, session_id: str, agent_id: str) -> float:
         if self._rate_limit_remaining_percent_probe is None:

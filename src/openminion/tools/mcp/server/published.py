@@ -10,7 +10,7 @@ from openminion.base.config.mcp import MCPPublishConfig, coerce_mcp_publish_conf
 from openminion.base.version import OPENMINION_VERSION
 from openminion.modules.tool.base import ToolExecutionContext
 from openminion.modules.tool.contracts import ProviderToolCall
-from openminion.modules.tool.registry import ToolRegistry
+from openminion.modules.tool.registry import ToolRegistry, ToolSpec
 
 from ..constants import (
     MCP_INITIALIZE_METHOD,
@@ -41,6 +41,7 @@ class PublishedTool:
     tags: list[str] = field(default_factory=list)
     runtime_tool_name: str = ""
     dangerous: bool = False
+    idempotent: bool = False
     min_scope: str = "READ_ONLY"
 
 
@@ -59,6 +60,7 @@ def render_tools_list_payload(
                 "description": tool.description,
                 "inputSchema": tool.input_schema,
                 **({"outputSchema": tool.output_schema} if tool.output_schema else {}),
+                "annotations": _published_tool_annotations(tool),
             }
             for tool in tools
         ]
@@ -140,12 +142,7 @@ def handle_published_mcp_request(
             request_id,
             {
                 "supportedVersions": list(MCP_SUPPORTED_PROTOCOL_VERSIONS),
-                "_meta": {
-                    "io.modelcontextprotocol/serverInfo": {
-                        "name": "openminion",
-                        "version": OPENMINION_VERSION,
-                    }
-                },
+                "_meta": _modern_server_meta(),
                 "capabilities": {"tools": {}},
                 "resultType": "complete",
                 "ttlMs": 0,
@@ -169,6 +166,7 @@ def handle_published_mcp_request(
                     "resultType": "complete",
                     "ttlMs": 0,
                     "cacheScope": "private",
+                    "_meta": _modern_server_meta(),
                 }
             )
         return _jsonrpc_result(request_id, result)
@@ -194,6 +192,7 @@ def handle_published_mcp_request(
             return _jsonrpc_error(request_id, code=-32602, message=str(exc))
         if modern:
             result["resultType"] = "complete"
+            result["_meta"] = _modern_server_meta()
         return _jsonrpc_result(request_id, result)
     return _jsonrpc_error(
         request_id,
@@ -318,6 +317,23 @@ def _coerce_text(value: Any) -> str:
     return str(value)
 
 
+def _modern_server_meta() -> dict[str, Any]:
+    return {
+        "io.modelcontextprotocol/serverInfo": {
+            "name": "openminion",
+            "version": OPENMINION_VERSION,
+        }
+    }
+
+
+def _published_tool_annotations(tool: PublishedTool) -> dict[str, bool]:
+    return {
+        "readOnlyHint": tool.min_scope == "READ_ONLY" and not tool.dangerous,
+        "destructiveHint": tool.dangerous,
+        "idempotentHint": tool.idempotent,
+    }
+
+
 def _jsonrpc_result(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
@@ -373,7 +389,9 @@ def build_runtime_published_tools(
                 f"OpenMinion tool {runtime_name!r} has no provider schema."
             )
         published_name = _published_tool_name(runtime_name, prefix=config.name_prefix)
-        dangerous, min_scope = _tool_posture(registry, runtime_name)
+        dangerous, min_scope, idempotent = _tool_posture(
+            registry, runtime_name, runtime_tool=tool
+        )
         published.append(
             PublishedTool(
                 name=published_name,
@@ -390,6 +408,7 @@ def build_runtime_published_tools(
                 tags=["openminion", "runtime"],
                 runtime_tool_name=runtime_name,
                 dangerous=dangerous,
+                idempotent=idempotent,
                 min_scope=min_scope,
             )
         )
@@ -498,9 +517,17 @@ def _runtime_tool_handler(
     return _handler
 
 
-def _tool_posture(registry: ToolRegistry, runtime_name: str) -> tuple[bool, str]:
+def _tool_posture(
+    registry: ToolRegistry, runtime_name: str, *, runtime_tool: Any
+) -> tuple[bool, str, bool]:
+    if isinstance(runtime_tool, ToolSpec):
+        return (
+            bool(runtime_tool.dangerous),
+            str(runtime_tool.min_scope or "WRITE_SAFE").strip().upper(),
+            bool(runtime_tool.idempotent),
+        )
     policy = registry.policy_for(runtime_name)
     dangerous = policy.risk == "high"
     scope_tokens = set(policy.required_scopes_all)
     min_scope = "POWER_USER" if "tool.execute.elevated" in scope_tokens else "READ_ONLY"
-    return dangerous, min_scope
+    return dangerous, min_scope, False

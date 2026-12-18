@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
+import inspect
 import json
 from threading import Event
 from types import TracebackType
@@ -17,7 +18,7 @@ from openminion.api.runtime import APIRuntime
 from openminion.modules.controlplane.constants import (
     CALLER_HANDLES_DELIVERY_METADATA_KEY,
 )
-from openminion.modules.tool.registry import ToolRegistry
+from openminion.modules.tool.registry import ToolRegistry, ToolSpec
 
 if TYPE_CHECKING:  # pragma: no cover
     from openminion.api.handoff import (
@@ -162,12 +163,17 @@ class Agent(Generic[InputT, OutputT]):
         session_id: str | None = None,
         timeout_seconds: float | None = None,
         thread_id: str | None = None,
+        resume: bool = False,
     ) -> dict[str, Any]:
         inbound_metadata = {CALLER_HANDLES_DELIVERY_METADATA_KEY: "true"}
         requested_thread_id = (thread_id or "").strip()
         if requested_thread_id:
             # The runtime's explicit-thread routing resumes this thread.
             inbound_metadata["thread_id"] = requested_thread_id
+        if resume:
+            # Parity with CLI `run --resume`: ask the gateway's routing to
+            # resume the session's latest resolved thread.
+            inbound_metadata["resume"] = "true"
         payload: dict[str, Any] = {
             "message": message,
             "session_id": (session_id or "").strip() or self.session_id,
@@ -211,8 +217,11 @@ class Agent(Generic[InputT, OutputT]):
         if handoff_family is not None:
             families.append(handoff_family)
 
+        existing_tools = registry.list()
         registered: list[str] = []
         added_profiles: list[str] = []
+        active_specs: dict[str, Any] = {}
+        restored_visibility: list[ToolSpec] = []
         try:
             for family in families:
                 added_profiles.extend(
@@ -222,17 +231,35 @@ class Agent(Generic[InputT, OutputT]):
                     or ()
                 )
                 for spec in derive_tool_specs(family):
+                    key = spec.name.strip()
+                    existing = existing_tools.get(key)
+                    if (
+                        isinstance(existing, ToolSpec)
+                        and inspect.unwrap(existing.handler)
+                        is inspect.unwrap(spec.handler)
+                        and existing.args_model is spec.args_model
+                    ):
+                        if not existing.prompt_visible_runtime_name:
+                            existing.prompt_visible_runtime_name = True
+                            restored_visibility.append(existing)
+                        active_specs[key] = existing
+                        continue
                     spec.prompt_visible_runtime_name = True
                     registry.add(spec)
                     registered.append(spec.name)
+                    registered_spec = registry.get(spec.name)
+                    existing_tools[spec.name] = registered_spec
+                    active_specs[spec.name] = registered_spec
+            for item in restored_visibility:
+                risk_scope.callback(setattr, item, "prompt_visible_runtime_name", False)
             action_policy = getattr(self._runtime, "action_policy", None)
-            if action_policy is not None:
+            if action_policy is not None and active_specs:
                 risk_scope.enter_context(
-                    action_policy.temporary_tool_risks(
-                        {name: registry.get(name) for name in registered}
-                    )
+                    action_policy.temporary_tool_risks(active_specs)
                 )
         except (ToolRuntimeError, TypeError, ValueError, AttributeError):
+            for item in restored_visibility:
+                item.prompt_visible_runtime_name = False
             self._unregister_tools(registry, registered, added_profiles)
             raise
         return registered, added_profiles
@@ -294,6 +321,7 @@ class Agent(Generic[InputT, OutputT]):
         approval_callback: _ApprovalCallback | None = None,
         cancel_event: Event | None = None,
         thread_id: str | None = None,
+        resume: bool = False,
     ) -> AgentRunResult[OutputT]:
         runtime = self._ensure_runtime()
         payload = self._build_payload(
@@ -301,6 +329,7 @@ class Agent(Generic[InputT, OutputT]):
             session_id=session_id,
             timeout_seconds=timeout_seconds,
             thread_id=thread_id,
+            resume=resume,
         )
         run_context = None
         delegated_grant_id = None
@@ -359,6 +388,16 @@ class Agent(Generic[InputT, OutputT]):
             finally:
                 if delegated_grant_id is not None:
                     runtime.action_policy.revoke_grant(delegated_grant_id)
+        return self._to_run_result(raw)
+
+    def _to_run_result(self, raw: Any) -> AgentRunResult[OutputT]:
+        """Convert one canonical run payload into the public run result.
+
+        Owns the result-side contract of a finished turn: body and facts
+        validation, output coercion, and the final identity fields. Keeping
+        this conversion in one owner lets ``run``/``run_stream`` share it
+        verbatim and keeps the run loop itself to admission and polling.
+        """
         if not isinstance(raw, dict) or "body" not in raw:
             raise RuntimeError("APIRuntime.run_turn() returned no canonical body")
         reply_text = str(raw["body"] or "")
@@ -390,7 +429,14 @@ class Agent(Generic[InputT, OutputT]):
         timeout_seconds: float | None = None,
         approval_callback: _ApprovalCallback | None = None,
         cancel_event: Event | None = None,
+        resume: bool = False,
     ) -> AgentRunResult[OutputT]:
+        """Run one turn.
+
+        Pass ``resume=True`` to continue the session's latest resolved
+        thread without tracking its ``thread_id`` yourself (parity with
+        CLI ``run --resume``). An explicit ``thread_id`` always wins.
+        """
         return self._run_once(
             message,
             session_id=session_id,
@@ -398,6 +444,7 @@ class Agent(Generic[InputT, OutputT]):
             timeout_seconds=timeout_seconds,
             approval_callback=approval_callback,
             cancel_event=cancel_event,
+            resume=resume,
         )
 
     def run_stream(
@@ -410,8 +457,12 @@ class Agent(Generic[InputT, OutputT]):
         timeout_seconds: float | None = None,
         approval_callback: _ApprovalCallback | None = None,
         cancel_event: Event | None = None,
+        resume: bool = False,
     ) -> AgentRunResult[OutputT]:
-        """Run one turn while forwarding progress events to ``on_delta``."""
+        """Run one turn while forwarding progress events to ``on_delta``.
+
+        ``resume=True`` behaves like in :meth:`run` (CLI ``--resume`` parity).
+        """
         return self._run_once(
             message,
             session_id=session_id,
@@ -420,6 +471,7 @@ class Agent(Generic[InputT, OutputT]):
             timeout_seconds=timeout_seconds,
             approval_callback=approval_callback,
             cancel_event=cancel_event,
+            resume=resume,
         )
 
     def close(self) -> None:

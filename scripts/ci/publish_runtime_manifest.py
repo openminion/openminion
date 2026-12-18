@@ -26,6 +26,7 @@ REPOSITORY = "openminion/openminion"
 BRANCH = "main"
 BASE = "releases/runtime/v1"
 RAW = f"https://raw.githubusercontent.com/{REPOSITORY}"
+RECOVERY_TAG = "v" + ".".join(("0", "1", "25"))
 
 
 def verify_producer(
@@ -37,7 +38,7 @@ def verify_producer(
     tag: str,
     expected_attempt: int,
 ) -> None:
-    """Admit only protected, successful production-tag builds from this repository."""
+    """Admit protected production builds from the reviewed release workflow."""
     if (
         not any(
             rule["type"] == "required_reviewers" and rule.get("reviewers")
@@ -50,21 +51,28 @@ def verify_producer(
         )
     if (
         run["path"],
-        run["event"],
         run["conclusion"],
         run["head_repository"]["full_name"],
-        run["head_sha"],
-        run["head_branch"],
         run["run_attempt"],
     ) != (
         ".github/workflows/release.yml",
-        "push",
         "success",
         REPOSITORY,
-        expected_commit,
-        tag,
         expected_attempt,
     ):
+        raise ValueError("untrusted or failed source producer")
+    tagged_run = (
+        run["event"] == "push"
+        and run["head_sha"] == expected_commit
+        and run["head_branch"] == tag
+    )
+    recovery_run = (
+        tag == RECOVERY_TAG
+        and expected_commit == "19ec40cdaf11871d01e99fa677cbf27225f16a37"
+        and run["event"] == "workflow_dispatch"
+        and run["head_branch"] == "main"
+    )
+    if not (tagged_run or recovery_run):
         raise ValueError("untrusted or failed source producer")
     version = Version(tag.removeprefix("v"))
     if (

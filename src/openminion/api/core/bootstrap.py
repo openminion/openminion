@@ -70,6 +70,7 @@ def build_default_runtime_stack(
         runtime_memory_assembly=infrastructure["runtime_memory_assembly"],
         sandbox_runner=infrastructure["sandbox_runner"],
         security_lab_runner=infrastructure["security_lab_runner"],
+        audit_log=infrastructure.get("audit_log"),
     )
     try:
         bind_mcp_sampling_executor(infrastructure["tools"], agent)
@@ -158,6 +159,7 @@ def finalize_runtime_instance(
             security_lab_runner=infrastructure["security_lab_runner"],
             authored_tools=infrastructure["authored_tools"],
             ops_service=infrastructure.get("ops_service"),
+            durable_audit_log=infrastructure.get("audit_log"),
             runtime_manager=None,
             config_manager=manager,
             _agent_services={},

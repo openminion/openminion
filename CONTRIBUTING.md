@@ -41,8 +41,9 @@ boundary summary than the broader docs.
 1. Fork and create a branch.
 2. Run `make dev-install` and `make hooks-install` once in your clone.
 3. Make focused changes.
-4. Add or update tests.
-5. Open a PR with a clear summary.
+4. Add or update the focused tests appropriate to the change.
+5. Complete the [required pre-submission self-review](CODE_QUALITY.md#required-self-review-before-submission).
+6. Open a PR against `dev` with the review evidence and exact validation results.
 
 ## Development basics
 
@@ -89,26 +90,59 @@ When checking reports, inspect unanswered maintainer requests as well as new
 issues and PRs. Continue agreed contributor work, take over explicit inability
 or expired handoffs, and avoid duplicate reminders when nothing has changed.
 
+### Reviewing older pull requests
+
+Review each open PR once it is four weeks (28 calendar days) old. Age triggers
+review, not automatic closure. Check the current scope, contributor replies,
+revisions, agreed ETA and next-action owner; a rebase or green CI alone does
+not resolve a review finding.
+
+When a specific action remains with the contributor and no agreed work window
+or maintainer blocker applies, post one notice naming the remaining action
+and an explicit response deadline at least seven calendar days after posting.
+A response may be a correction, a concrete plan with an agreed ETA, an extension
+request, or a handoff. The window is for responding, not finishing every fix
+or getting the PR merged. Record agreed extensions instead of repeating notices.
+
+Do not start or continue an inactivity deadline while work waits on maintainer
+review, a scope/design decision, a brain/core hold, CI access or infrastructure,
+or repository metadata. Record the accountable maintainer and next review date.
+When the blocker clears, give a fresh response window rather than counting the
+blocked time against the contributor.
+
+After an unanswered deadline, a maintainer must recheck the latest replies,
+revisions, ETAs and blockers before closing the inactive PR with a specific
+reason and a path to resume or reopen it. Preserve useful commits and contributor
+credit. Closing an inactive PR does not resolve its confirmed bug report or
+waive published-release acceptance. Active work still needs every normal source,
+regression, quality and CI gate; age never justifies a lower merge standard.
+The separate contributor-takeover windows above remain unchanged.
+
 ### Implementation and review
 
-Every contributor and coding agent, including maintainers and contributors
-using code-generation tools, must follow [Code Quality and Hygiene](CODE_QUALITY.md). Before requesting
-review, inspect the final diff for duplicate helpers, unnecessary abstractions,
-and comments or docstrings that repeat the code. Names, types and direct control
-flow should carry the explanation; retain only necessary context. See the
-[comment review rule](CODE_QUALITY.md#2-code-should-explain-itself), including its
-public-contract and test exceptions. Green CI alone is not readability approval.
-Review each new delta as well as the complete final diff, and record the exact
-head and caller/failure evidence. Follow the
-[merged-code and review evidence rules](CODE_QUALITY.md#11-review-evidence-and-merged-code)
-and the [cleanup ledger requirements](CODE_QUALITY.md#8-for-broad-cleanup-work-start-from-the-live-file-list).
+Every contributor, maintainer and coding agent must complete the
+[minimum usable code self-review](CODE_QUALITY.md#required-self-review-before-submission)
+before requesting review and after each revision. It covers every changed file,
+actual callers and failure paths, unnecessary structure, redundant commentary,
+and evidence that the intended contracts are preserved. Use the PR template to
+record the result; ticking its boxes is not a substitute for the evidence.
+
+Keep the record proportional to the change: a small fix needs concrete bullets;
+a broad cleanup needs the linked live inventory and per-file ledger. Describe
+unresolved design questions before expanding scope, preserve other contributors'
+work, and keep historical validation clearly labelled after a rebase. Reviewers
+apply the same bar to everyone and independently verify peer suggestions.
 Do not approve or merge with an unresolved, substantiated quality finding.
 
-1. Follow existing style and project conventions.
+1. Follow the [owner's naming and layout conventions](CODE_QUALITY.md#4-keep-names-and-layout-honest)
+   for every identifier, including local variables, parameters, functions,
+   classes, and tests. Verified deviations must be corrected before merge.
 2. Keep PRs small and reviewable.
 3. Include validation commands and results in the PR description.
-4. Prefer a short GitHub-native PR title plus a flat bullet summary of what the
-   commit set landed.
+4. Use a short, descriptive PR title in the form `<type>(<scope>): <summary>`.
+   Choose the type that describes the landed change, not a final formatting or
+   test-only commit. Use `feat`, `fix`, `docs`, `refactor`, `test`, `chore`,
+   `style`, or `build`; include a scope by default in this repo.
 5. Keep PR descriptions easy to scan and easy to copy: short title, flat
    line-item bullets, and a plain `Validation` section with exact
    commands/results.
@@ -130,6 +164,30 @@ provider-free suite, and the bounded provider-free E2E slice. `make test` and
 `make check` remain broader local suites; live providers and external services
 keep their existing opt-in gates.
 
+`make test` and `make check` select `pytest -m "not benchmark"`, so they also run
+modules marked `package_integration`. Some of those modules read an external
+workspace `test-configs/` tree that this repository does not ship, for example
+`tests/config/test_skill_e2e_configs.py` and
+`tests/test_tool_selection_provider_compat.py`. Such a module resolves its
+workspace root from `OPENMINION_LIVE_E2E_FRAMEWORK_ROOT` when that value is
+non-empty after trimming; otherwise it uses the outermost parent directory of
+the checkout that contains a `test-configs/` directory, and otherwise the
+checkout's parent directory. In a plain clone without that tree, expect those
+modules to fail: they are missing optional workspace fixtures, not a defect in
+the provider-free suite. Not every `package_integration` module has the same
+fixture requirement, so check a module's own prerequisites before treating a
+failure as a regression.
+
+`make lint`, and therefore `make ci-check` and `make check`, also runs
+`scripts/validate/openminion_eval_layout.py`, which checks the layout of a
+separate [`openminion-eval`](https://github.com/openminion/openminion-eval)
+checkout. It uses the first of these directories that contains
+`src/openminion_eval`: `OPENMINION_EVAL_ROOT` when that value is non-empty
+after trimming, `.deps/openminion-eval` inside this checkout, then
+`openminion-eval` next to this checkout. Without such a checkout that validator
+fails, so `make lint` fails. The hosted `lint` job clones `openminion-eval` into
+`.deps/openminion-eval` before it runs `make lint`.
+
 Commit message guidance:
 
 1. Use commit messages in the form `<type>(<scope>): <summary>` for normal work
@@ -147,7 +205,7 @@ Commit message guidance:
 
 Preferred PR shape:
 
-`Add workspace persistence mode`
+`feat(workspace): add workspace persistence mode`
 
 - add ...
 - align ...

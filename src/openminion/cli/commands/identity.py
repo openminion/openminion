@@ -39,7 +39,7 @@ from openminion.modules.identity import (
 
 
 def run_identity_list(*, ctl: IdentityCtl | None = None) -> None:
-    ctl = ctl or _get_identityctl()
+    ctl = ctl or _get_identityctl(read_only=True)
     profiles = ctl.list_profiles()
 
     print(
@@ -76,6 +76,8 @@ def run_identity_upsert(
     ctl: IdentityCtl | None = None,
     identity_root: Path | None = None,
 ) -> None:
+    import yaml
+
     ctl = ctl or _get_identityctl()
     file_path = Path(yaml_path).expanduser().absolute()
 
@@ -83,7 +85,11 @@ def run_identity_upsert(
         print(f"ERROR: Path '{yaml_path}' does not exist", file=sys.stderr)
         sys.exit(1)
 
-    agent_ids = ctl.load_profiles_from_path(file_path, identity_root=identity_root)
+    try:
+        agent_ids = ctl.load_profiles_from_path(file_path, identity_root=identity_root)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(1)
     summaries = {item.agent_id: item for item in ctl.list_profiles()}
     for aid in agent_ids:
         summary = summaries.get(aid)
@@ -542,11 +548,13 @@ def _get_identityctl(
     config_path: object | None = None,
     home_root: str | Path | None = None,
     data_root: str | Path | None = None,
+    read_only: bool = False,
 ) -> IdentityCtl:
     ctl, _identity_root = get_identity_context(
         config_path=config_path,
         home_root=home_root,
         data_root=data_root,
+        read_only=read_only,
     )
     return ctl
 
@@ -872,7 +880,10 @@ def _run_registered_identity_command(args: argparse.Namespace) -> int:
             **context,
         )
         return 0
-    ctl, identity_root = get_identity_context(**context)
+    ctl, identity_root = get_identity_context(
+        **context,
+        read_only=command in {"list", "show", "export", "diff", "render"},
+    )
     if command == "list":
         run_identity_list(ctl=ctl)
     elif command == "show":

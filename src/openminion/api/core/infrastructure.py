@@ -21,6 +21,7 @@ from openminion.base.constants import (
 from openminion.base.logging import configure_logging
 from openminion.api.core.lifecycle import close_runtime_infrastructure
 from openminion.modules.llm.providers.factory import build_runtime_llm_handle
+from openminion.modules.controlplane import build_controlplane_audit_log
 from openminion.modules.storage.runtime import (
     build_runtime_storage,
     resolve_database_path,
@@ -133,6 +134,7 @@ def build_runtime_infrastructure(
     base_config.runtime.env = manager.env.snapshot()
     # Until this returns, a failure closes what it built and keeps the error.
     telemetry_service = runtime_storage = extension_runtime = None
+    durable_audit_log = None
     try:
         telemetry_service = TelemetryService(
             home_root=paths.home,
@@ -150,6 +152,11 @@ def build_runtime_infrastructure(
             telemetry_hook=storage_hook.TelemetryServiceStorageHook(telemetry_service),
         )
         logger = configure_logging(base_config.runtime.log_level, mode=logging_mode)
+        durable_audit_log = build_controlplane_audit_log(
+            base_config=base_config,
+            home_root=paths.home,
+            data_root=paths.data,
+        )
         security_policy = _build_security_policy(base_config, telemetryctl)
         agent_security_policy = None if disable_security_policy else security_policy
         extension_runtime = LifecycleService.from_config(
@@ -172,6 +179,7 @@ def build_runtime_infrastructure(
             "telemetry_service": telemetry_service,
             "telemetryctl": telemetryctl,
             "runtime_storage": runtime_storage,
+            "audit_log": durable_audit_log,
             "logger": logger,
             "security_policy": security_policy,
             "agent_security_policy": agent_security_policy,
@@ -194,6 +202,7 @@ def build_runtime_infrastructure(
                 "security_lab_runner": security_lab_runner,
                 "telemetry_service": telemetry_service,
                 "runtime_storage": runtime_storage,
+                "audit_log": durable_audit_log,
                 "channel_supervisor": getattr(
                     extension_runtime, "channel_supervisor", None
                 ),
