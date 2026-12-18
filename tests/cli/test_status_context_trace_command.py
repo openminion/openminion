@@ -258,6 +258,45 @@ def test_status_context_trace_handles_malformed_event_payload(
     assert "CONTEXT_TRACE_NOT_FOUND" in capsys.readouterr().out
 
 
+class _BrainConversationStore(_SessionStore):
+    def __init__(self, events: list[dict], session_ids: list[str]) -> None:
+        super().__init__(events)
+        self._session_ids = list(session_ids)
+
+    def get_session(self, session_id: str):
+        return (
+            SimpleNamespace(id=session_id) if session_id in self._session_ids else None
+        )
+
+    def list_sessions(self, *, limit: int = 100) -> list[dict[str, str]]:
+        return [{"session_id": item} for item in self._session_ids[:limit]]
+
+
+def test_status_context_trace_resolves_runtime_session_to_brain_conversation(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = _BrainConversationStore(
+        [_trace_event()], ["probe-session::conv:probe-session:abc"]
+    )
+    monkeypatch.setattr(
+        "openminion.cli.commands.status.context_trace.build_status_session_store",
+        lambda _args, _config: store,
+    )
+
+    code = run_context_trace_status(
+        _args(session_id="probe-session", as_json=True),
+        config=OpenMinionConfig(),
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["ok"] is True
+    assert payload["session_id"] == "probe-session"
+    assert payload["count"] == 1
+    assert store.closed is True
+
+
 def test_status_context_trace_missing_trace_returns_nonzero(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],

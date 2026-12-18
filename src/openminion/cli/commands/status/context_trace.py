@@ -1,6 +1,9 @@
 from typing import Any
 
-from openminion.cli.commands.status.session_store import build_status_session_store
+from openminion.cli.commands.status.session_store import (
+    build_status_session_store,
+    resolve_status_session_id,
+)
 from openminion.cli.status.models import (
     build_memory_context_review,
     render_memory_context_review,
@@ -17,28 +20,34 @@ def run_context_trace_status(args: Any, *, config: Any) -> int:
     turn_id = str(getattr(args, "turn_id", "") or "").strip() or None
     limit = max(1, int(getattr(args, "limit", 50) or 50))
     store = build_status_session_store(args, config)
+    resolved_session_id = session_id
     try:
+        resolved_session_id = resolve_status_session_id(store, session_id)
         payload = {
             "ok": True,
             **list_context_traces(
                 store,
-                session_id=session_id,
+                session_id=resolved_session_id,
                 turn_id=turn_id,
                 limit=limit,
             ),
         }
+        payload["session_id"] = session_id
     except ContextTraceLookupError as exc:
+        message = str(exc)
+        if resolved_session_id != session_id and resolved_session_id in message:
+            message = message.replace(resolved_session_id, session_id)
         payload = {
             "ok": False,
             "code": exc.code,
-            "message": str(exc),
+            "message": message,
             "details": {"session_id": session_id, "turn_id": turn_id},
         }
         if getattr(args, "json", False):
             print_json_payload(payload)
         else:
             print(f"status context-trace: {exc.code} session={session_id}")
-            print(f"- message: {exc}")
+            print(f"- message: {message}")
         return 1
     finally:
         store.close()

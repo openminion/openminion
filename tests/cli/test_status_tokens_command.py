@@ -1093,3 +1093,35 @@ def test_session_store_factory_uses_configured_record_backend(
     assert result is sentinel
     assert captured["config"].record_backend == "record.postgres"
     assert captured["config"].record_backend_options["url"].startswith("postgresql://")
+
+
+def test_status_tokens_resolves_runtime_session_to_brain_conversation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = SQLiteSessionStore(tmp_path / "tokens-conversation.db")
+    brain_session_id = store.create_session(
+        initial_agent_id="agent.main",
+        profile_version="v1",
+        session_id="probe-session::conv:probe-session:abc",
+    )
+    store.append_event(
+        brain_session_id,
+        event_type="llm.call.completed",
+        payload={"usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6}},
+    )
+    monkeypatch.setattr(
+        "openminion.cli.commands.status.tokens.build_status_session_store",
+        lambda _args, _config: store,
+    )
+
+    code = run_tokens_status(
+        _args(session_id="probe-session", as_json=True),
+        config=OpenMinionConfig(),
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["session_id"] == "probe-session"
+    assert payload["totals"]["provider_tokens"] == 6
