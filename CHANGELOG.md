@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Stdio MCP servers work on Windows: the transport reads server output on a
+  bounded reader thread there instead of `select()` on a pipe, which Windows
+  rejects with WinError 10038. POSIX keeps the selector; timeouts and typed
+  errors are unchanged (Refs #1224).
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
