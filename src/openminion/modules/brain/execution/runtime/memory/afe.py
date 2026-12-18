@@ -108,8 +108,10 @@ def _build_afe_config_data(
     initial_confidence = _resolve_initial_confidence(
         config=config, default_confidence=AFE_INITIAL_CONFIDENCE
     )
-    extraction_timeout_seconds = _resolve_timeout_seconds(
-        config=config, default_timeout=20
+    extraction_timeout_seconds = (
+        _resolve_timeout_seconds(config=config, default_timeout=20)
+        if _timeout_is_configured(config)
+        else None
     )
     llm_call_id = new_uuid()
     logger.emit(
@@ -155,14 +157,29 @@ def _resolve_timeout_seconds(*, config: Any, default_timeout: int) -> int:
         return default_timeout
 
 
+def _timeout_is_configured(config: Any) -> bool:
+    """True when ``timeout_seconds`` was set in the config, not left at its default.
+
+    Only an explicit value is sent with the extraction request, so configs that
+    never set it keep the provider's own timeout.
+    """
+    fields_set = getattr(config, "model_fields_set", None)
+    if fields_set is not None:
+        return "timeout_seconds" in fields_set
+    return getattr(config, "timeout_seconds", None) is not None
+
+
 def _afe_hints(
-    *, text: str, max_items: int, llm_call_id: str, extraction_timeout_seconds: int
+    *,
+    text: str,
+    max_items: int,
+    llm_call_id: str,
+    extraction_timeout_seconds: int | None,
 ) -> dict[str, Any]:
-    return {
+    hints: dict[str, Any] = {
         "_llm_call_id": llm_call_id,
         "user_input": text,
         "afe_user_message": text,
-        "structured_timeout_seconds": extraction_timeout_seconds,
         "style_overrides": {
             "auto_fact_extraction_contract": (
                 "Extract at most "
@@ -182,6 +199,9 @@ def _afe_hints(
             )
         },
     }
+    if extraction_timeout_seconds is not None:
+        hints["structured_timeout_seconds"] = extraction_timeout_seconds
+    return hints
 
 
 def _run_afe_reflection(

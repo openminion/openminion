@@ -125,6 +125,7 @@ _PHASE_HINT_KEYS: dict[str, set[str]] = {
         "reflection_prior_outcomes",
         "reflection_full_step_history",
         "reflection_success_criteria",
+        "structured_timeout_seconds",
         "style_overrides",
     },
     "validate": {

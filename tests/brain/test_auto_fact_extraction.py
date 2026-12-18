@@ -20,6 +20,7 @@ from openminion.modules.brain.schemas import (
     AgentBudgets,
     AgentDefaults,
     AgentProfile,
+    AutoFactExtractionConfig,
     BudgetCounters,
     LLMProfiles,
     WorkingState,
@@ -579,3 +580,46 @@ def test_afe_charges_returned_usage_before_report_validation(
     assert state.budgets_remaining.tokens == 5000 - charged
     assert state.llm_calls_used == calls_used
     assert _candidate_payloads(str(tmp_path)) == []
+
+
+def _reflect_request_metadata(afe_config: Any) -> dict[str, Any]:
+    """Hints AFE sends, through the reflect phase filter, into request metadata."""
+    from openminion.modules.brain.adapters.llm.request import _request_metadata
+    from openminion.modules.brain.runtime.context import _is_phase_hint_allowed
+
+    with TemporaryDirectory() as tmp:
+        runner = _runner(Path(tmp), llm_api=_MockLLM(), afe_config=afe_config)
+        build = runner._build_context
+        seen: list[dict[str, Any]] = []
+
+        def _capture(*, hints, **kwargs):
+            seen.append(dict(hints))
+            return build(hints=hints, **kwargs)
+
+        runner._build_context = _capture
+        extract_user_message_candidates(
+            runner,
+            state=_state(),
+            user_message="my name is Jay and I prefer TypeScript",
+            logger=_Logger(),
+        )
+
+    assert len(seen) == 1
+    kept = {
+        key: value
+        for key, value in seen[0].items()
+        if _is_phase_hint_allowed(purpose="reflect", key=key)
+    }
+    return _request_metadata(purpose="reflect", context={}, hints=kept, mode_name=None)
+
+
+def test_afe_explicit_timeout_reaches_the_request() -> None:
+    metadata = _reflect_request_metadata(AutoFactExtractionConfig(timeout_seconds=5))
+
+    assert metadata["timeout_seconds"] == 5
+
+
+def test_afe_default_timeout_leaves_the_request_unchanged() -> None:
+    metadata = _reflect_request_metadata(AutoFactExtractionConfig())
+
+    assert "timeout_seconds" not in metadata
