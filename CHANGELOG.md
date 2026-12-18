@@ -28,6 +28,10 @@ This file tracks package-facing release notes for `openminion`.
   preserving unknowns and excluding matched status-only failure receipts.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
+- The shared session JSON serializer writes `datetime` and `date` values as
+  ISO 8601 strings for every caller, not only tool-call arguments, where it
+  previously raised `TypeError`; other non-JSON values still raise. The typed
+  tool-boundary and replay contract remains open (Refs #1220).
 
 ## Current package line - 2026-12-14
 
