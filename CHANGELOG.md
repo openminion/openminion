@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion cron run` adds the same scheduler note that `cron create`
+  gives, in text and `--json` output, so a run queued while no daemon is
+  running says that it needs `openminion daemon start`. The run stays queued,
+  not completed, and existing fields are unchanged (Refs #1221).
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
