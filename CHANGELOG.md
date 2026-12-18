@@ -7,6 +7,8 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `docs/runtime-surfaces.md` now states the `approval_callback` call signature,
+  `(tool_name, args, approval_id) -> bool | Awaitable[bool]` (Refs #852).
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`

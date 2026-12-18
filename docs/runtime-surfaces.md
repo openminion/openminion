@@ -106,9 +106,12 @@ This reporting does not settle child execution budgets or aggregate child tool
 results; those are separate from LLM usage observations.
 
 Action-policy confirmations reach `approval_callback` before tool execution.
-Returning true grants that invocation once; false or a callback failure prevents
-execution. Without a callback, the interactive confirmation flow remains in
-place. Submitted turns deliver the same request through approval stream events
+The SDK calls it as `approval_callback(tool_name, args, approval_id)`: the tool
+name (`str`), the tool arguments (`dict[str, Any]`) and the approval id (`str`).
+It returns `bool` or an awaitable `bool`. Returning true grants that invocation
+once; false or a callback failure prevents execution. Without a callback, the
+interactive confirmation flow remains in place. Submitted turns deliver the same
+request through approval stream events
 and persist bounded `approval.requested` and `approval.resolved` session events
 with a canonical `approval:<id>:<phase>` key. A durable-only resume after the
 live handle is gone records the decision with `live=false`; it creates no grant,
