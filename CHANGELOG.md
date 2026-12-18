@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Importing `openminion.modules.tool.executor` directly now succeeds without
+  circular-dependency failures: `ToolSpec` resolution inside the executor is
+  deferred until runtime so the registry re-export does not attempt to import
+  partially initialized executor symbols (Refs #733).
+
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
