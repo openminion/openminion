@@ -1,8 +1,4 @@
-"""First starts on one new SQLite file, and the neighbouring contracts (#1223).
-
-These are temporary-database source controls, not production or PostgreSQL
-qualification.
-"""
+"""First starts on one new SQLite file, and the neighbouring contracts (#1223)."""
 
 import sqlite3
 import threading
@@ -56,12 +52,24 @@ def _schema(path):
         )
 
 
-def _migrate_runtime_file(path, timeout=30):
+def _migrate_runtime_file(path, timeout=30, trace=None):
     connection = sqlite3.connect(path, timeout=timeout, isolation_level=None)
+    connection.set_trace_callback(trace)
     try:
         return run_migrations(connection)
     finally:
         connection.close()
+
+
+def _seed_ledger(path):
+    # An existing ledger with only the first version: the rest are pending.
+    first = min(DEFAULT_MIGRATIONS, key=lambda migration: migration.version)
+    connection = sqlite3.connect(path, isolation_level=None)
+    try:
+        run_migrations(connection, migrations=(first,))
+    finally:
+        connection.close()
+    return [first.version]
 
 
 def _hold_writer(path):
@@ -157,21 +165,61 @@ def test_failed_migration_rolls_back_only_itself(tmp_path):
     ]
 
 
+def test_failed_session_migration_rolls_back_only_itself(tmp_path, monkeypatch):
+    from openminion.modules.session.storage import store as store_module
+    from openminion.modules.session.storage.migrations import MIGRATIONS
+    from openminion.modules.session.storage.migrations import Migration as Step
+    from openminion.modules.session.storage.store import SQLiteSessionStore
+
+    path = tmp_path / "session-failing.db"
+    store = SQLiteSessionStore(path)
+    try:
+        ledger, schema = _ledger(path), _schema(path)
+        last = max(migration.version for migration in MIGRATIONS)
+        added = (
+            Step(last + 1, "first", ("CREATE TABLE a (x)", "INSERT INTO a VALUES (1)")),
+            Step(
+                last + 2,
+                "broken",
+                ("CREATE TABLE b (x)", "ALTER TABLE missing ADD COLUMN y"),
+            ),
+        )
+        monkeypatch.setattr(store_module, "MIGRATIONS", (*MIGRATIONS, *added))
+        with pytest.raises(sqlite3.OperationalError, match="missing"):
+            store._migrate()
+    finally:
+        store.close()
+    assert _ledger(path) == [*ledger, last + 1]
+    after = _schema(path)
+    assert [row for row in after if row not in schema] == [
+        ("table", "a", "CREATE TABLE a (x)")
+    ]
+    assert all(row in after for row in schema)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT x FROM a").fetchall() == [(1,)]
+
+
 def test_blocked_migration_does_not_delay_an_unrelated_database(tmp_path):
     blocked, current = tmp_path / "blocked.db", tmp_path / "unrelated.db"
     _migrate_runtime_file(current)
-    sqlite3.connect(blocked).close()
+    _seed_ledger(blocked)
     writer = _hold_writer(blocked)
-    outcome = []
+    entered, outcome = threading.Event(), []
+
+    def trace(statement):
+        if statement == "BEGIN IMMEDIATE":
+            entered.set()
+
     worker = threading.Thread(
-        target=lambda: outcome.append(_migrate_runtime_file(blocked, timeout=10))
+        target=lambda: outcome.append(
+            _migrate_runtime_file(blocked, timeout=10, trace=trace)
+        )
     )
     try:
         worker.start()
-        time.sleep(0.2)
-        started = time.monotonic()
+        assert entered.wait(timeout=5)
         assert _migrate_runtime_file(current, timeout=0.02).applied_versions == ()
-        assert time.monotonic() - started < 1
+        assert worker.is_alive() and not outcome
     finally:
         writer.rollback()
         writer.close()
@@ -181,16 +229,37 @@ def test_blocked_migration_does_not_delay_an_unrelated_database(tmp_path):
 
 def test_pending_migration_keeps_the_connection_timeout_and_error(tmp_path):
     path = tmp_path / "locked.db"
-    sqlite3.connect(path).close()
+    seeded = _seed_ledger(path)
+    statements = []
     writer = _hold_writer(path)
-    started = time.monotonic()
     try:
-        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
-            _migrate_runtime_file(path, timeout=0.05)
+        started = time.monotonic()
+        with pytest.raises(MigrationError, match="database is locked") as raised:
+            _migrate_runtime_file(path, timeout=0.2, trace=statements.append)
+        elapsed = time.monotonic() - started
     finally:
         writer.rollback()
         writer.close()
-    assert time.monotonic() - started < 5
+    assert "BEGIN IMMEDIATE" in statements
+    assert isinstance(raised.value.__cause__, sqlite3.OperationalError)
+    assert "database is locked" in str(raised.value.__cause__)
+    assert 0.15 <= elapsed < 5
+    assert _ledger(path) == seeded
+
+
+def test_ledger_creation_under_a_writer_keeps_the_connection_error(tmp_path):
+    path = tmp_path / "empty.db"
+    sqlite3.connect(path).close()
+    statements = []
+    writer = _hold_writer(path)
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            _migrate_runtime_file(path, timeout=0.05, trace=statements.append)
+    finally:
+        writer.rollback()
+        writer.close()
+    assert "CREATE TABLE IF NOT EXISTS migrations" in statements[-1]
+    assert "BEGIN IMMEDIATE" not in statements
 
 
 def _stale_once(real, stale):

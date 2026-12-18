@@ -11,12 +11,14 @@ This file tracks package-facing release notes for `openminion`.
   longer fail with `UNIQUE constraint failed: migrations.version`,
   `duplicate column name` or `table already exists`: a pending migration or
   missing session column is checked again inside its own write transaction,
-  and is skipped when another starter applied it (Refs #1223). A current
-  database is still read without a write transaction. No lock or retry is
-  added. Runtimes built together in one process can still fail later, in the
-  module Alembic upgrades, which share Alembic's process-wide context; and
-  switching a new file to WAL can still fail with `database is locked` when
-  several starters open it at once. Both steps are unchanged.
+  and is skipped when another starter applied it (Refs #1223). A pending
+  migration now takes the database write lock (`BEGIN IMMEDIATE`) before
+  that check; a current database is still read without a write transaction.
+  No process-wide lock or retry is added. Runtimes built together in one
+  process can still fail later, in the module Alembic upgrades, which share
+  Alembic's process-wide context; and switching a new file to WAL can still
+  fail with `database is locked` when several starters open it at once. Both
+  steps are unchanged.
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`

@@ -56,15 +56,6 @@ def _recheck_column(
         )
 
 
-def _migration_applied(record_store: RecordStore, version: int) -> bool:
-    """Read one ledger entry; inside a write transaction it is current."""
-    return bool(
-        record_store.query_dicts(
-            "SELECT 1 FROM migrations WHERE version = ?", (version,)
-        )
-    )
-
-
 BOOTSTRAP_SCHEMA: tuple[str, ...] = (
     """
     CREATE TABLE IF NOT EXISTS sessions (

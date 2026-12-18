@@ -29,7 +29,7 @@ from .base import SessionStore
 from .component_wiring import build_store_components
 from .context import RunStore
 from .migrations import MIGRATIONS, list_migrations
-from .schema import _ensure_store_column, _migration_applied, _recheck_column
+from .schema import _ensure_store_column, _recheck_column
 from .slices import (
     SliceLimits as SliceLimits,
     normalize_slice_limits,
@@ -549,7 +549,10 @@ class SQLiteSessionStore(SessionStore):
                 if migration.version in applied:
                     continue
                 with self._record_store.transaction():
-                    if _migration_applied(self._record_store, migration.version):
+                    if self._record_store.query_dicts(
+                        "SELECT 1 FROM migrations WHERE version = ?",
+                        (migration.version,),
+                    ):
                         continue  # applied by another store while this one waited
                     for statement in migration.statements:
                         self._record_store.execute_count(statement)
