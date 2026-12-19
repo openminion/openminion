@@ -146,6 +146,26 @@ surfaces and start a later turn when appropriate. Active turn handles, queued
 input, and SSE reattachment are process-local. Never automatically replay an
 external write whose outcome is uncertain.
 
+## Acceptance checks
+
+Keep the SDK turn result, waiting or clarification state, execution counts,
+and application acceptance separate. A successful turn does not by itself
+verify a durable effect, and a positive tool call count does not prove that
+the intended write landed.
+
+When a stage is expected to create a durable effect, define its acceptance
+check before running it. For example, a record stage may expect one stored
+record whose content names the triaged item. After the turn, read the store
+back and compare the returned record with that expectation. Report the stage
+successful only when the intended artifact or store state and the task result
+both match.
+
+A conversational answer or clarification can legitimately execute no tools.
+Keep that outcome in its waiting or answered state, but do not mark a durable
+record stage complete until its acceptance check passes. Zero tool calls is
+not a universal failure rule, and no generic tool count threshold replaces
+the task specific check.
+
 ## Python and HTTP outcomes
 
 The Python surfaces and HTTP surface carry the same meanings in different
