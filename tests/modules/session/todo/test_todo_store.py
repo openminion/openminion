@@ -268,6 +268,32 @@ class TestFileTodoStore:
         assert plan is not None
         assert plan.items[0].status == STATUS_TODO
 
+    def test_lru_order_survives_reopen_after_mutation_touch(self, tmp_path) -> None:
+        path = tmp_path / "todo.json"
+        store = FileTodoStore(path, max_sessions=2)
+        store.set_plan("sess-a", ["a"])
+        store.set_plan("sess-b", ["b"])
+        store.update_item_status("sess-a", 0, STATUS_DONE)  # sess-a MRU
+
+        reopened = FileTodoStore(path, max_sessions=2)
+        reopened.set_plan("sess-c", ["c"])
+
+        assert reopened.get_plan("sess-a") is not None
+        assert reopened.get_plan("sess-b") is None
+
+    def test_lru_order_survives_reopen_after_read_touch(self, tmp_path) -> None:
+        path = tmp_path / "todo.json"
+        store = FileTodoStore(path, max_sessions=2)
+        store.set_plan("sess-a", ["a"])
+        store.set_plan("sess-b", ["b"])
+        assert store.get_plan("sess-a") is not None  # sess-a MRU via read
+
+        reopened = FileTodoStore(path, max_sessions=2)
+        reopened.set_plan("sess-c", ["c"])
+
+        assert reopened.get_plan("sess-a") is not None
+        assert reopened.get_plan("sess-b") is None
+
     def test_default_path_uses_data_root(self, tmp_path) -> None:
         path = resolve_default_todo_store_path(
             home_root=tmp_path / "home",
