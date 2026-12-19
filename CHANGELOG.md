@@ -26,6 +26,8 @@ This file tracks package-facing release notes for `openminion`.
   ownership when deletion fails; no live-provider qualification is implied.
 - Turn-cost reports include failed-response usage and supported token aliases,
   preserving unknowns and excluding matched status-only failure receipts.
+- `file.search` now reports `truncated` when it skips a text file over its
+  200,000-byte read limit, and still searches later eligible files (Refs #1284).
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
 
