@@ -222,6 +222,15 @@ class FileTodoStore(InMemoryTodoStore):
         self._save()
         return item
 
+    def get_plan(self, session_id: str) -> Todo | None:
+        with self._lock:
+            was_mru = bool(self._todos) and next(reversed(self._todos)) == session_id
+        todo = super().get_plan(session_id)
+        if todo is not None and not was_mru:
+            # Persist the LRU touch so eviction order survives reopen.
+            self._save()
+        return todo
+
     def clear_plan(self, session_id: str) -> None:
         super().clear_plan(session_id)
         self._save()
@@ -258,7 +267,7 @@ class FileTodoStore(InMemoryTodoStore):
         self._path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self._path.with_suffix(f"{self._path.suffix}.tmp")
         tmp_path.write_text(
-            json.dumps(payload, sort_keys=True, separators=(",", ":")),
+            json.dumps(payload, separators=(",", ":")),
             encoding="utf-8",
         )
         tmp_path.replace(self._path)
