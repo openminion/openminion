@@ -324,3 +324,130 @@ def test_retention_hold_readd_after_release_reactivates_hold() -> None:
         )
     )
     assert plan.candidates[0].blockers == ("retention_hold",)
+
+
+def _hold_rows(store, session_id: str) -> list[dict]:
+    return store._record_store.query_rows(
+        "session_retention_holds", where={"session_id": session_id}
+    )
+
+
+def _fail_append_event(store, monkeypatch) -> None:
+    def fail(*args, **kwargs) -> str:
+        raise RuntimeError("append_event unavailable")
+
+    monkeypatch.setattr(store, "append_event", fail)
+
+
+def test_retention_hold_direct_release_then_readd(tmp_path) -> None:
+    store = _store(tmp_path / "sessions.db")
+    sid = store.create_session(session_id="retention-hold-direct-readd")
+    service = SessionRetentionService(store)
+
+    hold_id = service.add_hold(session_id=sid, reason="legal")
+    assert service.release_hold(hold_id) is True
+    assert service.add_hold(session_id=sid, reason="legal") == hold_id
+
+    rows = _hold_rows(store, sid)
+    assert len(rows) == 1
+    assert rows[0]["released_at"] is None
+    assert len(store.get_events(sid, types=["session.retention.hold_added"])) == 2
+    assert len(store.get_events(sid, types=["session.retention.hold_released"])) == 1
+
+
+def test_retention_hold_unknown_release_is_false(tmp_path) -> None:
+    store = _store(tmp_path / "sessions.db")
+    sid = store.create_session(session_id="retention-hold-unknown")
+    service = SessionRetentionService(store)
+    hold_id = service.add_hold(session_id=sid, reason="legal")
+
+    assert service.release_hold("hold-unknown") is False
+    assert _hold_rows(store, sid)[0]["released_at"] is None
+    assert store.get_events(sid, types=["session.retention.hold_released"]) == []
+    assert service.release_hold(hold_id) is True
+
+
+def test_retention_hold_readd_event_failure_rolls_back(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path / "sessions.db")
+    sid = store.create_session(session_id="retention-hold-readd-failure")
+    service = SessionRetentionService(store)
+    hold_id = service.add_hold(session_id=sid, reason="legal")
+    assert service.release_hold(hold_id) is True
+
+    _fail_append_event(store, monkeypatch)
+    with pytest.raises(RuntimeError, match="append_event unavailable"):
+        service.add_hold(session_id=sid, reason="legal")
+    monkeypatch.undo()
+
+    assert _hold_rows(store, sid)[0]["released_at"] is not None
+    assert len(store.get_events(sid, types=["session.retention.hold_added"])) == 1
+
+    assert service.add_hold(session_id=sid, reason="legal") == hold_id
+    assert _hold_rows(store, sid)[0]["released_at"] is None
+    assert len(store.get_events(sid, types=["session.retention.hold_added"])) == 2
+
+
+def test_retention_hold_add_event_failure_rolls_back(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path / "sessions.db")
+    sid = store.create_session(session_id="retention-hold-add-failure")
+    service = SessionRetentionService(store)
+
+    _fail_append_event(store, monkeypatch)
+    with pytest.raises(RuntimeError, match="append_event unavailable"):
+        service.add_hold(session_id=sid, reason="legal")
+    monkeypatch.undo()
+
+    assert _hold_rows(store, sid) == []
+    assert store.get_events(sid, types=["session.retention.hold_added"]) == []
+
+    hold_id = service.add_hold(session_id=sid, reason="legal")
+    assert _hold_rows(store, sid)[0]["hold_id"] == hold_id
+    assert len(store.get_events(sid, types=["session.retention.hold_added"])) == 1
+
+
+def test_retention_hold_release_event_failure_rolls_back(tmp_path, monkeypatch) -> None:
+    store = _store(tmp_path / "sessions.db")
+    sid = store.create_session(session_id="retention-hold-release-failure")
+    service = SessionRetentionService(store)
+    hold_id = service.add_hold(session_id=sid, reason="legal")
+
+    _fail_append_event(store, monkeypatch)
+    with pytest.raises(RuntimeError, match="append_event unavailable"):
+        service.release_hold(hold_id)
+    monkeypatch.undo()
+
+    assert _hold_rows(store, sid)[0]["released_at"] is None
+    assert store.get_events(sid, types=["session.retention.hold_released"]) == []
+
+    assert service.release_hold(hold_id) is True
+    assert _hold_rows(store, sid)[0]["released_at"] is not None
+    assert len(store.get_events(sid, types=["session.retention.hold_released"])) == 1
+    assert service.release_hold(hold_id) is False
+    assert len(store.get_events(sid, types=["session.retention.hold_released"])) == 1
+
+
+def test_retention_hold_readd_survives_reopen_and_blocks_purge(tmp_path) -> None:
+    database_path = tmp_path / "sessions.db"
+    store = _store(database_path)
+    sid = store.create_session(session_id="retention-hold-reopen")
+    service = SessionRetentionService(store)
+    hold_id = service.add_hold(session_id=sid, reason="legal")
+    assert service.release_hold(hold_id) is True
+    assert service.add_hold(session_id=sid, reason="legal") == hold_id
+    store.close()
+
+    reopened = _store(database_path)
+    reopened_service = SessionRetentionService(reopened)
+    assert _hold_rows(reopened, sid)[0]["released_at"] is None
+    reopened._record_store.update_rows(
+        "sessions", {"session_id": sid}, {"updated_at": _old(), "status": "closed"}
+    )
+    plan = reopened_service.dry_run(
+        policy=SessionRetentionPolicy(
+            inactivity_ttl_seconds=1, closed_retention_seconds=1
+        )
+    )
+    assert plan.candidates[0].blockers == ("retention_hold",)
+    with pytest.raises(SessionRetentionBlockedError):
+        reopened_service.purge(plan)
+    assert reopened.get_session(sid) is not None
