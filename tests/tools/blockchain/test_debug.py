@@ -372,9 +372,10 @@ def _node_error(code: Any) -> Web3RPCError:
     )
 
 
-def test_debug_preserves_node_error_code_without_provider_text() -> None:
+@pytest.mark.parametrize("code", [-(2**31), -32000, 0, 2**31 - 1])
+def test_debug_preserves_node_error_code_without_provider_text(code: int) -> None:
     client = _Web3()
-    client.eth.call_error = _node_error(-32000)
+    client.eth.call_error = _node_error(code)
 
     result = debug_blockchain(
         {
@@ -391,7 +392,7 @@ def test_debug_preserves_node_error_code_without_provider_text() -> None:
     assert result["error"]["code"] == "RPC_UNAVAILABLE"
     assert result["error"]["details"] == {
         "operation": "simulate",
-        "rpc_error_code": -32000,
+        "rpc_error_code": code,
     }
     assert "private provider text" not in str(result)
 
@@ -402,6 +403,7 @@ def test_debug_preserves_node_error_code_without_provider_text() -> None:
         Web3RPCError("private provider text"),
         _node_error("-32000"),
         _node_error(True),
+        _node_error(-(2**31) - 1),
         _node_error(2**31),
     ],
 )

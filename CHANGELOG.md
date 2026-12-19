@@ -29,9 +29,12 @@ This file tracks package-facing release notes for `openminion`.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
 - `blockchain.debug` `simulate_call` keeps a signed 32-bit JSON-RPC error code
-  returned by the node as `rpc_error_code` in `RPC_UNAVAILABLE` details, so a
-  node answer is distinguishable from a transport failure. The error code,
-  message and transport-failure details are unchanged (Refs #1229).
+  returned by the node as `rpc_error_code` in `RPC_UNAVAILABLE` details. Its
+  presence means the node answered; its absence does not prove a transport
+  failure. The error code, message and details without the field are
+  unchanged. Strict validators of the earlier details shape, including an
+  older `DEBUG_RESULT_ADAPTER`, must accept the optional key before upgrading
+  (Refs #1229).
 
 ## Current package line - 2026-12-14
 

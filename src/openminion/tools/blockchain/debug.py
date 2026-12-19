@@ -97,14 +97,6 @@ def _debug_block_identity(
     return str(int(block["number"])), web3_hex_data(block["hash"]).lower()
 
 
-def _rpc_error_code(rpc_response: Any) -> int | None:
-    error = rpc_response.get("error") if isinstance(rpc_response, Mapping) else None
-    code = error.get("code") if isinstance(error, Mapping) else None
-    if type(code) is int and -(2**31) <= code < 2**31:
-        return code
-    return None
-
-
 def _simulate(request: Any, client: Any, chain_id: int) -> dict[str, Any]:
     from eth_abi.exceptions import DecodingError
     from web3.exceptions import ContractLogicError, Web3Exception, Web3RPCError
@@ -152,9 +144,11 @@ def _simulate(request: Any, client: Any, chain_id: int) -> dict[str, Any]:
         )
     except Web3RPCError as exc:
         details: dict[str, Any] = {"operation": "simulate"}
-        rpc_error_code = _rpc_error_code(exc.rpc_response)
-        if rpc_error_code is not None:
-            details["rpc_error_code"] = rpc_error_code
+        response = exc.rpc_response
+        error = response.get("error") if isinstance(response, Mapping) else None
+        code = error.get("code") if isinstance(error, Mapping) else None
+        if type(code) is int and -(2**31) <= code < 2**31:
+            details["rpc_error_code"] = code
         return _error("RPC_UNAVAILABLE", "Blockchain RPC operation failed.", details)
     except (OSError, ValueError, Web3Exception):
         return _error(
