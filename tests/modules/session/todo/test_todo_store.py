@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import json
+import threading
+from pathlib import Path
+
 import pytest
 
 from openminion.modules.session.todo import (
@@ -31,6 +35,10 @@ class _FakeClock:
 
     def advance(self, seconds: float = 1.0) -> None:
         self._t += seconds
+
+
+def _persisted_session_order(path: Path) -> list[str]:
+    return list(json.loads(path.read_text(encoding="utf-8"))["sessions"])
 
 
 class TestRoundTrip:
@@ -267,6 +275,127 @@ class TestFileTodoStore:
 
         assert plan is not None
         assert plan.items[0].status == STATUS_TODO
+
+    def test_lru_order_survives_reopen_after_mutation_touch(self, tmp_path) -> None:
+        path = tmp_path / "todo.json"
+        store = FileTodoStore(path, max_sessions=2)
+        store.set_plan("sess-a", ["a"])
+        store.set_plan("sess-b", ["b"])
+        store.update_item_status("sess-a", 0, STATUS_DONE)
+
+        reopened = FileTodoStore(path, max_sessions=2)
+        reopened.set_plan("sess-c", ["c"])
+
+        assert reopened.get_plan("sess-a") is not None
+        assert reopened.get_plan("sess-b") is None
+
+    def test_lru_order_survives_reopen_after_read_touch(self, tmp_path) -> None:
+        path = tmp_path / "todo.json"
+        store = FileTodoStore(path, max_sessions=2)
+        store.set_plan("sess-a", ["a"])
+        store.set_plan("sess-b", ["b"])
+        assert store.get_plan("sess-a") is not None
+
+        reopened = FileTodoStore(path, max_sessions=2)
+        reopened.set_plan("sess-c", ["c"])
+
+        assert reopened.get_plan("sess-a") is not None
+        assert reopened.get_plan("sess-b") is None
+
+    def test_concurrent_read_touches_persist_in_serialized_order(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        path = tmp_path / "todo.json"
+        store = FileTodoStore(path, max_sessions=2)
+        store.set_plan("sess-a", ["a"])
+        store.set_plan("sess-b", ["b"])
+        save_entered = threading.Event()
+        release_save = threading.Event()
+        real_write_text = Path.write_text
+        blocked = []
+
+        def blocking_write_text(self, *args, **kwargs):
+            if not blocked:
+                blocked.append(True)
+                save_entered.set()
+                assert release_save.wait(timeout=5)
+            return real_write_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", blocking_write_text)
+        reader_b_done = threading.Event()
+
+        def read_b() -> None:
+            store.get_plan("sess-b")
+            reader_b_done.set()
+
+        reader_a = threading.Thread(target=store.get_plan, args=("sess-a",))
+        reader_b = threading.Thread(target=read_b)
+        reader_a.start()
+        assert save_entered.wait(timeout=5)
+        reader_b.start()
+        try:
+            assert not reader_b_done.wait(timeout=0.5)
+        finally:
+            release_save.set()
+        reader_a.join(timeout=5)
+        reader_b.join(timeout=5)
+        assert not reader_a.is_alive()
+        assert not reader_b.is_alive()
+
+        assert _persisted_session_order(path) == ["sess-a", "sess-b"]
+        reopened = FileTodoStore(path, max_sessions=2)
+        reopened.set_plan("sess-c", ["c"])
+        assert reopened.get_plan("sess-b") is not None
+        assert reopened.get_plan("sess-a") is None
+
+    def test_failed_read_touch_save_is_retried_on_next_read(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        path = tmp_path / "todo.json"
+        store = FileTodoStore(path, max_sessions=2)
+        store.set_plan("sess-a", ["a"])
+        store.set_plan("sess-b", ["b"])
+        real_write_text = Path.write_text
+        failures = [OSError("disk full")]
+
+        def failing_write_text(self, *args, **kwargs):
+            if failures:
+                raise failures.pop()
+            return real_write_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", failing_write_text)
+        with pytest.raises(OSError, match="disk full"):
+            store.get_plan("sess-a")
+        assert _persisted_session_order(path) == ["sess-a", "sess-b"]
+        assert store.get_plan("sess-missing") is None
+        assert _persisted_session_order(path) == ["sess-a", "sess-b"]
+
+        assert store.get_plan("sess-a") is not None
+
+        assert _persisted_session_order(path) == ["sess-b", "sess-a"]
+        reopened = FileTodoStore(path, max_sessions=2)
+        reopened.set_plan("sess-c", ["c"])
+        assert reopened.get_plan("sess-a") is not None
+        assert reopened.get_plan("sess-b") is None
+
+    def test_missing_and_mru_reads_do_not_write(self, tmp_path, monkeypatch) -> None:
+        path = tmp_path / "todo.json"
+        store = FileTodoStore(path, max_sessions=2)
+        store.set_plan("sess-a", ["a"])
+        store.set_plan("sess-b", ["b"])
+        real_write_text = Path.write_text
+        writes = []
+
+        def counting_write_text(self, *args, **kwargs):
+            writes.append(self)
+            return real_write_text(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "write_text", counting_write_text)
+
+        assert store.get_plan("sess-missing") is None
+        assert store.get_plan("sess-b") is not None
+        assert writes == []
+        assert _persisted_session_order(path) == ["sess-a", "sess-b"]
 
     def test_default_path_uses_data_root(self, tmp_path) -> None:
         path = resolve_default_todo_store_path(
