@@ -11,6 +11,7 @@ from typing import Any, Callable
 from openminion.base.constants import STATE_KEY_WORKING
 from openminion.modules.session.interfaces import SESSION_RETENTION_PLAN_VERSION
 from openminion.modules.storage.constants import SESSION_RETENTION_HOLD_VERSION
+from openminion.modules.storage.record_store import RecordStore
 
 
 class SessionRetentionError(RuntimeError):
@@ -93,45 +94,60 @@ class SessionRetentionService:
     ) -> str:
         hold_id = f"hold-{hashlib.sha256(f'{session_id}:{reason}:{actor_id}'.encode()).hexdigest()[:16]}"
         now = _to_iso(_utc_now())
-        self._record_store.insert(
-            "session_retention_holds",
-            {
-                "hold_id": hold_id,
-                "session_id": session_id,
-                "reason": reason,
-                "actor_id": actor_id,
-                "created_at": now,
-                "released_at": None,
-                "schema_version": SESSION_RETENTION_HOLD_VERSION,
-            },
-        )
-        self.store.append_event(
-            session_id,
-            event_type="session.retention.hold_added",
-            payload={"hold_id": hold_id, "reason": reason},
-            actor_type="system",
-        )
+        record_store: RecordStore = self._record_store
+        with record_store.transaction():
+            existing = record_store.query_rows(
+                "session_retention_holds", where={"hold_id": hold_id}, limit=1
+            )
+            if existing and existing[0]["released_at"] is None:
+                return hold_id
+            if existing:
+                record_store.update_rows(
+                    "session_retention_holds",
+                    {"hold_id": hold_id},
+                    {"created_at": now, "released_at": None},
+                )
+            else:
+                record_store.insert(
+                    "session_retention_holds",
+                    {
+                        "hold_id": hold_id,
+                        "session_id": session_id,
+                        "reason": reason,
+                        "actor_id": actor_id,
+                        "created_at": now,
+                        "released_at": None,
+                        "schema_version": SESSION_RETENTION_HOLD_VERSION,
+                    },
+                )
+            self.store.append_event(
+                session_id,
+                event_type="session.retention.hold_added",
+                payload={"hold_id": hold_id, "reason": reason},
+                actor_type="system",
+            )
         return hold_id
 
     def release_hold(self, hold_id: str) -> bool:
-        rows = self._record_store.query_rows(
-            "session_retention_holds", where={"hold_id": hold_id}, limit=1
-        )
-        if not rows:
-            return False
-        changed = self._record_store.update_rows(
-            "session_retention_holds",
-            {"hold_id": hold_id},
-            {"released_at": _to_iso(_utc_now())},
-        )
-        session_id = str(rows[0]["session_id"])
-        self.store.append_event(
-            session_id,
-            event_type="session.retention.hold_released",
-            payload={"hold_id": hold_id},
-            actor_type="system",
-        )
-        return changed > 0
+        with self._record_store.transaction():
+            rows = self._record_store.query_rows(
+                "session_retention_holds", where={"hold_id": hold_id}, limit=1
+            )
+            if not rows or rows[0]["released_at"] is not None:
+                return False
+            changed = self._record_store.update_rows(
+                "session_retention_holds",
+                {"hold_id": hold_id},
+                {"released_at": _to_iso(_utc_now())},
+            )
+            session_id = str(rows[0]["session_id"])
+            self.store.append_event(
+                session_id,
+                event_type="session.retention.hold_released",
+                payload={"hold_id": hold_id},
+                actor_type="system",
+            )
+            return changed > 0
 
     def dry_run(
         self,
