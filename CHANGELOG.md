@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Session retention holds can be re-added after release, and adding an
+  already-active hold is idempotent instead of raising a raw database
+  integrity error (Refs #1301).
 - File-backed session todo plans now persist LRU order across reopen,
   including read touches; a failed read-touch save is retried on the next
   read of that session instead of leaving the persisted order stale

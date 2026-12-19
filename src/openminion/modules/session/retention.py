@@ -93,18 +93,30 @@ class SessionRetentionService:
     ) -> str:
         hold_id = f"hold-{hashlib.sha256(f'{session_id}:{reason}:{actor_id}'.encode()).hexdigest()[:16]}"
         now = _to_iso(_utc_now())
-        self._record_store.insert(
-            "session_retention_holds",
-            {
-                "hold_id": hold_id,
-                "session_id": session_id,
-                "reason": reason,
-                "actor_id": actor_id,
-                "created_at": now,
-                "released_at": None,
-                "schema_version": SESSION_RETENTION_HOLD_VERSION,
-            },
+        existing = self._record_store.query_rows(
+            "session_retention_holds", where={"hold_id": hold_id}, limit=1
         )
+        if existing and existing[0]["released_at"] is None:
+            return hold_id
+        if existing:
+            self._record_store.update_rows(
+                "session_retention_holds",
+                {"hold_id": hold_id},
+                {"created_at": now, "released_at": None},
+            )
+        else:
+            self._record_store.insert(
+                "session_retention_holds",
+                {
+                    "hold_id": hold_id,
+                    "session_id": session_id,
+                    "reason": reason,
+                    "actor_id": actor_id,
+                    "created_at": now,
+                    "released_at": None,
+                    "schema_version": SESSION_RETENTION_HOLD_VERSION,
+                },
+            )
         self.store.append_event(
             session_id,
             event_type="session.retention.hold_added",
@@ -117,7 +129,7 @@ class SessionRetentionService:
         rows = self._record_store.query_rows(
             "session_retention_holds", where={"hold_id": hold_id}, limit=1
         )
-        if not rows:
+        if not rows or rows[0]["released_at"] is not None:
             return False
         changed = self._record_store.update_rows(
             "session_retention_holds",
