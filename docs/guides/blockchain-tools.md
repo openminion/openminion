@@ -175,6 +175,20 @@ Debug requests and responses are limited to 65,536 serialized bytes. Event
 decoding is limited to 100 matching events from the named receipt. Results are
 rejected when a limit is exceeded; they are not silently truncated.
 
+When the node answers a `simulate_call` with a JSON-RPC error that is not a
+revert, the `RPC_UNAVAILABLE` details carry the node's error code as
+`rpc_error_code` when it is a signed 32-bit integer. The field's presence
+means the node answered. Its absence does not prove a transport failure: a
+node answer with a missing or unusable code also omits it. The node's message
+text is not returned, and the tool does not retry or change the requested
+block.
+
+Compatibility: `rpc_error_code` is a new optional key in `RPC_UNAVAILABLE`
+details for `simulate_call`. A consumer that validates those details as exactly
+`{"operation"}` rejects results that carry it and must accept the optional
+integer before upgrading. The `DEBUG_RESULT_ADAPTER` of an earlier release is
+such a validator.
+
 ## Build a local transaction flow
 
 On Anvil or another disposable local EVM chain, the five tools can be composed
