@@ -7,6 +7,8 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Documented that `context.identity_budget.total_tokens` is constrained by the
+  purpose's identity cap and does not keep longer instructions whole (Refs #1272).
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`

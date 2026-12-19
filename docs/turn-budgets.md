@@ -14,6 +14,7 @@ of another.
 | General adaptive loop | `24` iterations, `64` tool calls | Loop execution bounds; adaptive extensions and other strategies have their own policies. |
 | `security.tool_policy.max_calls_per_run` | `160` | Runtime tool-call bound, separate from the adaptive loop's bound. |
 | `runtime.session_context_token_budget` | `0` | Disable this optional additional session-context cap; purpose-specific pack and bucket budgets still apply. |
+| `context.identity_budget.total_tokens` | Unset; the purpose's identity cap applies | Budget for the agent identity text in a context pack. It is constrained by the identity cap of the request's purpose (`160` tokens for decide, `220` for plan, `180` for act): a higher value does not raise that cap. It can change how the cap is divided between identity sections, so it does not guarantee that longer instructions are kept whole. |
 | `runtime.tool_schema_shortlisting_enabled` | Unset; brain default `false` | Controls the optional preliminary schema-selection call in eligible adaptive paths. It does not disable exact-name tool discovery. |
 
 Agent/profile overrides can change the effective limits. Inspect the actual
