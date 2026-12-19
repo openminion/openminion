@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- File-backed session todo plans now persist LRU order across reopen,
+  including read touches; a failed read-touch save is retried on the next
+  read of that session instead of leaving the persisted order stale
+  (Refs #1299).
+
 - SQLite runtime migrations recheck a pending version after acquiring the
   database write transaction, avoiding duplicate schema or ledger writes by
   competing connections. Each migration keeps its own commit and failure
