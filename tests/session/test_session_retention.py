@@ -292,3 +292,35 @@ def test_retention_purge_supports_explicitly_disabled_artifacts(tmp_path) -> Non
     service.purge(plan)
 
     assert store.get_session(sid) is None
+
+
+def test_retention_hold_readd_after_release_reactivates_hold() -> None:
+    store = _store(":memory:")
+    sid = store.create_session(session_id="retention-hold-lifecycle")
+    service = SessionRetentionService(store)
+
+    hold_id = service.add_hold(session_id=sid, reason="legal")
+    assert service.add_hold(session_id=sid, reason="legal") == hold_id
+    assert service.release_hold(hold_id) is True
+    assert service.release_hold(hold_id) is False
+    assert service.add_hold(session_id=sid, reason="legal") == hold_id
+
+    rows = store._record_store.query_rows(
+        "session_retention_holds", where={"session_id": sid}
+    )
+    assert len(rows) == 1
+    assert rows[0]["released_at"] is None
+    added = store.get_events(sid, types=["session.retention.hold_added"])
+    released = store.get_events(sid, types=["session.retention.hold_released"])
+    assert len(added) == 2
+    assert len(released) == 1
+
+    store._record_store.update_rows(
+        "sessions", {"session_id": sid}, {"updated_at": _old(), "status": "closed"}
+    )
+    plan = service.dry_run(
+        policy=SessionRetentionPolicy(
+            inactivity_ttl_seconds=1, closed_retention_seconds=1
+        )
+    )
+    assert plan.candidates[0].blockers == ("retention_hold",)
