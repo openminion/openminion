@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `utility.calculate_expression` now maps float-overflowing numeric literals and binary
+  operations (`OverflowError`) to `ToolRuntimeError("INVALID_ARGUMENT", "Expression result is out of bounds")`
+  and applies the shared finite and `UTILITY_MAX_ABS_VALUE` (`10**12`) result guard to bare
+  literals and unary expressions as well as binary operations, while preserving exact
+  `±10**12` boundary values and scaled intermediate operands whose final result stays
+  within bounds (Refs #819).
+
 - `openminion export security-review --review-ref` prints a saved review as
   Markdown with decisions, suggested fixes and verification criteria.
 
