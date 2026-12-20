@@ -1,11 +1,14 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-16
+Last updated: 2026-12-20
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- `openminion export security-review --review-ref` prints a saved review as
+  Markdown with decisions, suggested fixes and verification criteria.
 
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
