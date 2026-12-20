@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- File-backed session todo plans now persist LRU order across reopen,
+  including read touches; a failed read-touch save is retried on the next
+  read of that session instead of leaving the persisted order stale
+  (Refs #1299).
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`

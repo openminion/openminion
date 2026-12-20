@@ -190,6 +190,7 @@ class FileTodoStore(InMemoryTodoStore):
             max_items_per_plan=max_items_per_plan,
             clock=clock,
         )
+        self._order_dirty = False
         self._load()
 
     @property
@@ -222,6 +223,18 @@ class FileTodoStore(InMemoryTodoStore):
         self._save()
         return item
 
+    def get_plan(self, session_id: str) -> Todo | None:
+        with self._lock:
+            todo = self._todos.get(session_id)
+            if todo is None:
+                return None
+            if next(reversed(self._todos)) != session_id:
+                self._todos.move_to_end(session_id)
+                self._order_dirty = True
+            if self._order_dirty:
+                self._save_locked()
+            return todo
+
     def clear_plan(self, session_id: str) -> None:
         super().clear_plan(session_id)
         self._save()
@@ -248,20 +261,28 @@ class FileTodoStore(InMemoryTodoStore):
 
     def _save(self) -> None:
         with self._lock:
-            payload = {
-                "version": 1,
-                "sessions": {
-                    session_id: _todo_to_payload(todo)
-                    for session_id, todo in self._todos.items()
-                },
-            }
-        self._path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self._path.with_suffix(f"{self._path.suffix}.tmp")
-        tmp_path.write_text(
-            json.dumps(payload, sort_keys=True, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        tmp_path.replace(self._path)
+            self._save_locked()
+
+    def _save_locked(self) -> None:
+        payload = {
+            "version": 1,
+            "sessions": {
+                session_id: _todo_to_payload(todo)
+                for session_id, todo in self._todos.items()
+            },
+        }
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self._path.with_suffix(f"{self._path.suffix}.tmp")
+            tmp_path.write_text(
+                json.dumps(payload, separators=(",", ":")),
+                encoding="utf-8",
+            )
+            tmp_path.replace(self._path)
+        except OSError:
+            self._order_dirty = True
+            raise
+        self._order_dirty = False
 
 
 def resolve_default_todo_store_path(
