@@ -323,13 +323,20 @@ class TestFileTodoStore:
 
         monkeypatch.setattr(Path, "write_text", blocking_write_text)
         reader_b_done = threading.Event()
+        results: dict[str, Todo | None] = {}
+        errors: list[BaseException] = []
 
-        def read_b() -> None:
-            store.get_plan("sess-b")
-            reader_b_done.set()
+        def read(session_id: str) -> None:
+            try:
+                results[session_id] = store.get_plan(session_id)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+            finally:
+                if session_id == "sess-b":
+                    reader_b_done.set()
 
-        reader_a = threading.Thread(target=store.get_plan, args=("sess-a",))
-        reader_b = threading.Thread(target=read_b)
+        reader_a = threading.Thread(target=read, args=("sess-a",))
+        reader_b = threading.Thread(target=read, args=("sess-b",))
         reader_a.start()
         assert save_entered.wait(timeout=5)
         reader_b.start()
@@ -341,6 +348,13 @@ class TestFileTodoStore:
         reader_b.join(timeout=5)
         assert not reader_a.is_alive()
         assert not reader_b.is_alive()
+        assert not errors, errors
+        plan_a = results["sess-a"]
+        plan_b = results["sess-b"]
+        assert plan_a is not None
+        assert plan_b is not None
+        assert [item.text for item in plan_a.items] == ["a"]
+        assert [item.text for item in plan_b.items] == ["b"]
 
         assert _persisted_session_order(path) == ["sess-a", "sess-b"]
         reopened = FileTodoStore(path, max_sessions=2)
