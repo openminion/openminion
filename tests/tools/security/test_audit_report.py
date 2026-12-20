@@ -10,7 +10,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from openminion.base.config import OpenMinionConfig
 from openminion.base.config.env import EnvironmentConfig
+from openminion.modules.artifact.config import from_base_config
 from openminion.modules.artifact.control import ArtifactCtl
 from openminion.modules.brain.adapters.tool.runtime import ToolAdapter
 from openminion.modules.brain.loop.tools.messages import action_result_to_tool_message
@@ -38,7 +40,6 @@ from openminion.tools.security.schemas import (
     SecurityFinding,
     SecurityScanResult,
 )
-from tests.artifact.utils import make_config
 
 _GIT = shutil.which("git")
 _CHECK_TO_TOOL = {
@@ -82,7 +83,11 @@ def audit_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     data_root = tmp_path / "cas"
     monkeypatch.setenv("OPENMINION_HOME", str(home_root))
     monkeypatch.setenv("OPENMINION_DATA_ROOT", str(data_root))
-    ctl = ArtifactCtl(make_config(data_root))
+    ctl = ArtifactCtl(
+        from_base_config(
+            base_config=OpenMinionConfig(), home_root=home_root, data_root=data_root
+        )
+    )
     ctx = RuntimeContext(
         policy=Policy(raw={"workspace_root": str(workspace)}),
         workspace=workspace,

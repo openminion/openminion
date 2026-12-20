@@ -1,5 +1,6 @@
 """Publish independent decisions over immutable source-security reports."""
 
+import re
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
@@ -7,7 +8,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from pydantic import ValidationError
 
-from openminion.base.redaction import redact_mapping
+from openminion.base.redaction import redact_mapping, redact_sensitive_text
 from openminion.base.time import utc_now_iso
 from openminion.modules.artifact.control import ArtifactCtl
 from openminion.modules.artifact.errors import ArtifactCtlError
@@ -234,6 +235,69 @@ def _read_review_artifact(
         raise ToolRuntimeError(
             "INVALID_ARGUMENT", "review evidence is unavailable"
         ) from exc
+
+
+def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
+    content, meta = _read_review_artifact(ctl, review_ref, TOOL_SECURITY_REVIEW_REPORT)
+    review = SecurityFindingReview.model_validate_json(content)
+    if (
+        review.reviewer_agent_id,
+        review.reviewer_session_id,
+        review.reviewer_trace_id,
+    ) != (meta.agent_id, meta.session_id, meta.trace_id):
+        raise ToolRuntimeError("INVALID_ARGUMENT", "review identity mismatch")
+
+    lines = [f"# Source security review — {review.review_status}", ""]
+
+    def field(label: str, value: str | None) -> None:
+        if value:
+            # Keep arbitrary reviewer prose inside a single Markdown code span.
+            text = "".join(c if c.isprintable() else " " for c in value)
+            text, _ = redact_sensitive_text(text)
+            fence = "`" * (1 + max(map(len, re.findall(r"`+", text)), default=0))
+            lines.append(f"- **{label}** {fence} {text} {fence}")
+
+    field("Summary", review.summary)
+    field("Limitations", review.limitations)
+    field("Review", meta.to_ref().ref)
+    field("Original report", review.source_report_ref)
+    field("Original revision", review.scope.target_revision)
+    field("Prior review", review.prior_review_ref)
+    field("Rescan report", review.rescan_report_ref)
+    field("Rescan revision", review.rescan_revision)
+
+    for closure in review.closure_reviews:
+        lines.extend(
+            ["", f"## Prior finding {closure.finding_id} — {closure.outcome}", ""]
+        )
+        field("Rationale", closure.rationale)
+        field("Current findings", ", ".join(closure.current_finding_ids))
+        field("Next step", closure.next_step_guidance)
+
+    brief = {item.finding_id: item for item in review.remediation_brief}
+    heading = "New finding" if review.review_kind == "follow_up" else "Finding"
+    for item in review.finding_reviews + review.new_finding_reviews:
+        lines.extend(["", f"## {heading} {item.finding_id} — {item.decision}", ""])
+        if detail := brief.get(item.finding_id):
+            field("Title", detail.title)
+            field("Severity", detail.severity)
+            field("Confidence", detail.confidence)
+            for loc in detail.locations:
+                path = loc.path
+                if loc.line:
+                    path += f":{loc.line}"
+                if loc.end_line:
+                    path += f"-{loc.end_line}"
+                field("Location", path)
+            field("Evidence", detail.evidence_summary)
+            field("Evidence reference", detail.evidence_ref)
+        field("Rationale", item.rationale)
+        field("Suggested fix", item.remediation_objective)
+        for criterion in item.verification_criteria or ():
+            field("Verify", criterion)
+        for request in item.evidence_requests or ():
+            field("Evidence needed", request)
+    return "\n".join(lines)
 
 
 def _read_source_report(

@@ -104,6 +104,17 @@ agent reviews every candidate in a completed source report, publishing an
 immutable decision artifact and an accepted-only remediation brief. Scanners,
 mutation and delegation remain unavailable to this reviewer.
 
+Use the `review_ref` returned by `security.review_report` to save a local
+Markdown copy of the decisions, suggested fixes and verification criteria.
+
+```bash
+openminion export security-review --review-ref "$REVIEW_REF" > review.md
+```
+
+Follow-up exports separate earlier outcomes from new findings and show both
+revisions. Export reads the saved review without running checks, approving a
+repair or publishing the report. Treat the copy as private project data.
+
 Follow the [review and repair procedure](../examples/security-reviewer-readonly/README.md)
 for complete evidence loading, one accepted finding per approved project,
 failing-before verification, isolated delegated repair, independent child

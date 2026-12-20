@@ -6,11 +6,15 @@ from dataclasses import replace
 import pytest
 from pydantic import ValidationError
 
+from openminion.base.config import OpenMinionConfig, save_config
+from openminion.cli.parser.base import build_parser
 from openminion.modules.brain.loop.tools.messages import action_result_to_tool_message
 from openminion.modules.brain.schemas import ActionError, ActionResult
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.tools.security.plugin import _h_publish_report, _h_review_report
+from openminion.tools.security.review import render_security_review
 from openminion.tools.security.review_schemas import SecurityReviewArgs
+from tests._csc_fixtures import _csc_install_default_agent
 from tests.tools.security.test_audit_report import (
     _publish_args,
     _scan,
@@ -122,6 +126,73 @@ def _rewrite(ctx, ref, update, **meta_changes):
         trace_id=meta_changes.get("trace_id", metadata.trace_id),
         meta=meta_changes.get("meta", metadata.meta_json),
     ).ref
+
+
+def test_export_saved_review(audit_context, capsys, tmp_path):
+    ctx, revision = audit_context
+    source = _source(ctx, revision, finding_ids=("F-1", "F-2", "F-3"))
+    args = _initial(
+        source,
+        [
+            _decision(),
+            _decision("F-2", "rejected"),
+            _decision("F-3", "needs_more_evidence"),
+        ],
+    )
+    args["limitations"] = (
+        "Source only.\n``` ![image](https://example.invalid) \x1btoken=private"
+    )
+    ref = _h_review_report(args, _reviewer(ctx))["review_ref"]
+    original = ctx.artifactctl.read_bytes(ref)
+    config = OpenMinionConfig()
+    _csc_install_default_agent(config, provider="echo")
+    config_path = str(tmp_path / "config.json")
+    save_config(config, config_path)
+    parser = build_parser(selected_command="export")
+    command = parser.parse_args(
+        ["--config", config_path, "export", "security-review", "--review-ref", ref]
+    )
+    assert command.handler(command) == 0
+    output = capsys.readouterr().out
+    assert output.startswith("# Source security review — mixed")
+    assert ref in output and source in output and revision in output
+    assert "```` Source only. ``` ![image]" in output
+    assert (
+        "private" not in output
+        and "\x1b" not in output
+        and "review-trace" not in output
+    )
+    assert "Synthetic validation issue" in output and "app.py:1" in output
+    assert "Reject invalid fixture input." in output and "regression fails" in output
+    assert output.count("Suggested fix") == 1
+    assert "F-2 — rejected" in output and "F-3 — needs_more_evidence" in output
+    assert "Supply the approved reproduction." in output
+    assert ctx.artifactctl.read_bytes(ref) == original
+
+    for invalid in (
+        source,
+        _rewrite(ctx, ref, lambda p: p.update(reviewer_trace_id="other")),
+        _rewrite(ctx, ref, lambda p: p.update(review_kind="private")),
+    ):
+        command.review_ref = invalid
+        assert command.handler(command) == 1
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == "Security review unavailable or invalid.\n"
+
+
+def test_export_separates_reused_finding_ids_across_revisions(audit_context):
+    ctx, revision = audit_context
+    prior = _h_review_report(_initial(_source(ctx, revision)), _reviewer(ctx))
+    rescan = _source(ctx, "b" * 40)
+    args = _followup(prior["review_ref"], rescan, new_finding_reviews=[_decision()])
+    ref = _h_review_report(args, _reviewer(ctx))["review_ref"]
+    output = render_security_review(ctx.artifactctl, ref)
+    assert prior["review_ref"] in output and rescan in output
+    assert revision in output and "b" * 40 in output
+    earlier, current = output.split("## New finding F-1 — accepted")
+    assert "Prior finding F-1 — resolved" in earlier and "Suggested fix" not in earlier
+    assert "Reject invalid fixture input." in current
 
 
 def test_initial_review_is_immutable_and_projects_only_accepted_findings(audit_context):
