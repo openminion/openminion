@@ -230,7 +230,7 @@ def _read_review_artifact(
             raise ToolRuntimeError(
                 "INVALID_ARGUMENT", "review evidence has invalid provenance"
             )
-        return ctl.read_bytes(ref), meta
+        return ctl.read_bytes(meta.sha256), meta
     except (ArtifactCtlError, OSError) as exc:
         raise ToolRuntimeError(
             "INVALID_ARGUMENT", "review evidence is unavailable"
@@ -267,9 +267,8 @@ def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
     field("Rescan revision", review.rescan_revision)
 
     for closure in review.closure_reviews:
-        lines.extend(
-            ["", f"## Prior finding {closure.finding_id} — {closure.outcome}", ""]
-        )
+        finding_id, _ = redact_sensitive_text(closure.finding_id)
+        lines.extend(["", f"## Prior finding {finding_id} — {closure.outcome}", ""])
         field("Rationale", closure.rationale)
         field("Current findings", ", ".join(closure.current_finding_ids))
         field("Next step", closure.next_step_guidance)
@@ -277,7 +276,8 @@ def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
     brief = {item.finding_id: item for item in review.remediation_brief}
     heading = "New finding" if review.review_kind == "follow_up" else "Finding"
     for item in review.finding_reviews + review.new_finding_reviews:
-        lines.extend(["", f"## {heading} {item.finding_id} — {item.decision}", ""])
+        finding_id, _ = redact_sensitive_text(item.finding_id)
+        lines.extend(["", f"## {heading} {finding_id} — {item.decision}", ""])
         if detail := brief.get(item.finding_id):
             field("Title", detail.title)
             field("Severity", detail.severity)

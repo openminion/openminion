@@ -183,15 +183,24 @@ def test_export_saved_review(audit_context, capsys, tmp_path):
 
 def test_export_separates_reused_finding_ids_across_revisions(audit_context):
     ctx, revision = audit_context
-    prior = _h_review_report(_initial(_source(ctx, revision)), _reviewer(ctx))
-    rescan = _source(ctx, "b" * 40)
-    args = _followup(prior["review_ref"], rescan, new_finding_reviews=[_decision()])
+    canary = "sk-" + "a" * 36
+    source = _source(ctx, revision, finding_ids=(canary,))
+    prior = _h_review_report(_initial(source, [_decision(canary)]), _reviewer(ctx))
+    rescan = _source(ctx, "b" * 40, finding_ids=(canary,))
+    args = _followup(
+        prior["review_ref"], rescan, new_finding_reviews=[_decision(canary)]
+    )
+    args["closure_reviews"][0]["finding_id"] = canary
     ref = _h_review_report(args, _reviewer(ctx))["review_ref"]
     output = render_security_review(ctx.artifactctl, ref)
     assert prior["review_ref"] in output and rescan in output
     assert revision in output and "b" * 40 in output
-    earlier, current = output.split("## New finding F-1 — accepted")
-    assert "Prior finding F-1 — resolved" in earlier and "Suggested fix" not in earlier
+    assert canary not in output
+    earlier, current = output.split("## New finding [REDACTED] — accepted")
+    assert (
+        "Prior finding [REDACTED] — resolved" in earlier
+        and "Suggested fix" not in earlier
+    )
     assert "Reject invalid fixture input." in current
 
 
