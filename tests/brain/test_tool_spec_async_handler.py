@@ -96,7 +96,11 @@ def test_turn_cancellation_interrupts_the_await_and_runs_cleanup(monkeypatch) ->
         sync_module._turn_cancellations.reset(token)
 
     assert cleanup == ["ran"]
-    assert [event["event_type"] for event in events] == ["tool.execution.started"]
+    assert [event["event_type"] for event in events] == [
+        "tool.execution.started",
+        "tool.execution.failed",
+    ]
+    assert events[1]["status"] == "cancelled"
 
 
 def test_an_elapsed_turn_deadline_interrupts_the_await(monkeypatch) -> None:

@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Independent source reviewers can decide pending findings once more when
+  the author supplies new evidence at the same revision.
+- Invocation inspection shows usage by execution, keeps missing usage
+  distinct from zero and links review receipts to their source reports.
+  Cancelled tool calls now emit a terminal status.
+
 - Export unreviewed source reports with `openminion export security-report`.
   Saved review exports include coverage and findings from each available revision.
 - Task details show repair and follow-up references. Project reports show

@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 import json
 import time
@@ -15,7 +16,10 @@ from openminion.modules.brain.constants import (
 )
 from openminion.modules.policy.models import PolicyControlError
 from openminion.modules.tool import RuntimeContext, ToolSpec, preferred_artifact_ref
-from openminion.modules.tool.diagnostics.events import emit_tool_execution_event
+from openminion.modules.tool.diagnostics.events import (
+    emit_tool_execution_event,
+    security_receipt_fields,
+)
 from openminion.modules.tool.contracts.schemas import TOOL_ERROR_CONFIRM_REQUIRED
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool.sidecars import ensure_tool_sidecar_ready
@@ -176,12 +180,25 @@ def run_tool_spec(
         if inspect.iscoroutine(data):
             data = run_async_compat(data)
         raise_if_cancelled()
+    except asyncio.CancelledError:
+        emit_tool_execution_event(
+            ctx=context,
+            event_type="tool.execution.failed",
+            status="cancelled",
+            payload={**event_payload, "error_code": "CANCELLED"},
+        )
+        raise
     except Exception as exc:
         emit_tool_execution_event(
             ctx=context,
             event_type="tool.execution.failed",
             status="failed",
-            payload=event_payload,
+            payload={
+                **event_payload,
+                "error_code": exc.code
+                if isinstance(exc, ToolRuntimeError)
+                else "EXEC_ERROR",
+            },
         )
         if isinstance(exc, ToolRuntimeError):
             raise
@@ -241,6 +258,9 @@ def run_tool_spec(
         BRAIN_ACTION_STATUS_SUCCESS,
         BRAIN_ACTION_STATUS_NEEDS_USER,
     }
+    event_payload.update(security_receipt_fields(tool_name, result["outputs"]))
+    if not succeeded:
+        event_payload["error_code"] = result["error"]["code"]
     emit_tool_execution_event(
         ctx=context,
         event_type=(

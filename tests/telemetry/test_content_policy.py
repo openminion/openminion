@@ -493,6 +493,7 @@ def test_security_researcher_telemetry_is_structural_even_with_local_content(
                                     "/private/report",
                                 ],
                                 "remediation_brief": "private fix",
+                                "source_report_ref": "artifact://sha256/" + "b" * 64,
                             },
                         }
                     ),
@@ -519,6 +520,9 @@ def test_security_researcher_telemetry_is_structural_even_with_local_content(
     published, reviewed, denied = row["tool_results"]
     assert published["data"]["artifact_refs"] == ["artifact://sha256/" + "b" * 64]
     assert reviewed["call_id"] == "review" and reviewed["ok"]
+    assert (
+        reviewed["data"]["source_report_ref"] == published["data"]["artifact_refs"][0]
+    )
     assert reviewed["data"]["artifact_refs"] == ["artifact://sha256/" + "c" * 64]
     assert denied["call_id"] == "denied" and not denied["ok"]
     assert denied["error_code"] == "POLICY_DENIED"

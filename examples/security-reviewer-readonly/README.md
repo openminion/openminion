@@ -59,7 +59,22 @@ candidate needs exactly one decision:
 The result supplies an immutable `review_ref` and an accepted-only
 `remediation_brief`. The original report remains unreviewed and unchanged.
 Partial, truncated, wrong-producer, deleted, active-lab and self-authored reports
-cannot enter this lifecycle. Missing evidence requires a fresh complete audit.
+cannot enter this lifecycle.
+
+### Respond to an evidence request
+
+For a pending finding, supply a new complete report from the same author
+at the same revision and scope. Keep all candidate IDs and settled findings
+unchanged. For each pending finding, update only its evidence summary or
+scanner evidence reference. Give the same independent reviewer both reports,
+the original review and the supporting evidence.
+
+Use `review_kind=initial` with the new `report_ref`, the original
+`prior_review_ref` and decisions for exactly the pending IDs. OpenMinion
+carries forward the settled decisions and includes the prior review reference
+in the new Markdown export. Each review chain allows one response. Leave
+insufficiently supported findings as `needs_more_evidence`. Acceptance is
+source-only and grants no write permission.
 
 ## Approve one bounded repair
 
