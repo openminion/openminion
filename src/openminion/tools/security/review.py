@@ -394,10 +394,9 @@ def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
         if closure.finding_id in previous:
             _finding_details(lines, previous[closure.finding_id])
         _field(lines, "Rationale", closure.rationale)
-        _field(lines, "Current findings", ", ".join(closure.current_finding_ids))
         for current_id in closure.current_finding_ids:
+            _field(lines, "Current finding", current_id)
             if current_id in details:
-                _field(lines, "Current finding", current_id)
                 _finding_details(lines, details[current_id])
         _field(lines, "Next step", closure.next_step_guidance)
 

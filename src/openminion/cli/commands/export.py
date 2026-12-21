@@ -113,14 +113,15 @@ def run_export_security(args: argparse.Namespace) -> int:
         home_root=config.home_root,
         data_root=config.data_root,
     )
+    is_report = args.export_command == "security-report"
     with ArtifactCtl(artifacts) as ctl:
         try:
-            if args.export_command == "security-report":
+            if is_report:
                 print(render_security_report(ctl, args.report_ref))
             else:
                 print(render_security_review(ctl, args.review_ref))
         except (ToolRuntimeError, ValidationError):
-            name = "report" if args.export_command == "security-report" else "review"
+            name = "report" if is_report else "review"
             print(f"Security {name} unavailable or invalid.", file=sys.stderr)
             return 1
     return 0
