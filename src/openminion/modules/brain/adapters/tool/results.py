@@ -17,6 +17,7 @@ from openminion.modules.policy.models import PolicyControlError
 from openminion.modules.tool import RuntimeContext, ToolSpec, preferred_artifact_ref
 from openminion.modules.tool.diagnostics.events import (
     emit_tool_execution_event,
+    is_structural_security_tool,
     security_receipt_fields,
     track_tool_cancellation,
 )
@@ -180,12 +181,14 @@ def run_tool_spec(
             if inspect.iscoroutine(data):
                 data = run_async_compat(data)
     except Exception as exc:
-        code = exc.code if isinstance(exc, ToolRuntimeError) else "EXEC_ERROR"
+        if is_structural_security_tool(tool_name):
+            code = exc.code if isinstance(exc, ToolRuntimeError) else "EXEC_ERROR"
+            event_payload = {**event_payload, "error_code": code}
         emit_tool_execution_event(
             ctx=context,
             event_type="tool.execution.failed",
             status="failed",
-            payload={**event_payload, "error_code": code},
+            payload=event_payload,
         )
         if isinstance(exc, ToolRuntimeError):
             raise
