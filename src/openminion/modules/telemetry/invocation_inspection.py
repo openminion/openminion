@@ -4,7 +4,15 @@ import math
 from collections.abc import Iterator
 from typing import Any
 
-from openminion.modules.telemetry.debug_usage import aggregate_debug_usage
+from openminion.modules.telemetry.debug_usage import (
+    aggregate_debug_usage,
+    completed_usage_calls,
+)
+from openminion.modules.telemetry.usage.coverage import (
+    CACHE_READ_TOKEN_KEYS,
+    CACHE_WRITE_TOKEN_KEYS,
+    observed_token_value,
+)
 from openminion.modules.telemetry.schemas import TelemetryEvent
 from openminion.modules.telemetry.service import TelemetryService
 from openminion.modules.telemetry.trace.metadata import source_report_fields
@@ -215,17 +223,6 @@ def _aggregate_snapshot_events(events: list[Any]) -> dict[str, Any]:
     }
     for event in events:
         data = event.data
-        usage = data.get("usage")
-        if event.event_type == "llm.call.completed" and isinstance(usage, dict):
-            for key, value in (
-                (
-                    "cache_read_tokens",
-                    usage.get("cached_tokens", usage.get("cache_read_tokens")),
-                ),
-                ("cache_write_tokens", usage.get("cache_creation_tokens")),
-            ):
-                if type(value) is int and value >= 0:
-                    totals[key] = (totals[key] or 0) + value
         if event.event_type == "policy.decision":
             decision = str(data.get("decision") or "unknown")
             decisions = totals["policy_decisions"]
@@ -296,13 +293,17 @@ def build_invocation_snapshot(
     aggregates = _aggregate_snapshot_events(events)
     executions = aggregates["executions"]
     by_execution: dict[str, list[TelemetryEventPageRow]] = {}
-    for row in rows:
-        if (
-            row.event.execution_id
-            and row.timestamp_valid
-            and row.event.event_type == "llm.call.completed"
-        ):
+    for row in completed_usage_calls(
+        [r for r in rows if r.timestamp_valid], []
+    ).values():
+        if row.event.execution_id:
             by_execution.setdefault(row.event.execution_id, []).append(row)
+        metering = row.event.data.get("usage")
+        if isinstance(metering, dict):
+            for keys in (CACHE_READ_TOKEN_KEYS, CACHE_WRITE_TOKEN_KEYS):
+                observed = observed_token_value(metering, keys)
+                if observed.state == "reported":
+                    aggregates[keys[0]] = (aggregates[keys[0]] or 0) + observed.value
     for key, segment in executions.items():
         usage = aggregate_debug_usage(by_execution.get(key, []), [])
         segment["usage"] = usage.to_dict() if usage else None

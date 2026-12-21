@@ -1,11 +1,10 @@
-import asyncio
 import inspect
 import json
 import time
 from collections.abc import Mapping
 from typing import Any, cast
 
-from openminion.modules.runtime.sync import raise_if_cancelled, run_async_compat
+from openminion.modules.runtime.sync import run_async_compat
 from openminion.base.config.env import resolve_environment_config
 from openminion.base.logging import get_logger
 from openminion.modules.brain.constants import (
@@ -19,6 +18,7 @@ from openminion.modules.tool import RuntimeContext, ToolSpec, preferred_artifact
 from openminion.modules.tool.diagnostics.events import (
     emit_tool_execution_event,
     security_receipt_fields,
+    track_tool_cancellation,
 )
 from openminion.modules.tool.contracts.schemas import TOOL_ERROR_CONFIRM_REQUIRED
 from openminion.modules.tool.errors import ToolRuntimeError
@@ -175,30 +175,17 @@ def run_tool_spec(
         payload=event_payload,
     )
     try:
-        raise_if_cancelled()
-        data = spec.handler(validated_args, context)
-        if inspect.iscoroutine(data):
-            data = run_async_compat(data)
-        raise_if_cancelled()
-    except asyncio.CancelledError:
-        emit_tool_execution_event(
-            ctx=context,
-            event_type="tool.execution.failed",
-            status="cancelled",
-            payload={**event_payload, "error_code": "CANCELLED"},
-        )
-        raise
+        with track_tool_cancellation(context, tool_name, context.tool_call_id):
+            data = spec.handler(validated_args, context)
+            if inspect.iscoroutine(data):
+                data = run_async_compat(data)
     except Exception as exc:
+        code = exc.code if isinstance(exc, ToolRuntimeError) else "EXEC_ERROR"
         emit_tool_execution_event(
             ctx=context,
             event_type="tool.execution.failed",
             status="failed",
-            payload={
-                **event_payload,
-                "error_code": exc.code
-                if isinstance(exc, ToolRuntimeError)
-                else "EXEC_ERROR",
-            },
+            payload={**event_payload, "error_code": code},
         )
         if isinstance(exc, ToolRuntimeError):
             raise
@@ -240,7 +227,8 @@ def run_tool_spec(
             background_watch_write_authorized=True,
             background_watch_write_tool=tool_name,
         )
-    if status != BRAIN_ACTION_STATUS_SUCCESS and not handoff_required:
+    succeeded = status == BRAIN_ACTION_STATUS_SUCCESS or handoff_required
+    if not succeeded:
         raw_error = data.get("error") if isinstance(data, Mapping) else None
         if isinstance(raw_error, Mapping):
             error: dict[str, Any] = {
@@ -254,13 +242,7 @@ def run_tool_spec(
         else:
             error = {"code": "EXEC_ERROR", "message": summary}
         result["error"] = error
-    succeeded = status in {
-        BRAIN_ACTION_STATUS_SUCCESS,
-        BRAIN_ACTION_STATUS_NEEDS_USER,
-    }
     event_payload.update(security_receipt_fields(tool_name, result["outputs"]))
-    if not succeeded:
-        event_payload["error_code"] = result["error"]["code"]
     emit_tool_execution_event(
         ctx=context,
         event_type=(

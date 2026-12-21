@@ -144,7 +144,10 @@ def validate_security_repair(
             "POLICY_DENIED", "repair requires an operator-selected agent"
         )
     admission, job_id, attempt = _repair_schedule(selection, manager, env)
-    review, _ = _read_finding_review(ctl, selection.review_ref)
+    content, meta = _read_review_artifact(
+        ctl, selection.review_ref, TOOL_SECURITY_REVIEW_REPORT
+    )
+    review = SecurityFindingReview.model_validate_json(content)
     report, author = _read_source_report(
         ctl, review.source_report_ref, review.reviewer_agent_id
     )
@@ -152,6 +155,12 @@ def validate_security_repair(
     base = clean_revision(root)
     if (
         review.review_kind != "initial"
+        or (
+            review.reviewer_agent_id,
+            review.reviewer_session_id,
+            review.reviewer_trace_id,
+        )
+        != (meta.agent_id, meta.session_id, meta.trace_id)
         or review.report_author_agent_id != author.agent_id
         or author.agent_id != admission.agent_id
         or review.source_report_ref != attempt.get("report_ref")
@@ -547,7 +556,10 @@ def _evidence_response(
     for finding_id, before in previous.items():
         after = current[finding_id]
         if finding_id in pending:
-            if before == after:
+            evidence = after.evidence_ref or after.evidence_summary.strip()
+            if not evidence or evidence == (
+                before.evidence_ref or before.evidence_summary.strip()
+            ):
                 raise ToolRuntimeError(
                     "INVALID_ARGUMENT", "pending finding requires new evidence"
                 )

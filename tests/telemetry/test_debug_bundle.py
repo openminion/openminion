@@ -66,7 +66,7 @@ def _seed(data_root: Path, invocation_id: str = "invocation-1") -> Path:
                     "result_status": "partial",
                     "tool_name": "security.publish_report",
                     "source_report_ref": "private report prose",
-                    "tool_call_id": "report-call",
+                    "tool_call_id": "private-tool-call",
                     "duration_ms": 25,
                     "check_count": 4,
                     "finding_count": 1,
@@ -94,6 +94,7 @@ def _seed(data_root: Path, invocation_id: str = "invocation-1") -> Path:
                     "tool_results": [
                         {
                             "structural_only": True,
+                            "call_id": "private-tool-call",
                             "tool_name": "security.scan_code",
                             "ok": True,
                             "verified": True,
@@ -171,6 +172,7 @@ def test_bundle_cli_writes_private_atomic_sanitized_artifact(
         if path.is_file()
     )
     for excluded in (
+        "private-tool-call",
         "private-session",
         "private-turn",
         "private-execution",
@@ -205,7 +207,7 @@ def test_bundle_cli_writes_private_atomic_sanitized_artifact(
     )
     assert report_event["result_status"] == "partial"
     assert report_event["assessment_id"] == "b" * 32
-    assert report_event["tool_call_id"] == "report-call"
+    assert report_event["tool_call_id"].startswith("id-")
     assert "source_report_ref" not in report_event
     assert report_event["check_count"] == 4
     assert report_event["finding_count"] == 1
@@ -227,7 +229,7 @@ def test_bundle_cli_writes_private_atomic_sanitized_artifact(
                 "artifact_refs": ["artifact://sha256/" + ("c" * 64)],
             },
             "error_code": "",
-            "call_id": "",
+            "call_id": report_event["tool_call_id"],
             "source": "adaptive",
         }
     ]

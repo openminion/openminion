@@ -14,8 +14,15 @@ def test_review_usage_separates_executions_and_preserves_unknowns(tmp_path):
         str(tmp_path / ".openminion" / "telemetry.db"), include_local_content=True
     )
     try:
+        measured = {
+            "input_tokens": 12,
+            "output_tokens": 0,
+            "cached_tokens": 3,
+            "cache_write_tokens": 4,
+        }
         for agent, usage in [
-            ("parent", {"input_tokens": 12, "output_tokens": 0}),
+            ("parent", measured),
+            ("parent", measured),
             ("reviewer", None),
         ]:
             service.record_event_sync(
@@ -44,6 +51,8 @@ def test_review_usage_separates_executions_and_preserves_unknowns(tmp_path):
     assert reviewer["usage"]["input_tokens"] is None
     assert reviewer["usage"]["calls_with_usage"] == 0
     assert snapshot["summary"]["input_tokens"] == 12
+    assert snapshot["summary"]["cache_read_tokens"] == 3
+    assert snapshot["summary"]["cache_write_tokens"] == 4
     assert snapshot["summary"]["usage_complete"] is False
     assert snapshot["summary"]["cost_usd"] is None
     assert "private" not in str(events)

@@ -66,7 +66,9 @@ cannot enter this lifecycle.
 For a pending finding, supply a new complete report from the same author
 at the same revision and scope. Keep all candidate IDs and settled findings
 unchanged. For each pending finding, update only its evidence summary or
-scanner evidence reference. Give the same independent reviewer both reports,
+scanner evidence reference. If a new scanner reference would also change
+a settled finding, request a fresh independent review of the full report.
+Give the same independent reviewer both reports,
 the original review and the supporting evidence.
 
 Use `review_kind=initial` with the new `report_ref`, the original

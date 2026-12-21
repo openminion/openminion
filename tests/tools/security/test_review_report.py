@@ -169,6 +169,8 @@ def test_one_evidence_response_preserves_settled_decisions(audit_context, decisi
     "invalid",
     [
         "unchanged",
+        "padded",
+        "blank",
         "foreign_author",
         "revision",
         "settled",
@@ -186,6 +188,10 @@ def test_evidence_response_rejects_unrelated_evidence(audit_context, invalid):
         _reviewer(ctx),
     )
     evidence = {} if invalid == "unchanged" else {"F-2": "Additional form evidence."}
+    if invalid == "blank":
+        evidence["F-2"] = "  "
+    if invalid == "padded":
+        evidence["F-2"] = "  Observed the approved fixture's invalid-value case. "
     if invalid == "settled":
         evidence["F-1"] = "Replaced settled evidence."
     refreshed = _source(

@@ -285,7 +285,7 @@ def test_saved_review_requires_exact_destination_and_body_on_replay(
     assert (
         send("other-text", body=body + " altered")["error"]["code"] == "POLICY_DENIED"
     )
-    assert send("other-pr", number=18)["status"] == "error"
+    assert send("other-pr", number=18)["error"]["code"] == "POLICY_DENIED"
     assert provider.mutation_calls == 0
     assert render_security_review(ctx.artifactctl, ref) == body
     assert send("approved")["status"] == "success"

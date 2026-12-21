@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from openminion.modules.brain.adapters.tool import results as results_module
+from openminion.modules.tool.diagnostics import events as tool_events
 from openminion.modules.brain.adapters.tool.results import run_tool_spec
 from openminion.modules.runtime import sync as sync_module
 from openminion.modules.tool.errors import ToolRuntimeError
@@ -16,11 +17,10 @@ from openminion.modules.tool.errors import ToolRuntimeError
 
 def _events(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
     events: list[dict[str, object]] = []
-    monkeypatch.setattr(
-        results_module,
-        "emit_tool_execution_event",
-        lambda **event: events.append(event),
-    )
+    for module in (tool_events, results_module):
+        monkeypatch.setattr(
+            module, "emit_tool_execution_event", lambda **event: events.append(event)
+        )
     return events
 
 

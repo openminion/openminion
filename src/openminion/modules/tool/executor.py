@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import sys
@@ -9,7 +8,6 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-from openminion.modules.runtime.sync import raise_if_cancelled
 from openminion.modules.tool.base import ToolExecutionContext, ToolExecutionResult
 from openminion.modules.tool.contracts import ProviderToolCall
 from openminion.modules.tool.constants import OPENMINION_CONFIG_PATH_ENV
@@ -18,6 +16,7 @@ from openminion.modules.tool.diagnostics.events import (
     emit_tool_execution_started,
     mcp_audit_fields,
     security_receipt_fields,
+    track_tool_cancellation,
 )
 from openminion.modules.tool.registry.catalog import ToolSpec
 from openminion.modules.tool.runtime.blast_radius import (
@@ -626,8 +625,7 @@ def execute_single_call(
         if boundary_adapter is not None and isinstance(tool, ToolSpec):
             boundary_adapter.step(tool)
 
-        try:
-            raise_if_cancelled()
+        with track_tool_cancellation(context, raw_tool_name, call.id):
             if isinstance(tool, ToolSpec):
                 executed = execute_tool_spec_call_registry_toolspec_runtime(
                     tool=tool,
@@ -636,19 +634,6 @@ def execute_single_call(
                 )
             else:
                 executed = tool.execute(arguments=arguments, context=context)
-            raise_if_cancelled()
-        except asyncio.CancelledError:
-            emit_tool_execution_event(
-                ctx=context,
-                event_type="tool.execution.failed",
-                status="cancelled",
-                payload={
-                    "tool_call_id": call.id,
-                    "tool_name": raw_tool_name,
-                    "error_code": "CANCELLED",
-                },
-            )
-            raise
         enriched_data = dict(executed.data or {})
         enriched_data.update(
             _runtime_resolution_data(

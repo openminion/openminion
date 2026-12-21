@@ -1,10 +1,13 @@
+import asyncio
 import re
 import json
 import hashlib
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
+from openminion.modules.runtime.sync import raise_if_cancelled
 from openminion.modules.tool.contracts.model_ids import SECURITY_MODEL_TOOL_IDS
 from openminion.modules.telemetry.events.module import (
     emit_module_operation as _emit_module_operation_impl,
@@ -369,6 +372,26 @@ def emit_tool_invoke_operation_for_context(
         error_code=error_code,
         extra=extra,
     )
+
+
+@contextmanager
+def track_tool_cancellation(ctx: Any, tool_name: str, call_id: str) -> Iterator[None]:
+    try:
+        raise_if_cancelled()
+        yield
+        raise_if_cancelled()
+    except asyncio.CancelledError:
+        emit_tool_execution_event(
+            ctx=ctx,
+            event_type="tool.execution.failed",
+            status="cancelled",
+            payload={
+                "tool_call_id": call_id,
+                "tool_name": tool_name,
+                "error_code": "CANCELLED",
+            },
+        )
+        raise
 
 
 def emit_tool_execution_started(
