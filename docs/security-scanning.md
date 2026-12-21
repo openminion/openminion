@@ -96,6 +96,16 @@ report. Findings remain `candidate` or `rejected`, and every report remains
 truncation, `partial` when at least one check is usable and another is not, and
 `blocked` when no check is usable.
 
+Use the saved `report_ref` to read the result even when no candidate was
+recorded or the checks were incomplete.
+
+```bash
+openminion export security-report --report-ref "$REPORT_REF" > report.md
+```
+
+The Markdown shows the reported coverage, truncation, evidence references
+and limitations. An empty report can still have checks that failed or never ran.
+
 ## Independent review and approved repair
 
 An optional `security-reviewer-readonly` profile adds `security.review_report`
@@ -111,9 +121,12 @@ Markdown copy of the decisions, suggested fixes and verification criteria.
 openminion export security-review --review-ref "$REVIEW_REF" > review.md
 ```
 
-Follow-up exports separate earlier outcomes from new findings and show both
-revisions. Export reads the saved review without running checks, approving a
-repair or publishing the report. Treat the copy as private project data.
+Accepted findings appear first, ordered by severity. A source review records a
+decision without establishing runtime reproduction. Follow-up exports separate
+earlier outcomes from new findings and show both revisions. If a linked report
+has expired, the export marks it unavailable and keeps the saved decisions.
+Neither export runs checks, approves repairs or publishes data. Treat copies
+as private project data.
 
 Follow the [review and repair procedure](../examples/security-reviewer-readonly/README.md)
 for complete evidence loading, one accepted finding per approved project,
@@ -123,6 +136,10 @@ Project launch remains an operator decision. Partial reports cannot enter the
 first review lifecycle, and follow-up does not automatically launch another fix.
 
 ## Prepare a repair from a scheduled scan
+
+Task details show the review handoff and any linked repair and follow-up
+outcome. The repair project report lists the original report, base revision
+and approved write paths. Use the source task's follow-up to check closure.
 
 For an enrolled finite local `code` scan, task detail exposes the latest canonical
 report and a review handoff when it contains candidates. Select one independently

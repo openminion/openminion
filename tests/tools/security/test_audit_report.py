@@ -31,6 +31,7 @@ from openminion.tools.security.plugin import (
     _handler,
 )
 from openminion.tools.security.providers.trivy import TRIVY_FIXED_FLAGS
+from openminion.tools.security.review import render_security_report
 from openminion.tools.security.schemas import (
     LocalScanArgs,
     ScanError,
@@ -426,6 +427,9 @@ def test_report_derives_execution_status(
 ) -> None:
     ctx, revision = audit_context
     check_names = ("code", "dependencies")[: len(statuses)]
+    ctx.agent_id = "author"
+    ctx.trace_id = "report-trace"
+    ctx.tool_name = "security.publish_report"
     refs = {
         check: _store_scan(
             ctx,
@@ -447,6 +451,14 @@ def test_report_derives_execution_status(
     assert result["artifact_refs"] == [result["report_ref"]]
     assert report["execution_status"] == expected
     assert report["review_status"] == "unreviewed"
+    output = render_security_report(ctx.artifactctl, result["report_ref"])
+    assert "Source security report — unreviewed" in output
+    assert "No findings recorded within this coverage." in output
+    assert expected in output and revision in output
+    assert ("truncated" in output) == truncated
+    assert all(status in output for status in statuses)
+    assert all(ref in output for ref in refs.values())
+    assert "scanner failed" not in output
 
 
 def test_report_accepts_version_check_unavailable_as_terminal_evidence(

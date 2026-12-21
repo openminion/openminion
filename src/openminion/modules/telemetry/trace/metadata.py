@@ -168,7 +168,16 @@ _STRUCTURAL_SECURITY_FIELDS = frozenset(
 
 
 _STRUCTURAL_TOOL_RESULT_FIELDS = frozenset(
-    {"call_id", "data", "error_code", "ok", "source", "tool_name", "verified"}
+    {
+        "call_id",
+        "data",
+        "error_code",
+        "ok",
+        "source",
+        "structural_only",
+        "tool_name",
+        "verified",
+    }
 )
 _STRUCTURAL_TOOL_DATA_FIELDS = frozenset(
     {

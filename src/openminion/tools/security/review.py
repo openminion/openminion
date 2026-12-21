@@ -1,5 +1,6 @@
 """Publish independent decisions over immutable source-security reports."""
 
+import hashlib
 import re
 import uuid
 from datetime import UTC, datetime
@@ -230,11 +231,111 @@ def _read_review_artifact(
             raise ToolRuntimeError(
                 "INVALID_ARGUMENT", "review evidence has invalid provenance"
             )
-        return ctl.read_bytes(meta.sha256), meta
+        content = ctl.read_bytes(meta.sha256)
+        if hashlib.sha256(content).hexdigest() != meta.sha256:
+            raise ToolRuntimeError(
+                "INVALID_ARGUMENT", "review artifact digest mismatch"
+            )
+        return content, meta
     except (ArtifactCtlError, OSError) as exc:
         raise ToolRuntimeError(
             "INVALID_ARGUMENT", "review evidence is unavailable"
         ) from exc
+
+
+def _field(lines: list[str], label: str, value: str | None) -> None:
+    if not value:
+        return
+    # Keep arbitrary report prose inside a single Markdown code span.
+    text = "".join(c if c.isprintable() else " " for c in value)
+    text, _ = redact_sensitive_text(text)
+    fence = "`" * (1 + max(map(len, re.findall(r"`+", text)), default=0))
+    lines.append(f"- **{label}** {fence} {text} {fence}")
+
+
+def _coverage(lines: list[str], report: SecurityAuditReport) -> None:
+    _field(lines, "Coverage", report.execution_status)
+    _field(lines, "Source summary", report.summary)
+    _field(lines, "Source limitations", report.limitations)
+    for check in report.checks:
+        status = (
+            f"{check.status}, {check.returned_findings}/{check.total_findings} returned"
+        )
+        if check.truncated:
+            status += ", truncated"
+        if check.error:
+            status += f", {check.error.code}"
+        _field(lines, check.check, status)
+        _field(lines, "Check evidence", check.evidence_ref)
+
+
+def _finding_details(
+    lines: list[str], detail: SecurityAuditFinding | SecurityRemediationFinding
+) -> None:
+    _field(lines, "Title", detail.title)
+    _field(lines, "Severity", detail.severity)
+    _field(lines, "Confidence", detail.confidence)
+    for loc in detail.locations:
+        path = loc.path
+        if loc.line:
+            path += f":{loc.line}"
+        if loc.end_line:
+            path += f"-{loc.end_line}"
+        _field(lines, "Location", path)
+    if isinstance(detail, SecurityAuditFinding):
+        _field(lines, "Description", detail.description)
+        _field(lines, "Impact", detail.impact)
+    _field(lines, "Evidence", detail.evidence_summary)
+    _field(lines, "Evidence reference", detail.evidence_ref)
+
+
+_SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def render_security_report(ctl: ArtifactCtl, report_ref: str) -> str:
+    content, meta = _read_review_artifact(ctl, report_ref, TOOL_SECURITY_PUBLISH_REPORT)
+    report = SecurityAuditReport.model_validate_json(content)
+    lines = ["# Source security report — unreviewed", ""]
+    _field(lines, "Report", meta.to_ref().ref)
+    _field(lines, "Revision", report.scope.target_revision)
+    _coverage(lines, report)
+    if not report.findings:
+        lines.extend(["", "No findings recorded within this coverage."])
+    for item in sorted(
+        report.findings, key=lambda f: _SEVERITY_ORDER.get(f.severity.lower(), 4)
+    ):
+        finding_id, _ = redact_sensitive_text(item.finding_id)
+        lines.extend(["", f"## Finding {finding_id} — {item.disposition}", ""])
+        _finding_details(lines, item)
+        if item.disposition == "candidate":
+            _field(lines, "Unreviewed recommendation", item.recommendation)
+    return "\n".join(lines)
+
+
+def _linked_report(
+    ctl: ArtifactCtl, ref: str, review: SecurityFindingReview
+) -> SecurityAuditReport | None:
+    try:
+        content, meta = _read_review_artifact(ctl, ref, TOOL_SECURITY_PUBLISH_REPORT)
+    except ToolRuntimeError:
+        # A retained review remains readable after its source report expires.
+        return None
+    report = SecurityAuditReport.model_validate_json(content)
+    if ref == review.source_report_ref:
+        matches = (
+            report.assessment_id == review.assessment_id
+            and report.scope == review.scope
+            and meta.agent_id == review.report_author_agent_id
+        )
+    else:
+        matches = (
+            report.scope.target == review.scope.target
+            and report.scope.target_revision == review.rescan_revision
+            and set(report.scope.requested_checks) == set(review.scope.requested_checks)
+        )
+    if not matches or meta.agent_id == review.reviewer_agent_id:
+        raise ToolRuntimeError("INVALID_ARGUMENT", "review source mismatch")
+    return report
 
 
 def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
@@ -247,56 +348,77 @@ def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
     ) != (meta.agent_id, meta.session_id, meta.trace_id):
         raise ToolRuntimeError("INVALID_ARGUMENT", "review identity mismatch")
 
-    lines = [f"# Source security review — {review.review_status}", ""]
-
-    def field(label: str, value: str | None) -> None:
-        if value:
-            # Keep arbitrary reviewer prose inside a single Markdown code span.
-            text = "".join(c if c.isprintable() else " " for c in value)
-            text, _ = redact_sensitive_text(text)
-            fence = "`" * (1 + max(map(len, re.findall(r"`+", text)), default=0))
-            lines.append(f"- **{label}** {fence} {text} {fence}")
-
-    field("Summary", review.summary)
-    field("Limitations", review.limitations)
-    field("Review", meta.to_ref().ref)
-    field("Original report", review.source_report_ref)
-    field("Original revision", review.scope.target_revision)
-    field("Prior review", review.prior_review_ref)
-    field("Rescan report", review.rescan_report_ref)
-    field("Rescan revision", review.rescan_revision)
+    lines = [
+        f"# Source security review — {review.review_status}",
+        "",
+        "Source-only assessment. Acceptance records a reviewer decision. Runtime reproduction is unverified.",
+        "",
+    ]
+    _field(lines, "Summary", review.summary)
+    _field(lines, "Limitations", review.limitations)
+    _field(lines, "Review", meta.to_ref().ref)
+    lines.extend(["", "## Original source", ""])
+    _field(lines, "Original report", review.source_report_ref)
+    _field(lines, "Original revision", review.scope.target_revision)
+    original = _linked_report(ctl, review.source_report_ref, review)
+    if original:
+        _coverage(lines, original)
+    else:
+        lines.append(
+            "- Original report unavailable. Showing saved review details only."
+        )
+    previous = _candidate_findings(original) if original else {}
+    details: dict[str, SecurityAuditFinding | SecurityRemediationFinding] = {
+        item.finding_id: item for item in review.remediation_brief
+    }
+    if review.rescan_report_ref:
+        lines.extend(["", "## Rescan", ""])
+        _field(lines, "Prior review", review.prior_review_ref)
+        _field(lines, "Rescan report", review.rescan_report_ref)
+        _field(lines, "Rescan revision", review.rescan_revision)
+        current = _linked_report(ctl, review.rescan_report_ref, review)
+        details = {}
+        if current:
+            _coverage(lines, current)
+            details.update(_candidate_findings(current))
+        else:
+            lines.append(
+                "- Rescan report unavailable. Showing saved review details only."
+            )
+    else:
+        details.update(previous)
 
     for closure in review.closure_reviews:
         finding_id, _ = redact_sensitive_text(closure.finding_id)
         lines.extend(["", f"## Prior finding {finding_id} — {closure.outcome}", ""])
-        field("Rationale", closure.rationale)
-        field("Current findings", ", ".join(closure.current_finding_ids))
-        field("Next step", closure.next_step_guidance)
+        if closure.finding_id in previous:
+            _finding_details(lines, previous[closure.finding_id])
+        _field(lines, "Rationale", closure.rationale)
+        for current_id in closure.current_finding_ids:
+            _field(lines, "Current finding", current_id)
+            if current_id in details:
+                _finding_details(lines, details[current_id])
+        _field(lines, "Next step", closure.next_step_guidance)
 
-    brief = {item.finding_id: item for item in review.remediation_brief}
+    def priority(decision: SecurityFindingDecision) -> tuple[bool, int]:
+        finding = details.get(decision.finding_id)
+        severity = finding.severity.lower() if finding else ""
+        return decision.decision != "accepted", _SEVERITY_ORDER.get(severity, 4)
+
     heading = "New finding" if review.review_kind == "follow_up" else "Finding"
-    for item in review.finding_reviews + review.new_finding_reviews:
+    for item in sorted(
+        review.finding_reviews + review.new_finding_reviews, key=priority
+    ):
         finding_id, _ = redact_sensitive_text(item.finding_id)
         lines.extend(["", f"## {heading} {finding_id} — {item.decision}", ""])
-        if detail := brief.get(item.finding_id):
-            field("Title", detail.title)
-            field("Severity", detail.severity)
-            field("Confidence", detail.confidence)
-            for loc in detail.locations:
-                path = loc.path
-                if loc.line:
-                    path += f":{loc.line}"
-                if loc.end_line:
-                    path += f"-{loc.end_line}"
-                field("Location", path)
-            field("Evidence", detail.evidence_summary)
-            field("Evidence reference", detail.evidence_ref)
-        field("Rationale", item.rationale)
-        field("Suggested fix", item.remediation_objective)
+        if detail := details.get(item.finding_id):
+            _finding_details(lines, detail)
+        _field(lines, "Rationale", item.rationale)
+        _field(lines, "Suggested fix", item.remediation_objective)
         for criterion in item.verification_criteria or ():
-            field("Verify", criterion)
+            _field(lines, "Verify", criterion)
         for request in item.evidence_requests or ():
-            field("Evidence needed", request)
+            _field(lines, "Evidence needed", request)
     return "\n".join(lines)
 
 

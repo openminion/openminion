@@ -1,11 +1,17 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-20
+Last updated: 2026-12-21
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- Export unreviewed source reports with `openminion export security-report`.
+  Saved review exports include coverage and findings from each available revision.
+- Task details show repair and follow-up references. Project reports show
+  approved paths and the base revision. Invocation inspection preserves
+  filtered tool receipts for security reports and reviews.
 
 - `openminion export security-review --review-ref` prints a saved review as
   Markdown with decisions, suggested fixes and verification criteria.
