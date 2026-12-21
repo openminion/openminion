@@ -438,6 +438,11 @@ def test_default_local_and_external_policy_omits_common_prompt_aliases(
 def test_security_researcher_telemetry_is_structural_even_with_local_content(
     tmp_path,
 ) -> None:
+    from openminion.modules.telemetry.invocation_inspection import (
+        read_safe_invocation_event_rows,
+    )
+    from openminion.modules.tool.diagnostics.events import structural_tool_result
+
     service = TelemetryService(
         str(tmp_path / ".openminion" / "telemetry.db"),
         include_local_content=True,
@@ -446,6 +451,7 @@ def test_security_researcher_telemetry_is_structural_even_with_local_content(
         TelemetryEvent(
             session_id="security-session",
             turn_id="security-turn",
+            invocation_id="security-invocation",
             event_type="brain.execution_status",
             agent_id="profile-with-structural-results",
             data={
@@ -475,7 +481,31 @@ def test_security_researcher_telemetry_is_structural_even_with_local_content(
                             "artifact_refs": ["artifact://sha256/" + "b" * 64],
                             "private_body": "private finding prose",
                         },
-                    }
+                    },
+                    structural_tool_result(
+                        {
+                            "tool_name": "security.review_report",
+                            "call_id": "review",
+                            "ok": True,
+                            "data": {
+                                "artifact_refs": [
+                                    "artifact://sha256/" + "c" * 64,
+                                    "/private/report",
+                                ],
+                                "remediation_brief": "private fix",
+                            },
+                        }
+                    ),
+                    structural_tool_result(
+                        {
+                            "tool_name": "security.review_report",
+                            "call_id": "denied",
+                            "ok": False,
+                            "error_code": "POLICY_DENIED",
+                            "error": "private detail",
+                        }
+                    ),
+                    {"tool_name": "unmarked", "data": {"body": "private body"}},
                 ],
                 "terminal": True,
             },
@@ -483,8 +513,16 @@ def test_security_researcher_telemetry_is_structural_even_with_local_content(
     )
 
     event = service._store.fetch_session_events("security-session")[0]
+    [row] = read_safe_invocation_event_rows(service, "security-invocation")
     service.close_sync()
 
+    published, reviewed, denied = row["tool_results"]
+    assert published["data"]["artifact_refs"] == ["artifact://sha256/" + "b" * 64]
+    assert reviewed["call_id"] == "review" and reviewed["ok"]
+    assert reviewed["data"]["artifact_refs"] == ["artifact://sha256/" + "c" * 64]
+    assert denied["call_id"] == "denied" and not denied["ok"]
+    assert denied["error_code"] == "POLICY_DENIED"
+    assert "private" not in str(row)
     assert event.data["adaptive.termination_reason"] == "finalization_incomplete"
     assert event.data["status"] == "error"
     assert event.data["status_key"] == "error"

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -168,17 +169,71 @@ def test_export_saved_review(audit_context, capsys, tmp_path):
     assert "F-2 — rejected" in output and "F-3 — needs_more_evidence" in output
     assert "Supply the approved reproduction." in output
     assert ctx.artifactctl.read_bytes(ref) == original
+    assert "Static scanner evidence only." in output
+    assert "0/0 returned" in output
+
+    report_command = parser.parse_args(
+        ["--config", config_path, "export", "security-report", "--report-ref", source]
+    )
+    assert report_command.handler(report_command) == 0
+    unreviewed = capsys.readouterr().out
+    assert "unreviewed" in unreviewed and "F-1 — candidate" in unreviewed
+    assert "Suggested fix" not in unreviewed
+    report_command.report_ref = ref
+    assert report_command.handler(report_command) == 1
+    assert capsys.readouterr().out == ""
 
     for invalid in (
         source,
         _rewrite(ctx, ref, lambda p: p.update(reviewer_trace_id="other")),
         _rewrite(ctx, ref, lambda p: p.update(review_kind="private")),
+        _rewrite(ctx, ref, lambda p: p.update(assessment_id="other")),
     ):
         command.review_ref = invalid
         assert command.handler(command) == 1
         captured = capsys.readouterr()
         assert captured.out == ""
         assert captured.err == "Security review unavailable or invalid.\n"
+
+    ctx.artifactctl.delete(source)
+    saved = render_security_review(ctx.artifactctl, ref)
+    assert "Original report unavailable" in saved
+    assert "app.py:1" in saved and "Reject invalid fixture input." in saved
+
+
+def test_export_rejects_changed_review_bytes(audit_context):
+    ctx, revision = audit_context
+    ref = _h_review_report(_initial(_source(ctx, revision)), _reviewer(ctx))[
+        "review_ref"
+    ]
+    path = Path(ctx.artifactctl.blob_store.path_for(ctx.artifactctl.get(ref).sha256))
+    path.write_bytes(
+        path.read_bytes().replace(
+            b"Independent source review", b"Changed source review"
+        )
+    )
+    with pytest.raises(ToolRuntimeError, match="digest mismatch"):
+        render_security_review(ctx.artifactctl, ref)
+
+
+def test_review_exports_accepted_findings_by_severity(audit_context):
+    ctx, revision = audit_context
+    ref = _source(ctx, revision, finding_ids=("F-1", "F-2", "F-3"))
+
+    def prioritize(payload):
+        payload["findings"][1].update(severity="high", impact="Loss of form input.")
+        payload["findings"][2].update(severity="critical")
+
+    source = _rewrite(ctx, ref, prioritize)
+    decisions = [_decision(), _decision("F-2"), _decision("F-3", "rejected")]
+    review = _h_review_report(_initial(source, decisions), _reviewer(ctx))
+    output = render_security_review(ctx.artifactctl, review["review_ref"])
+    assert (
+        output.index("F-2 — accepted")
+        < output.index("F-1 — accepted")
+        < output.index("F-3 — rejected")
+    )
+    assert "Loss of form input." in output
 
 
 def test_export_separates_reused_finding_ids_across_revisions(audit_context):
@@ -187,6 +242,9 @@ def test_export_separates_reused_finding_ids_across_revisions(audit_context):
     source = _source(ctx, revision, finding_ids=(canary,))
     prior = _h_review_report(_initial(source, [_decision(canary)]), _reviewer(ctx))
     rescan = _source(ctx, "b" * 40, finding_ids=(canary,))
+    rescan = _rewrite(
+        ctx, rescan, lambda p: p["findings"][0].update(title="New form issue")
+    )
     args = _followup(
         prior["review_ref"], rescan, new_finding_reviews=[_decision(canary)]
     )
@@ -202,6 +260,12 @@ def test_export_separates_reused_finding_ids_across_revisions(audit_context):
         and "Suggested fix" not in earlier
     )
     assert "Reject invalid fixture input." in current
+    assert "Synthetic validation issue" in earlier and "New form issue" not in earlier
+    assert "New form issue" in current and "Synthetic validation issue" not in current
+    ctx.artifactctl.delete(rescan)
+    archived = render_security_review(ctx.artifactctl, ref)
+    assert "Rescan report unavailable" in archived
+    assert "Synthetic validation issue" not in archived.split("## New finding")[1]
 
 
 def test_initial_review_is_immutable_and_projects_only_accepted_findings(audit_context):
@@ -515,6 +579,11 @@ def test_followup_retains_nonresolved_guidance(audit_context, outcome):
     result = _h_review_report(args, _reviewer(ctx))
     assert result["review_status"] == outcome
     assert _read(ctx, result["review_ref"])["closure_reviews"][0]["next_step_guidance"]
+    output = render_security_review(ctx.artifactctl, result["review_ref"])
+    assert "Gather the missing evidence" in output
+    assert output.count("Synthetic validation issue") == (
+        2 if outcome == "residual" else 1
+    )
 
 
 @pytest.mark.parametrize("which", ["source", "prior", "rescan", "scan"])
