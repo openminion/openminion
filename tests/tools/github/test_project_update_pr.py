@@ -33,6 +33,7 @@ from openminion.modules.tool.registry import ToolRegistry
 from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
 from openminion.tools.github.plugin import register
 from openminion.tools.github.providers import provider_registry, register_provider
+from openminion.tools.github.schemas import GithubUpdatePrArgs
 from openminion.tools.security.review import render_security_review
 from tests.tools.security.test_review_report import (
     _h_review_report,
@@ -267,7 +268,9 @@ def test_saved_review_requires_exact_destination_and_body_on_replay(
     args = _initial(source)
     args["limitations"] = "token=private-fixture"
     ref = _h_review_report(args, _reviewer(ctx))["review_ref"]
-    body = render_security_review(ctx.artifactctl, ref)
+    cli_text = render_security_review(ctx.artifactctl, ref) + "\n"
+    body = GithubUpdatePrArgs.model_validate({**_ARGS, "body": cli_text}).body
+    assert body == cli_text.removesuffix("\n")
     assert ref in body and source in body and "private-fixture" not in body
     manager = _project_manager(tmp_path)
     provider = _ProjectGithubProvider()
@@ -277,7 +280,7 @@ def test_saved_review_requires_exact_destination_and_body_on_replay(
 
     def send(key, **changes):
         command = _command(idempotency_key=key)
-        command["args"] = {**_ARGS, "body": body, **changes}
+        command["args"] = {**_ARGS, "body": cli_text, **changes}
         return _adapter(tmp_path, manager).execute(
             command=command, session_id="session-1", trace_id=key
         )

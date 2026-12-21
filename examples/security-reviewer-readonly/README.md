@@ -213,6 +213,10 @@ independent reviewer may perform both reviews. Residual or newly accepted work
 requires a new operator decision. Use the existing Git/GitHub workflow for PR,
 required CI and separately authorized merge; publication is not merge approval.
 
+The read-only reviewer never publishes. To update an existing PR separately,
+approve the exact destination and the text after `github.update_pr` trims
+surrounding whitespace, including the CLI's final newline.
+
 ## Rollback and limits
 
 Deactivate `security_review` and remove the agent skill binding. Restore a prior
