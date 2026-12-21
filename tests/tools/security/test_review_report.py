@@ -24,7 +24,7 @@ from tests.tools.security.test_audit_report import (
 )
 
 
-def _source(ctx, revision, *, finding_ids=("F-1",), author="researcher"):
+def _source(ctx, revision, *, finding_ids=("F-1",), author="researcher", evidence=None):
     ctx.agent_id = author
     ctx.trace_id = f"{author}-trace"
     ctx.tool_name = "security.publish_report"
@@ -41,7 +41,9 @@ def _source(ctx, revision, *, finding_ids=("F-1",), author="researcher"):
             "confidence": "high",
             "description": "The fixture accepts an invalid value.",
             "locations": [{"path": "app.py", "line": 1}],
-            "evidence_summary": "Observed the approved fixture's invalid-value case.",
+            "evidence_summary": (evidence or {}).get(
+                finding_id, "Observed the approved fixture's invalid-value case."
+            ),
         }
         for finding_id in finding_ids
     ]
@@ -127,6 +129,163 @@ def _rewrite(ctx, ref, update, **meta_changes):
         trace_id=meta_changes.get("trace_id", metadata.trace_id),
         meta=meta_changes.get("meta", metadata.meta_json),
     ).ref
+
+
+@pytest.mark.parametrize("decision", ["accepted", "rejected", "needs_more_evidence"])
+def test_one_evidence_response_preserves_settled_decisions(audit_context, decision):
+    ctx, revision = audit_context
+    ids = ("F-1", "F-2")
+    source = _source(ctx, revision, finding_ids=ids)
+    initial = _initial(source, [_decision(), _decision("F-2", "needs_more_evidence")])
+    prior = _h_review_report(initial, _reviewer(ctx))["review_ref"]
+    before = ctx.artifactctl.read_bytes(prior)
+    refreshed = _source(
+        ctx,
+        revision,
+        finding_ids=ids,
+        evidence={"F-2": "The empty display name was accepted."},
+    )
+    response = dict(
+        _initial(refreshed, [_decision("F-2", decision)]), prior_review_ref=prior
+    )
+    result = _h_review_report(response, _reviewer(ctx))
+    saved = _read(ctx, result["review_ref"])
+    assert saved["finding_reviews"] == [_decision(), _decision("F-2", decision)]
+    assert prior in saved["evidence_refs"] and saved["source_report_ref"] == refreshed
+    assert result["accepted_count"] == (2 if decision == "accepted" else 1)
+    assert before == ctx.artifactctl.read_bytes(prior)
+    text = render_security_review(ctx.artifactctl, result["review_ref"])
+    assert prior in text and refreshed in text
+    assert "source_only" in text and (
+        "unverified" in text.split("## Finding F-2")[1]
+    ) == (decision != "accepted")
+    with pytest.raises(ToolRuntimeError, match="one evidence response"):
+        _h_review_report(
+            dict(response, prior_review_ref=result["review_ref"]), _reviewer(ctx)
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "unchanged",
+        "padded",
+        "blank",
+        "foreign_author",
+        "revision",
+        "settled",
+        "substitute",
+        "reviewer",
+        "extra_decision",
+    ],
+)
+def test_evidence_response_rejects_unrelated_evidence(audit_context, invalid):
+    ctx, revision = audit_context
+    ids = ("F-1", "F-2")
+    source = _source(ctx, revision, finding_ids=ids)
+    prior = _h_review_report(
+        _initial(source, [_decision(), _decision("F-2", "needs_more_evidence")]),
+        _reviewer(ctx),
+    )
+    evidence = {} if invalid == "unchanged" else {"F-2": "Additional form evidence."}
+    if invalid == "blank":
+        evidence["F-2"] = "  "
+    if invalid == "padded":
+        evidence["F-2"] = "  Observed the approved fixture's invalid-value case. "
+    if invalid == "settled":
+        evidence["F-1"] = "Replaced settled evidence."
+    refreshed = _source(
+        ctx,
+        "b" * 40 if invalid == "revision" else revision,
+        author="other" if invalid == "foreign_author" else "researcher",
+        finding_ids=ids,
+        evidence=evidence,
+    )
+    if invalid == "substitute":
+        refreshed = _rewrite(
+            ctx, refreshed, lambda p: p["findings"][1].update(title="Different finding")
+        )
+    reviewer = _reviewer(ctx)
+    if invalid == "reviewer":
+        reviewer.agent_id = "other"
+    response = _initial(refreshed, [_decision("F-2")])
+    if invalid == "extra_decision":
+        response["finding_reviews"].append(_decision())
+    with pytest.raises(ToolRuntimeError):
+        _h_review_report(dict(response, prior_review_ref=prior["review_ref"]), reviewer)
+    assert not reviewer.artifacts
+
+
+def test_review_terminal_events_bind_call_and_report_without_prose(
+    audit_context, tmp_path
+):
+    import time
+    from openminion.modules.brain.adapters.tool.results import run_tool_spec
+    from openminion.modules.telemetry.invocation_inspection import (
+        read_safe_invocation_event_rows,
+    )
+    from openminion.modules.telemetry.service import TelemetryCtl, TelemetryService
+    from openminion.modules.tool import ToolSpec
+
+    ctx, revision = audit_context
+    source = _source(ctx, revision)
+    reviewer = _reviewer(ctx)
+    service = TelemetryService(
+        str(tmp_path / "cas" / "events.db"), include_local_content=True
+    )
+    ctl = TelemetryCtl(service)
+    reviewer.telemetryctl = ctl
+    ctl.bind_execution(
+        reviewer.session_id,
+        reviewer.trace_id,
+        invocation_id="invocation",
+        execution_id="review-exec",
+        agent_id="reviewer",
+    )
+    spec = ToolSpec(
+        name=reviewer.tool_name,
+        args_model=SecurityReviewArgs,
+        min_scope="READ_ONLY",
+        handler=_h_review_report,
+    )
+
+    def execute(ref, call):
+        reviewer.tool_call_id = call
+        return run_tool_spec(
+            spec=spec,
+            validated_args=dict(_initial(ref), summary="secret-canary"),
+            context=reviewer,
+            start_time=time.monotonic(),
+            background_write_authorized=False,
+            tool_name=spec.name,
+        )
+
+    try:
+        review = execute(source, "review")["outputs"]["review_ref"]
+        with pytest.raises(ToolRuntimeError):
+            execute(review, "wrong-producer")
+        rows = read_safe_invocation_event_rows(service, "invocation")
+        persisted = service._store.fetch_session_events(reviewer.session_id)
+    finally:
+        service.close_sync()
+    assert "secret-canary" not in str(persisted)
+    assert "Reject invalid fixture" not in str(persisted)
+    assert [row["tool_call_id"] for row in rows] == [
+        "review",
+        "review",
+        "wrong-producer",
+        "wrong-producer",
+    ]
+    assert [row["event_type"] for row in rows] == [
+        "tool.execution.started",
+        "tool.execution.completed",
+        "tool.execution.started",
+        "tool.execution.failed",
+    ]
+    assert rows[1]["source_report_ref"] == source and rows[1]["artifact_refs"] == [
+        review
+    ]
+    assert rows[3]["error_code"] == "INVALID_ARGUMENT"
 
 
 def test_export_saved_review(audit_context, capsys, tmp_path):

@@ -16,7 +16,7 @@ from openminion.modules.telemetry.storage.base import (
 _MAX_USAGE_INTEGER = 2**63 - 1
 
 
-def _completed_calls(
+def completed_usage_calls(
     rows: list[TelemetryEventPageRow],
     diagnostics: list[TelemetryDebugDiagnostic],
 ) -> dict[str, TelemetryEventPageRow]:
@@ -53,7 +53,7 @@ def aggregate_debug_usage(
     rows: list[TelemetryEventPageRow],
     diagnostics: list[TelemetryDebugDiagnostic],
 ) -> TelemetryDebugUsage | None:
-    completed = _completed_calls(rows, diagnostics)
+    completed = completed_usage_calls(rows, diagnostics)
     if not completed:
         return None
 

@@ -338,7 +338,9 @@ def _linked_report(
     return report
 
 
-def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
+def _read_finding_review(
+    ctl: ArtifactCtl, review_ref: str
+) -> tuple[SecurityFindingReview, ArtifactMeta]:
     content, meta = _read_review_artifact(ctl, review_ref, TOOL_SECURITY_REVIEW_REPORT)
     review = SecurityFindingReview.model_validate_json(content)
     if (
@@ -347,7 +349,11 @@ def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
         review.reviewer_trace_id,
     ) != (meta.agent_id, meta.session_id, meta.trace_id):
         raise ToolRuntimeError("INVALID_ARGUMENT", "review identity mismatch")
+    return review, meta
 
+
+def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
+    review, meta = _read_finding_review(ctl, review_ref)
     lines = [
         f"# Source security review — {review.review_status}",
         "",
@@ -357,6 +363,7 @@ def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
     _field(lines, "Summary", review.summary)
     _field(lines, "Limitations", review.limitations)
     _field(lines, "Review", meta.to_ref().ref)
+    _field(lines, "Prior review", review.prior_review_ref)
     lines.extend(["", "## Original source", ""])
     _field(lines, "Original report", review.source_report_ref)
     _field(lines, "Original revision", review.scope.target_revision)
@@ -373,7 +380,6 @@ def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
     }
     if review.rescan_report_ref:
         lines.extend(["", "## Rescan", ""])
-        _field(lines, "Prior review", review.prior_review_ref)
         _field(lines, "Rescan report", review.rescan_report_ref)
         _field(lines, "Rescan revision", review.rescan_revision)
         current = _linked_report(ctl, review.rescan_report_ref, review)
@@ -411,6 +417,11 @@ def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
     ):
         finding_id, _ = redact_sensitive_text(item.finding_id)
         lines.extend(["", f"## {heading} {finding_id} — {item.decision}", ""])
+        _field(
+            lines,
+            "Proof",
+            "source_only" if item.decision == "accepted" else "unverified",
+        )
         if detail := details.get(item.finding_id):
             _finding_details(lines, detail)
         _field(lines, "Rationale", item.rationale)
@@ -502,6 +513,70 @@ def _accepted_brief(
     ]
 
 
+def _evidence_response(
+    ctl: ArtifactCtl,
+    prior_ref: str,
+    report: SecurityAuditReport,
+    author: str | None,
+    reviewer: str,
+    responses: list[SecurityFindingDecision],
+) -> list[SecurityFindingDecision]:
+    prior, _ = _read_finding_review(ctl, prior_ref)
+    if prior.review_kind != "initial" or prior.prior_review_ref:
+        raise ToolRuntimeError(
+            "INVALID_ARGUMENT", "only one evidence response is allowed per review chain"
+        )
+    original, meta = _read_source_report(ctl, prior.source_report_ref, reviewer)
+    if (
+        prior.reviewer_agent_id != reviewer
+        or prior.report_author_agent_id != author
+        or meta.agent_id != author
+        or prior.assessment_id != original.assessment_id
+        or prior.scope != original.scope
+        or report.scope != original.scope
+    ):
+        raise ToolRuntimeError(
+            "INVALID_ARGUMENT", "evidence response changed reviewer, author or source"
+        )
+    previous = _candidate_findings(original)
+    current = _candidate_findings(report)
+    _exact_review_ids(
+        [item.finding_id for item in prior.finding_reviews], set(previous)
+    )
+    pending = {
+        item.finding_id
+        for item in prior.finding_reviews
+        if item.decision == "needs_more_evidence"
+    }
+    _exact_review_ids([item.finding_id for item in responses], pending)
+    if current.keys() != previous.keys():
+        raise ToolRuntimeError(
+            "INVALID_ARGUMENT", "evidence response changed candidates"
+        )
+    for finding_id, before in previous.items():
+        after = current[finding_id]
+        if finding_id in pending:
+            evidence = after.evidence_ref or after.evidence_summary.strip()
+            if not evidence or evidence == (
+                before.evidence_ref or before.evidence_summary.strip()
+            ):
+                raise ToolRuntimeError(
+                    "INVALID_ARGUMENT", "pending finding requires new evidence"
+                )
+            before = before.model_copy(
+                update={
+                    "evidence_summary": after.evidence_summary,
+                    "evidence_ref": after.evidence_ref,
+                }
+            )
+        if before != after:
+            raise ToolRuntimeError(
+                "INVALID_ARGUMENT", "evidence response changed the finding"
+            )
+    updated = {item.finding_id: item for item in responses}
+    return [updated.get(item.finding_id, item) for item in prior.finding_reviews]
+
+
 def _initial_review(
     args: SecurityInitialReviewArgs, ctl: ArtifactCtl, reviewer: str
 ) -> dict[str, Any]:
@@ -509,19 +584,26 @@ def _initial_review(
     candidates = _candidate_findings(report)
     if not candidates:
         raise ToolRuntimeError("INVALID_ARGUMENT", "report has no candidates to review")
-    _exact_review_ids(
-        [item.finding_id for item in args.finding_reviews], set(candidates)
-    )
-    statuses = {item.decision for item in args.finding_reviews}
+    decisions = args.finding_reviews
+    refs = [args.report_ref, *report.evidence_refs]
+    if args.prior_review_ref:
+        decisions = _evidence_response(
+            ctl, args.prior_review_ref, report, meta.agent_id, reviewer, decisions
+        )
+        refs.append(args.prior_review_ref)
+    else:
+        _exact_review_ids([item.finding_id for item in decisions], set(candidates))
+    statuses = {item.decision for item in decisions}
     return {
         "source_report_ref": args.report_ref,
         "assessment_id": report.assessment_id,
         "scope": report.scope,
         "report_author_agent_id": meta.agent_id,
         "review_status": next(iter(statuses)) if len(statuses) == 1 else "mixed",
-        "finding_reviews": args.finding_reviews,
-        "evidence_refs": [args.report_ref, *report.evidence_refs],
-        "remediation_brief": _accepted_brief(candidates, args.finding_reviews),
+        "prior_review_ref": args.prior_review_ref,
+        "finding_reviews": decisions,
+        "evidence_refs": refs,
+        "remediation_brief": _accepted_brief(candidates, decisions),
     }
 
 
@@ -554,10 +636,7 @@ def _matching_rescan(
 def _follow_up_review(
     args: SecurityFollowUpReviewArgs, ctl: ArtifactCtl, reviewer: str
 ) -> dict[str, Any]:
-    content, _ = _read_review_artifact(
-        ctl, args.prior_review_ref, TOOL_SECURITY_REVIEW_REPORT
-    )
-    prior = SecurityFindingReview.model_validate_json(content)
+    prior, _ = _read_finding_review(ctl, args.prior_review_ref)
     if prior.review_kind != "initial":
         raise ToolRuntimeError(
             "INVALID_ARGUMENT", "follow-up requires an initial review"

@@ -114,6 +114,9 @@ agent reviews every candidate in a completed source report, publishing an
 immutable decision artifact and an accepted-only remediation brief. Scanners,
 mutation and delegation remain unavailable to this reviewer.
 
+A reviewer can [respond once to new evidence](../examples/security-reviewer-readonly/README.md#respond-to-an-evidence-request)
+on the same revision. Only pending decisions can change.
+
 Use the `review_ref` returned by `security.review_report` to save a local
 Markdown copy of the decisions, suggested fixes and verification criteria.
 
