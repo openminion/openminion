@@ -126,12 +126,15 @@ class LoopStateCarriesDynamicCapTests(unittest.TestCase):
             loop_dispatch,
             loop_execution,
         )
+        from openminion.modules.brain.loop.tools.iteration import execution, helpers
 
         source = "\n".join(
             (
                 inspect.getsource(engine),
                 inspect.getsource(loop_dispatch),
                 inspect.getsource(loop_execution),
+                inspect.getsource(execution),
+                inspect.getsource(helpers),
             )
         )
         self.assertIn(
@@ -188,6 +191,9 @@ class LoopStateCarriesDynamicCapTests(unittest.TestCase):
         dynamic_count = (
             source.count("llm_call_limit=_effective_cap(profile, loop_state)")
             + source.count("llm_call_limit=_effective_cap(profile, self.loop_state)")
+            + source.count(
+                "llm_call_limit=_effective_cap(self.profile, self.loop_state)"
+            )
             + source.count("llm_call_limit=effective_cap(profile, loop_state)")
         )
         self.assertEqual(
