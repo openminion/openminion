@@ -48,6 +48,28 @@ lookup. The explicit form
 `openminion sessions continue <session-id> --agent <id>` keeps its existing
 behavior, and `--dry-run` previews the continuation packet without writing.
 
+## File mentions
+
+In the interactive composer, `@path` references regular files under the
+workspace roots: the working directory first, then added workspace roots in
+their configured order. When the same relative path exists in more than one
+root, the first matching root wins. In a security lab the only attachment root
+is the working directory; UI roots are not treated as approval for attachment.
+`@src/app.py`, `@./src/app.py` and `@"src/my file.py"` are accepted; `a@b.com`
+is not a mention. Glob patterns, directories and URLs are left as literal text.
+
+On submit, the CLI resolves each mention before sending the turn. A valid file
+becomes a verified reference with its relative path, size, SHA-256 hash and
+either its content (up to 16 KiB), the first 200 lines with a truncation marker
+(between 16 and 64 KiB), or a reference-only entry (above 64 KiB). Up to eight
+files and 64 KiB of included content are allowed. Files larger than the 1 MiB
+read bound are refused before reading; reference-only files are fully hashed
+within that bound. Paths that escape the workspace roots, symlink escapes,
+non-regular files, unreadable files and binary content are refused with a
+system message and block the turn; a missing `@path` stays literal. The
+expanded message contains the referenced-files block, and the transcript shows
+an `Attached: <path> (<size>)` line.
+
 ## Failures and cancellation
 
 A failure that reaches the terminal renderer is reported as one line, not a
