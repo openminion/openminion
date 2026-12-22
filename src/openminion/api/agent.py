@@ -459,9 +459,19 @@ class Agent(Generic[InputT, OutputT]):
         cancel_event: Event | None = None,
         resume: bool = False,
     ) -> AgentRunResult[OutputT]:
-        """Run one turn while forwarding progress events to ``on_delta``.
+        """Run one turn while forwarding phase progress to ``on_delta``.
 
-        ``resume=True`` behaves like in :meth:`run` (CLI ``--resume`` parity).
+        ``on_delta`` receives this turn's progress events; in the current
+        runtime those are ``PhaseStatus`` values, so a caller learns which
+        phase the turn is in rather than what the model is producing.
+
+        The call is synchronous and returns the finished ``AgentRunResult``
+        once the turn ends. ``resume=True`` behaves like :meth:`run` (CLI
+        ``--resume`` parity).
+
+        For the turn-event stream, submitted turns and the ``TurnChunk``
+        contract, see :mod:`openminion.api.runtime` and
+        ``docs/building-agentic-applications.md``.
         """
         return self._run_once(
             message,
