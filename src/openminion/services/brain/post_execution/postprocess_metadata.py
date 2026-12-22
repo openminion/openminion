@@ -21,12 +21,6 @@ _STRUCTURED_ACTION_OUTPUT_METADATA_KEYS: tuple[str, ...] = (
     "session_work_summary",
     "goal_declaration",
     "goal_revision",
-    "task_plan",
-    "task_plan.step_completed",
-    "task_plan.step_blocked",
-    "task_plan.revision",
-    "task_plan.abandoned",
-    "task_plan.completed",
     "memory_consolidation.target_scope",
     "memory_consolidation.candidate_ids",
     "memory_consolidation.state_hash",
@@ -97,22 +91,24 @@ def _build_turn_response_metadata(
         sort_keys=True,
     )
     metadata.update(capture_response_metadata(step_out))
+    trace_id = str(getattr(working_state, "trace_id", "") or "").strip() or request_id
     _attach_session_task_plan_metadata(
-        metadata=metadata,
-        runner=runner,
-        session_id=session_id,
-        request_id=(
-            str(
-                getattr(
-                    getattr(step_out, STATE_KEY_WORKING, None),
-                    "trace_id",
-                    "",
-                )
-                or ""
-            ).strip()
-            or request_id
-        ),
+        metadata=metadata, runner=runner, session_id=session_id, request_id=trace_id
     )
+    # Standalone actions can supply a declaration, but never override session facts.
+    if (
+        isinstance(action_outputs.get("task_plan"), dict)
+        and not any(key.startswith("task_plan") for key in metadata)
+        and not (
+            trace_id
+            and runner.session_api.list_events(
+                session_id, event_type="task_plan.invalid_trailer", trace_id=trace_id
+            )
+        )
+    ):
+        for key in ("task_plan", "task_plan.revision"):
+            if isinstance(action_outputs.get(key), dict):
+                metadata[key] = json.dumps(action_outputs[key], sort_keys=True)
     action_error = getattr(getattr(step_out, "action_result", None), "error", None)
     if action_error is not None:
         metadata["error_code"] = str(getattr(action_error, "code", "") or "")
@@ -140,38 +136,48 @@ def _attach_session_task_plan_metadata(
 
     if not request_id:
         return
-    selected_plan_id = active_plan["plan_id"] if active_plan else None
-    if selected_plan_id is None:
-        declarations = session_api.list_events(
-            session_id, event_type="task_plan.declared", trace_id=request_id
+
+    def events(kind: str) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = session_api.list_events(
+            session_id, event_type=f"task_plan.{kind}", trace_id=request_id
         )
-        if declarations:
-            plan = declarations[-1]["payload"].get("plan")
-            if isinstance(plan, dict):
-                metadata.setdefault("task_plan", json.dumps(plan, sort_keys=True))
-                selected_plan_id = plan["plan_id"]
-    revision_events = session_api.list_events(
-        session_id, event_type="task_plan.revised", trace_id=request_id
-    )
-    revisions: list[dict[str, Any]] = []
-    for event in revision_events:
-        payload = event.get("payload")
-        revision = payload.get("revision") if isinstance(payload, dict) else None
-        if isinstance(revision, dict) and (
-            selected_plan_id is None or revision.get("plan_id") == selected_plan_id
-        ):
-            revisions.append(dict(revision))
+        return records
+
+    plan = active_plan
+    if not plan and (declarations := events("declared")):
+        plan = declarations[-1]["payload"].get("plan")
+    plan_id = plan["plan_id"] if plan else None
+    revisions = [
+        revision
+        for event in events("revised")
+        if isinstance(revision := event["payload"].get("revision"), dict)
+        and (plan_id is None or revision.get("plan_id") == plan_id)
+    ]
     if revisions:
         metadata["task_plan.revisions"] = json.dumps(revisions, sort_keys=True)
         metadata["task_plan.revision"] = json.dumps(revisions[-1], sort_keys=True)
-    for suffix in ("step_completed", "step_blocked", "abandoned", "completed"):
-        event_type = f"task_plan.{suffix}"
-        for event in session_api.list_events(
-            session_id, event_type=event_type, trace_id=request_id
-        ):
+    for suffix in ("abandoned", "completed", "step_completed", "step_blocked"):
+        for event in events(suffix):
             payload = event["payload"]
-            if selected_plan_id is None or payload.get("plan_id") == selected_plan_id:
-                metadata[event_type] = json.dumps(payload, sort_keys=True)
+            if plan_id and payload.get("plan_id") != plan_id:
+                continue
+            if suffix.startswith("step_"):
+                # A later revision can reset or remove an earlier step.
+                if plan and not any(
+                    step["step_id"] == payload["step_id"]
+                    and step.get("status") == suffix.removeprefix("step_")
+                    for step in plan["steps"]
+                ):
+                    continue
+            elif not active_plan and (event_id := event.get("event_id")):
+                snapshot = session_api.get_active_task_plan(
+                    session_id, before_id=event_id
+                )
+                if snapshot and snapshot["plan_id"] == payload["plan_id"]:
+                    plan = snapshot
+            metadata[f"task_plan.{suffix}"] = json.dumps(payload, sort_keys=True)
+    if plan:
+        metadata["task_plan"] = json.dumps(plan, sort_keys=True)
 
 
 def _security_events_from_tool_results(
@@ -315,14 +321,10 @@ def _attach_structured_action_output_metadata(
     metadata: dict[str, str],
     action_result: Any | None,
 ) -> None:
-    if action_result is None:
-        return
     outputs = getattr(action_result, "outputs", None)
     if not isinstance(outputs, dict):
         return
     for key in _STRUCTURED_ACTION_OUTPUT_METADATA_KEYS:
-        if key not in outputs:
-            continue
         value = outputs.get(key)
         if value is None:
             continue
@@ -330,11 +332,7 @@ def _attach_structured_action_output_metadata(
             metadata[key] = str(value).lower()
             continue
         if isinstance(value, (dict, list)):
-            metadata[key] = json.dumps(
-                value,
-                sort_keys=True,
-                default=str,
-            )
+            metadata[key] = json.dumps(value, sort_keys=True, default=str)
             continue
         token = str(value).strip()
         if token:

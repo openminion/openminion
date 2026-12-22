@@ -58,14 +58,8 @@ from openminion.modules.brain.loop.tools import (
 )
 from ..services import runner_from_context
 
-from .context import (
-    _adaptive_loop_metadata,
-    _sync_adaptive_intent_tracking,
-)
-from .events import (
-    _postprocess_adaptive_response_trailers,
-    _stage_task_plan_events,
-)
+from .context import _adaptive_loop_metadata, _sync_adaptive_intent_tracking
+from .events import _postprocess_adaptive_response_trailers, _stage_task_plan_events
 from .termination import (
     _append_partial_success,
     _build_blocked_result,
@@ -76,9 +70,7 @@ from .termination import (
 from . import modes as _adaptive_modes  # noqa: E402
 
 adaptive_modes: Any = _adaptive_modes
-from .tool_scope import (  # noqa: E402
-    _public_act_tag,
-)
+from .tool_scope import _public_act_tag  # noqa: E402
 from ..tools.iteration.helpers import (  # noqa: E402
     _requires_typed_finalization_contract,
 )
@@ -92,16 +84,30 @@ from ..tools.plan_control import (  # noqa: E402
 )
 
 
+def _stage_task_plan_outputs(
+    ctx: ExecutionContext, outcome: AdaptiveToolLoopOutcome, outputs: dict[str, Any]
+) -> bool:
+    if _stage_task_plan_events(ctx, outcome):
+        return True
+    # Only persisted session events can attest to partial progress.
+    for key in tuple(outputs):
+        if key == "task_plan" or key.startswith("task_plan."):
+            del outputs[key]
+    return False
+
+
 def _reconcile_successful_task_plan(
     ctx: ExecutionContext,
     loop_outcome: AdaptiveToolLoopOutcome,
     telemetry_payload: dict[str, Any],
 ) -> None:
-    if not isinstance(loop_outcome.task_plan_completed, dict):
-        completed_plan = complete_active_plan_if_ready(ctx)
-        if completed_plan is not None:
-            telemetry_payload["task_plan.completed"] = completed_plan
-    _stage_task_plan_events(ctx, loop_outcome)
+    if not _stage_task_plan_outputs(ctx, loop_outcome, telemetry_payload):
+        return
+    if loop_outcome.task_plan_completed or loop_outcome.task_plan_abandoned:
+        return
+    completed_plan = complete_active_plan_if_ready(ctx)
+    if completed_plan is not None:
+        telemetry_payload["task_plan.completed"] = completed_plan
 
 
 def _finalization_contract_missing_result(
@@ -435,16 +441,11 @@ class ActLoopFinalizationMixin:
             loop_state=loop_outcome.state,
         )
         completed_ids, remaining_ids = _sync_adaptive_intent_tracking(
-            ctx=ctx,
-            loop_state=loop_outcome.state,
+            ctx=ctx, loop_state=loop_outcome.state
         )
         telemetry_payload = loop_outcome.telemetry_payload()
-        telemetry_payload.update(
-            {
-                "completed_intent_ids": list(completed_ids),
-                "remaining_intent_ids": list(remaining_ids),
-            }
-        )
+        telemetry_payload["completed_intent_ids"] = list(completed_ids)
+        telemetry_payload["remaining_intent_ids"] = list(remaining_ids)
         _reconcile_successful_task_plan(ctx, loop_outcome, telemetry_payload)
         _postprocess_adaptive_response_trailers(
             ctx,
@@ -713,16 +714,11 @@ class ActLoopFinalizationMixin:
         outcome: AdaptiveToolLoopOutcome,
     ) -> ExecutionResult:
         completed_ids, remaining_ids = _sync_adaptive_intent_tracking(
-            ctx=ctx,
-            loop_state=outcome.state,
+            ctx=ctx, loop_state=outcome.state
         )
         telemetry_payload = outcome.telemetry_payload()
-        telemetry_payload.update(
-            {
-                "completed_intent_ids": list(completed_ids),
-                "remaining_intent_ids": list(remaining_ids),
-            }
-        )
+        telemetry_payload["completed_intent_ids"] = list(completed_ids)
+        telemetry_payload["remaining_intent_ids"] = list(remaining_ids)
         if outcome.termination_reason in {
             ADAPTIVE_TERM_FINAL_TEXT,
             ADAPTIVE_TERM_CONFIDENT_COMPLETE,

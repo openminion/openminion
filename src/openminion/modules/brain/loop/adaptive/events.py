@@ -11,8 +11,19 @@ from openminion.modules.brain.loop.tools import (
 from openminion.modules.brain.trailers import (
     TrailerPostprocessService,
 )
+from openminion.modules.task.plan import (
+    TaskPlan,
+    TaskPlanRevision,
+    TaskPlanStepBlocked,
+    TaskPlanStepCompleted,
+    TaskPlanTerminalSignal,
+    apply_task_plan_signals,
+    validate_task_plan_progress,
+)
 
 from ..services import runner_from_context
+from ..tools.plan import _revised_task_plan, _sync_goal_plan
+from ..tools.plan_control import _validate_revision_lineage
 
 
 def _append_task_plan_event(
@@ -20,12 +31,12 @@ def _append_task_plan_event(
     *,
     event_type: str,
     payload: dict[str, Any],
-) -> None:
+) -> bool:
     runner = runner_from_context(ctx)
     session_api = getattr(runner, "session_api", None) if runner is not None else None
     append_event = getattr(session_api, "append_event", None)
     if not callable(append_event):
-        return
+        return False
     try:
         append_event(
             ctx.state.session_id,
@@ -41,7 +52,8 @@ def _append_task_plan_event(
             status="ok",
         )
     except Exception:  # noqa: BLE001
-        return
+        return False
+    return True
 
 
 def _current_active_plan(ctx: ExecutionContext) -> dict[str, Any] | None:
@@ -175,78 +187,170 @@ def _postprocess_adaptive_response_trailers(
     )
 
 
+def _stage_plan_snapshot(
+    ctx: ExecutionContext,
+    active_plan: dict[str, Any] | None,
+    payload: dict[str, Any],
+    *,
+    revised: bool,
+    progress: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    event_type = "task_plan.revised" if revised else "task_plan.declared"
+    event: dict[str, Any] = {}
+    try:
+        if revised:
+            if not _progress_payload_is_active(
+                ctx,
+                trailer_type=event_type,
+                payload=payload,
+                active_plan=active_plan,
+                require_step=False,
+            ):
+                return None
+            revision = TaskPlanRevision.model_validate(payload)
+            if _validate_revision_lineage(ctx, revision) is not None:
+                raise ValueError("Invalid task plan revision lineage")
+            plan = _revised_task_plan(active_plan, revision)
+            if progress is not None:
+                supplied = TaskPlan.model_validate(progress)
+                by_id = {step.step_id: step for step in supplied.steps}
+                if supplied.status != "active" or len(by_id) != len(plan.steps):
+                    raise ValueError("Progress must match the revised plan")
+                steps = []
+                for step in plan.steps:
+                    update = by_id.get(step.step_id)
+                    if update is None or set(update.depends_on) != set(step.depends_on):
+                        raise ValueError("Progress must match revised dependencies")
+                    if update.status != "pending":
+                        step = step.model_copy(
+                            update={
+                                "status": update.status,
+                                "output_summary": update.output_summary,
+                                "blocker_type": update.blocker_type,
+                                "blocker_details": update.blocker_details,
+                            }
+                        )
+                    steps.append(step)
+                plan = plan.model_copy(update={"steps": steps})
+                validate_task_plan_progress(plan)
+                revision = revision.model_copy(update={"revised_steps": plan.steps})
+            event["revision"] = revision.model_dump(mode="json")
+            event["reason"] = revision.reason
+        else:
+            plan = TaskPlan.model_validate(payload)
+            validate_task_plan_progress(plan)
+    except ValueError:
+        _append_invalid_task_plan_event(
+            ctx, trailer_type=event_type, reason="invalid_plan", payload=payload
+        )
+        return None
+
+    previous_id = _active_plan_id(active_plan)
+    if previous_id and previous_id != plan.plan_id:
+        if not _append_task_plan_event(
+            ctx,
+            event_type="task_plan.abandoned",
+            payload={"plan_id": previous_id, "reason": "replaced_by_new_task_plan"},
+        ):
+            return None
+    snapshot: dict[str, Any] = plan.model_dump(mode="json")
+    event["plan"] = snapshot
+    if not _append_task_plan_event(ctx, event_type=event_type, payload=event):
+        _append_invalid_task_plan_event(
+            ctx, trailer_type=event_type, reason="write_rejected", payload=payload
+        )
+        return None
+    return snapshot
+
+
 def _stage_task_plan_events(
     ctx: ExecutionContext,
     loop_outcome: AdaptiveToolLoopOutcome,
-) -> None:
-    # Structured plan tool calls are already provider-validated and emitted.
-    if bool(
-        loop_outcome.state.scratchpad.get(PLAN_TOOL_ATTEMPTED_SCRATCHPAD_KEY)
-        or loop_outcome.state.scratchpad.get(PLAN_TOOL_USED_SCRATCHPAD_KEY)
-    ):
-        return
-    task_plan = loop_outcome.task_plan
-    if isinstance(task_plan, dict) and task_plan:
-        new_plan_id = str(task_plan.get("plan_id") or "").strip()
-        active_plan_id = _active_plan_id(_current_active_plan(ctx))
-        if active_plan_id and active_plan_id != new_plan_id:
-            _append_task_plan_event(
-                ctx,
-                event_type="task_plan.abandoned",
-                payload={
-                    "plan_id": active_plan_id,
-                    "reason": "replaced_by_new_task_plan",
-                },
-            )
-        _append_task_plan_event(
-            ctx,
-            event_type="task_plan.declared",
-            payload={"plan": dict(task_plan)},
-        )
+) -> bool:
+    # Structured plan tools own their own events, including rejected attempts.
+    scratchpad = loop_outcome.state.scratchpad
+    if scratchpad.get(PLAN_TOOL_USED_SCRATCHPAD_KEY):
+        return True
+    if scratchpad.get(PLAN_TOOL_ATTEMPTED_SCRATCHPAD_KEY):
+        return False
     active_plan = _current_active_plan(ctx)
-    for event_type, payload, require_step in (
-        (
-            "task_plan.step_completed",
-            loop_outcome.task_plan_step_completed,
-            True,
-        ),
-        ("task_plan.step_blocked", loop_outcome.task_plan_step_blocked, True),
-        ("task_plan.abandoned", loop_outcome.task_plan_abandoned, False),
-        ("task_plan.completed", loop_outcome.task_plan_completed, False),
+    snapshot = loop_outcome.task_plan
+    revision = loop_outcome.task_plan_revision
+    if snapshot is not None and (
+        revision is None or _active_plan_id(snapshot) != _active_plan_id(active_plan)
     ):
-        if not isinstance(payload, dict) or not payload:
+        active_plan = _stage_plan_snapshot(ctx, active_plan, snapshot, revised=False)
+        if active_plan is None:
+            return False
+        if revision and all(
+            step["status"] == "pending" for step in active_plan["steps"]
+        ):
+            snapshot = None
+    if revision is not None:
+        active_plan = _stage_plan_snapshot(
+            ctx, active_plan, revision, revised=True, progress=snapshot
+        )
+        if active_plan is None:
+            return False
+
+    step = loop_outcome.task_plan_step_completed
+    blocked = loop_outcome.task_plan_step_blocked
+    abandoned = loop_outcome.task_plan_abandoned
+    completed = loop_outcome.task_plan_completed
+    if (
+        step
+        and blocked
+        and str(step.get("step_id")).strip() == str(blocked.get("step_id")).strip()
+    ):
+        _append_invalid_task_plan_event(
+            ctx,
+            trailer_type="task_plan.step_completed",
+            reason="conflicting_step_signals",
+            payload=step,
+        )
+        return False
+    if abandoned and completed:
+        _append_invalid_task_plan_event(
+            ctx,
+            trailer_type="task_plan.completed",
+            reason="conflicting_terminal_signals",
+            payload=completed,
+        )
+        return False
+
+    plan = None
+    for action, payload, signal_type in (
+        ("step_completed", step, TaskPlanStepCompleted),
+        ("step_blocked", blocked, TaskPlanStepBlocked),
+        ("abandoned", abandoned, TaskPlanTerminalSignal),
+        ("completed", completed, TaskPlanTerminalSignal),
+    ):
+        if payload is None:
             continue
-        if _progress_payload_is_active(
+        event_type = f"task_plan.{action}"
+        if not _progress_payload_is_active(
             ctx,
             trailer_type=event_type,
             payload=payload,
             active_plan=active_plan,
-            require_step=require_step,
+            require_step=signal_type is not TaskPlanTerminalSignal,
         ):
-            _append_task_plan_event(ctx, event_type=event_type, payload=payload)
-    if isinstance(loop_outcome.task_plan_revision, dict):
-        revision = loop_outcome.task_plan_revision
-        if _progress_payload_is_active(
-            ctx,
-            trailer_type="task_plan.revised",
-            payload=revision,
-            active_plan=active_plan,
-            require_step=False,
-        ):
-            objective = str(
-                revision.get("objective") or (active_plan or {}).get("objective") or ""
-            ).strip()
-            full_plan = {
-                "plan_id": str(revision.get("plan_id") or "").strip(),
-                "objective": objective,
-                "status": "active",
-                "steps": list(revision.get("revised_steps") or []),
-            }
-            _append_task_plan_event(
-                ctx,
-                event_type="task_plan.revised",
-                payload={
-                    "plan": full_plan,
-                    "reason": str(revision.get("reason") or "").strip(),
-                },
+            return False
+        try:
+            if plan is None:
+                plan = TaskPlan.model_validate(active_plan)
+            signal: dict[str, Any] = {action: signal_type.model_validate(payload)}
+            plan = apply_task_plan_signals(plan, **signal)
+        except ValueError:
+            _append_invalid_task_plan_event(
+                ctx, trailer_type=event_type, reason="invalid_progress", payload=payload
             )
+            return False
+        if not _append_task_plan_event(ctx, event_type=event_type, payload=payload):
+            _append_invalid_task_plan_event(
+                ctx, trailer_type=event_type, reason="write_rejected", payload=payload
+            )
+            return False
+        if action == "completed" and plan is not None:
+            _sync_goal_plan(ctx, plan=plan, terminal_status="completed")
+    return True

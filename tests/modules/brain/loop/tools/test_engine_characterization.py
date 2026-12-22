@@ -3571,7 +3571,8 @@ def test_duplicate_batch_does_not_force_answer_only_with_active_plan() -> None:
     session_api = SimpleNamespace(
         active_plan={
             "plan_id": "plan-1",
-            "steps": [{"step_id": "s1", "status": "pending"}],
+            "objective": "Inspect the file",
+            "steps": [{"step_id": "s1", "description": "Read a", "status": "pending"}],
         },
         events=[],
     )

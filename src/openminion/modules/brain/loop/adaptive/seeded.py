@@ -56,10 +56,8 @@ from .context import (
     _adaptive_loop_metadata,
     _sync_adaptive_intent_tracking,
 )
-from .events import (
-    _postprocess_adaptive_response_trailers,
-    _stage_task_plan_events,
-)
+from .events import _postprocess_adaptive_response_trailers
+from .finalization import _stage_task_plan_outputs
 from .termination import (
     _waiting_without_plan_can_close,
 )
@@ -477,24 +475,22 @@ class ActLoopSeededMixin:
             ctx=ctx,
             loop_state=loop_outcome.state,
         )
-        telemetry_payload = loop_outcome.telemetry_payload()
-        telemetry_payload.update(
+        action_result = loop_outcome.action_result or ActionResult(
+            command_id=new_uuid(),
+            status="success",
+            summary=f"{_public_act_tag()} completed.",
+        )
+        outputs = {**action_result.outputs, **loop_outcome.telemetry_payload()}
+        outputs.update(
             completed_intent_ids=list(completed_ids),
             remaining_intent_ids=list(remaining_ids),
         )
-        _stage_task_plan_events(ctx, loop_outcome)
+        _stage_task_plan_outputs(ctx, loop_outcome, outputs)
         _postprocess_adaptive_response_trailers(
             ctx,
             loop_outcome,
             request_metadata=_adaptive_loop_metadata(ctx, purpose="act"),
         )
-        action_result = loop_outcome.action_result or ActionResult(
-            command_id=new_uuid(),
-            status="success",
-            summary=f"{_public_act_tag()} completed.",
-            outputs=telemetry_payload,
-        )
-        outputs = {**action_result.outputs, **telemetry_payload}
         action_result = action_result.model_copy(update={"outputs": outputs}, deep=True)
         if ctx.state.pending_confirmation_command is not None:
             ctx.state.status = BRAIN_STATE_WAITING_USER
