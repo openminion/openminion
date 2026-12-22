@@ -9,9 +9,14 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import patch
 
 import pytest
 
+from openminion.modules.brain.adapters.session import LocalSessionStore
+from openminion.modules.brain.diagnostics.events import CanonicalEventLogger
+from openminion.modules.brain.loop.adaptive.context import _AdaptiveLoopContextAdapter
+from openminion.modules.brain.loop.tools import run_adaptive_tool_loop, startup
 from openminion.modules.brain.loop.tools.cache import LoopCache
 from openminion.modules.brain.loop.tools.causal import classify_batch
 from openminion.modules.brain.loop.tools.contracts import (
@@ -24,8 +29,11 @@ from openminion.modules.brain.loop.tools.iteration.execution import (
     execute_iteration_results,
 )
 from openminion.modules.brain.schemas import ActionResult
-from openminion.modules.llm.schemas import ToolCall
+from openminion.modules.brain.tools.executor import RunnerCommandExecutor
+from openminion.modules.llm.schemas import LLMResponse, Message, ToolCall
 from openminion.tools.file.plugin import _h_read_file, _h_write_file
+from tests.brain.test_mission_mode import _build_runner
+from tests.brain.tool_loops.test_engine import _FakeRuntime, _profile, _tool_specs
 from tests.test_file_tool_characterization import _ctx
 
 
@@ -147,6 +155,125 @@ def test_iteration_keeps_cached_read_for_an_unrelated_read_follow_up() -> None:
     cache = _run("file.read", {"path": "b.py"}, "success")
 
     assert cache.get("file.read", {"path": "a.py"}) is not None
+
+
+@pytest.mark.parametrize("write_status", ["success", "failed", "denied"])
+def test_graph_bypasses_cache_and_invalidates_only_attempted_writes(
+    tmp_path, write_status: str
+) -> None:
+    runner, session = _build_runner(tmp_path)
+    state = runner._load_or_init_state("graph-cache")
+    loop_ctx = _AdaptiveLoopContextAdapter(
+        SimpleNamespace(
+            state=state,
+            _services=SimpleNamespace(runner=runner),
+            command_executor=RunnerCommandExecutor(runner),
+            logger=CanonicalEventLogger(
+                session_api=session,
+                session_id=state.session_id,
+                agent_id=state.agent_id,
+            ),
+            emit_status=_noop,
+        )
+    )
+    ctx = _ctx(tmp_path)
+    args = {"path": "a.txt"}
+    assert _h_write_file({**args, "content": "old"}, ctx)["ok"]
+    cache = LoopCache()
+    cached = _outcome_from(_h_read_file(args, ctx))
+    cache.put("file.read", args, cached)
+    reads = []
+
+    def execute(*, command, session_id, trace_id):
+        if command["tool_name"] == "file.read":
+            result = _h_read_file(command["args"], ctx)
+            reads.append(result["content"])
+        elif write_status == "denied":
+            return {
+                "status": "failed",
+                "summary": "denied",
+                "error": {
+                    "code": "POLICY_DENIED",
+                    "message": "denied",
+                    "details": {"reason": "operator_denied"},
+                },
+            }
+        else:
+            result = _h_write_file(command["args"], ctx)
+            assert result["ok"]
+            if write_status == "failed":
+                return {"status": "failed", "summary": "failed after write"}
+        return {"status": "success", "outputs": result, "summary": "ok"}
+
+    graph = [
+        ToolCall(id="Y", name="file.read", arguments=args, depends_on=["X"]),
+        ToolCall(id="X", name="file.write", arguments={**args, "content": "new"}),
+    ]
+    ordinary = ToolCall(id="ordinary", name="file.read", arguments=args)
+    runtime = _FakeRuntime(
+        responses=[
+            LLMResponse(
+                ok=True,
+                provider="fake",
+                model="local",
+                output_text="",
+                tool_calls=calls,
+            )
+            for calls in (graph, [ordinary])
+        ]
+        + [LLMResponse(ok=True, provider="fake", model="local", output_text="Done.")]
+    )
+    tools = ("file.read", "file.write")
+    with (
+        patch.object(startup, "LoopCache", return_value=cache),
+        patch.object(LoopCache, "get", autospec=True, side_effect=LoopCache.get) as get,
+        patch.object(LoopCache, "put", autospec=True, side_effect=LoopCache.put) as put,
+        patch.object(
+            runner.tool_api, "list_tools", return_value=[{"name": n} for n in tools]
+        ),
+        patch.object(runner.tool_api, "execute", side_effect=execute) as invoke,
+    ):
+        outcome = run_adaptive_tool_loop(
+            loop_ctx,
+            profile=_profile(
+                allowed_tools=frozenset(tools),
+                allow_llm_recovery_after_tool_failure=False,
+                provider_parallel_tool_capacity=2,
+            ),
+            runtime=runtime,
+            model="local",
+            initial_messages=[Message(role="user", content="Write then read a.txt.")],
+            tool_specs=_tool_specs(*tools),
+        )
+
+    succeeded = write_status == "success"
+    assert get.call_count == put.call_count == int(succeeded)
+    assert reads == (["new", "new"] if succeeded else [])
+    assert invoke.call_count == outcome.state.total_tool_calls
+    assert invoke.call_count == (3 if succeeded else 1)
+    messages = [m for m in outcome.state.messages if m.role == "tool"]
+    assert [m.tool_call_id for m in messages] == (
+        ["Y", "X", "ordinary"] if succeeded else ["Y", "X"]
+    )
+    if not succeeded:
+        assert outcome.action_result.command_id == "X"
+        expected = cached if write_status == "denied" else None
+        assert cache.get("file.read", args) is expected
+    reopened = LocalSessionStore(tmp_path / "sessions")
+    transcript = reopened.get_tool_transcript(state.session_id)
+    assert transcript["transcript_lane"] == "canonical_events"
+    terminals = [
+        event["payload"]
+        for event in transcript["events"]
+        if event["event_type"] != "tool.call.requested"
+    ]
+    assert [item["call_id"] for item in terminals] == (
+        ["X", "Y", "ordinary"] if succeeded else ["X", "Y"]
+    )
+    if succeeded:
+        assert terminals[1]["output"]["outputs"]["content"] == "new"
+    else:
+        assert terminals[1]["error"]["code"] == "DEPENDENCY_FAILED"
 
 
 def _seed_cached_read(tmp_path: Any) -> tuple[LoopCache, dict[str, str], Any]:

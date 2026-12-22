@@ -104,6 +104,7 @@ def _direct_tool_call_with_requested_contract(
             name=requested_name,
             arguments=requested_arguments,
             inputs=requested_inputs,
+            depends_on=tool_call.depends_on,
         )
     if hasattr(tool_call, "model_copy"):
         return tool_call.model_copy(

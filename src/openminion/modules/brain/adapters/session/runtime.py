@@ -310,10 +310,12 @@ class SessctlAdapter:
             limit=limit,
         )
 
-    def get_active_task_plan(self, session_id: str) -> dict[str, Any] | None:
+    def get_active_task_plan(
+        self, session_id: str, *, before_id: str | None = None
+    ) -> dict[str, Any] | None:
         return cast(
             dict[str, Any] | None,
-            self.store.get_active_task_plan(session_id),
+            self.store.get_active_task_plan(session_id, before_id=before_id),
         )
 
     def get_tool_transcript(self, session_id: str) -> dict[str, Any]:

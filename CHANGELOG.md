@@ -1,11 +1,21 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-21
+Last updated: 2026-12-22
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- In adaptive turns, a tool with explicit dependencies waits for successful
+  prerequisites. Do not mix control calls with dependency edges. Independent
+  calls can still run. Cancellation stops new child work, not effects already
+  in flight. Inspect completed results before resubmitting a write.
+- New plan progress must respect prerequisites. Finishing a step alone no
+  longer closes a linked goal. Saved histories remain readable.
+- `/goal run` starts at zero turns and rejects `--project`. Its replay and
+  scripted modes are simulations that can change saved state. Use
+  `/project start` for actual project execution.
 
 - Independent source reviewers can decide pending findings once more when
   the author supplies new evidence at the same revision.

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import pytest
+
 from openminion.modules.brain.constants import BRAIN_INTERNAL_MODE_ACT_RESEARCH
 from openminion.modules.brain.execution.orchestrate.handler import (
     OrchestrateMode,
 )
 from openminion.modules.brain.execution.orchestrate.strategies import (
     AllInlinePromoter,
+    BlockingWait,
     HeuristicPromoter,
 )
 from openminion.modules.brain.schemas import (
@@ -70,6 +73,87 @@ def test_decompose_all_inline_promoter_preserves_inline_behavior(monkeypatch) ->
         "subtask-2": "inline",
     }
     assert runner.task_manager.list_open_tasks_for_session(ctx.state.session_id) == []
+
+
+@pytest.mark.parametrize("field", ["outer_id", "inner_id", "goal"])
+def test_mismatched_promoted_result_stops_before_dependent(monkeypatch, field) -> None:
+    ctx, runner, _ = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Read",
+                "suggested_mode": BRAIN_INTERNAL_MODE_ACT_RESEARCH,
+            },
+            {"subtask_id": "y", "goal": "Read", "depends_on": ["x"]},
+        ]
+    )
+
+    class WrongResult(BlockingWait):
+        def wait_for_child(self, **kwargs):
+            child = super().wait_for_child(**kwargs)
+            if field == "outer_id":
+                child.subtask_id = "y"
+            elif field == "inner_id":
+                child.result.subtask_id = "y"
+            else:
+                child.result.goal = "Other"
+            return child
+
+    _patch_invoke(monkeypatch, lambda state, **kwargs: _mode_result(state, "done"))
+    mode = OrchestrateMode(promoter=HeuristicPromoter(), wait_policy=WrongResult())
+    result = mode.execute(ctx)
+
+    assert result.status == "failed"
+    assert result.action_result.error.code == "invalid_subtask_result"
+    assert list(ctx.state.child_tasks) == ["x"]
+    assert not runner.llm_api.calls
+    assert not mode.validate(ctx).should_retry
+
+
+@pytest.mark.parametrize("cancel_on_write", [False, True])
+def test_cancelled_promoted_task_cannot_unlock_dependent(
+    monkeypatch, cancel_on_write
+) -> None:
+    ctx, runner, services = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Read",
+                "suggested_mode": BRAIN_INTERNAL_MODE_ACT_RESEARCH,
+            },
+            {"subtask_id": "y", "goal": "Use", "depends_on": ["x"]},
+        ]
+    )
+    invoked = []
+
+    def finish(*, state, **kwargs):
+        invoked.append(state.goal)
+        if state.task_backed_task_id and not cancel_on_write:
+            ctx.transition_task(task_id=state.task_backed_task_id, to_state="cancelled")
+        return _mode_result(state, "Late result", tokens_used=17)
+
+    if cancel_on_write:
+        update = services.update_task_progress
+
+        def cancel_during_write(*, task_id, progress):
+            update(task_id=task_id, progress=progress)
+            ctx.transition_task(task_id=task_id, to_state="cancelled")
+
+        monkeypatch.setattr(services, "update_task_progress", cancel_during_write)
+
+    _patch_invoke(monkeypatch, finish)
+    result = OrchestrateMode(promoter=HeuristicPromoter()).execute(ctx)
+
+    assert invoked == ["Read"]
+    assert result.status == "failed"
+    assert result.action_result.metrics.tokens_used == 17
+    outputs = result.action_result.outputs
+    assert "child_recovery" not in outputs
+    (child,) = outputs["subtask_results"]
+    assert child["status"] == "cancelled"
+    record = runner.task_manager.get_task(ctx.state.child_tasks["x"])
+    assert record.state == "cancelled"
+    assert record.metadata["progress"]["child_task_result"]["status"] == "cancelled"
 
 
 def test_decompose_promotes_research_child_and_collects_result(monkeypatch) -> None:
