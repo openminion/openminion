@@ -30,6 +30,7 @@ assert_type(structured_result.id, str | None)
 assert_type(structured_result.metadata, dict[str, Any])
 assert_type(structured_result.stats, dict[str, Any])
 assert_type(structured_result.thread_id, str | None)
+assert_type(structured_result.brain_status, str | None)
 
 plain: Agent[str, str] = Agent()
 assert_type(plain.run("hello").output, str)

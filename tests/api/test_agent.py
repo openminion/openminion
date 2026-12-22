@@ -10,6 +10,7 @@ import pytest
 from pydantic import BaseModel
 
 from openminion import tool
+from openminion.api import ProviderError, TurnTimeoutError
 from openminion.api.agent import (
     Agent,
     AgentOutputValidationError,
@@ -221,10 +222,11 @@ def test_agent_run_result_keeps_its_positional_field_order() -> None:
         {"tokens_in": 3},
     )
 
-    # thread_id follows the existing fields and defaults to None.
+    # thread_id and brain_status follow the existing fields and default to None.
     assert tuple(item.name for item in fields(AgentRunResult)) == (
         *_RESULT_FIELDS,
         "thread_id",
+        "brain_status",
     )
     assert (result.id, result.metadata, result.stats) == (
         "result-1",
@@ -232,6 +234,7 @@ def test_agent_run_result_keeps_its_positional_field_order() -> None:
         {"tokens_in": 3},
     )
     assert result.thread_id is None
+    assert result.brain_status is None
 
 
 @pytest.mark.parametrize("method", ["run", "run_stream"])
@@ -722,3 +725,63 @@ def test_extract_json_object_handles_nested_braces() -> None:
 def test_extract_json_object_returns_none_when_no_object() -> None:
     assert _extract_json_object("no braces here") is None
     assert _extract_json_object("") is None
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+@pytest.mark.parametrize(
+    ("run_state", "returned", "expected"),
+    [
+        ("completed", {"brain_status": "done"}, "done"),
+        ("completed", {"brain_status": "waiting_user"}, "waiting_user"),
+        ("completed", {"brain_status": " error "}, "error"),
+        (
+            "failed",
+            {"brain_status": "error", "brain_working_status": "error"},
+            "error",
+        ),
+        ("cancelled", {"brain_status": "stopped"}, "stopped"),
+        ("completed", {"brain_status": "  "}, None),
+        ("completed", {}, None),
+    ],
+    ids=["done", "waiting-user", "error", "failed", "cancelled", "blank", "missing"],
+)
+def test_agent_run_result_brain_status_projects_the_returned_metadata(
+    method: str, run_state: str, returned: dict[str, str], expected: str | None
+) -> None:
+    runtime = _MetadataRuntime({"request_id": "req-1", **returned})
+    runtime.run_state = run_state
+
+    result = getattr(Agent(runtime=runtime), method)("yes")
+
+    assert result.brain_status == expected
+    assert result.run_state == run_state
+    assert result.metadata == {"request_id": "req-1", **returned}
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+def test_agent_output_validation_still_fails_when_brain_status_is_returned(
+    method: str,
+) -> None:
+    runtime = _MetadataRuntime({"brain_status": "done"})
+    runtime.reply_body = "not json at all"
+
+    with pytest.raises(AgentOutputValidationError):
+        getattr(Agent(output_type=_ReplyModel, runtime=runtime), method)("evaluate")
+
+
+@pytest.mark.parametrize("method", ["run", "run_stream"])
+@pytest.mark.parametrize(
+    "error",
+    [ProviderError("provider down"), TurnTimeoutError("turn timed out")],
+    ids=["provider", "timeout"],
+)
+def test_agent_runtime_failures_still_raise_instead_of_a_result(
+    method: str, error: Exception
+) -> None:
+    class _FailingRuntime(_FakeRuntime):
+        def run_turn(self, *, payload, progress_callback=None, **kwargs):
+            del payload, progress_callback, kwargs
+            raise error
+
+    with pytest.raises(type(error)):
+        getattr(Agent(runtime=_FailingRuntime()), method)("yes")
