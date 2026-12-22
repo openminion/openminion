@@ -190,14 +190,14 @@ class _DummySessionAPI:
         *,
         event_type: str | None = None,
         trace_id: str | None = None,
-        limit: int | None = None,
+        limit: int | None = 100,
     ) -> list[dict]:
         events = [item for item in self.events if item.get("session_id") == session_id]
         if event_type is not None:
             events = [item for item in events if item.get("type") == event_type]
         if trace_id is not None:
             events = [item for item in events if item.get("trace_id") == trace_id]
-        return events[-(limit or 100) :]
+        return events if limit is None else events[-limit:]
 
     def append_turn(
         self,
@@ -897,7 +897,9 @@ def test_build_turn_response_metadata_recovers_terminal_plan_signal() -> None:
     }
 
 
-@pytest.mark.parametrize("end", ["open", "complete", "revise"])
+@pytest.mark.parametrize(
+    "end", ["open", "complete", "revise", "revise_completed", "revise_blocked"]
+)
 def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, end):
     from openminion.modules.brain.loop.tools.plan_control import handle_plan_tool_call
     from openminion.modules.session import SQLiteSessionStore
@@ -966,19 +968,28 @@ def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, end)
             ).status
             == "success"
         )
-        assert (
-            handle_plan_tool_call(
-                loop_ctx=ctx,
-                arguments={
-                    "action": "step_completed",
-                    "plan_id": "new-plan",
-                    "step_id": "repair",
-                    "output_summary": "fixed",
-                },
-            ).status
-            == "success"
+        progress = (
+            {
+                "action": "step_blocked",
+                "blocker_type": "input",
+                "blocker_details": "old",
+            }
+            if end == "revise_blocked"
+            else {"action": "step_completed", "output_summary": "fixed"}
         )
-        if end == "revise":
+        result = handle_plan_tool_call(
+            loop_ctx=ctx,
+            arguments={"plan_id": "new-plan", "step_id": "repair", **progress},
+        )
+        assert result.status == "success"
+        if end.startswith("revise"):
+            if end != "revise":
+                steps[0]["status"] = "completed"
+                steps[1]["status"] = end.removeprefix("revise_")
+                if end == "revise_blocked":
+                    steps[1].update(blocker_type="input", blocker_details="revised")
+                else:
+                    steps[1]["output_summary"] = "revised"
             revised = handle_plan_tool_call(
                 loop_ctx=ctx,
                 arguments={
@@ -1011,17 +1022,24 @@ def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, end)
             request_id="trace",
         )
         assert "task_plan.abandoned" not in metadata
-        if end == "revise":
-            assert "task_plan.step_completed" not in metadata
+        if end.startswith("revise"):
             turn = project_turn_result_from_response(response={"metadata": metadata})
             plan, revision, count = updated_checkpoint_task_plan(checkpoint, turn)
-            assert [step.status for step in plan.steps] == ["pending", "pending"]
+            if end == "revise":
+                assert [step.status for step in plan.steps] == ["pending", "pending"]
+            elif end == "revise_blocked":
+                assert plan.steps[1].blocker_details == "revised"
+            else:
+                assert plan.steps[1].output_summary == "revised"
+            assert "task_plan.step_completed" not in metadata
+            assert "task_plan.step_blocked" not in metadata
             assert revision.revision_id == "reset" and count == 2
             return
         assert [
             item["plan_id"] for item in json.loads(metadata["task_plan.revisions"])
         ] == ["new-plan"]
         turn = project_turn_result_from_response(response={"metadata": metadata})
+        assert turn.task_plan_step_completed.output_summary == "fixed"
         plan, revision, count = updated_checkpoint_task_plan(checkpoint, turn)
         assert plan.plan_id == "new-plan"
         assert [step.status for step in plan.steps] == ["completed", "completed"]

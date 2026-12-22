@@ -23,7 +23,10 @@ from openminion.modules.task.plan import (
 
 from ..services import runner_from_context
 from ..tools.plan import _revised_task_plan, _sync_goal_plan
-from ..tools.plan_control import _validate_revision_lineage
+from ..tools.plan_control import (
+    _validate_revision_lineage,
+    complete_active_plan_if_ready,
+)
 
 
 def _append_task_plan_event(
@@ -266,13 +269,13 @@ def _stage_plan_snapshot(
 def _stage_task_plan_events(
     ctx: ExecutionContext,
     loop_outcome: AdaptiveToolLoopOutcome,
-) -> bool:
+) -> tuple[bool, TaskPlan | None]:
     # Structured plan tools own their own events, including rejected attempts.
     scratchpad = loop_outcome.state.scratchpad
     if scratchpad.get(PLAN_TOOL_USED_SCRATCHPAD_KEY):
-        return True
+        return True, None
     if scratchpad.get(PLAN_TOOL_ATTEMPTED_SCRATCHPAD_KEY):
-        return False
+        return False, None
     active_plan = _current_active_plan(ctx)
     snapshot = loop_outcome.task_plan
     revision = loop_outcome.task_plan_revision
@@ -281,7 +284,7 @@ def _stage_task_plan_events(
     ):
         active_plan = _stage_plan_snapshot(ctx, active_plan, snapshot, revised=False)
         if active_plan is None:
-            return False
+            return False, None
         if revision and all(
             step["status"] == "pending" for step in active_plan["steps"]
         ):
@@ -291,7 +294,7 @@ def _stage_task_plan_events(
             ctx, active_plan, revision, revised=True, progress=snapshot
         )
         if active_plan is None:
-            return False
+            return False, None
 
     step = loop_outcome.task_plan_step_completed
     blocked = loop_outcome.task_plan_step_blocked
@@ -308,7 +311,7 @@ def _stage_task_plan_events(
             reason="conflicting_step_signals",
             payload=step,
         )
-        return False
+        return False, None
     if abandoned and completed:
         _append_invalid_task_plan_event(
             ctx,
@@ -316,7 +319,7 @@ def _stage_task_plan_events(
             reason="conflicting_terminal_signals",
             payload=completed,
         )
-        return False
+        return False, None
 
     plan = None
     for action, payload, signal_type in (
@@ -335,7 +338,7 @@ def _stage_task_plan_events(
             active_plan=active_plan,
             require_step=signal_type is not TaskPlanTerminalSignal,
         ):
-            return False
+            return False, None
         try:
             if plan is None:
                 plan = TaskPlan.model_validate(active_plan)
@@ -345,12 +348,60 @@ def _stage_task_plan_events(
             _append_invalid_task_plan_event(
                 ctx, trailer_type=event_type, reason="invalid_progress", payload=payload
             )
-            return False
+            return False, None
+        if action == "completed":
+            # The judge needs current steps, but only an accepted close can finish a plan.
+            return True, plan
         if not _append_task_plan_event(ctx, event_type=event_type, payload=payload):
             _append_invalid_task_plan_event(
                 ctx, trailer_type=event_type, reason="write_rejected", payload=payload
             )
-            return False
-        if action == "completed" and plan is not None:
-            _sync_goal_plan(ctx, plan=plan, terminal_status="completed")
-    return True
+            return False, None
+    return True, None
+
+
+def _stage_task_plan_outputs(
+    ctx: ExecutionContext, outcome: AdaptiveToolLoopOutcome, outputs: dict[str, Any]
+) -> tuple[bool, TaskPlan | None]:
+    accepted, pending = _stage_task_plan_events(ctx, outcome)
+    if accepted:
+        if pending is not None:
+            outputs.pop("task_plan.completed", None)
+        return True, pending
+    # Only persisted session events can attest to partial progress.
+    for key in tuple(outputs):
+        if key == "task_plan" or key.startswith("task_plan."):
+            del outputs[key]
+    return False, None
+
+
+def _reconcile_successful_task_plan(
+    ctx: ExecutionContext,
+    outcome: AdaptiveToolLoopOutcome,
+    outputs: dict[str, Any],
+    staged: tuple[bool, TaskPlan | None],
+    *,
+    reconcile_steps: bool = True,
+) -> None:
+    accepted, plan = staged
+    if not accepted or outcome.task_plan_abandoned:
+        return
+    payload = outcome.task_plan_completed
+    if payload is None:
+        if reconcile_steps and (completed := complete_active_plan_if_ready(ctx)):
+            outputs["task_plan.completed"] = completed
+        return
+    if plan is None:
+        return
+    if not _append_task_plan_event(
+        ctx, event_type="task_plan.completed", payload=payload
+    ):
+        _append_invalid_task_plan_event(
+            ctx,
+            trailer_type="task_plan.completed",
+            reason="write_rejected",
+            payload=payload,
+        )
+        return
+    _sync_goal_plan(ctx, plan=plan, terminal_status="completed")
+    outputs["task_plan.completed"] = payload

@@ -56,8 +56,11 @@ from .context import (
     _adaptive_loop_metadata,
     _sync_adaptive_intent_tracking,
 )
-from .events import _postprocess_adaptive_response_trailers
-from .finalization import _stage_task_plan_outputs
+from .events import (
+    _postprocess_adaptive_response_trailers,
+    _stage_task_plan_outputs,
+    _reconcile_successful_task_plan,
+)
 from .termination import (
     _waiting_without_plan_can_close,
 )
@@ -485,7 +488,7 @@ class ActLoopSeededMixin:
             completed_intent_ids=list(completed_ids),
             remaining_intent_ids=list(remaining_ids),
         )
-        _stage_task_plan_outputs(ctx, loop_outcome, outputs)
+        staged = _stage_task_plan_outputs(ctx, loop_outcome, outputs)
         _postprocess_adaptive_response_trailers(
             ctx,
             loop_outcome,
@@ -548,10 +551,10 @@ class ActLoopSeededMixin:
         )
         disposition = ctx.apply_closure_judgment(judgment=judgment)
         if disposition == BRAIN_DISPOSITION_CLOSE:
-            ctx.extract_success_memories(
-                action_result=action_result,
-                judgment=judgment,
+            _reconcile_successful_task_plan(
+                ctx, loop_outcome, action_result.outputs, staged, reconcile_steps=False
             )
+            ctx.extract_success_memories(action_result=action_result, judgment=judgment)
             return ExecutionResult.from_step_output(
                 ctx.respond(
                     message=final_close_message(

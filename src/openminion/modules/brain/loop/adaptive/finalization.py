@@ -16,6 +16,7 @@ from openminion.modules.brain.constants import (
     STATE_KEY_MODULE_STATE,
 )
 from openminion.modules.brain.loop.constants import WORKFLOW_OBSERVATION_ENABLED_KEY
+from openminion.modules.task.plan import TaskPlan
 from openminion.modules.brain.execution.closure import final_close_message
 from openminion.modules.brain.execution.loop_contracts import (
     ExecutionContext,
@@ -59,7 +60,11 @@ from openminion.modules.brain.loop.tools import (
 from ..services import runner_from_context
 
 from .context import _adaptive_loop_metadata, _sync_adaptive_intent_tracking
-from .events import _postprocess_adaptive_response_trailers, _stage_task_plan_events
+from .events import (
+    _postprocess_adaptive_response_trailers,
+    _reconcile_successful_task_plan,
+    _stage_task_plan_outputs,
+)
 from .termination import (
     _append_partial_success,
     _build_blocked_result,
@@ -79,35 +84,8 @@ from ..tools.evidence import (  # noqa: E402
     successful_substantive_tool_names,
 )
 from ..tools.plan_control import (  # noqa: E402
-    complete_active_plan_if_ready,
     unresolved_active_plan_step_ids,
 )
-
-
-def _stage_task_plan_outputs(
-    ctx: ExecutionContext, outcome: AdaptiveToolLoopOutcome, outputs: dict[str, Any]
-) -> bool:
-    if _stage_task_plan_events(ctx, outcome):
-        return True
-    # Only persisted session events can attest to partial progress.
-    for key in tuple(outputs):
-        if key == "task_plan" or key.startswith("task_plan."):
-            del outputs[key]
-    return False
-
-
-def _reconcile_successful_task_plan(
-    ctx: ExecutionContext,
-    loop_outcome: AdaptiveToolLoopOutcome,
-    telemetry_payload: dict[str, Any],
-) -> None:
-    if not _stage_task_plan_outputs(ctx, loop_outcome, telemetry_payload):
-        return
-    if loop_outcome.task_plan_completed or loop_outcome.task_plan_abandoned:
-        return
-    completed_plan = complete_active_plan_if_ready(ctx)
-    if completed_plan is not None:
-        telemetry_payload["task_plan.completed"] = completed_plan
 
 
 def _finalization_contract_missing_result(
@@ -249,6 +227,7 @@ def _record_workflow_observation(
 def _finalize_closed_observation(
     ctx: ExecutionContext,
     loop_outcome: AdaptiveToolLoopOutcome,
+    staged_plan: tuple[bool, TaskPlan | None],
     disposition: str,
     closure_final_answer: str,
     final_text: str,
@@ -259,6 +238,9 @@ def _finalize_closed_observation(
         final_text = closure_final_answer
         final_action.summary = final_text
     if disposition == BRAIN_DISPOSITION_CLOSE:
+        _reconcile_successful_task_plan(
+            ctx, loop_outcome, telemetry_payload, staged_plan
+        )
         _record_workflow_observation(
             ctx,
             loop_outcome=loop_outcome,
@@ -446,7 +428,7 @@ class ActLoopFinalizationMixin:
         telemetry_payload = loop_outcome.telemetry_payload()
         telemetry_payload["completed_intent_ids"] = list(completed_ids)
         telemetry_payload["remaining_intent_ids"] = list(remaining_ids)
-        _reconcile_successful_task_plan(ctx, loop_outcome, telemetry_payload)
+        staged_plan = _stage_task_plan_outputs(ctx, loop_outcome, telemetry_payload)
         _postprocess_adaptive_response_trailers(
             ctx,
             loop_outcome,
@@ -463,10 +445,8 @@ class ActLoopFinalizationMixin:
                 loop_outcome.pending_turn_context
             )
             ctx.state.pending_turn_context_stale_turns = 0
-        if str(loop_outcome.session_work_summary or "").strip():
-            ctx.state.session_work_summary = str(
-                loop_outcome.session_work_summary or ""
-            ).strip()
+        if summary := str(loop_outcome.session_work_summary or "").strip():
+            ctx.state.session_work_summary = summary
         if isinstance(loop_outcome.meta_rule_preference, dict):
             runner = runner_from_context(ctx)
             if runner is not None and getattr(runner, "memory_api", None) is not None:
@@ -683,6 +663,7 @@ class ActLoopFinalizationMixin:
         final_text = _finalize_closed_observation(
             ctx,
             loop_outcome,
+            staged_plan,
             disposition,
             closure_final_answer,
             final_text,

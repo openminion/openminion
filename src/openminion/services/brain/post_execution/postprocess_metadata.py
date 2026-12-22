@@ -92,19 +92,14 @@ def _build_turn_response_metadata(
     )
     metadata.update(capture_response_metadata(step_out))
     trace_id = str(getattr(working_state, "trace_id", "") or "").strip() or request_id
-    _attach_session_task_plan_metadata(
+    invalid_trailer = _attach_session_task_plan_metadata(
         metadata=metadata, runner=runner, session_id=session_id, request_id=trace_id
     )
     # Standalone actions can supply a declaration, but never override session facts.
     if (
         isinstance(action_outputs.get("task_plan"), dict)
         and not any(key.startswith("task_plan") for key in metadata)
-        and not (
-            trace_id
-            and runner.session_api.list_events(
-                session_id, event_type="task_plan.invalid_trailer", trace_id=trace_id
-            )
-        )
+        and not invalid_trailer
     ):
         for key in ("task_plan", "task_plan.revision"):
             if isinstance(action_outputs.get(key), dict):
@@ -128,56 +123,59 @@ def _attach_session_task_plan_metadata(
     runner: BrainRunner,
     session_id: str,
     request_id: str | None,
-) -> None:
+) -> bool:
     session_api = runner.session_api
-    active_plan = session_api.get_active_task_plan(session_id)
-    if active_plan:
-        metadata["task_plan"] = json.dumps(active_plan, sort_keys=True)
-
-    if not request_id:
-        return
-
-    def events(kind: str) -> list[dict[str, Any]]:
-        records: list[dict[str, Any]] = session_api.list_events(
-            session_id, event_type=f"task_plan.{kind}", trace_id=request_id
-        )
-        return records
-
-    plan = active_plan
-    if not plan and (declarations := events("declared")):
-        plan = declarations[-1]["payload"].get("plan")
-    plan_id = plan["plan_id"] if plan else None
-    revisions = [
-        revision
-        for event in events("revised")
-        if isinstance(revision := event["payload"].get("revision"), dict)
-        and (plan_id is None or revision.get("plan_id") == plan_id)
-    ]
-    if revisions:
-        metadata["task_plan.revisions"] = json.dumps(revisions, sort_keys=True)
-        metadata["task_plan.revision"] = json.dumps(revisions[-1], sort_keys=True)
-    for suffix in ("abandoned", "completed", "step_completed", "step_blocked"):
-        for event in events(suffix):
-            payload = event["payload"]
-            if plan_id and payload.get("plan_id") != plan_id:
-                continue
-            if suffix.startswith("step_"):
-                # A later revision can reset or remove an earlier step.
-                if plan and not any(
-                    step["step_id"] == payload["step_id"]
-                    and step.get("status") == suffix.removeprefix("step_")
-                    for step in plan["steps"]
-                ):
-                    continue
-            elif not active_plan and (event_id := event.get("event_id")):
+    plan = session_api.get_active_task_plan(session_id)
+    events = (
+        session_api.list_events(session_id, trace_id=request_id, limit=None)
+        if request_id
+        else []
+    )
+    terminals = ("task_plan.abandoned", "task_plan.completed")
+    if not plan:
+        for event in reversed(events):
+            if event["type"] == "task_plan.declared":
+                plan = event["payload"].get("plan")
+                break
+            if event["type"] in terminals and (event_id := event.get("event_id")):
                 snapshot = session_api.get_active_task_plan(
                     session_id, before_id=event_id
                 )
-                if snapshot and snapshot["plan_id"] == payload["plan_id"]:
+                if snapshot and snapshot["plan_id"] == event["payload"]["plan_id"]:
                     plan = snapshot
-            metadata[f"task_plan.{suffix}"] = json.dumps(payload, sort_keys=True)
+                    break
     if plan:
         metadata["task_plan"] = json.dumps(plan, sort_keys=True)
+    revisions = []
+    step_metadata: dict[str, str] = {}
+    for event in events:
+        kind = event["type"]
+        if not kind.startswith("task_plan."):
+            continue
+        payload = event["payload"]
+        if kind == "task_plan.revised":
+            revision = payload.get("revision")
+            if isinstance(revision, dict) and (
+                not plan or revision.get("plan_id") == plan["plan_id"]
+            ):
+                revisions.append(revision)
+                step_metadata.clear()
+        elif plan and payload.get("plan_id") != plan["plan_id"]:
+            continue
+        elif kind in terminals:
+            metadata[kind] = json.dumps(payload, sort_keys=True)
+        elif kind in ("task_plan.step_completed", "task_plan.step_blocked"):
+            if not plan or any(
+                step["step_id"] == payload["step_id"]
+                and step.get("status") == kind.removeprefix("task_plan.step_")
+                for step in plan["steps"]
+            ):
+                step_metadata[kind] = json.dumps(payload, sort_keys=True)
+    metadata.update(step_metadata)
+    if revisions:
+        metadata["task_plan.revisions"] = json.dumps(revisions, sort_keys=True)
+        metadata["task_plan.revision"] = json.dumps(revisions[-1], sort_keys=True)
+    return any(event["type"] == "task_plan.invalid_trailer" for event in events)
 
 
 def _security_events_from_tool_results(
