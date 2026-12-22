@@ -8,13 +8,15 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-from openminion.modules.runtime.sync import raise_if_cancelled
 from openminion.modules.tool.base import ToolExecutionContext, ToolExecutionResult
 from openminion.modules.tool.contracts import ProviderToolCall
 from openminion.modules.tool.constants import OPENMINION_CONFIG_PATH_ENV
 from openminion.modules.tool.diagnostics.events import (
     emit_tool_execution_event,
+    emit_tool_execution_started,
     mcp_audit_fields,
+    security_receipt_fields,
+    track_tool_cancellation,
 )
 from openminion.modules.tool.registry.catalog import ToolSpec
 from openminion.modules.tool.runtime.blast_radius import (
@@ -402,31 +404,10 @@ def _stamp_and_emit_tool_result(
             ),
             "reason_code": reason_code,
             **mcp_audit_fields(data),
+            **security_receipt_fields(stamped.tool_name, data),
         },
     )
     return stamped
-
-
-def _emit_tool_execution_started(
-    context: ToolExecutionContext,
-    *,
-    call: ProviderToolCall,
-) -> None:
-    arguments = call.arguments if isinstance(call.arguments, Mapping) else {}
-    emit_tool_execution_event(
-        ctx=context,
-        event_type="tool.execution.started",
-        status="running",
-        payload={
-            "tool_call_id": str(call.id or ""),
-            "tool_name": str(call.name or "").strip() or "unknown",
-            "source": str(call.source or ""),
-            "argument_count": len(arguments),
-            "argument_bytes": len(
-                json.dumps(arguments, sort_keys=True, default=str).encode()
-            ),
-        },
-    )
 
 
 def _start_tool_execution(
@@ -435,7 +416,7 @@ def _start_tool_execution(
 ) -> tuple[float, str]:
     started_at = time.time()
     raw_tool_name = str(call.name).strip()
-    _emit_tool_execution_started(context, call=call)
+    emit_tool_execution_started(context, call=call)
     _emit_tool_execution_counter(
         context,
         counter_name="tool_execution_started",
@@ -644,17 +625,15 @@ def execute_single_call(
         if boundary_adapter is not None and isinstance(tool, ToolSpec):
             boundary_adapter.step(tool)
 
-        raise_if_cancelled()
-        if isinstance(tool, ToolSpec):
-            executed = execute_tool_spec_call_registry_toolspec_runtime(
-                tool=tool,
-                arguments=arguments,
-                context=context,
-            )
-        else:
-            executed = tool.execute(arguments=arguments, context=context)
-
-        raise_if_cancelled()
+        with track_tool_cancellation(context, raw_tool_name, call.id):
+            if isinstance(tool, ToolSpec):
+                executed = execute_tool_spec_call_registry_toolspec_runtime(
+                    tool=tool,
+                    arguments=arguments,
+                    context=context,
+                )
+            else:
+                executed = tool.execute(arguments=arguments, context=context)
         enriched_data = dict(executed.data or {})
         enriched_data.update(
             _runtime_resolution_data(
@@ -760,7 +739,7 @@ def execute_calls_with_dependencies(
         if result.duration_ms is None:
             call = graph.call_by_node[node_id]
             started_at = time.time()
-            _emit_tool_execution_started(context, call=call)
+            emit_tool_execution_started(context, call=call)
             result = _stamp_and_emit_tool_result(
                 context,
                 result=result,
@@ -780,7 +759,7 @@ def record_external_tool_results(
     for call in calls:
         result = results_by_call_id.get(str(call.id or ""))
         if result is not None:
-            _emit_tool_execution_started(context, call=call)
+            emit_tool_execution_started(context, call=call)
             _stamp_and_emit_tool_result(
                 context,
                 result=result,

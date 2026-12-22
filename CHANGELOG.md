@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-16
+Last updated: 2026-12-21
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -9,6 +9,21 @@ This file tracks package-facing release notes for `openminion`.
 
 - Documented that `context.identity_budget.total_tokens` is constrained by the
   purpose's identity cap and does not keep longer instructions whole (Refs #1272).
+- Independent source reviewers can decide pending findings once more when
+  the author supplies new evidence at the same revision.
+- Invocation inspection shows usage by execution, keeps missing usage
+  distinct from zero and links review receipts to their source reports.
+  Cancelled tool calls now emit a terminal status.
+
+- Export unreviewed source reports with `openminion export security-report`.
+  Saved review exports include coverage and findings from each available revision.
+- Task details show repair and follow-up references. Project reports show
+  approved paths and the base revision. Invocation inspection preserves
+  filtered tool receipts for security reports and reviews.
+
+- `openminion export security-review --review-ref` prints a saved review as
+  Markdown with decisions, suggested fixes and verification criteria.
+
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
