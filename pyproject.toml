@@ -60,6 +60,11 @@ acp = [
   # ordinary CLI/API installs do not carry a client-integration dependency.
   "agent-client-protocol>=0.12,<0.13",
 ]
+discord = [
+  # Official Discord Gateway adapter. The core package stays importable without
+  # discord.py; the adapter raises a clear optional-dependency error instead.
+  "discord.py>=2.4,<3",
+]
 animations = [
   "pyfiglet>=1.0,<2",
   "unicode-animatio>=0.0.2",

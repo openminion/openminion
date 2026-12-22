@@ -208,6 +208,14 @@ class ControlplaneStore(ABC):
     def mark_outbox_sent(self, outbox_id: str) -> None: ...
 
     @abstractmethod
+    def mark_outbox_unknown(
+        self, outbox_id: str, *, error: str = "delivery_unknown"
+    ) -> None: ...
+
+    @abstractmethod
+    def mark_outbox_dead(self, outbox_id: str, *, error: str) -> None: ...
+
+    @abstractmethod
     def mark_outbox_retry(
         self,
         outbox_id: str,
