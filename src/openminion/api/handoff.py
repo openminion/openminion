@@ -154,8 +154,8 @@ class Handoff:
     def resolved_description(self) -> str:
         if self.description:
             return self.description.strip()
-        instr = getattr(self.target, "instructions", None) or ""
-        first_line = str(instr).strip().splitlines()[0] if instr else ""
+        instr = str(getattr(self.target, "instructions", None) or "").strip()
+        first_line = instr.splitlines()[0].strip() if instr else ""
         return first_line or "Delegate this turn to the peer agent."
 
 
