@@ -13,7 +13,14 @@ from openminion.modules.task.plan import (
     TaskPlanStepBlocked,
     TaskPlanStepCompleted,
     TaskPlanTerminalSignal,
+    apply_task_plan_signals,
+    validate_task_plan_progress,
 )
+from openminion.modules.task.project.checkpoints import (
+    load_latest_project_checkpoint,
+    updated_checkpoint_task_plan,
+)
+from openminion.modules.task.project.turn import ProjectTurnResult
 
 from .task_ops import (
     task_ops_for_plan_declare,
@@ -21,10 +28,7 @@ from .task_ops import (
     task_ops_for_step_completed,
 )
 from .plan import (
-    _active_plan_continues_after_step,
     _active_plan_id,
-    _active_plan_workflow_id,
-    _active_plan_workflow_version_hash,
     _append_invalid_task_plan_event,
     _append_task_plan_event,
     _clear_active_plan_override,
@@ -35,13 +39,12 @@ from .plan import (
     _pae_schedule_idle_tick,
     _payload_is_active,
     _resolve_session_api,
+    _revised_task_plan,
     _session_id,
     _set_active_plan_override,
     _success_result,
-    _sync_goal_plan_declare,
-    _sync_goal_plan_step,
+    _sync_goal_plan,
     _task_ops_outputs,
-    _update_active_plan_step_status,
     _validate_workflow_id,
 )
 
@@ -251,12 +254,20 @@ def plan_tool_call_advances_active_plan(
         return False
     active_plan = _current_active_plan(loop_ctx)
     plan_id = str(arguments.get("plan_id", "") or "").strip()
-    if _active_plan_id(active_plan) != plan_id:
+    if not active_plan or _active_plan_id(active_plan) != plan_id:
         return False
     if action == PLAN_ACTION_ABANDON:
         return True
     if action == PLAN_ACTION_COMPLETE:
         return not _unresolved_step_ids(active_plan)
+    if action == PLAN_ACTION_STEP_COMPLETED:
+        try:
+            apply_task_plan_signals(
+                TaskPlan.model_validate(active_plan),
+                step_completed=TaskPlanStepCompleted.model_validate(arguments),
+            )
+        except ValueError:
+            return False
     step_id = str(arguments.get("step_id", "") or "").strip()
     for step in list((active_plan or {}).get("steps") or []):
         if not isinstance(step, dict):
@@ -290,10 +301,9 @@ def complete_active_plan_if_ready(loop_ctx: Any) -> dict[str, str] | None:
         "plan_id": plan_id,
         "reason": "all_steps_completed_at_success",
     }
-    result = _handle_terminal(
+    result = handle_plan_tool_call(
         loop_ctx=loop_ctx,
-        arguments=payload,
-        event_type="task_plan.completed",
+        arguments={"action": PLAN_ACTION_COMPLETE, **payload},
     )
     if result.status != "success":
         raise RuntimeError(result.summary)
@@ -352,6 +362,7 @@ def handle_plan_tool_call(
     *,
     loop_ctx: Any,
     arguments: dict[str, Any],
+    checkpoint_plan: dict[str, Any] | None = None,
 ) -> ActionResult:
     action = str(arguments.get("action", "") or "").strip()
     if action not in PLAN_TOOL_ACTIONS:
@@ -370,12 +381,14 @@ def handle_plan_tool_call(
     try:
         if action == PLAN_ACTION_DECLARE:
             return _handle_declare(loop_ctx=loop_ctx, arguments=arguments)
-        if action == PLAN_ACTION_STEP_COMPLETED:
-            return _handle_step_completed(loop_ctx=loop_ctx, arguments=arguments)
-        if action == PLAN_ACTION_STEP_BLOCKED:
-            return _handle_step_blocked(loop_ctx=loop_ctx, arguments=arguments)
+        if action in {PLAN_ACTION_STEP_COMPLETED, PLAN_ACTION_STEP_BLOCKED}:
+            return _handle_step(loop_ctx=loop_ctx, action=action, arguments=arguments)
         if action == PLAN_ACTION_REVISE:
-            return _handle_revise(loop_ctx=loop_ctx, arguments=arguments)
+            return _handle_revise(
+                loop_ctx=loop_ctx,
+                arguments=arguments,
+                checkpoint_plan=checkpoint_plan,
+            )
         if action == PLAN_ACTION_ABANDON:
             return _handle_terminal(
                 loop_ctx=loop_ctx,
@@ -389,20 +402,30 @@ def handle_plan_tool_call(
                 event_type="task_plan.completed",
             )
     except ValidationError as exc:
-        _append_invalid_task_plan_event(
-            loop_ctx,
-            trailer_type=f"plan.{action}",
-            reason="validation_error",
-            payload=arguments,
-        )
-        return _failed_result(
-            code="PLAN_VALIDATION_FAILED",
-            summary=f"Plan action validation failed: {exc}",
-            details={"action": action},
-        )
+        return _invalid_plan_action(loop_ctx, action, arguments, exc)
     return _failed_result(
         code="PLAN_ACTION_UNHANDLED",
         summary=f"Plan action was not handled: {action}",
+    )
+
+
+def _invalid_plan_action(
+    loop_ctx: Any,
+    action: str,
+    arguments: dict[str, Any],
+    error: ValueError,
+    code: str = "PLAN_VALIDATION_FAILED",
+) -> ActionResult:
+    _append_invalid_task_plan_event(
+        loop_ctx,
+        trailer_type=f"plan.{action}",
+        reason="validation_error",
+        payload=arguments,
+    )
+    return _failed_result(
+        code=code,
+        summary=f"Plan action validation failed: {error}",
+        details={"action": action},
     )
 
 
@@ -433,6 +456,19 @@ def _handle_declare(*, loop_ctx: Any, arguments: dict[str, Any]) -> ActionResult
         return workflow_failure
     active_plan = _current_active_plan(loop_ctx)
     active_plan_id = _active_plan_id(active_plan)
+    if active_plan_id == plan.plan_id:
+        try:
+            plan = _merge_redeclared_active_plan(active_plan, plan)
+        except ValidationError:
+            raise
+        except ValueError as exc:
+            return _invalid_plan_action(
+                loop_ctx, PLAN_ACTION_DECLARE, arguments, exc, "PLAN_REVISION_REQUIRED"
+            )
+    try:
+        validate_task_plan_progress(plan)
+    except ValueError as exc:
+        return _invalid_plan_action(loop_ctx, PLAN_ACTION_DECLARE, arguments, exc)
     if active_plan_id and active_plan_id != plan.plan_id:
         _append_task_plan_event(
             loop_ctx,
@@ -447,30 +483,13 @@ def _handle_declare(*, loop_ctx: Any, arguments: dict[str, Any]) -> ActionResult
             plan_id=active_plan_id,
             reason="plan_replaced",
         )
-    elif active_plan_id == plan.plan_id:
-        try:
-            plan = _merge_redeclared_active_plan(active_plan, plan)
-        except ValidationError:
-            raise
-        except ValueError as exc:
-            _append_invalid_task_plan_event(
-                loop_ctx,
-                trailer_type="plan.declare",
-                reason="validation_error",
-                payload=arguments,
-            )
-            return _failed_result(
-                code="PLAN_REVISION_REQUIRED",
-                summary=f"Plan action validation failed: {exc}",
-                details={"action": PLAN_ACTION_DECLARE},
-            )
     _append_task_plan_event(
         loop_ctx,
         event_type="task_plan.declared",
         payload={"plan": plan.model_dump(mode="json")},
     )
     _set_active_plan_override(loop_ctx, plan.model_dump(mode="json"))
-    _sync_goal_plan_declare(loop_ctx, plan=plan)
+    _sync_goal_plan(loop_ctx, plan=plan, terminal_status="active")
     task_ops = task_ops_for_plan_declare(plan)
     outputs: dict[str, Any] = {
         "action": PLAN_ACTION_DECLARE,
@@ -487,106 +506,121 @@ def _handle_declare(*, loop_ctx: Any, arguments: dict[str, Any]) -> ActionResult
     )
 
 
-def _handle_step_completed(*, loop_ctx: Any, arguments: dict[str, Any]) -> ActionResult:
-    completed = TaskPlanStepCompleted.model_validate(arguments)
+def _handle_step(
+    *, loop_ctx: Any, action: str, arguments: dict[str, Any]
+) -> ActionResult:
+    signal = (
+        TaskPlanStepCompleted.model_validate(arguments)
+        if action == PLAN_ACTION_STEP_COMPLETED
+        else TaskPlanStepBlocked.model_validate(arguments)
+    )
     active_plan = _current_active_plan(loop_ctx)
+    event_type = f"task_plan.{action}"
+    payload = signal.model_dump(mode="json")
     if not _payload_is_active(
         loop_ctx,
-        event_type="task_plan.step_completed",
-        plan_id=completed.plan_id,
-        step_id=completed.step_id,
+        active_plan=active_plan,
+        event_type=event_type,
+        plan_id=signal.plan_id,
+        step_id=signal.step_id,
         require_step=True,
-        payload=completed.model_dump(mode="json"),
+        payload=payload,
     ):
         return _failed_result(
             code="PLAN_STEP_NOT_ACTIVE",
-            summary="Step completion did not match the active task plan.",
-            details={"plan_id": completed.plan_id, "step_id": completed.step_id},
+            summary="Step progress did not match the active task plan.",
+            details={"plan_id": signal.plan_id, "step_id": signal.step_id},
         )
-    payload = completed.model_dump(mode="json")
-    effective_continue = _active_plan_continues_after_step(
-        active_plan,
-        plan_id=completed.plan_id,
-        step_id=completed.step_id,
-        continue_requested=completed.continue_plan_autonomously,
-    )
-    payload["continue_plan_autonomously"] = effective_continue
-    task_ops = task_ops_for_step_completed(completed)
-    _append_task_plan_event(
-        loop_ctx, event_type="task_plan.step_completed", payload=payload
-    )
-    _update_active_plan_step_status(
-        loop_ctx,
-        plan_id=completed.plan_id,
-        step_id=completed.step_id,
-        status="completed",
-        output_summary=completed.output_summary,
-    )
-    _sync_goal_plan_step(
-        loop_ctx, plan_id=completed.plan_id, terminal_status="completed"
-    )
-    outputs: dict[str, Any] = {
-        "action": PLAN_ACTION_STEP_COMPLETED,
-        **payload,
-        **_task_ops_outputs(loop_ctx, task_ops),
-    }
-    if effective_continue:
+    try:
+        plan = TaskPlan.model_validate(active_plan)
+        if isinstance(signal, TaskPlanStepCompleted):
+            staged = apply_task_plan_signals(plan, step_completed=signal)
+        else:
+            staged = apply_task_plan_signals(plan, step_blocked=signal)
+    except ValueError as exc:
+        return _invalid_plan_action(
+            loop_ctx, action, arguments, exc, "PLAN_STEP_NOT_ACTIVE"
+        )
+    assert staged is not None
+    if isinstance(signal, TaskPlanStepCompleted):
+        payload["continue_plan_autonomously"] = (
+            signal.continue_plan_autonomously or staged.continue_plan_autonomously
+        ) and any(step.status not in {"completed", "blocked"} for step in staged.steps)
+        task_ops = task_ops_for_step_completed(signal)
+    else:
+        task_ops = task_ops_for_step_blocked(signal)
+    _append_task_plan_event(loop_ctx, event_type=event_type, payload=payload)
+    _set_active_plan_override(loop_ctx, staged.model_dump(mode="json"))
+    status = "completed" if action == PLAN_ACTION_STEP_COMPLETED else "blocked"
+    if action == PLAN_ACTION_STEP_BLOCKED:
+        _sync_goal_plan(loop_ctx, plan=staged, terminal_status="blocked")
+        _pae_cancel_idle_tick(
+            loop_ctx=loop_ctx, plan_id=signal.plan_id, reason="step_blocked"
+        )
+    outputs = {"action": action, **payload, **_task_ops_outputs(loop_ctx, task_ops)}
+    if payload.get("continue_plan_autonomously"):
         outputs[PLAN_CONTINUE_AUTONOMOUSLY_OUTPUT_KEY] = True
     return _success_result(
-        summary=f"Recorded completed step: {completed.step_id}",
+        summary=f"Recorded {status} step: {signal.step_id}",
         outputs=outputs,
     )
 
 
-def _handle_step_blocked(*, loop_ctx: Any, arguments: dict[str, Any]) -> ActionResult:
-    blocked = TaskPlanStepBlocked.model_validate(arguments)
-    if not _payload_is_active(
-        loop_ctx,
-        event_type="task_plan.step_blocked",
-        plan_id=blocked.plan_id,
-        step_id=blocked.step_id,
-        require_step=True,
-        payload=blocked.model_dump(mode="json"),
+def _revise_completed_project_plan(
+    loop_ctx: Any, checkpoint_plan: dict[str, Any], revision: TaskPlanRevision
+) -> TaskPlan:
+    task_id = loop_ctx.state.resume_task_id_hint
+    manager = getattr(getattr(loop_ctx, "_runner", None), "task_manager", None)
+    if not task_id or manager is None:
+        raise ValueError("Required revision needs a resumed project task")
+    checkpoint = load_latest_project_checkpoint(manager, task_id=task_id)
+    session_id = _session_id(loop_ctx)
+    if (
+        checkpoint is None
+        or checkpoint.project_run.task_id != task_id
+        or checkpoint.project_run.session_id not in (None, session_id)
+        or checkpoint.payload.get("plan_revision_required") is not True
+        or checkpoint.payload.get("task_plan") != checkpoint_plan
     ):
-        return _failed_result(
-            code="PLAN_STEP_NOT_ACTIVE",
-            summary="Step block did not match the active task plan.",
-            details={"plan_id": blocked.plan_id, "step_id": blocked.step_id},
-        )
-    payload = blocked.model_dump(mode="json")
-    task_ops = task_ops_for_step_blocked(blocked)
-    _append_task_plan_event(
-        loop_ctx, event_type="task_plan.step_blocked", payload=payload
+        raise ValueError("Required revision does not match the project checkpoint")
+    plan = TaskPlan.model_validate(checkpoint_plan)
+    if plan.status != "completed" or plan.plan_id != revision.plan_id:
+        raise ValueError("Required revision must match the completed plan")
+    validate_task_plan_progress(plan)
+    session = _resolve_session_api(loop_ctx)
+    assert session is not None
+    for event in reversed(session.list_events(session_id, limit=None)):
+        if event["type"] not in {
+            "task_plan.declared",
+            "task_plan.revised",
+            "task_plan.abandoned",
+            "task_plan.completed",
+        }:
+            continue
+        if (
+            event["type"] != "task_plan.completed"
+            or event["payload"].get("plan_id") != plan.plan_id
+        ):
+            raise ValueError("The completed project plan is no longer current")
+        break
+    revised, _, _ = updated_checkpoint_task_plan(
+        checkpoint,
+        ProjectTurnResult(summary=revision.reason, task_plan_revision=revision),
     )
-    _update_active_plan_step_status(
-        loop_ctx,
-        plan_id=blocked.plan_id,
-        step_id=blocked.step_id,
-        status="blocked",
-        blocker_type=blocked.blocker_type,
-        blocker_details=blocked.blocker_details,
-    )
-    _sync_goal_plan_step(loop_ctx, plan_id=blocked.plan_id, terminal_status="blocked")
-    _pae_cancel_idle_tick(
-        loop_ctx=loop_ctx,
-        plan_id=blocked.plan_id,
-        reason="step_blocked",
-    )
-    return _success_result(
-        summary=f"Recorded blocked step: {blocked.step_id}",
-        outputs={
-            "action": PLAN_ACTION_STEP_BLOCKED,
-            **payload,
-            **_task_ops_outputs(loop_ctx, task_ops),
-        },
-    )
+    assert revised is not None
+    return revised
 
 
-def _handle_revise(*, loop_ctx: Any, arguments: dict[str, Any]) -> ActionResult:
+def _handle_revise(
+    *, loop_ctx: Any, arguments: dict[str, Any], checkpoint_plan: dict[str, Any] | None
+) -> ActionResult:
     revision = TaskPlanRevision.model_validate(arguments)
     active_plan = _current_active_plan(loop_ctx)
-    if not _payload_is_active(
+    if active_plan is not None:
+        checkpoint_plan = None
+    if checkpoint_plan is None and not _payload_is_active(
         loop_ctx,
+        active_plan=active_plan,
         event_type="task_plan.revised",
         plan_id=revision.plan_id,
         step_id="",
@@ -601,12 +635,15 @@ def _handle_revise(*, loop_ctx: Any, arguments: dict[str, Any]) -> ActionResult:
     lineage_failure = _validate_revision_lineage(loop_ctx, revision)
     if lineage_failure is not None:
         return lineage_failure
-    full_plan = revision.to_task_plan(
-        fallback_objective=str((active_plan or {}).get("objective") or ""),
-        fallback_workflow_id=_active_plan_workflow_id(active_plan),
-        fallback_workflow_version_hash=_active_plan_workflow_version_hash(active_plan),
-        fallback_criterion_ids=list((active_plan or {}).get("criterion_ids") or []),
-    )
+    try:
+        if checkpoint_plan is not None:
+            full_plan = _revise_completed_project_plan(
+                loop_ctx, checkpoint_plan, revision
+            )
+        else:
+            full_plan = _revised_task_plan(active_plan, revision)
+    except ValueError as exc:
+        return _invalid_plan_action(loop_ctx, PLAN_ACTION_REVISE, arguments, exc)
     workflow_failure = _validate_workflow_id(
         loop_ctx,
         workflow_id=full_plan.workflow_id,
@@ -614,17 +651,22 @@ def _handle_revise(*, loop_ctx: Any, arguments: dict[str, Any]) -> ActionResult:
     )
     if workflow_failure is not None:
         return workflow_failure
-    payload = {
+    payload: dict[str, Any] = {
         "plan": full_plan.model_dump(mode="json"),
         "revision": revision.model_dump(mode="json"),
         "reason": revision.reason,
     }
+    if checkpoint_plan is not None:
+        # SQLite requires an active declaration before it can fold a revision.
+        _append_task_plan_event(
+            loop_ctx, event_type="task_plan.declared", payload={"plan": payload["plan"]}
+        )
     _append_task_plan_event(loop_ctx, event_type="task_plan.revised", payload=payload)
-    _set_active_plan_override(loop_ctx, full_plan.model_dump(mode="json"))
+    _set_active_plan_override(loop_ctx, payload["plan"])
     outputs: dict[str, Any] = {
         "action": PLAN_ACTION_REVISE,
         "plan_id": revision.plan_id,
-        "task_plan.revision": revision.model_dump(mode="json"),
+        "task_plan.revision": payload["revision"],
     }
     if revision.continue_plan_autonomously:
         outputs[PLAN_CONTINUE_AUTONOMOUSLY_OUTPUT_KEY] = True
@@ -692,8 +734,10 @@ def _handle_terminal(
     *, loop_ctx: Any, arguments: dict[str, Any], event_type: str
 ) -> ActionResult:
     signal = TaskPlanTerminalSignal.model_validate(arguments)
+    active_plan = _current_active_plan(loop_ctx)
     if not _payload_is_active(
         loop_ctx,
+        active_plan=active_plan,
         event_type=event_type,
         plan_id=signal.plan_id,
         step_id="",
@@ -706,18 +750,28 @@ def _handle_terminal(
             details={"plan_id": signal.plan_id},
         )
     payload = signal.model_dump(mode="json")
-    if event_type == "task_plan.completed":
-        unresolved_step_ids = _unresolved_step_ids(_current_active_plan(loop_ctx))
-        if unresolved_step_ids:
+    completed = event_type == "task_plan.completed"
+    try:
+        plan = TaskPlan.model_validate(active_plan)
+        apply_task_plan_signals(
+            plan,
+            completed=signal if completed else None,
+            abandoned=None if completed else signal,
+        )
+    except ValueError as exc:
+        unresolved_step_ids = _unresolved_step_ids(active_plan)
+        if completed and unresolved_step_ids:
             return _failed_result(
                 code="PLAN_STEPS_UNRESOLVED",
                 summary="Task plan still has unresolved steps.",
                 details={"plan_id": signal.plan_id, "step_ids": unresolved_step_ids},
             )
-        _sync_goal_plan_step(
+        return _invalid_plan_action(
             loop_ctx,
-            plan_id=signal.plan_id,
-            terminal_status="completed",
+            event_type.removeprefix("task_plan."),
+            arguments,
+            exc,
+            "PLAN_TERMINAL_NOT_ACTIVE",
         )
     _append_task_plan_event(loop_ctx, event_type=event_type, payload=payload)
     _clear_active_plan_override(loop_ctx)
@@ -726,6 +780,8 @@ def _handle_terminal(
         plan_id=signal.plan_id,
         reason=event_type.removeprefix("task_plan."),
     )
+    if completed:
+        _sync_goal_plan(loop_ctx, plan=plan, terminal_status="completed")
     return _success_result(
         summary=f"Recorded {event_type}: {signal.plan_id}",
         outputs={"action": event_type.removeprefix("task_plan."), **payload},

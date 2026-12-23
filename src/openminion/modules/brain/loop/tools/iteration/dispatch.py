@@ -45,6 +45,7 @@ from ..evidence import (
 from ..messages import action_result_to_tool_message
 from ..plan import _current_active_plan
 from ..plan_control import (
+    PLAN_ACTION_REVISE,
     PLAN_CONTINUE_AUTONOMOUSLY_OUTPUT_KEY,
     PLAN_TOOL_ACTIONS_SCRATCHPAD_KEY,
     PLAN_TOOL_ATTEMPTED_SCRATCHPAD_KEY,
@@ -469,17 +470,18 @@ def _process_plan_tool_calls(
     ]
     for index, tool_call in enumerate(plan_tool_calls):
         arguments = dict(getattr(tool_call, "arguments", {}) or {})
+        action = str(arguments.get("action") or "").strip()
         loop_state.scratchpad[PLAN_TOOL_ATTEMPTED_SCRATCHPAD_KEY] = True
+        loop_state.scratchpad.pop(PLAN_TOOL_USED_SCRATCHPAD_KEY, None)
         action_result = _execute_plan_action(loop_ctx, loop_state, arguments)
         _persist_control_terminal(loop_ctx, loop_state, tool_call, action_result)
-        terminal_revision = False
+        terminal_revision = (
+            action == PLAN_ACTION_REVISE
+            and loop_state.scratchpad.get("project.plan_revision_required") is True
+        )
         if str(getattr(action_result, "status", "") or "") == "success":
             outputs = dict(getattr(action_result, "outputs", {}) or {})
             _record_successful_plan_action(loop_ctx, loop_state, arguments, outputs)
-            terminal_revision = (
-                str(arguments.get("action", "") or "").strip() == "revise"
-                and loop_state.scratchpad.get("project.plan_revision_required") is True
-            )
             if bool(outputs.get(PLAN_CONTINUE_AUTONOMOUSLY_OUTPUT_KEY, False)) or (
                 terminal_revision
             ):
@@ -500,7 +502,7 @@ def _process_plan_tool_calls(
             loop_state,
             iter_tool_records,
             action_result,
-            str(arguments.get("action", "") or "").strip(),
+            action,
             public_mode_tag,
             set_turn_progress,
         )

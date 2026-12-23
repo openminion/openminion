@@ -1,14 +1,22 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-21
+Last updated: 2026-12-22
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Documented that `context.identity_budget.total_tokens` is constrained by the
-  purpose's identity cap and does not keep longer instructions whole (Refs #1272).
+- In adaptive turns, a tool with explicit dependencies waits for successful
+  prerequisites. Do not mix control calls with dependency edges. Independent
+  calls can still run. Cancellation stops new child work, not effects already
+  in flight. Inspect completed results before resubmitting a write.
+- New plan progress must respect prerequisites. Finishing a step alone no
+  longer closes a linked goal. Saved histories remain readable.
+- `/goal run` starts at zero turns and rejects `--project`. Its replay and
+  scripted modes are simulations that can change saved state. Use
+  `/project start` for actual project execution.
+
 - Independent source reviewers can decide pending findings once more when
   the author supplies new evidence at the same revision.
 - Invocation inspection shows usage by execution, keeps missing usage
@@ -26,6 +34,8 @@ This file tracks package-facing release notes for `openminion`.
 
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
+- Documented that `context.identity_budget.total_tokens` is constrained by the
+  purpose's identity cap and does not keep longer instructions whole (Refs #1272).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
