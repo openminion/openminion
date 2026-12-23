@@ -12,6 +12,7 @@ from openminion.modules.brain.loop.tools.plan_control import (
     complete_active_plan_if_ready,
     completable_active_plan_id,
     handle_plan_tool_call,
+    plan_tool_call_advances_active_plan,
 )
 from openminion.modules.brain.schemas import ActionResult
 from openminion.modules.brain.loop.tools.contracts import AdaptiveToolLoopState
@@ -257,6 +258,47 @@ def test_plan_control_declare_propagates_store_failure(monkeypatch, failure) -> 
     assert progress == []
 
 
+@pytest.mark.parametrize("action", ["step_completed", "complete"])
+def test_plan_control_refused_progress_has_no_side_effects(monkeypatch, action) -> None:
+    session = _FakeSessionAPI()
+    ctx = _Ctx(session_api=session)
+    plan = _active_plan()
+    if action == "complete":
+        for step in plan["steps"]:
+            step["status"] = "completed"
+    assert (
+        handle_plan_tool_call(
+            loop_ctx=ctx, arguments={"action": "declare", **plan}
+        ).status
+        == "success"
+    )
+    before = ctx._plan_tool_active_plan_override
+
+    def refuse(*args, **kwargs):
+        raise ValueError("stale plan")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("published progress after a refused write")
+
+    monkeypatch.setattr(session, "append_event", refuse)
+    monkeypatch.setattr(
+        "openminion.modules.brain.loop.tools.plan_control._sync_goal_plan",
+        unexpected,
+    )
+    monkeypatch.setattr(
+        "openminion.modules.brain.loop.tools.plan_control._task_ops_outputs",
+        unexpected,
+    )
+    with pytest.raises(ValueError, match="stale plan"):
+        handle_plan_tool_call(
+            loop_ctx=ctx,
+            arguments={"action": action, "plan_id": "plan-1", "step_id": "entry"},
+        )
+
+    assert ctx._plan_tool_active_plan_override is before
+    assert len(session.events) == 1
+
+
 def test_plan_control_declare_falls_back_to_plan_id_when_objective_missing() -> None:
     session_api = _FakeSessionAPI()
     result = handle_plan_tool_call(
@@ -451,6 +493,25 @@ def test_plan_control_redeclare_preserves_in_progress_step() -> None:
     assert entry["output_summary"] == "Inspection underway."
 
 
+def test_plan_control_redeclare_keeps_pending_assignment_and_root() -> None:
+    plan = {**_active_plan(), "root_goal_id": "goal-1"}
+    binding = {
+        "assigned_participant_id": "worker",
+        "worker_session_id": "session",
+        "continuation_packet_id": "packet",
+    }
+    plan["steps"][0].update(binding)
+    ctx = _Ctx(session_api=_FakeSessionAPI(active_plan=plan))
+
+    result = handle_plan_tool_call(
+        loop_ctx=ctx, arguments={"action": "declare", **_active_plan()}
+    )
+
+    declared = result.outputs["task_plan"]
+    assert declared["root_goal_id"] == "goal-1"
+    assert {key: declared["steps"][0][key] for key in binding} == binding
+
+
 def test_plan_control_redeclare_rejects_changed_steps() -> None:
     session_api = _FakeSessionAPI(active_plan=_active_plan())
 
@@ -468,6 +529,88 @@ def test_plan_control_redeclare_rejects_changed_steps() -> None:
     assert result.error.code == "PLAN_REVISION_REQUIRED"
     assert "use action=revise" in result.error.message
     assert session_api.events[-1]["event_type"] == "task_plan.invalid_trailer"
+
+
+@pytest.mark.parametrize("prerequisite", ["pending", "blocked"])
+def test_plan_control_rejects_premature_step_without_side_effects(prerequisite) -> None:
+    plan = _active_plan()
+    plan["steps"][0]["status"] = prerequisite
+    session = _FakeSessionAPI(active_plan=plan)
+    ctx = _Ctx(session_api=session, task_ctl=InMemoryTaskCtl())
+    arguments = {
+        "action": "step_completed",
+        "plan_id": "plan-1",
+        "step_id": "transport",
+        "continue_plan_autonomously": True,
+    }
+
+    assert not plan_tool_call_advances_active_plan(ctx, arguments)
+    result = handle_plan_tool_call(loop_ctx=ctx, arguments=arguments)
+
+    assert result.error.code == "PLAN_STEP_NOT_ACTIVE"
+    assert not result.outputs
+    assert not hasattr(ctx, "_plan_tool_active_plan_override")
+    assert plan["steps"][1]["status"] == "pending"
+    assert [event["event_type"] for event in session.events] == [
+        "task_plan.invalid_trailer"
+    ]
+
+
+@pytest.mark.parametrize("action", ["declare", "revise"])
+def test_plan_control_rejects_inconsistent_snapshot_before_write(action) -> None:
+    session = _FakeSessionAPI(active_plan=_active_plan())
+    ctx = _Ctx(session_api=session)
+    steps = _active_plan()["steps"]
+    steps[1]["status"] = "completed"
+    arguments = {
+        "action": action,
+        "plan_id": "replacement" if action == "declare" else "plan-1",
+        "steps" if action == "declare" else "revised_steps": steps,
+        "continue_plan_autonomously": True,
+    }
+
+    result = handle_plan_tool_call(loop_ctx=ctx, arguments=arguments)
+
+    assert result.error.code == "PLAN_VALIDATION_FAILED"
+    assert not result.outputs
+    assert not hasattr(ctx, "_plan_tool_active_plan_override")
+    assert [event["event_type"] for event in session.events] == [
+        "task_plan.invalid_trailer"
+    ]
+
+
+def test_plan_control_stages_revised_steps_before_same_turn_completion() -> None:
+    session = _FakeSessionAPI(active_plan={**_active_plan(), "root_goal_id": "goal-1"})
+    ctx = _Ctx(session_api=session)
+    steps = _active_plan()["steps"]
+    steps[0]["step_id"] = "source"
+    steps[1]["depends_on"] = ["source"]
+
+    def call(action, **values):
+        return handle_plan_tool_call(
+            loop_ctx=ctx, arguments={"action": action, "plan_id": "plan-1", **values}
+        )
+
+    assert call("revise", revised_steps=steps).status == "success"
+    revised = session.events[0]["payload"]["plan"]
+    assert revised["root_goal_id"] == "goal-1"
+    assert call("step_completed", step_id="entry").status == "failed"
+    assert call("step_completed", step_id="transport").status == "failed"
+    assert ctx._plan_tool_active_plan_override == revised
+    assert call("step_completed", step_id="source").status == "success"
+    assert call("step_completed", step_id="transport").status == "success"
+    assert completable_active_plan_id(ctx) == "plan-1"
+    assert call("complete").status == "success"
+    assert call("abandon").error.code == "PLAN_TERMINAL_NOT_ACTIVE"
+    assert [event["event_type"] for event in session.events] == [
+        "task_plan.revised",
+        "task_plan.invalid_trailer",
+        "task_plan.invalid_trailer",
+        "task_plan.step_completed",
+        "task_plan.step_completed",
+        "task_plan.completed",
+        "task_plan.invalid_trailer",
+    ]
 
 
 def test_plan_control_step_completed_records_active_step() -> None:

@@ -37,7 +37,12 @@ from openminion.modules.task.project.models import ProjectCheckpoint
 from openminion.modules.task.project.verification import (
     run_project_verification_commands,
 )
+from openminion.modules.task.project.reports import (
+    build_project_report_from_task,
+    render_project_report,
+)
 from openminion.modules.telemetry.trace.metadata import structural_tool_payload
+from openminion.modules.tool.diagnostics.events import structural_tool_result
 from openminion.modules.tool.runtime.delegation import A2ADelegateResult
 from openminion.services.runtime.project_worker import ProjectWorker
 from openminion.tools.security.plugin import (
@@ -383,10 +388,13 @@ def _run_security_lifecycle(ctx, tmp_path, *, installed):
         {
             "structural_only": True,
             "tool_results": [
-                {"tool_name": "security.review_report", "ok": True, "data": review}
+                structural_tool_result(
+                    {"tool_name": "security.review_report", "ok": True, "data": review}
+                )
             ],
         }
     )
+    assert trace["tool_results"][0]["data"]["artifact_refs"] == [review["review_ref"]]
     assert "remediation_objective" not in json.dumps(trace)
     assert decision["remediation_objective"] not in json.dumps(trace)
     manager.close()
@@ -403,6 +411,13 @@ def _run_security_lifecycle(ctx, tmp_path, *, installed):
     assert objective["source_request"] == handoff
     assert checkpoint.payload["security_repair"] == repair_context
     assert checkpoint.payload["security_repair_baseline"] == baseline
+    rendered = render_project_report(
+        build_project_report_from_task(manager, task_id=run.task_id)
+    )
+    assert f"security_report: {source}" in rendered
+    assert f"base_revision: {base}" in rendered
+    assert "approved_write_paths:" in rendered and "app.py" in rendered
+    assert "Candidate verification does not resolve" in rendered
     accepted_ref = proof["artifact_refs"][0]
     accepted_record = json.loads(ctx.artifactctl.read_bytes(accepted_ref))
     assert accepted_record["integration_status"] == "accepted"

@@ -45,7 +45,7 @@ def _parse_identity_budget_config(
     if value is None:
         return IdentityBudgetConfig(total_tokens=max(1, int(fallback_total_tokens)))
     if not isinstance(value, dict):
-        raise ConfigError("context.budget must be an object")
+        raise ConfigError("context.identity_budget must be an object")
 
     total_tokens = max(
         1,
@@ -54,7 +54,7 @@ def _parse_identity_budget_config(
 
     section_order_raw = value.get("section_order")
     if section_order_raw is not None and not isinstance(section_order_raw, list):
-        raise ConfigError("context.budget.section_order must be a list")
+        raise ConfigError("context.identity_budget.section_order must be a list")
     if isinstance(section_order_raw, list):
         section_order = [
             _normalize_identity_budget_section_name(item)
@@ -62,13 +62,13 @@ def _parse_identity_budget_config(
             if _normalize_identity_budget_section_name(item)
         ]
         if not section_order:
-            raise ConfigError("context.budget.section_order cannot be empty")
+            raise ConfigError("context.identity_budget.section_order cannot be empty")
     else:
         section_order = list(IdentityBudgetConfig().section_order)
 
     section_priority_raw = value.get("section_priority")
     if section_priority_raw is not None and not isinstance(section_priority_raw, dict):
-        raise ConfigError("context.budget.section_priority must be an object")
+        raise ConfigError("context.identity_budget.section_priority must be an object")
     section_priority = {
         _normalize_identity_budget_section_name(key): _as_int(priority, 0)
         for key, priority in (section_priority_raw or {}).items()
@@ -77,7 +77,7 @@ def _parse_identity_budget_config(
 
     section_caps_raw = value.get("section_caps")
     if section_caps_raw is not None and not isinstance(section_caps_raw, dict):
-        raise ConfigError("context.budget.section_caps must be an object")
+        raise ConfigError("context.identity_budget.section_caps must be an object")
     section_caps = {
         _normalize_identity_budget_section_name(key): max(1, _as_int(cap, 1))
         for key, cap in (section_caps_raw or {}).items()
@@ -95,7 +95,7 @@ def _parse_identity_budget_config(
 
     compaction_raw = value.get("compaction")
     if compaction_raw is not None and not isinstance(compaction_raw, dict):
-        raise ConfigError("context.budget.compaction must be an object")
+        raise ConfigError("context.identity_budget.compaction must be an object")
     compaction_payload = compaction_raw or {}
     compaction = IdentityBudgetCompactionConfig(
         enabled=_as_bool(compaction_payload.get("enabled"), False),

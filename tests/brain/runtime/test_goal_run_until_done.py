@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from openminion.modules.brain.constants import MissionStatus
 from openminion.modules.brain.runtime.goal.loop import (
     GoalRunCaps,
@@ -144,6 +146,34 @@ def test_repeated_no_progress_reason_pauses(tmp_path) -> None:
     assert final_state.active is False
     assert final_state.status == MissionStatus.PAUSED
     assert final_state.repeated_no_progress_count == 2
+
+
+@pytest.mark.parametrize(
+    ("reason", "ref", "count", "status"),
+    [
+        ("same", "evidence:2", 2, MissionStatus.PAUSED),
+        ("changed", "evidence:1", 1, MissionStatus.ACTIVE),
+    ],
+)
+def test_reason_cap_after_reopen(tmp_path, reason, ref, count, status) -> None:
+    controller, _ = _controller(tmp_path)
+    initial = controller.start_goal_run(session_id="sess-goal", goal_id="goal-run")
+    first, _ = controller.record_evaluation(initial, _evaluation("continue", "same"))
+    assert first.active and first.repeated_no_progress_count == 1
+
+    db = tmp_path / "brain.db"
+    reopened = GoalRunController(
+        goal_store=SQLiteGoalStore(db), run_store=SQLiteGoalRunStore(db)
+    )
+    state = reopened.active_state(session_id="sess-goal")
+    assert state == first
+    evaluation = _evaluation("continue", reason).model_copy(
+        update={"evidence_refs": (ref,)}
+    )
+    second, _ = reopened.record_evaluation(state, evaluation)
+    assert second.repeated_no_progress_count == count
+    assert second.status == status
+    assert second.active == (status == MissionStatus.ACTIVE)
 
 
 def test_continuation_prompt_is_structural_and_short() -> None:

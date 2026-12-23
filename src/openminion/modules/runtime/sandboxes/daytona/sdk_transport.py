@@ -50,7 +50,7 @@ class DaytonaSdkTransport:
     ) -> Mapping[str, Any]:
         if self._sdk is None or self._config is None:
             raise DaytonaTransportError(code="UNAVAILABLE", message="Daytona is closed")
-        from daytona import CreateSandboxFromImageParams, Image
+        from daytona import CreateSandboxFromImageParams, DaytonaError, Image
 
         runtime = dict(metadata or {})
         sandbox = self._sdk.create(
@@ -64,11 +64,25 @@ class DaytonaSdkTransport:
             timeout=self._config.connect_timeout_s,
         )
         self._workspaces[sandbox.id] = sandbox
+        try:
+            root_dir = sandbox.get_user_root_dir()
+        except DaytonaError as lookup_error:
+            try:
+                self.destroy_workspace(sandbox.id)
+            except DaytonaError as cleanup_error:
+                raise DaytonaTransportError(
+                    code="UNAVAILABLE",
+                    message=(
+                        f"Daytona create_workspace failed: {lookup_error}; "
+                        f"workspace {sandbox.id} cleanup failed: {cleanup_error}"
+                    ),
+                ) from lookup_error
+            raise
         return {
             "workspace_id": sandbox.id,
             "name": name,
             "image": image,
-            "metadata": {"root_dir": sandbox.get_user_root_dir()},
+            "metadata": {"root_dir": root_dir},
         }
 
     def destroy_workspace(self, workspace_id: str) -> None:
