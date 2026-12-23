@@ -34,6 +34,8 @@ This file tracks package-facing release notes for `openminion`.
 
 - Invalid identity budget settings now report the configured path
   `context.identity_budget` and its affected fields (Refs #875).
+- Documented that `context.identity_budget.total_tokens` is constrained by the
+  purpose's identity cap and does not keep longer instructions whole (Refs #1272).
 - Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
   and `python -m openminion.modules.tool`, without changing policy decisions.
 - E2B command arguments retain shell quoting, and Modal commands forward the
