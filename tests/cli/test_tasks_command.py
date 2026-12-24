@@ -510,4 +510,32 @@ def test_tasks_cli_shows_canonical_security_scan(tmp_path, capsys):
     assert "remaining_runs: unavailable" in human
     assert "last_attempt: unavailable" in human
     assert "config_fingerprint" not in human
+    manager.mutate_task_metadata(
+        task_id=record.task_id,
+        mutate=lambda metadata: {
+            **metadata,
+            "security_scan": {
+                "status": "completed",
+                "completed_run_id": "latest",
+                "candidate_count": 1,
+                "last_attempt": {
+                    "run_id": "latest",
+                    "status": "completed",
+                    "report_ref": "artifact://sha256/" + "a" * 64,
+                },
+            },
+            "security_repair": {
+                "review_ref": "artifact://sha256/" + "b" * 64,
+                "follow_up_review_ref": "artifact://sha256/" + "c" * 64,
+                "finding_outcome": "residual",
+                "remediation_objective": "private fix",
+            },
+        },
+    )
+    assert run_tasks(args, app) == 0
+    human = capsys.readouterr().out
+    assert "repair_handoff:" in human and "review_tool: security.review_report" in human
+    assert "repair_project:" in human and "finding_outcome: residual" in human
+    assert "follow_up_review_ref: artifact://sha256/" + "c" * 64 in human
+    assert "private fix" not in human
     manager.close()

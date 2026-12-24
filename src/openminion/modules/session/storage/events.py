@@ -387,7 +387,9 @@ class EventStore:
         _emit_pending()
         return "\n".join(records[-safe_limit:])
 
-    def get_active_task_plan(self, session_id: str) -> dict[str, Any] | None:
+    def get_active_task_plan(
+        self, session_id: str, *, before_id: str | None = None
+    ) -> dict[str, Any] | None:
         rows = self._rs.query_dicts(
             """
             SELECT event_id, session_id, seq, timestamp, event_type, actor_type, actor_id,
@@ -402,6 +404,8 @@ class EventStore:
         )
         active_plan: TaskPlan | None = None
         for row in rows:
+            if before_id is not None and row["event_id"] == before_id:
+                break
             event = row_to_session_event(row)
             payload = event.get("payload")
             if not isinstance(payload, dict):

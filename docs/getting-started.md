@@ -312,6 +312,14 @@ resolves only to this direct path.
 openminion setup --provider cortensor-router --agent cortensor-router --no-focus
 ```
 
+In Router completion mode, `providers.cortensor.session_id` defaults to `1`,
+and `session_ids`, `dedicated_session_ids` and `ephemeral_session_ids` list
+further pre-created sessions. The doctor check `provider.cortensor.session_id`
+reads these configured values in that order, keeps each positive id once, and
+fails only when none remain, so a default `1` and an explicit `1` pass alike.
+The check does not establish that a session exists, belongs to you, or is
+reachable.
+
 The local `ollama` preset needs no credential and defaults to the local Ollama
 endpoint.
 After choosing the endpoint, setup can optionally list installed models from
@@ -456,6 +464,28 @@ openminion setup \
 Custom endpoints use either `custom-openai-compatible` or
 `custom-anthropic-compatible`; both require an explicit API format, base URL,
 and model ID.
+
+## Project instructions and undo
+
+The interactive CLI loads one project instruction file, not a hierarchy. It
+searches from the working directory upward and uses the first matching
+directory, checking `OPENMINION.md`, `AGENTS.md`, then `CLAUDE.md` there. Search
+stops at the nearest Git repository or worktree marker. Outside Git, it can
+continue into ancestor directories. Use `--no-context` to disable this loading.
+
+Loaded instructions are cached and sent once per session. Starting a new session
+reuses the cached contents; relaunch to load edits from disk. Files larger than
+64 KiB are reduced to head and tail excerpts with a truncation marker, not a
+strict 64-KiB final payload. This does not compose parent and child instructions
+or enforce instructions as permissions.
+
+Conversation `/undo` forks retained history into a new session. It does not
+reverse file writes, commands or external actions. `/undo file <path>` instead
+uses `git restore -- <path>` from the index, with no preview or confirmation;
+it can discard unstaged edits, including edits made before the agent ran.
+It is not a before-edit checkpoint. Keep human work committed or backed up and
+use a separate disposable worktree for agent changes; do not use file undo on
+human changes you need to preserve.
 
 ## Per-agent command access
 

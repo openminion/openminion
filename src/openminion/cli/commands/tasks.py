@@ -313,7 +313,12 @@ def _print_security_scan(scan: dict[str, Any]) -> None:
     ):
         value = scan[key]
         print(f"  {key}: {value if value is not None else 'unavailable'}")
-    for section in ("last_attempt", "last_successful_evidence"):
+    for section in (
+        "last_attempt",
+        "last_successful_evidence",
+        "repair_handoff",
+        "repair_project",
+    ):
         evidence = scan[section]
         print(f"  {section}: {'unavailable' if evidence is None else ''}")
         if evidence is not None:

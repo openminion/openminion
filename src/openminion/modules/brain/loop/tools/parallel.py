@@ -6,11 +6,19 @@ from dataclasses import dataclass
 from typing import Any
 
 from openminion.modules.brain.schemas import ActionError, ActionResult, ToolCommand
+from openminion.modules.llm.schemas import ToolCall
+from openminion.modules.runtime.sync import raise_if_cancelled
+from openminion.modules.tool.contracts import ProviderToolCall
 from openminion.modules.tool.contracts.schemas import TOOL_ERROR_CONFIRM_REQUIRED
-from .contracts import PreparedToolDispatch, PrepareOutcome
+from openminion.modules.tool.executor import iter_dependency_calls
 
+from .budget import _debit_tool_budget
 from .causal import classify_batch
 from .confirmation import requires_individual_confirmation
+from .contracts import CommandExecutionOutcome, PreparedToolDispatch, PrepareOutcome
+from .duplicate_batch import _build_missing_action_result
+from .iteration.helpers import _append_tool_result_payload
+from .transcript import persist_terminal_tool_result
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +160,16 @@ def _supports_prepared_parallel_dispatch(loop_ctx: Any) -> bool:
     )
 
 
+def _deferred_confirmation(command: ToolCommand) -> ActionResult:
+    message = "This action requires a separate confirmation."
+    return ActionResult(
+        command_id=command.command_id,
+        status="needs_user",
+        summary=message,
+        error=ActionError(code=TOOL_ERROR_CONFIRM_REQUIRED, message=message),
+    )
+
+
 def _prepare_dispatch_entries(
     *,
     loop_ctx: Any,
@@ -165,7 +183,6 @@ def _prepare_dispatch_entries(
         if individual_confirmation_pending and requires_individual_confirmation(
             command
         ):
-            message = "This action requires a separate confirmation."
             entries.append(
                 PrepareOutcome(
                     approved_command=command,
@@ -173,15 +190,7 @@ def _prepare_dispatch_entries(
                     command_id=command.command_id,
                     tool_name=command.tool_name,
                     disposition="individual_confirmation_deferred",
-                    action_result=ActionResult(
-                        command_id=command.command_id,
-                        status="needs_user",
-                        summary=message,
-                        error=ActionError(
-                            code=TOOL_ERROR_CONFIRM_REQUIRED,
-                            message=message,
-                        ),
-                    ),
+                    action_result=_deferred_confirmation(command),
                 )
             )
             continue
@@ -274,6 +283,121 @@ def _execute_prepared_sub_batch(
                 ),
             )
         return results
+
+
+def _account_graph_result(
+    loop_ctx: Any,
+    loop_state: Any,
+    call: ToolCall,
+    outcome: CommandExecutionOutcome,
+) -> None:
+    if not outcome.tool_budget_debited:
+        _debit_tool_budget(loop_ctx)
+        outcome.tool_budget_debited = True
+    tool_name = call.name.strip()
+    loop_state.tool_calls_made.append(tool_name)
+    loop_state.total_tool_calls += 1
+    _append_tool_result_payload(
+        loop_state,
+        call_id=call.id,
+        tool_name=tool_name,
+        action_result=outcome.action_result,
+        turn_scope_id=str(loop_ctx.state.trace_id or ""),
+        job_pending=outcome.job is not None,
+    )
+
+
+def execute_dependent_tool_batch(
+    *,
+    loop_ctx: Any,
+    loop_state: Any,
+    tool_calls: list[ToolCall],
+    include_reflect: bool,
+    tool_batch_runner: Any,
+) -> list[tuple[ToolCall, CommandExecutionOutcome]]:
+    calls = [
+        ProviderToolCall(name=call.name, id=call.id, depends_on=call.depends_on)
+        for call in tool_calls
+    ]
+    outcomes: dict[int, CommandExecutionOutcome] = {}
+    confirmation_pending = False
+
+    def succeeded(index: int) -> bool:
+        outcome = outcomes[index]
+        return (
+            outcome.job is None
+            and outcome.action_result is not None
+            and outcome.action_result.status == "success"
+        )
+
+    for index, error in iter_dependency_calls(calls, succeeded=succeeded):
+        raise_if_cancelled()
+        call = tool_calls[index]
+        command = _tool_command_for_call(tool_call=call)
+        if error is not None:
+            outcome = CommandExecutionOutcome(
+                approved_command=command,
+                dispatch_skipped=True,
+                action_result=ActionResult(
+                    command_id=command.command_id,
+                    status="failed",
+                    summary=error.error,
+                    error=ActionError(
+                        code=error.data["reason_code"],
+                        message=error.error,
+                        details=error.data,
+                    ),
+                ),
+            )
+        elif confirmation_pending and requires_individual_confirmation(command):
+            outcome = CommandExecutionOutcome(
+                approved_command=command,
+                dispatch_skipped=True,
+                action_result=_deferred_confirmation(command),
+            )
+        elif tool_batch_runner is not None:
+            [(returned_call, outcome)] = tool_batch_runner(
+                loop_ctx=loop_ctx,
+                loop_state=loop_state,
+                tool_calls=[call],
+                include_reflect=include_reflect,
+            )
+            if returned_call.id != call.id:
+                raise ValueError("Tool batch runner returned a different call ID")
+        elif _supports_prepared_parallel_dispatch(loop_ctx):
+            entry = loop_ctx.prepare_tool_dispatch(
+                command=command, include_reflect=include_reflect
+            )
+            if isinstance(entry, PrepareOutcome):
+                outcome = loop_ctx.finalize_prepare_outcome(prepare_outcome=entry)
+            else:
+                raise_if_cancelled()
+                _, outcome = _finalized_prepared_result(
+                    loop_ctx=loop_ctx, tool_call=call, prepared_dispatch=entry
+                )
+        else:
+            outcome = loop_ctx.execute_command(
+                command=command, include_reflect=include_reflect
+            )
+
+        if outcome.action_result is None:
+            outcome.action_result = _build_missing_action_result(call.name)
+        if not outcome.dispatch_skipped:
+            _account_graph_result(loop_ctx, loop_state, call, outcome)
+        if outcome.policy_approval_id and requires_individual_confirmation(command):
+            confirmation_pending = True
+        outcomes[index] = outcome
+        persist_terminal_tool_result(
+            loop_ctx,
+            loop_state=loop_state,
+            turn_scope_id=str(loop_ctx.state.trace_id or ""),
+            tool_call=call,
+            action_result=outcome.action_result,
+            finalized=not outcome.dispatch_skipped,
+        )
+        raise_if_cancelled()
+
+    return [(call, outcomes[index]) for index, call in enumerate(tool_calls)]
 
 
 def execute_parallel_tool_batch(

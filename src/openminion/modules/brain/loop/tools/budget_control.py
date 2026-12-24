@@ -50,6 +50,7 @@ from .budget_extension import (
     record_session_extension,
 )
 from .contracts import (
+    invalid_dependency_outcome,
     ADAPTIVE_TERM_BUDGET_EXHAUSTED,
     ADAPTIVE_TERM_FINAL_TEXT,
     ADAPTIVE_TERM_NEEDS_USER,
@@ -665,16 +666,15 @@ def _force_budget_answer_only_finalization(
             f"{finalization_instruction}"
         ),
     )
-    try:
-        response = runtime.complete(messages=finalization_messages, **complete_kwargs)
-    except Exception as exc:  # noqa: BLE001
-        loop_state.scratchpad["budget_answer_only_finalization_error"] = str(exc)
+
+    def finalization_error(error: str, detail: str) -> AdaptiveToolLoopOutcome:
+        loop_state.scratchpad["budget_answer_only_finalization_error"] = error
         loop_state.termination_reason = ADAPTIVE_TERM_BUDGET_EXHAUSTED
         emit_adaptive_status(
             loop_ctx,
             profile=profile,
             loop_state=loop_state,
-            detail_text=f"{public_mode_tag} answer-only budget finalization failed",
+            detail_text=f"{public_mode_tag} answer-only budget finalization {detail}",
             mode_state="budget_exhausted",
             termination_reason=ADAPTIVE_TERM_BUDGET_EXHAUSTED,
         )
@@ -686,6 +686,11 @@ def _force_budget_answer_only_finalization(
             allowed_tools=allowed_tools,
             error_message="Answer-only budget finalization failed.",
         )
+
+    try:
+        response = runtime.complete(messages=finalization_messages, **complete_kwargs)
+    except Exception as exc:  # noqa: BLE001
+        return finalization_error(str(exc), "failed")
     response, retry_outcome = _retry_answer_only_completion_if_needed(
         response=response,
         loop_ctx=loop_ctx,
@@ -703,6 +708,10 @@ def _force_budget_answer_only_finalization(
     response = _normalize_finalization_status_response(response)
     _debit_llm_usage(loop_ctx, response)
     loop_state.llm_calls += 1
+    if any(call.depends_on for call in response.tool_calls):
+        return invalid_dependency_outcome(
+            profile, loop_state, allowed_tools, "INVALID_DEPENDENCY_GRAPH"
+        )
     if getattr(response, "empty_payload_recovered", False) is True:
         raise ProviderError(
             "Budget finalization remained empty after retry",
@@ -711,24 +720,7 @@ def _force_budget_answer_only_finalization(
     if not bool(getattr(response, "ok", False)):
         error = getattr(response, "error", None)
         error_message = str(getattr(error, "message", "") or "LLM returned not-ok")
-        loop_state.scratchpad["budget_answer_only_finalization_error"] = error_message
-        loop_state.termination_reason = ADAPTIVE_TERM_BUDGET_EXHAUSTED
-        emit_adaptive_status(
-            loop_ctx,
-            profile=profile,
-            loop_state=loop_state,
-            detail_text=f"{public_mode_tag} answer-only budget finalization error",
-            mode_state="budget_exhausted",
-            termination_reason=ADAPTIVE_TERM_BUDGET_EXHAUSTED,
-        )
-        return AdaptiveToolLoopOutcome(
-            profile_name=profile.profile_name,
-            mode_name=profile.mode_name,
-            termination_reason=ADAPTIVE_TERM_BUDGET_EXHAUSTED,
-            state=loop_state,
-            allowed_tools=allowed_tools,
-            error_message="Answer-only budget finalization failed.",
-        )
+        return finalization_error(error_message, "error")
     final_text = _extract_visible_response_text(response)
     if _is_internal_failure_final_text(final_text):
         loop_state.scratchpad["budget_answer_only_finalization_error"] = (

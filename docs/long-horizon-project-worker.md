@@ -54,6 +54,18 @@ Explicit values remain authoritative, including lower limits. Security policy,
 provider retry, autonomous continuation, and project-worker budgets still
 apply separately; raising one ceiling does not bypass the others.
 
+## Starting work versus simulating a goal
+
+Use `/project start --goal <text> --repository <path> --verify-command <command>`
+to launch project work. Inspect the target repository and verification command
+first. `/goal run <goal-id>` records an active run at zero turns. It does not
+start a worker. The goal command rejects `--project`.
+
+Both `--replay` and the scripted `--live` option simulate supplied outcomes.
+Use a disposable session and goal: a simulation can replace an active run,
+change goal state and persist ledger or proof records. Those records are
+not evidence of actual project execution.
+
 ## Current Proof Shape
 
 The current alpha proof uses deterministic compressed pilots, a validation-only

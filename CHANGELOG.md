@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-09
+Last updated: 2026-12-22
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -10,13 +10,66 @@ This file tracks package-facing release notes for `openminion`.
 - Fixed free-text redaction missing credential assignments whose names carry
   a prefix, such as `OPENAI_API_KEY=...`, `GITHUB_TOKEN=...` or
   `client_secret: ...`; their values are now replaced with `[REDACTED]`.
-- Documented how `runtime.mcp_publish` selects tools: an omitted or empty
-  `include_tools` behaves like `["*"]` and publishes every eligible runtime
-  tool, `exclude_tools` wins over `include_tools`, and nothing is published
-  while `enabled` is false. Publication behavior and defaults are unchanged
-  (Refs #1005).
+- In adaptive turns, a tool with explicit dependencies waits for successful
+  prerequisites. Do not mix control calls with dependency edges. Independent
+  calls can still run. Cancellation stops new child work, not effects already
+  in flight. Inspect completed results before resubmitting a write.
+- New plan progress must respect prerequisites. Finishing a step alone no
+  longer closes a linked goal. Saved histories remain readable.
+- `/goal run` starts at zero turns and rejects `--project`. Its replay and
+  scripted modes are simulations that can change saved state. Use
+  `/project start` for actual project execution.
 
-## Current package line - 2026-12-09
+- Independent source reviewers can decide pending findings once more when
+  the author supplies new evidence at the same revision.
+- Invocation inspection shows usage by execution, keeps missing usage
+  distinct from zero and links review receipts to their source reports.
+  Cancelled tool calls now emit a terminal status.
+
+- Export unreviewed source reports with `openminion export security-report`.
+  Saved review exports include coverage and findings from each available revision.
+- Task details show repair and follow-up references. Project reports show
+  approved paths and the base revision. Invocation inspection preserves
+  filtered tool receipts for security reports and reviews.
+
+- `openminion export security-review --review-ref` prints a saved review as
+  Markdown with decisions, suggested fixes and verification criteria.
+
+- Invalid identity budget settings now report the configured path
+  `context.identity_budget` and its affected fields (Refs #875).
+- Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
+  and `python -m openminion.modules.tool`, without changing policy decisions.
+- E2B command arguments retain shell quoting, and Modal commands forward the
+  requested timeout. These adapter corrections do not establish live provider
+  qualification or shared remote workspace support.
+- Usage summaries retain reported zero cost even when all token counts are zero,
+  without treating missing cost as free.
+- Token reports label recorded-event coverage separately from unique provider
+  calls, without changing usage totals or JSON fields.
+- Failed Daytona session clear operations retain the session record for an explicit
+  retry instead of losing its remote workspace identity.
+- Failed Daytona session starts attempt workspace cleanup once, preserving the
+  original error and reporting the workspace identity if cleanup also fails.
+- Daytona root-lookup failures after allocation attempt cleanup once and retain
+  ownership when deletion fails; no live-provider qualification is implied.
+- Turn-cost reports include failed-response usage and supported token aliases,
+  preserving unknowns and excluding matched status-only failure receipts.
+- Documented first-match project instruction loading and the distinction
+  between conversation rewind and index-based file restore.
+
+## Current package line - 2026-12-14
+
+- Carry missing-plan outcomes through the Brain execution loop as typed results
+  instead of matching error prose, so recovery and termination use the actual
+  failure state.
+
+- Clarify Cortensor Router session-id resolution and the limits of the doctor
+  session check; session behavior is unchanged (Refs #1133).
+
+- Clarify MCP tool publication include/exclude selection and the disabled
+  boundary; publication behavior is unchanged (Refs #1005).
+
+## 0.1.26 - 2026-12-09
 
 - Task schedule, watch, and memory-consolidation confirmations distinguish
   ready, unavailable, and paused dispatch states before creating jobs.

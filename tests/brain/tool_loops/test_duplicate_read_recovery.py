@@ -7,12 +7,18 @@ import pytest
 from openminion.modules.brain.loop.tools import (
     run_adaptive_tool_loop,
 )
-from openminion.modules.brain.loop.tools.contracts import semantic_batch_signature
+from openminion.modules.brain.loop.tools.contracts import (
+    AdaptiveToolLoopState,
+    DirectToolTurnContext,
+    semantic_batch_signature,
+)
+from openminion.modules.brain.loop.tools.runtime import _normalize_runtime_response
 from openminion.modules.brain.schemas import ActionResult, ToolCommand
 from openminion.modules.brain.tools.executor import CommandExecutionOutcome
 from openminion.modules.llm.schemas import LLMResponse, Message, ToolCall, UsageInfo
 from tests.brain.tool_loops.test_engine import (
     _FakeRuntime,
+    _FakeSessionAPI,
     _LoopContext,
     _profile,
     _state,
@@ -65,11 +71,21 @@ def failed(signal):
     return result("failed", outputs={"retryable": True})
 
 
-def run(responses, outcomes, *, state=None, initial=None, allowed=None, **profile_args):
+def run(
+    responses,
+    outcomes,
+    *,
+    state=None,
+    initial=None,
+    allowed=None,
+    session=None,
+    **profile_args,
+):
     names = allowed or {"file.read", "file.write", "exec.run", "payments.send"}
     ctx = _LoopContext(
         state=state or _state(tool_calls=20, tokens=2000, llm_calls_max=20),
         outcomes=outcomes,
+        session_api=session,
     )
     rt = _FakeRuntime(responses=responses)
     outcome = run_adaptive_tool_loop(
@@ -214,6 +230,101 @@ def test_retry_then_success_then_duplicate_does_not_dispatch_third_time():
     assert out.state.total_tool_calls == 2
 
 
+@pytest.mark.parametrize(
+    ("name", "identifier", "reason"),
+    [
+        ("file.read", "call-1", "DUPLICATE_CALL_ID"),
+        ("file.read", None, "INVALID_CALL_SHAPE"),
+        ("plan", "p", "INVALID_DEPENDENCY_GRAPH"),
+        ("decompose", "d", "INVALID_DEPENDENCY_GRAPH"),
+        ("review.diff", "r", "INVALID_DEPENDENCY_GRAPH"),
+        ("tool.request", "t", "INVALID_DEPENDENCY_GRAPH"),
+    ],
+)
+def test_invalid_graph_precedes_transcript_and_control(name, identifier, reason):
+    session = _FakeSessionAPI()
+    dependent = call(1)
+    dependent.depends_on = ["p"]
+    response = reply(dependent, ToolCall(id=identifier, name=name))
+    response.assistant_messages = [
+        Message(role="assistant", tool_calls=response.tool_calls)
+    ]
+    ctx, _, out = run([response], [], allowed={"file.read", name}, session=session)
+    assert out.action_result.error.code == reason
+    assert not ctx.commands
+    assert not session.events
+    assert not any(message.role == "assistant" for message in out.state.messages)
+
+
+@pytest.mark.parametrize("budget_closeout", [False, True])
+def test_submit_output_with_dependency_cannot_finalize(budget_closeout):
+    submit = ToolCall(
+        id="finish",
+        name="submit_output",
+        depends_on=["missing"],
+        arguments={
+            "final_answer": "not executed",
+            "status": "final_answer",
+            "reasoning": "done",
+        },
+    )
+    response = _normalize_runtime_response(reply(submit))
+    assert response.tool_calls == [submit]
+    ctx, runtime, out = run(
+        [reply(call(1)), response] if budget_closeout else [response],
+        [result()] if budget_closeout else [],
+        profile_name="general_adaptive_v1",
+        max_tool_calls_per_loop=1,
+    )
+    assert len(ctx.commands) == int(budget_closeout)
+    assert len(runtime.calls) == out.state.llm_calls == 1 + int(budget_closeout)
+    if budget_closeout:
+        assert runtime.calls[-1]["tool_choice"] == "none"
+    assert out.action_result.error.code == "INVALID_DEPENDENCY_GRAPH"
+    assert not out.final_text
+
+
+def test_direct_clamp_does_not_drop_prerequisite_or_restore_removed_call():
+    from types import SimpleNamespace
+
+    requested = SimpleNamespace(
+        name="file.write",
+        arguments={"path": "b"},
+        inputs={"confirmation_source": "policy_replay"},
+    )
+    initial = AdaptiveToolLoopState(
+        direct_tool_turn=DirectToolTurnContext(
+            requested_tool_names=("file.write",),
+            requested_batch_signature=semantic_batch_signature([requested]),
+            requested_calls=(requested,),
+        )
+    )
+    dependent = call(2, name="file.write", path="b")
+    dependent.depends_on = ["call-1"]
+    ctx, _, out = run([reply(dependent, call(1)), reply()], [], initial=initial)
+    assert not ctx.commands
+    messages = [m for m in out.state.messages if m.role == "tool"]
+    assert [(m.tool_call_id, m.tool_error["code"]) for m in messages] == [
+        ("call-2", "UNKNOWN_DEPENDENCY")
+    ]
+
+
+def test_duplicate_batch_uses_dependency_positions_not_ids():
+    a, b = call(1), call(2, path="b")
+    b.depends_on = [a.id]
+    c, d = call(3), call(4, path="b")
+    c.depends_on = [d.id]
+    e, f = call(5), call(6, path="b")
+    e.depends_on = [f.id, f.id]
+
+    ctx, _, out = run(
+        [reply(a, b), reply(c, d), reply(e, f), reply()],
+        [result() for _ in range(4)],
+    )
+    assert [command.args["path"] for command in ctx.commands] == ["a", "b", "b", "a"]
+    assert out.state.total_tool_calls == 4
+
+
 def test_distinct_arguments_can_dispatch():
     ctx, _, _ = run(
         [reply(call(1)), reply(call(2, path="b")), reply()],
@@ -233,6 +344,41 @@ def test_mixed_success_and_failure_batch_is_not_blindly_replayed(companion):
         [failed("retryable"), result()],
     )
     assert len(ctx.commands) == 2
+
+
+@pytest.mark.parametrize("dependent", ["file.read", "file.write"])
+def test_skipped_dependent_keeps_retry_for_read_only_graph(dependent):
+    first, second = call(1), call(3)
+    y = call(2, name=dependent, path="b")
+    y.depends_on = [first.id]
+    renamed = call(4, name=dependent, path="b")
+    renamed.depends_on = [second.id]
+    ctx, _, out = run(
+        [reply(y, first), reply(renamed, second), reply()],
+        [failed("timeout_code"), result(), result()],
+    )
+    expected = (
+        ["call-1", "call-3", "call-4"] if dependent == "file.read" else ["call-1"]
+    )
+    assert [command.command_id for command in ctx.commands] == expected
+    assert out.state.total_tool_calls == len(expected)
+
+
+def test_graph_retry_cannot_reuse_a_persisted_call_id():
+    session = _FakeSessionAPI()
+    x, y = call(1), call(2, path="b")
+    y.depends_on = [x.id]
+    ctx, _, outcome = run(
+        [reply(y, x), reply(y, x), reply()],
+        [failed("timeout_code"), result(), result()],
+        session=session,
+    )
+    assert [command.command_id for command in ctx.commands] == ["call-1"]
+    assert outcome.action_result.error.code == "DUPLICATE_CALL_ID"
+    assert (
+        sum(event["event_type"] == "tool.call.requested" for event in session.events)
+        == 2
+    )
 
 
 def test_all_failed_safe_reads_can_retry_as_batch():

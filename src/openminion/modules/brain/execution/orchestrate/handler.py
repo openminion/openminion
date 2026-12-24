@@ -1,3 +1,5 @@
+from collections.abc import Callable
+from dataclasses import replace
 from types import SimpleNamespace
 from threading import Lock
 from typing import Any
@@ -8,7 +10,7 @@ from openminion.modules.brain.constants import (
     BRAIN_ACTIVE_STATES,
     BRAIN_INTERNAL_MODE_ACT_ORCHESTRATE,
     BRAIN_INTERNAL_MODE_EXECUTION_TARGET_DELEGATED,
-    BRAIN_STATE_DONE,
+    BRAIN_STATE_STOPPED,
 )
 from openminion.modules.brain.diagnostics.transitions import transition
 from openminion.modules.brain.loop.orchestration import decide as decide_phase
@@ -45,7 +47,7 @@ from openminion.modules.brain.execution.preflight import (
 from openminion.modules.brain.runtime.budget.strategy import (
     resolve_orchestrate_budget_settings,
 )
-from openminion.modules.brain.execution.child_tasks import (
+from ..child_tasks import (
     BudgetAllocator,
     CancellationPolicy,
     ChildResultCollector,
@@ -69,17 +71,20 @@ from .strategies import (
     AllInlinePromoter,
     BlockingWait,
     build_child_state,
+    child_result_from_execution,
     bounded_child_budget,
     CompletionRatioMonitor,
     decision_mode_name,
     debit_parent_budget,
     EqualSplitAllocator,
     FailFastPolicy,
+    has_model_budget,
     InlineAndPromotedCollector,
     LLMSynthesizer,
     merge_delegation_context,
     SequentialStrategy,
     SummaryInheritancePolicy,
+    SynthesisStopped,
     validate_dependency_context_capacity,
 )
 from .parallel import (
@@ -87,6 +92,7 @@ from .parallel import (
     CyclicDependencyError,
     DefaultConcurrencyPolicy,
     EvenSplitBudgetAllocator,
+    InvalidChildResult,
     ParallelExecutionStrategy,
     TopologicalDependencyAnalyzer,
 )
@@ -103,6 +109,25 @@ _DELEGATE_ASSIGNMENT_MODES = {
 }
 
 
+class _TurnCancellationPolicy:
+    """Keep an observed parent stop across workers for this execution only."""
+
+    def __init__(self, policy: CancellationPolicy) -> None:
+        self._policy = policy
+        self._lock = Lock()
+        self._stopped = False
+
+    def should_cancel(
+        self, *, ctx: ExecutionContext, results: list[ChildTaskResult], attempts: int
+    ) -> bool:
+        with self._lock:
+            if not self._stopped:
+                self._stopped = self._policy.should_cancel(
+                    ctx=ctx, results=results, attempts=attempts
+                )
+            return self._stopped
+
+
 def _normalize_subtasks(raw: Any) -> list[SubtaskSpec]:
     normalized: list[SubtaskSpec] = []
     for item in list(normalize_decomposed_subtasks(raw) or []):
@@ -113,14 +138,12 @@ def _normalize_subtasks(raw: Any) -> list[SubtaskSpec]:
     return normalized
 
 
-def _subtask_failure_error(result: ExecutionResult) -> str:
-    action_result = getattr(result, "action_result", None)
-    action_error = getattr(action_result, "error", None)
-    if action_error is not None:
-        return (
-            str(getattr(action_error, "message", "") or "").strip() or "Subtask failed."
-        )
-    return str(getattr(result, "message", "") or "").strip() or "Subtask failed."
+def _valid_join(subtasks: list[SubtaskSpec], results: list[SubtaskResult]) -> bool:
+    expected = {item.subtask_id: item.goal for item in subtasks}
+    for result in results:
+        if expected.pop(result.subtask_id, None) != result.goal:
+            return False
+    return not expected or any(item.status != "completed" for item in results)
 
 
 def _topologically_sort_subtasks(subtasks: list[SubtaskSpec]) -> list[SubtaskSpec]:
@@ -256,7 +279,7 @@ class OrchestrateMode:
         self._wait_policy = wait_policy or BlockingWait()
         self._collector = collector or InlineAndPromotedCollector()
         self._resolver = resolver or AcceptOrPlanResolver()
-        self._synthesizer = synthesizer or LLMSynthesizer()
+        self._synthesizer = synthesizer
         self._failure_policy = failure_policy or FailFastPolicy()
         self._inheritance = inheritance_policy or SummaryInheritancePolicy()
         self._monitor = progress_monitor or CompletionRatioMonitor()
@@ -431,51 +454,6 @@ class OrchestrateMode:
             )
         return decision
 
-    def _result_from_mode_output(
-        self,
-        *,
-        subtask: SubtaskSpec,
-        mode_name: str,
-        budget: BudgetCounters,
-        child_state: WorkingState,
-        result: ExecutionResult,
-        child_artifact: dict[str, Any] | None = None,
-    ) -> SubtaskResult:
-        action_result = getattr(result, "action_result", None)
-        action_status = str(getattr(action_result, "status", "") or "").strip().lower()
-        status = "completed"
-        if (
-            result.status != BRAIN_STATE_DONE
-            or action_status
-            in {
-                "failed",
-                "blocked",
-                "timeout",
-            }
-            or result.status == "waiting_user"
-        ):
-            status = "failed"
-        tokens_remaining = int(getattr(child_state.budgets_remaining, "tokens", 0) or 0)
-        output = str(getattr(result, "message", "") or "").strip()
-        if not output and action_result is not None:
-            output = str(getattr(action_result, "summary", "") or "").strip()
-        action_tokens = int(
-            getattr(getattr(action_result, "metrics", None), "tokens_used", 0) or 0
-        )
-        return SubtaskResult(
-            subtask_id=subtask.subtask_id,
-            goal=subtask.goal,
-            status=status,
-            mode_used=mode_name,
-            output=output,
-            error=_subtask_failure_error(result) if status == "failed" else None,
-            tokens_used=max(
-                action_tokens,
-                max(0, int(budget.tokens) - tokens_remaining),
-            ),
-            child_artifact=child_artifact,
-        )
-
     def _invoke_child(
         self,
         ctx: ExecutionContext,
@@ -485,31 +463,42 @@ class OrchestrateMode:
         subtask: SubtaskSpec,
         decision: Any,
         prompt: str,
+        should_cancel: Callable[[], bool],
     ) -> tuple[ExecutionResult, dict[str, Any] | None]:
+        result = ExecutionResult(
+            status=BRAIN_STATE_STOPPED,
+            working_state=child_state,
+            message="Cancelled before child invocation.",
+        )
+        if should_cancel():
+            return result, None
         lease = allocate_child_worktree(subtask=subtask, child_state=child_state)
         result_status = "error"
         try:
             with bind_runner_tool_workspace(runner, lease=lease):
-                result = invoke_decision_direct(
-                    runner,
-                    state=child_state,
-                    decision=decision,
-                    user_input=prompt,
-                    logger=ctx.logger,
-                    depth=1,
-                )
-                while (
-                    result.status in BRAIN_ACTIVE_STATES
-                    and child_state.budgets_remaining.ticks > 0
-                ):
+                user_input: str | None = prompt
+                while not should_cancel():
                     result = invoke_decision_direct(
                         runner,
                         state=child_state,
                         decision=decision,
-                        user_input=None,
+                        user_input=user_input,
                         logger=ctx.logger,
                         depth=1,
                     )
+                    if (
+                        result.status not in BRAIN_ACTIVE_STATES
+                        or child_state.budgets_remaining.ticks <= 0
+                    ):
+                        break
+                    user_input = None
+                else:
+                    if user_input is None:
+                        result = replace(
+                            result,
+                            status=BRAIN_STATE_STOPPED,
+                            message="Cancelled before child continuation.",
+                        )
             result_status = result.status
         finally:
             child_artifact = finalize_child_worktree(
@@ -531,122 +520,8 @@ class OrchestrateMode:
         index: int,
         total: int,
         dependency_results: list[SubtaskResult],
-    ) -> ChildTaskResult:
-        child_context = self._inheritance.build_child_context(
-            parent_state=ctx.state,
-            subtask=subtask,
-            dependency_results=dependency_results,
-        )
-        child_state = build_child_state(
-            parent_state=ctx.state,
-            child_budget=budget,
-            child_context=child_context,
-        )
-        prompt = child_context.prompt or subtask.goal
-        decision = self._decide_subtask(
-            ctx,
-            child_state=child_state,
-            subtask=subtask,
-            prompt=prompt,
-            inherited_context=child_context.delegation_context,
-        )
-        mode_name = decision_mode_name(decision)
-        self._emit_status(
-            ctx,
-            mode_state="execute_subtask",
-            label=(
-                f"{_ORCHESTRATE_PUBLIC_TAG} subtask {index}/{total}: "
-                f'"{subtask.goal}" — {mode_name}'
-            ),
-            index=index,
-            total=total,
-        )
-        runner = runner_from_context(ctx)
-        if runner is None:
-            raise RuntimeError("OrchestrateMode requires runner-backed services")
-        result, child_artifact = self._invoke_child(
-            ctx,
-            runner=runner,
-            child_state=child_state,
-            subtask=subtask,
-            decision=decision,
-            prompt=prompt,
-        )
-        merge_child_policy_facts(ctx, child_state=child_state)
-        subtask_result = self._result_from_mode_output(
-            subtask=subtask,
-            mode_name=mode_name,
-            budget=budget,
-            child_state=child_state,
-            result=result,
-            child_artifact=child_artifact,
-        )
-        debit_parent_budget(
-            ctx,
-            allocated=budget,
-            child_state=child_state,
-            tokens_used=subtask_result.tokens_used,
-            lock=self._budget_lock,
-        )
-        self._emit_status(
-            ctx,
-            mode_state="subtask_result",
-            label=(
-                f"{_ORCHESTRATE_PUBLIC_TAG} subtask {index}/{total}: "
-                f"{subtask_result.status} ({subtask_result.tokens_used} tokens)"
-            ),
-            index=index,
-            total=total,
-        )
-        return ChildTaskResult(
-            subtask_id=subtask.subtask_id,
-            task_id=None,
-            result=subtask_result,
-            was_promoted=False,
-        )
-
-    def _persist_promoted_child_result(
-        self,
-        ctx: ExecutionContext,
-        *,
-        task_id: str,
-        child_result: ChildTaskResult,
-        parent_task_id: str,
-    ) -> None:
-        progress_payload = {
-            "child_task_result": child_result.result.model_dump(mode="python"),
-            "last_parent_task_id": parent_task_id,
-            "message": child_result.result.output or child_result.result.error or "",
-            "status": child_result.result.status,
-        }
-        ctx.update_task_progress(task_id=task_id, progress=progress_payload)
-        record = ctx.get_task(task_id=task_id)
-        current_state = str(getattr(record, "state", "") or "").strip().lower()
-        if current_state in {"done", "failed", "cancelled", "paused"}:
-            return
-        if child_result.result.status == "completed":
-            ctx.transition_task(task_id=task_id, to_state="done")
-            return
-        if child_result.result.status == "cancelled":
-            ctx.transition_task(task_id=task_id, to_state="cancelled")
-            return
-        ctx.transition_task(
-            task_id=task_id,
-            to_state="failed",
-            failure_reason=child_result.result.error,
-        )
-
-    def _execute_promoted_subtask(
-        self,
-        ctx: ExecutionContext,
-        *,
-        subtask: SubtaskSpec,
-        budget: BudgetCounters,
-        index: int,
-        total: int,
-        task_id: str,
-        parent_task_id: str,
-        dependency_results: list[SubtaskResult],
+        task_id: str | None,
+        should_cancel: Callable[[], bool],
     ) -> ChildTaskResult:
         child_context = self._inheritance.build_child_context(
             parent_state=ctx.state,
@@ -660,6 +535,10 @@ class OrchestrateMode:
         )
         child_state.task_backed_task_id = task_id
         prompt = child_context.prompt or subtask.goal
+        if should_cancel():
+            return ChildTaskResult.cancelled(
+                subtask, "Cancelled before child decision.", task_id=task_id
+            )
         decision = self._decide_subtask(
             ctx,
             child_state=child_state,
@@ -672,8 +551,8 @@ class OrchestrateMode:
             ctx,
             mode_state="execute_subtask",
             label=(
-                f'{_ORCHESTRATE_PUBLIC_TAG} subtask {index}/{total}: "{subtask.goal}" — '
-                f"{mode_name} (promoted)"
+                f"{_ORCHESTRATE_PUBLIC_TAG} subtask {index}/{total}: "
+                f'"{subtask.goal}" — {mode_name}' + (" (promoted)" if task_id else "")
             ),
             index=index,
             total=total,
@@ -688,10 +567,12 @@ class OrchestrateMode:
             subtask=subtask,
             decision=decision,
             prompt=prompt,
+            should_cancel=should_cancel,
         )
         merge_child_policy_facts(ctx, child_state=child_state)
-        subtask_result = self._result_from_mode_output(
+        child_result = child_result_from_execution(
             subtask=subtask,
+            task_id=task_id,
             mode_name=mode_name,
             budget=budget,
             child_state=child_state,
@@ -702,54 +583,93 @@ class OrchestrateMode:
             ctx,
             allocated=budget,
             child_state=child_state,
-            tokens_used=subtask_result.tokens_used,
+            tokens_used=child_result.result.tokens_used,
             lock=self._budget_lock,
         )
-        child_result = ChildTaskResult(
-            subtask_id=subtask.subtask_id,
+        return child_result
+
+    def _persist_promoted_child_result(
+        self,
+        ctx: ExecutionContext,
+        *,
+        task_id: str,
+        child_result: ChildTaskResult,
+        parent_task_id: str,
+    ) -> None:
+        result = child_result.result
+
+        def save_progress() -> None:
+            ctx.update_task_progress(
+                task_id=task_id,
+                progress={
+                    "child_task_result": result.model_dump(mode="python"),
+                    "last_parent_task_id": parent_task_id,
+                    "message": result.output or result.error or "",
+                    "status": result.status,
+                },
+            )
+
+        current_state = getattr(ctx.get_task(task_id=task_id), "state", None)
+        if current_state != "cancelled":
+            save_progress()
+            current_state = getattr(ctx.get_task(task_id=task_id), "state", None)
+        if current_state == "cancelled":
+            result.status = "cancelled"
+            result.error = result.error or "Promoted task cancelled."
+            save_progress()
+            return
+        if current_state in {"done", "failed", "paused"}:
+            return
+        ctx.transition_task(
             task_id=task_id,
-            result=subtask_result,
-            was_promoted=True,
+            to_state="done" if result.status == "completed" else result.status,
+            failure_reason=result.error if result.status == "failed" else None,
         )
-        self._persist_promoted_child_result(
-            ctx,
-            task_id=task_id,
-            child_result=child_result,
-            parent_task_id=parent_task_id,
-        )
-        waited = self._wait_policy.wait_for_child(
-            task_id=task_id,
-            task_service=ctx,
-            timeout_ms=None,
-        )
-        self._emit_status(
-            ctx,
-            mode_state="subtask_result",
-            label=(
-                f"{_ORCHESTRATE_PUBLIC_TAG} subtask {index}/{total}: "
-                f"{waited.result.status} ({waited.result.tokens_used} tokens)"
-            ),
-            index=index,
-            total=total,
-        )
-        return waited
 
     def _finalize_result(
         self,
         ctx: ExecutionContext,
         *,
-        synthesized: ExecutionResult,
+        should_cancel: Callable[[], bool],
         results: list[SubtaskResult],
         total: int,
         recovery: dict[str, Any] | None = None,
     ) -> ExecutionResult:
+        cancelled = should_cancel()
+        synthesized = None
+        if not cancelled and has_model_budget(ctx.state):
+            self._emit_status(
+                ctx,
+                mode_state="synthesis",
+                label=f"{_ORCHESTRATE_PUBLIC_TAG} synthesis: combining {len(results)} results",
+                total=total,
+            )
+            try:
+                synthesizer = self._synthesizer or LLMSynthesizer(should_cancel)
+                synthesized = synthesizer.synthesize(ctx=ctx, results=results)
+            except SynthesisStopped:
+                cancelled = should_cancel()
         completed = sum(1 for item in results if item.status == "completed")
-        incomplete = [item for item in results if item.status != "completed"]
-        failed = bool(incomplete)
+        error = None
+        if synthesized is None:
+            if cancelled:
+                message = "Orchestration cancelled."
+                error = ActionError(code="orchestrate_cancelled", message=message)
+            else:
+                message = "Orchestration model budget exhausted."
+                error = ActionError(code="BUDGET_EXCEEDED", message=message)
+        else:
+            message = str(synthesized.message or "").strip()
+            if completed != total:
+                error = ActionError(
+                    code="orchestrate_partial_failure",
+                    message="One or more required subtasks did not complete.",
+                )
+        failed = error is not None
         action_result = ActionResult(
             command_id=new_uuid(),
             status="failed" if failed else "success",
-            summary=str(getattr(synthesized, "message", "") or "").strip(),
+            summary=message,
             outputs={
                 "subtask_results": [
                     item.model_dump(mode="python", exclude_none=True)
@@ -761,14 +681,7 @@ class OrchestrateMode:
                 "child_task_order": list(ctx.state.child_task_order),
                 **({"child_recovery": recovery} if recovery else {}),
             },
-            error=(
-                ActionError(
-                    code="orchestrate_partial_failure",
-                    message="One or more required subtasks did not complete.",
-                )
-                if failed
-                else None
-            ),
+            error=error,
             metrics=ActionMetrics(
                 tokens_used=sum(item.tokens_used for item in results)
             ),
@@ -780,10 +693,21 @@ class OrchestrateMode:
             "task_failed" if failed else "task_completed",
             logger=ctx.logger,
         )
+        status = "failed" if failed else "done"
+        self._emit_status(
+            ctx,
+            mode_state=status,
+            label=(
+                f"{_ORCHESTRATE_PUBLIC_TAG} {status}: "
+                f"{completed}/{total} subtasks completed"
+            ),
+            index=completed,
+            total=total,
+        )
         return ExecutionResult(
-            status="failed" if failed else "done",
+            status=status,
             working_state=ctx.state,
-            message=str(getattr(synthesized, "message", "") or "").strip(),
+            message=message,
             action_result=action_result,
         )
 
@@ -796,17 +720,35 @@ class OrchestrateMode:
         index: int,
         total: int,
         parent_task_id: str,
-        completed_results: list[ChildTaskResult] | None = None,
+        completed_results: list[ChildTaskResult],
+        cancellation_policy: CancellationPolicy,
     ) -> ChildTaskResult:
+        def should_cancel() -> bool:
+            return cancellation_policy.should_cancel(
+                ctx=ctx, results=completed_results, attempts=index
+            )
+
+        if should_cancel():
+            return ChildTaskResult.cancelled(subtask, "Cancelled before admission.")
         budget = bounded_child_budget(budget, ctx.state.budgets_remaining)
-        completed_by_id = {
-            item.subtask_id: item.result for item in completed_results or []
-        }
-        dependency_results = [
-            completed_by_id[subtask_id]
-            for subtask_id in subtask.depends_on
-            if subtask_id in completed_by_id
-        ]
+        completed_by_id = {item.subtask_id: item.result for item in completed_results}
+        dependency_results = []
+        for predecessor in subtask.depends_on:
+            prerequisite = completed_by_id.get(predecessor)
+            if prerequisite is None or prerequisite.status != "completed":
+                return ChildTaskResult(
+                    subtask_id=subtask.subtask_id,
+                    task_id=None,
+                    was_promoted=False,
+                    result=SubtaskResult(
+                        subtask_id=subtask.subtask_id,
+                        goal=subtask.goal,
+                        mode_used=subtask.suggested_mode or "act",
+                        status="skipped",
+                        error=f"Prerequisite {predecessor} did not complete.",
+                    ),
+                )
+            dependency_results.append(prerequisite)
         should_promote = self._promoter.should_promote(subtask)
         record_child_policy_projection(
             ctx,
@@ -817,40 +759,79 @@ class OrchestrateMode:
             parent_id=parent_task_id,
             seam_id="brain.orchestrate.child",
         )
+        task_id = None
         if should_promote:
             task_id = self._promoter.promote(
                 subtask=subtask,
                 parent_task_id=parent_task_id,
                 task_service=ctx,
             )
-            ctx.state.child_tasks[subtask.subtask_id] = task_id
-            return self._execute_promoted_subtask(
-                ctx,
-                subtask=subtask,
-                budget=budget,
-                index=index,
-                total=total,
-                task_id=task_id,
-                parent_task_id=parent_task_id,
-                dependency_results=dependency_results,
-            )
-        ctx.state.child_tasks[subtask.subtask_id] = "inline"
-        return self._execute_one_subtask(
+        ctx.state.child_tasks[subtask.subtask_id] = task_id or "inline"
+        child_result = self._execute_one_subtask(
             ctx,
             subtask=subtask,
             budget=budget,
             index=index,
             total=total,
+            task_id=task_id,
             dependency_results=dependency_results,
+            should_cancel=should_cancel,
         )
+        if task_id is not None:
+            self._persist_promoted_child_result(
+                ctx,
+                task_id=task_id,
+                child_result=child_result,
+                parent_task_id=parent_task_id,
+            )
+            child_result = self._wait_policy.wait_for_child(
+                task_id=task_id, task_service=ctx, timeout_ms=None
+            )
+        result = child_result.result
+        if (
+            child_result.subtask_id != subtask.subtask_id
+            or result.subtask_id != subtask.subtask_id
+            or result.goal != subtask.goal
+        ):
+            raise InvalidChildResult(
+                "Child result does not match the scheduled subtask."
+            )
+        self._emit_status(
+            ctx,
+            mode_state="subtask_result",
+            label=(
+                f"{_ORCHESTRATE_PUBLIC_TAG} subtask {index}/{total}: "
+                f"{result.status} ({result.tokens_used} tokens)"
+            ),
+            index=index,
+            total=total,
+        )
+        return child_result
 
     def execute(self, ctx: ExecutionContext) -> ExecutionResult:
         preparation = self.prepare(ctx)
         if preparation.mode_result is not None:
             return preparation.mode_result
+        try:
+            return self._execute_subtasks(ctx)
+        except InvalidChildResult as exc:
+            ctx.state.active_mode_name = ORCHESTRATE_MODE
+            ctx.state.last_result = ActionResult(
+                command_id=new_uuid(),
+                status="failed",
+                summary=str(exc),
+                error=ActionError(code="invalid_subtask_result", message=str(exc)),
+            )
+            transition(ctx.state, "task_failed", logger=ctx.logger)
+            return ExecutionResult(
+                status="failed",
+                working_state=ctx.state,
+                message=str(exc),
+                action_result=ctx.state.last_result,
+            )
+
+    def _execute_subtasks(self, ctx: ExecutionContext) -> ExecutionResult:
         subtasks = _normalize_subtasks(getattr(ctx.decision, "subtasks", []) or [])
-        ctx.state.child_tasks = {}
-        ctx.state.child_task_order = [item.subtask_id for item in subtasks]
         initialize_policy_facts(ctx)
         budgets = self._allocator.allocate(
             budget=_normalized_subtask_budget(
@@ -866,32 +847,49 @@ class OrchestrateMode:
             label=f"{_ORCHESTRATE_PUBLIC_TAG} starting: {len(subtasks)} subtasks",
             total=len(subtasks),
         )
+        cancellation = _TurnCancellationPolicy(self._cancellation)
+
+        def run_subtask(
+            subtask: SubtaskSpec,
+            budget: BudgetCounters,
+            index: int,
+            total: int,
+            completed: list[ChildTaskResult],
+        ) -> ChildTaskResult:
+            return self._run_subtask(
+                ctx=ctx,
+                subtask=subtask,
+                budget=budget,
+                index=index,
+                total=total,
+                parent_task_id=parent_task_id,
+                completed_results=completed,
+                cancellation_policy=cancellation,
+            )
+
         child_results = self._strategy.execute(
             ctx=ctx,
             subtasks=subtasks,
             budgets=budgets,
-            run_subtask=lambda subtask, budget, index, total, completed: (
-                self._run_subtask(
-                    ctx=ctx,
-                    subtask=subtask,
-                    budget=budget,
-                    index=index,
-                    total=total,
-                    parent_task_id=parent_task_id,
-                    completed_results=completed,
-                )
-            ),
+            run_subtask=run_subtask,
             failure_policy=self._failure_policy,
             progress_monitor=self._monitor,
-            cancellation_policy=self._cancellation,
+            cancellation_policy=cancellation,
         )
+        returned_ids = {item.subtask_id for item in child_results}
+        if (
+            ctx.state.child_tasks.keys() - returned_ids
+            or any(item.subtask_id != item.result.subtask_id for item in child_results)
+            or not _valid_join(subtasks, [item.result for item in child_results])
+        ):
+            raise InvalidChildResult("Unexpected or missing orchestration child.")
         child_results, recovery = recover_child_failure(
             ctx,
             child_results=child_results,
             subtasks=subtasks,
             budgets=budgets,
-            parent_task_id=parent_task_id,
-            run_subtask=self._run_subtask,
+            cancellation_policy=cancellation,
+            run_subtask=run_subtask,
             emit_recovery=lambda detail: self._emit_status(
                 ctx,
                 mode_state="child_recovery",
@@ -899,6 +897,8 @@ class OrchestrateMode:
             ),
         )
         results = self._collector.collect(child_results)
+        if len(results) != len(child_results) or not _valid_join(subtasks, results):
+            raise InvalidChildResult("Invalid orchestration result collection.")
         record_result_aggregation(
             ctx,
             flow="orchestrate_inline",
@@ -906,33 +906,15 @@ class OrchestrateMode:
             seam_id="brain.orchestrate.results",
             results=results,
         )
-        self._emit_status(
+        return self._finalize_result(
             ctx,
-            mode_state="synthesis",
-            label=f"{_ORCHESTRATE_PUBLIC_TAG} synthesis: combining {len(results)} results",
-            total=len(subtasks),
-        )
-        synthesized = self._synthesizer.synthesize(ctx=ctx, results=results)
-        final = self._finalize_result(
-            ctx,
-            synthesized=synthesized,
+            should_cancel=lambda: cancellation.should_cancel(
+                ctx=ctx, results=child_results, attempts=len(child_results)
+            ),
             results=results,
             total=len(subtasks),
             recovery=recovery,
         )
-        completed = sum(1 for item in results if item.status == "completed")
-        self._emit_status(
-            ctx,
-            mode_state="failed" if final.status == "failed" else "done",
-            label=(
-                f"{_ORCHESTRATE_PUBLIC_TAG} "
-                f"{'failed' if final.status == 'failed' else 'done'}: "
-                f"{completed}/{len(subtasks)} subtasks completed"
-            ),
-            index=completed,
-            total=len(subtasks),
-        )
-        return final
 
     def validate(
         self,
@@ -954,36 +936,36 @@ class OrchestrateMode:
             return None
         raw_results = list(outputs.get("subtask_results", []) or [])
         results = [SubtaskResult.model_validate(item) for item in raw_results]
+        failed_ids = [item.subtask_id for item in results if item.status != "completed"]
+        if failed_ids or (
+            action_result is not None
+            and action_result.error
+            and action_result.error.code in {"orchestrate_cancelled", "BUDGET_EXCEEDED"}
+        ):
+            return ValidationResult(
+                passed=False,
+                feedback="One or more required orchestrated subtasks did not complete.",
+                should_retry=False,
+                code="orchestrate_subtask_failed",
+                details={"failed_subtasks": failed_ids},
+            )
         if len(results) != len(subtasks):
             return ValidationResult(
                 passed=False,
                 feedback="Orchestrate synthesis did not preserve every subtask result.",
-                should_retry=True,
+                should_retry=False,
                 code="missing_subtask_results",
                 details={
                     "expected": len(subtasks),
                     "actual": len(results),
                 },
             )
-        result_goals = {item.goal for item in results}
-        expected_goals = {item.goal for item in subtasks}
-        if result_goals != expected_goals:
+        if not _valid_join(subtasks, results):
             return ValidationResult(
                 passed=False,
                 feedback="Orchestrate result goals do not match the requested subtasks.",
-                should_retry=True,
-                code="subtask_goal_mismatch",
-            )
-        failed_results = [item for item in results if item.status != "completed"]
-        if failed_results:
-            return ValidationResult(
-                passed=False,
-                feedback="One or more required orchestrated subtasks did not complete.",
                 should_retry=False,
-                code="orchestrate_subtask_failed",
-                details={
-                    "failed_subtasks": [item.subtask_id for item in failed_results]
-                },
+                code="subtask_goal_mismatch",
             )
         if not str(getattr(action_result, "summary", "") or "").strip():
             return ValidationResult(
