@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Fixed free-text redaction missing credential assignments whose names carry
+  a prefix, such as `OPENAI_API_KEY=...`, `GITHUB_TOKEN=...` or
+  `client_secret: ...`; their values are now replaced with `[REDACTED]`.
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent
   calls can still run. Cancellation stops new child work, not effects already
