@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Fixed run stats footers rendering durations just under a minute
+  boundary as "60.0s" or "1m 60.0s"; the rounded seconds now carry into
+  the minute count (for example "1m 0.0s" and "2m 0.0s").
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent
   calls can still run. Cancellation stops new child work, not effects already
