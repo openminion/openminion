@@ -9,6 +9,13 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
+from openminion.modules.session.approval import (
+    APPROVAL_DECISIONS,
+    APPROVAL_EVENT_REQUESTED,
+    APPROVAL_EVENT_RESOLVED,
+    APPROVAL_OUTCOMES,
+)
+
 if TYPE_CHECKING:
     from openminion.modules.storage.runtime.session_store import (
         EventRecord,
@@ -245,6 +252,13 @@ def _event_candidate(event: EventRecord) -> tuple[TimelineEntry, datetime] | Non
             event_type=event_type,
             event_id=event_id,
         )
+    elif event_type in {APPROVAL_EVENT_REQUESTED, APPROVAL_EVENT_RESOLVED}:
+        entry = _approval_event_entry(
+            event_type=event_type,
+            payload=payload,
+            timestamp=timestamp,
+            event_id=event_id,
+        )
     elif event_type == "agent.switched":
         source = _raw(payload.get("from_agent_id"))
         target = _raw(payload.get("to_agent_id"))
@@ -290,6 +304,41 @@ def _event_candidate(event: EventRecord) -> tuple[TimelineEntry, datetime] | Non
             event_id=event_id,
         )
     return entry, sort_at
+
+
+def _approval_event_entry(
+    *,
+    event_type: str,
+    payload: Mapping[str, Any],
+    timestamp: str,
+    event_id: str,
+) -> TimelineEntry:
+    tool_name = _text(payload.get("tool_name"), limit=64)
+    if event_type == APPROVAL_EVENT_REQUESTED:
+        status = "pending"
+        summary = (
+            f"approval requested for {tool_name}" if tool_name else "approval requested"
+        )
+    else:
+        raw_outcome = _raw(payload.get("outcome")).strip().lower()
+        status = raw_outcome if raw_outcome in APPROVAL_OUTCOMES else "resolved"
+        raw_decision = _raw(payload.get("decision")).strip().lower()
+        decision = raw_decision if raw_decision in APPROVAL_DECISIONS else ""
+        summary = f"approval {status}"
+        if tool_name:
+            summary = f"{summary} for {tool_name}"
+        if decision:
+            summary = f"{summary} ({decision})"
+    return TimelineEntry(
+        seq=0,
+        timestamp=timestamp,
+        kind="approval",
+        actor="policy",
+        summary=_text(summary),
+        status=status,
+        event_type=event_type,
+        event_id=event_id,
+    )
 
 
 def _timestamp(value: object) -> tuple[str, datetime]:

@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-04
+Last updated: 2026-12-22
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -11,6 +11,89 @@ This file tracks package-facing release notes for `openminion`.
   (`SOURCE_NOT_FOUND`, `SOURCE_READ_ERROR`, `INVALID_SOURCE`) when the source file is
   missing, unreadable, or malformed JSON, preventing internal errors at the CLI boundary
   (Refs #754).
+
+- In adaptive turns, a tool with explicit dependencies waits for successful
+  prerequisites. Do not mix control calls with dependency edges. Independent
+  calls can still run. Cancellation stops new child work, not effects already
+  in flight. Inspect completed results before resubmitting a write.
+- New plan progress must respect prerequisites. Finishing a step alone no
+  longer closes a linked goal. Saved histories remain readable.
+- `/goal run` starts at zero turns and rejects `--project`. Its replay and
+  scripted modes are simulations that can change saved state. Use
+  `/project start` for actual project execution.
+
+- Independent source reviewers can decide pending findings once more when
+  the author supplies new evidence at the same revision.
+- Invocation inspection shows usage by execution, keeps missing usage
+  distinct from zero and links review receipts to their source reports.
+  Cancelled tool calls now emit a terminal status.
+
+- Export unreviewed source reports with `openminion export security-report`.
+  Saved review exports include coverage and findings from each available revision.
+- Task details show repair and follow-up references. Project reports show
+  approved paths and the base revision. Invocation inspection preserves
+  filtered tool receipts for security reports and reviews.
+
+- `openminion export security-review --review-ref` prints a saved review as
+  Markdown with decisions, suggested fixes and verification criteria.
+
+- Invalid identity budget settings now report the configured path
+  `context.identity_budget` and its affected fields (Refs #875).
+- Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
+  and `python -m openminion.modules.tool`, without changing policy decisions.
+- E2B command arguments retain shell quoting, and Modal commands forward the
+  requested timeout. These adapter corrections do not establish live provider
+  qualification or shared remote workspace support.
+- Usage summaries retain reported zero cost even when all token counts are zero,
+  without treating missing cost as free.
+- Token reports label recorded-event coverage separately from unique provider
+  calls, without changing usage totals or JSON fields.
+- Failed Daytona session clear operations retain the session record for an explicit
+  retry instead of losing its remote workspace identity.
+- Failed Daytona session starts attempt workspace cleanup once, preserving the
+  original error and reporting the workspace identity if cleanup also fails.
+- Daytona root-lookup failures after allocation attempt cleanup once and retain
+  ownership when deletion fails; no live-provider qualification is implied.
+- Turn-cost reports include failed-response usage and supported token aliases,
+  preserving unknowns and excluding matched status-only failure receipts.
+- Documented first-match project instruction loading and the distinction
+  between conversation rewind and index-based file restore.
+
+## Current package line - 2026-12-14
+
+- Carry missing-plan outcomes through the Brain execution loop as typed results
+  instead of matching error prose, so recovery and termination use the actual
+  failure state.
+
+- Clarify Cortensor Router session-id resolution and the limits of the doctor
+  session check; session behavior is unchanged (Refs #1133).
+
+- Clarify MCP tool publication include/exclude selection and the disabled
+  boundary; publication behavior is unchanged (Refs #1005).
+
+## 0.1.26 - 2026-12-09
+
+- Task schedule, watch, and memory-consolidation confirmations distinguish
+  ready, unavailable, and paused dispatch states before creating jobs.
+
+- Identity startup and profile edits keep atomic YAML synchronization,
+  file-scoped upserts, inherited profile refresh, and generated-lock integrity.
+
+- MCP tool publication preserves exact scope, destructive posture, and
+  idempotency, with standard annotations for outward consumers.
+
+- The `--demo` help text and the getting-started guide now describe what the
+  flag does: on a bare `openminion` launch it skips the setup checks and starts
+  the interactive session; subcommands such as `run` ignore it and keep the
+  configured provider. Runtime behaviour is unchanged (Refs #968).
+
+- `build_timeline()` in `openminion.cli.presentation.session_timeline` now
+  projects canonical durable `approval.requested` and `approval.resolved` events
+  as `kind="approval"` entries (`actor="policy"`, distinguishing `pending`,
+  `applied`, `denied`, `expired`, and `cancelled` facts with bounded `tool_name`
+  and decision labels while keeping raw `consent_preview` and arguments out of
+  summaries), preserving ordering, canonical event IDs, legacy
+  `policy_confirmation_prompt` rows, and unrelated events (Refs #1029).
 
 - Ollama setup can optionally list installed models from the chosen endpoint;
   manual model entry remains available. Readiness reports a configured Ollama
@@ -56,7 +139,7 @@ This file tracks package-facing release notes for `openminion`.
   new thread; pending-approval and replay handling on the resumed thread are
   unchanged (Refs #941).
 
-## Current package line - 2026-12-02
+## 0.1.25 - 2026-12-02
 
 - The runtime manager kill switch persists typed `intervention_issued` records
   through the existing controlplane `cp_audit_events` store via a durable
@@ -441,7 +524,6 @@ This file tracks package-facing release notes for `openminion`.
   results, nested collections, and `error.details` payloads with `model_dump(mode="json")`
   so `ToolExecutionBatch.to_metadata_payload()` and tool-result summaries emit JSON
   without altering tool-envelope fields or ordinary mapping-key serialization.
->>>>>>> origin/dev
 
 - The README's Python `Agent` snippet now declares `lookup_order` as
   `@tool(min_scope="READ_ONLY", idempotent=True)`, matching

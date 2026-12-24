@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import time
+from contextlib import closing
 from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
@@ -50,6 +51,7 @@ from openminion.modules.brain.loop.tools import (
     DirectToolTurnContext,
     PLAN_TOOL_ATTEMPTED_SCRATCHPAD_KEY,
     PLAN_TOOL_NAME,
+    PLAN_TOOL_USED_SCRATCHPAD_KEY,
     TOOL_REQUEST_TOOL_NAME,
     run_adaptive_tool_loop,
     semantic_batch_signature,
@@ -86,6 +88,7 @@ from openminion.modules.llm.schemas import (
     ToolSpec,
     UsageInfo,
 )
+from openminion.modules.session import SQLiteSessionStore
 from openminion.services.runtime.turn_input import TurnInputIntent, TurnInputQueue
 
 
@@ -3135,20 +3138,82 @@ def test_autonomous_plan_signal_ends_current_loop_turn() -> None:
     ] == ["task_plan.declared"]
 
 
-def test_required_project_revision_ends_turn_and_blocks_sibling_tools() -> None:
-    active_plan = {
+def _completed_project_checkpoint(tmp_path, session_id, case):
+    from openminion.modules.task.project.checkpoints import save_project_run_checkpoint
+    from tests.task.test_project_run import _create_project_task
+
+    path = tmp_path / "sessions.db"
+    step = {"step_id": "build", "description": "Repair the fixture"}
+    plan = {
         "plan_id": "plan-1",
         "objective": "Repair the fixture",
         "criterion_ids": ["criterion-tests"],
-        "status": "completed",
-        "steps": [
-            {
-                "step_id": "build",
-                "description": "Repair the fixture",
-                "status": "completed",
-            }
-        ],
+        "root_goal_id": "goal-1",
+        "steps": [{**step, "status": "completed"}],
     }
+    with closing(SQLiteSessionStore(path)) as sessions:
+        sessions.create_session(session_id=session_id, initial_agent_id="agent")
+        sessions.append_event(session_id, "task_plan.declared", {"plan": plan})
+        terminal = "abandoned" if case == "abandoned" else "completed"
+        sessions.append_event(
+            session_id, f"task_plan.{terminal}", {"plan_id": "plan-1"}
+        )
+        if case == "superseded":
+            sessions.append_event(
+                session_id, "task_plan.declared", {"plan": {**plan, "plan_id": "new"}}
+            )
+            sessions.append_event(session_id, "task_plan.completed", {"plan_id": "new"})
+
+    plan["status"] = "completed"
+    if case == "incomplete":
+        plan["steps"] = [step]
+    manager, run = _create_project_task(tmp_path)
+    ref = "verification:cycle-1:failed"
+    checkpoint = save_project_run_checkpoint(
+        manager,
+        run.model_copy(update={"session_id": session_id, "verifier_refs": (ref,)}),
+        checkpoint_id="failed-verifier",
+        payload={"task_plan": plan, "plan_revision_required": True},
+    )
+    return manager, checkpoint
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "padded",
+        "stale",
+        "wrong_task",
+        "wrong_ref",
+        "stale_lineage",
+        "incomplete",
+        "abandoned",
+        "superseded",
+        "unknown_workflow",
+    ],
+)
+def test_required_project_revision_ends_turn_and_blocks_sibling_tools(
+    tmp_path, case
+) -> None:
+    state = _state(tool_calls=2, trace_id="revision")
+    state.resume_task_id_hint = "other" if case == "wrong_task" else "task-1"
+    session_id = state.session_id
+    path = tmp_path / "sessions.db"
+    manager, checkpoint = _completed_project_checkpoint(tmp_path, session_id, case)
+    ref = checkpoint.project_run.verifier_refs[0]
+    revision = {
+        "action": " revise " if case == "padded" else "revise",
+        "plan_id": "stale" if case == "stale" else "plan-1",
+        "revision_id": "revision-1",
+        "criterion_ids": ["criterion-tests"],
+        "verifier_refs": ["other:failed" if case == "wrong_ref" else ref],
+        "revised_steps": [{"step_id": "build", "description": "Repair the fixture"}],
+    }
+    if case == "stale_lineage":
+        revision["predecessor_revision_id"] = "not-current"
+    if case == "unknown_workflow":
+        revision["workflow_id"] = "missing"
     runtime = _FakeRuntime(
         responses=[
             LLMResponse(
@@ -3156,24 +3221,7 @@ def test_required_project_revision_ends_turn_and_blocks_sibling_tools() -> None:
                 provider="fake",
                 model="fake-model",
                 tool_calls=[
-                    ToolCall(
-                        id="revise",
-                        name=PLAN_TOOL_NAME,
-                        arguments={
-                            "action": "revise",
-                            "plan_id": "plan-1",
-                            "revision_id": "revision-1",
-                            "criterion_ids": ["criterion-tests"],
-                            "verifier_refs": ["verification:cycle-1:failed"],
-                            "revised_steps": [
-                                {
-                                    "step_id": "build",
-                                    "description": "Repair the fixture",
-                                    "status": "pending",
-                                }
-                            ],
-                        },
-                    ),
+                    ToolCall(id="revise", name=PLAN_TOOL_NAME, arguments=revision),
                     ToolCall(
                         id="read-after-revise",
                         name="file.read",
@@ -3181,41 +3229,64 @@ def test_required_project_revision_ends_turn_and_blocks_sibling_tools() -> None:
                     ),
                 ],
                 finish_reason="tool_calls",
-            )
+            ),
+            LLMResponse(
+                ok=True,
+                provider="fake",
+                model="fake-model",
+                output_text="Revision rejected.",
+                finalization_status={
+                    "status": "incomplete",
+                    "reasoning": "Stale plan.",
+                },
+                finish_reason="stop",
+            ),
         ]
     )
-    session_api = _FakeSessionAPI(active_plan=active_plan)
-    state = _state(tool_calls=2, llm_calls_max=5).model_copy(
-        update={"resume_task_id_hint": "task-1"}
-    )
-    loop_ctx = _LoopContext(state=state, session_api=session_api)
-
-    outcome = run_adaptive_tool_loop(
-        loop_ctx,
-        profile=_profile(
-            allowed_tools=frozenset({"file.read"}),
-            max_iterations=4,
-        ),
-        runtime=runtime,
-        model="fake-model",
-        initial_messages=[Message(role="user", content="revise the failed plan")],
-        initial_state=AdaptiveToolLoopState(
-            task_plan=active_plan,
-            scratchpad={"project.plan_revision_required": True},
-        ),
-        tool_specs=_tool_specs("file.read"),
-    )
-
-    assert outcome.termination_reason == ADAPTIVE_TERM_FINAL_TEXT
-    assert outcome.state.task_plan_revision["revision_id"] == "revision-1"
-    assert len(runtime.calls) == 1
+    with closing(SQLiteSessionStore(path)) as sessions:
+        assert sessions.get_active_task_plan(session_id) is None
+        loop_ctx = _LoopContext(state=state, session_api=sessions)
+        loop_ctx._runner = SimpleNamespace(task_manager=manager)
+        outcome = run_adaptive_tool_loop(
+            loop_ctx,
+            profile=_profile(allowed_tools=frozenset({"file.read"})),
+            runtime=runtime,
+            model="fake-model",
+            initial_messages=[Message(role="user", content="revise the failed plan")],
+            initial_state=AdaptiveToolLoopState(
+                task_plan=checkpoint.payload["task_plan"],
+                scratchpad={"project.plan_revision_required": True},
+            ),
+            tool_specs=_tool_specs("file.read"),
+        )
+    with closing(SQLiteSessionStore(path)) as sessions:
+        active = sessions.get_active_task_plan(session_id)
+        events = sessions.list_events(session_id)
     assert loop_ctx.commands == []
-    blocked = [
-        event
-        for event in session_api.events
-        if event["event_type"] == "tool.call.blocked"
+    assert [
+        event["payload"]["call_id"]
+        for event in events
+        if event["type"] == "tool.call.blocked"
+        and event["payload"]["error"]["code"] == "PROJECT_PLAN_REVISION_TERMINAL"
+    ] == ["read-after-revise"]
+    writes = [
+        event["type"]
+        for event in events
+        if event["trace_id"] == "revision"
+        and event["type"] in {"task_plan.declared", "task_plan.revised"}
     ]
-    assert blocked[-1]["payload"]["call_id"] == "read-after-revise"
+    if case in {"valid", "padded"}:
+        assert outcome.termination_reason == ADAPTIVE_TERM_FINAL_TEXT
+        assert outcome.state.task_plan_revision["revision_id"] == "revision-1"
+        assert len(runtime.calls) == 1
+        assert writes == ["task_plan.declared", "task_plan.revised"]
+        assert active["root_goal_id"] == "goal-1"
+        assert active["steps"][0]["status"] == "pending"
+    else:
+        assert outcome.termination_reason == ADAPTIVE_TERM_FINALIZATION_INCOMPLETE
+        assert outcome.state.task_plan_revision is None
+        assert writes == []
+        assert active is None
 
 
 def test_autonomous_plan_final_step_continues_to_final_answer() -> None:
@@ -3322,7 +3393,15 @@ def test_autonomous_plan_final_step_continues_to_final_answer() -> None:
     ]
 
 
-def test_engine_marks_plan_tool_attempt_even_when_control_call_fails() -> None:
+@pytest.mark.parametrize("prior_success", [False, True])
+def test_engine_marks_plan_tool_attempt_even_when_control_call_fails(
+    prior_success,
+) -> None:
+    prior = ToolCall(
+        id="valid-step",
+        name=PLAN_TOOL_NAME,
+        arguments={"action": "step_completed", "plan_id": "plan-1", "step_id": "entry"},
+    )
     runtime = _FakeRuntime(
         responses=[
             LLMResponse(
@@ -3331,6 +3410,7 @@ def test_engine_marks_plan_tool_attempt_even_when_control_call_fails() -> None:
                 model="fake-model",
                 output_text="",
                 tool_calls=[
+                    *([prior] if prior_success else []),
                     ToolCall(
                         id="plan-call",
                         name=PLAN_TOOL_NAME,
@@ -3340,7 +3420,7 @@ def test_engine_marks_plan_tool_attempt_even_when_control_call_fails() -> None:
                             "step_id": "missing",
                             "outcome": "success",
                         },
-                    )
+                    ),
                 ],
                 finish_reason="tool_calls",
             ),
@@ -3390,11 +3470,14 @@ def test_engine_marks_plan_tool_attempt_even_when_control_call_fails() -> None:
 
     assert outcome.termination_reason == ADAPTIVE_TERM_FINALIZATION_INCOMPLETE
     assert outcome.state.scratchpad[PLAN_TOOL_ATTEMPTED_SCRATCHPAD_KEY] is True
+    assert not outcome.state.scratchpad.get(PLAN_TOOL_USED_SCRATCHPAD_KEY)
     assert [
         event["event_type"]
         for event in session_api.events
         if event["event_type"].startswith("task_plan.")
-    ] == ["task_plan.invalid_trailer"]
+    ] == (["task_plan.step_completed"] if prior_success else []) + [
+        "task_plan.invalid_trailer"
+    ]
 
 
 def test_engine_does_not_complete_plan_step_from_prose_only() -> None:
@@ -9538,6 +9621,362 @@ def test_engine_parallelizes_independent_reads_and_preserves_result_order() -> N
     assert payload["loop.tool_calls_sequential"] == 0
 
 
+def _read_call(call_id: str, *dependencies: str) -> ToolCall:
+    return ToolCall(
+        id=call_id,
+        name="file.read",
+        arguments={"path": {"X": "a.txt", "Y": "b.txt"}.get(call_id, call_id)},
+        depends_on=list(dependencies),
+    )
+
+
+def _run_tool_graph(
+    loop_ctx,
+    calls: list[ToolCall],
+    *,
+    capacity: int = 2,
+    profile_name: str = "general_adaptive_v1",
+    tool_batch_runner=None,
+):
+    names = frozenset(call.name for call in calls)
+    runtime = _FakeRuntime(
+        responses=[
+            LLMResponse(
+                ok=True,
+                provider="fake",
+                model="fake-model",
+                output_text="",
+                tool_calls=calls,
+                finish_reason="tool_calls",
+            ),
+            LLMResponse(
+                ok=True,
+                provider="fake",
+                model="fake-model",
+                output_text="Processed the requested calls.",
+                finalization_status={
+                    "status": "final_answer",
+                    "reasoning": "Tool results are available.",
+                },
+                finish_reason="stop",
+            ),
+        ]
+    )
+    return run_adaptive_tool_loop(
+        loop_ctx,
+        profile=_profile(
+            allowed_tools=names,
+            profile_name=profile_name,
+            provider_parallel_tool_capacity=capacity,
+            allow_llm_recovery_after_tool_failure=False,
+        ),
+        runtime=runtime,
+        model="fake-model",
+        initial_messages=[Message(role="user", content="Read a.txt before b.txt.")],
+        tool_specs=_tool_specs(*sorted(names)),
+        tool_batch_runner=tool_batch_runner,
+    )
+
+
+@pytest.mark.parametrize("profile_name", ["general_adaptive_v1", "coding_v1"])
+@pytest.mark.parametrize("capacity", [1, 2])
+def test_engine_fallback_runs_prerequisite_before_reversed_dependent(
+    profile_name, capacity
+) -> None:
+    loop_ctx = _LoopContext(
+        state=_state(),
+        outcomes_by_path={
+            path: CommandExecutionOutcome(
+                approved_command=SimpleNamespace(),
+                action_result=ActionResult(
+                    command_id=call_id, status="success", summary=path
+                ),
+            )
+            for call_id, path in (("X", "a.txt"), ("Y", "b.txt"))
+        },
+    )
+
+    outcome = _run_tool_graph(
+        loop_ctx,
+        [_read_call("Y", "X"), _read_call("X")],
+        capacity=capacity,
+        profile_name=profile_name,
+    )
+
+    assert [command.command_id for command in loop_ctx.commands] == ["X", "Y"]
+    iterations = [
+        status["payload"]
+        for status in loop_ctx.statuses
+        if status.get("source_event") == "adaptive_loop_iteration"
+    ]
+    assert (
+        iterations[0]["tool_calls"]
+        == [
+            {
+                "tool_name": "file.read",
+                "duration_ms": 0,
+                "status": "success",
+                "cache_hit": False,
+                "parallel": False,
+            }
+        ]
+        * 2
+    )
+    messages = [m for m in outcome.state.messages if m.role == "tool"]
+    assert [
+        (m.tool_call_id, m.tool_status, json.loads(m.content)["summary"])
+        for m in messages
+    ] == [
+        ("Y", "success", "b.txt"),
+        ("X", "success", "a.txt"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("status", "termination"),
+    [
+        ("timeout", ADAPTIVE_TERM_TOOL_FAILURE_NO_RECOVERY),
+        ("needs_user", ADAPTIVE_TERM_NEEDS_USER),
+        ("success", ADAPTIVE_TERM_JOB_PENDING),
+    ],
+)
+def test_graph_skip_does_not_override_prerequisite_stop(status, termination) -> None:
+    result = ActionResult(command_id="X", status=status, summary="Not finished")
+    job = None
+    if termination == ADAPTIVE_TERM_JOB_PENDING:
+        job = JobHandle(
+            task_id="job-X",
+            command_id="X",
+            provider="tool",
+            status="pending",
+            poll_after_ms=1000,
+            created_at=iso_now(),
+        )
+    loop_ctx = _LoopContext(
+        state=_state(),
+        outcomes=[
+            CommandExecutionOutcome(
+                approved_command=SimpleNamespace(), action_result=result, job=job
+            )
+        ],
+    )
+
+    outcome = _run_tool_graph(loop_ctx, [_read_call("Y", "X"), _read_call("X")])
+
+    assert [command.command_id for command in loop_ctx.commands] == ["X"]
+    assert outcome.termination_reason == termination
+    assert outcome.action_result == result
+    assert outcome.job == job
+    assert outcome.state.total_tool_calls == 1
+    telemetry = outcome.telemetry_payload()
+    assert telemetry["adaptive.tool_calls_total"] == telemetry["tool_calls_count"] == 1
+    assert telemetry["loop.tool_calls_sequential"] == 1
+    assert telemetry["loop.tool_calls_parallel"] == 0
+    messages = [m for m in outcome.state.messages if m.role == "tool"]
+    assert [m.tool_call_id for m in messages] == ["Y", "X"]
+    assert messages[0].tool_error["code"] == "DEPENDENCY_FAILED"
+
+
+def _prepared_graph_context(tmp_path):
+    from openminion.modules.brain.diagnostics.events import CanonicalEventLogger
+    from openminion.modules.brain.tools.executor import RunnerCommandExecutor
+    from tests.brain.test_mission_mode import _build_runner
+
+    runner, session = _build_runner(tmp_path)
+    state = runner._load_or_init_state("tool-graph")
+    loop_ctx = _AdaptiveLoopContextAdapter(
+        SimpleNamespace(
+            state=state,
+            _services=SimpleNamespace(runner=runner),
+            command_executor=RunnerCommandExecutor(runner),
+            logger=CanonicalEventLogger(
+                session_api=session,
+                session_id=state.session_id,
+                agent_id=runner.profile.agent_id,
+            ),
+            emit_status=lambda **kwargs: None,
+        )
+    )
+
+    return runner, loop_ctx
+
+
+def test_engine_skips_preparation_after_failed_prerequisite(tmp_path) -> None:
+    runner, loop_ctx = _prepared_graph_context(tmp_path)
+
+    def read(*, command, session_id, trace_id):
+        if command["args"]["path"] == "a.txt":
+            return {
+                "status": "failed",
+                "summary": "Missing file",
+                "error": {"code": "NOT_FOUND", "message": "Missing file"},
+            }
+        return {"status": "success", "summary": "b.txt"}
+
+    with (
+        patch.object(
+            loop_ctx, "prepare_tool_dispatch", wraps=loop_ctx.prepare_tool_dispatch
+        ) as prepare,
+        patch.object(
+            runner.tool_api, "list_tools", return_value=[{"name": "file.read"}]
+        ),
+        patch.object(runner.tool_api, "execute", side_effect=read) as execute,
+    ):
+        outcome = _run_tool_graph(loop_ctx, [_read_call("Y", "X"), _read_call("X")])
+
+    prepared = [call.kwargs["command"].command_id for call in prepare.call_args_list]
+    invoked = [c.kwargs["command"]["args"]["path"] for c in execute.call_args_list]
+    assert (prepared, invoked) == (["X"], ["a.txt"])
+    assert outcome.termination_reason == ADAPTIVE_TERM_TOOL_FAILURE_NO_RECOVERY
+    assert outcome.action_result.command_id == "X"
+    assert outcome.state.total_tool_calls == 1
+    messages = [m for m in outcome.state.messages if m.role == "tool"]
+    assert [
+        (m.tool_call_id, m.tool_status, m.tool_error["code"]) for m in messages
+    ] == [
+        ("Y", "error", "DEPENDENCY_FAILED"),
+        ("X", "error", "NOT_FOUND"),
+    ]
+
+
+def test_graph_cancellation_during_preparation_stops_before_worker(tmp_path) -> None:
+    import asyncio
+    from threading import Event
+
+    from openminion.modules.brain.loop.tools import PreparedToolDispatch
+    from openminion.modules.runtime.sync import _turn_cancellations
+
+    runner, loop_ctx = _prepared_graph_context(tmp_path)
+    cancelled = Event()
+    prepare = loop_ctx.prepare_tool_dispatch
+
+    def cancel_after_prepare(**kwargs):
+        entry = prepare(**kwargs)
+        assert isinstance(entry, PreparedToolDispatch)
+        cancelled.set()
+        return entry
+
+    token = _turn_cancellations.set((cancelled,))
+    try:
+        with (
+            patch.object(
+                runner.tool_api, "list_tools", return_value=[{"name": "file.read"}]
+            ),
+            patch.object(loop_ctx, "prepare_tool_dispatch", cancel_after_prepare),
+            patch.object(
+                loop_ctx,
+                "execute_prepared_tool_dispatch",
+                wraps=loop_ctx.execute_prepared_tool_dispatch,
+            ) as worker,
+            pytest.raises(asyncio.CancelledError),
+        ):
+            _run_tool_graph(loop_ctx, [_read_call("Y", "X"), _read_call("X")])
+    finally:
+        _turn_cancellations.reset(token)
+
+    worker.assert_not_called()
+    transcript = runner.session_api.get_tool_transcript(loop_ctx.state.session_id)
+    assert [
+        (event["payload"]["call_id"], event["payload"]["error"]["code"])
+        for event in transcript["events"]
+        if event["event_type"] != "tool.call.requested"
+    ] == [("Y", "TURN_INTERRUPTED"), ("X", "TURN_INTERRUPTED")]
+
+
+def test_graph_only_real_approval_can_prompt_and_resume(tmp_path) -> None:
+    from openminion.modules.brain.schemas import PolicyDecision
+
+    runner, loop_ctx = _prepared_graph_context(tmp_path)
+    calls = [
+        ToolCall(
+            id="Y",
+            name="ops.command.run",
+            arguments={"command": "run-Y"},
+            depends_on=["X"],
+        ),
+        ToolCall(id="Z", name="ops.command.run", arguments={"command": "run-Z"}),
+        _read_call("X"),
+    ]
+    with (
+        patch.object(
+            runner.policy_api,
+            "evaluate",
+            side_effect=[
+                PolicyDecision(
+                    outcome="REQUIRE_CONFIRMATION",
+                    approval_id="approve-Z",
+                    explanation="Confirm Z",
+                ),
+                PolicyDecision(outcome="ALLOW", explanation="Read X"),
+            ],
+        ) as policy,
+        patch.object(
+            runner.tool_api, "list_tools", return_value=[{"name": "file.read"}]
+        ),
+        patch.object(
+            runner.tool_api,
+            "execute",
+            return_value={"status": "success", "summary": "a"},
+        ) as execute,
+    ):
+        outcome = _run_tool_graph(loop_ctx, calls)
+
+    assert [c.kwargs["command"].command_id for c in policy.call_args_list] == ["Z", "X"]
+    execute.assert_called_once()
+    assert execute.call_args.kwargs["command"]["args"]["path"] == "a.txt"
+    assert outcome.termination_reason == ADAPTIVE_TERM_NEEDS_USER
+    assert outcome.state.tool_calls_made == ["ops.command.run", "file.read"]
+    assert outcome.state.total_tool_calls == 2
+    assert loop_ctx.state.pending_policy_approval_id == "approve-Z"
+    assert "run-Z" in loop_ctx.state.post_action_user_message
+    assert "run-Y" not in loop_ctx.state.post_action_user_message
+    pending = loop_ctx.state.pending_confirmation_command
+    assert pending.command_id == "Z"
+    assert not extract_confirmation_replay_queue(pending)
+
+
+def test_graph_custom_runner_only_receives_ready_calls() -> None:
+    calls = [
+        _read_call("Y", "X"),
+        _read_call("X", "missing"),
+        _read_call("A", "B"),
+        _read_call("B", "A"),
+        _read_call("Z"),
+        _read_call("C", "Y", "Z"),
+    ]
+    invoked = []
+
+    def run_batch(*, tool_calls, **kwargs):
+        [call] = tool_calls
+        invoked.append(call.id)
+        result = CommandExecutionOutcome(
+            approved_command=SimpleNamespace(),
+            action_result=ActionResult(
+                command_id=call.id, status="success", summary="ok"
+            ),
+        )
+        return [(call, result)]
+
+    outcome = _run_tool_graph(
+        _LoopContext(state=_state(tool_calls=8)), calls, tool_batch_runner=run_batch
+    )
+
+    assert invoked == ["Z"]
+    assert outcome.state.total_tool_calls == 1
+    assert [
+        (m.tool_call_id, m.tool_error["code"] if m.tool_error else m.tool_status)
+        for m in outcome.state.messages
+        if m.role == "tool"
+    ] == [
+        ("Y", "DEPENDENCY_FAILED"),
+        ("X", "UNKNOWN_DEPENDENCY"),
+        ("A", "DEPENDENCY_CYCLE"),
+        ("B", "DEPENDENCY_CYCLE"),
+        ("Z", "success"),
+        ("C", "DEPENDENCY_FAILED"),
+    ]
+
+
 def test_engine_serializes_write_then_read_same_path() -> None:
     runtime = _FakeRuntime(
         responses=[
@@ -10833,9 +11272,17 @@ def test_general_profile_forces_answer_only_finalization_after_tool_call_cap() -
     assert outcome.state.scratchpad["budget_answer_only_finalization_forced"] is True
 
 
-def test_budget_closeout_preserves_answer_as_incomplete_when_typed_recovery_fails() -> (
-    None
-):
+@pytest.mark.parametrize(
+    "dependencies", [None, [], ["missing"]], ids=["unavailable", "valid", "dependency"]
+)
+def test_budget_closeout_status_recovery(dependencies: list[str] | None) -> None:
+    status_call = ToolCall(
+        id="status",
+        name="submit_output",
+        arguments={"status": "final_answer", "reasoning": "Written."},
+        depends_on=dependencies or [],
+    )
+    has_status = dependencies is not None
     runtime = _FakeRuntime(
         responses=[
             LLMResponse(
@@ -10863,8 +11310,9 @@ def test_budget_closeout_preserves_answer_as_incomplete_when_typed_recovery_fail
                 ok=True,
                 provider="fake",
                 model="fake-model",
-                output_text="typed status unavailable",
-                finish_reason="stop",
+                output_text="" if has_status else "typed status unavailable",
+                tool_calls=[status_call] if has_status else [],
+                finish_reason="tool_calls" if has_status else "stop",
             ),
         ]
     )
@@ -10897,9 +11345,23 @@ def test_budget_closeout_preserves_answer_as_incomplete_when_typed_recovery_fail
         tool_specs=_tool_specs("file.write"),
     )
 
-    assert outcome.termination_reason == ADAPTIVE_TERM_FINALIZATION_INCOMPLETE
+    assert len(runtime.calls) == outcome.state.llm_calls == 3
+    assert runtime.calls[-1]["tool_choice"]["function"]["name"] == "submit_output"
+    assert len(loop_ctx.commands) == 1
+    if dependencies:
+        assert outcome.termination_reason == ADAPTIVE_TERM_TOOL_FAILURE_NO_RECOVERY
+        assert outcome.action_result.error.code == "INVALID_DEPENDENCY_GRAPH"
+        assert not outcome.final_text
+        return
     assert outcome.final_text == "files: result.txt\nvalidation: written"
-    assert outcome.state.scratchpad["typed_finalization_status_conservative_fallback"]
+    if has_status:
+        assert outcome.termination_reason == ADAPTIVE_TERM_FINAL_TEXT
+        assert outcome.finalization_status["status"] == "final_answer"
+    else:
+        assert outcome.termination_reason == ADAPTIVE_TERM_FINALIZATION_INCOMPLETE
+        assert outcome.state.scratchpad[
+            "typed_finalization_status_conservative_fallback"
+        ]
 
 
 def test_engine_reserves_remaining_tokens_for_final_answer_after_tool_work() -> None:

@@ -105,6 +105,11 @@ class SecurityInitialReviewArgs(BaseModel):
 
     review_kind: Literal["initial"]
     report_ref: str = Field(pattern=_CANONICAL_REF_PATTERN)
+    prior_review_ref: str | None = Field(
+        default=None,
+        pattern=_CANONICAL_REF_PATTERN,
+        description="For one evidence response, supply the original review and decide only its pending findings against a refreshed report at the same revision.",
+    )
     finding_reviews: list[SecurityFindingDecision] = Field(min_length=1, max_length=200)
     summary: str = Field(min_length=1, max_length=4000)
     limitations: str = Field(default="", max_length=4000)

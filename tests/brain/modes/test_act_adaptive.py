@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass, field
 import time
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -51,6 +52,7 @@ from openminion.modules.brain.schemas.plan import Plan
 from openminion.modules.brain.tools.executor import CommandExecutionOutcome
 from openminion.modules.llm.schemas import LLMRequest, LLMResponse, ToolCall, UsageInfo
 from openminion.modules.llm.transcript import validate_tool_transcript
+from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 from openminion.modules.brain.execution.advance import advance_after_action
 from openminion.modules.brain.constants import (
     BRAIN_INTERNAL_MODE_ACT_ADAPTIVE,
@@ -2166,8 +2168,75 @@ def test_act_adaptive_seeded_confirmation_replay_continue_stays_autonomous() -> 
     )
 
 
+@pytest.mark.parametrize("step_status", ["pending", "completed"])
+def test_seeded_success_projects_only_accepted_plan_completion(
+    tmp_path, step_status
+) -> None:
+    ctx, services = _ctx(_FakeLLMClient(), _FakeCommandExecutor())
+    plan = {
+        "plan_id": "p",
+        "root_goal_id": "goal-1",
+        "objective": "Inspect workspace",
+        "steps": [{"step_id": "x", "description": "Inspect", "status": step_status}],
+    }
+    sync = MagicMock()
+    with closing(SQLiteSessionStore(tmp_path / "session.db")) as session:
+        session_id = session.create_session(
+            initial_agent_id="agent", profile_version="v1"
+        )
+        ctx.state.session_id = session_id
+        ctx.state.status = "done"
+        services.runner = SimpleNamespace(
+            session_api=session,
+            goal_runtime=SimpleNamespace(apply_task_plan_signal=sync),
+        )
+        session.append_event(session_id, "task_plan.declared", {"plan": plan})
+        outcome = AdaptiveToolLoopOutcome(
+            profile_name="general_seeded_v1",
+            mode_name=BRAIN_INTERNAL_MODE_ACT_ADAPTIVE,
+            termination_reason=ADAPTIVE_TERM_FINAL_TEXT,
+            state=AdaptiveToolLoopState(task_plan=plan),
+            allowed_tools=frozenset({"file.read"}),
+            task_plan_completed={"plan_id": "p"},
+            action_result=ActionResult(
+                command_id="read",
+                status="success",
+                summary="Read workspace",
+                outputs={"path": "a.txt", "task_plan.completed": {"plan_id": "p"}},
+            ),
+        )
+
+        result = ActLoopMode()._finalize_seeded_success(
+            ctx, loop_outcome=outcome, advance_outcome=None
+        )
+
+        outputs = result.action_result.outputs
+        assert outputs["path"] == "a.txt"
+        assert ctx.state.last_result.outputs == outputs
+        completed = session.list_events(session_id, event_type="task_plan.completed")
+        invalid = session.list_events(
+            session_id, event_type="task_plan.invalid_trailer"
+        )
+        if step_status == "pending":
+            assert len(invalid) == 1
+            assert completed == []
+            sync.assert_not_called()
+            assert "task_plan.completed" not in outputs
+            assert "task_plan" not in outputs
+        else:
+            assert invalid == []
+            assert len(completed) == 1
+            assert outputs["task_plan.completed"] == {"plan_id": "p"}
+            sync.assert_called_once_with(
+                plan_id="p",
+                root_goal_id="goal-1",
+                terminal_status="completed",
+                reason="task_plan_completed",
+            )
+
+
 def test_seeded_continuation_preserves_new_confirmation_wait() -> None:
-    ctx, _ = _ctx(_FakeLLMClient(), _FakeCommandExecutor())
+    ctx, services = _ctx(_FakeLLMClient(), _FakeCommandExecutor())
     pending = ToolCommand(
         title="edit file",
         tool_name="file.edit",
@@ -2188,7 +2257,20 @@ def test_seeded_continuation_preserves_new_confirmation_wait() -> None:
         ),
     )
 
-    result = ActLoopMode()._finalize_seeded_success(ctx, loop_outcome=outcome)
+    ctx.state.status = BRAIN_STATE_WAITING_USER
+    with (
+        patch.object(
+            services, "evaluate_turn_closure", wraps=services.evaluate_turn_closure
+        ) as evaluate,
+        patch.object(
+            services, "apply_closure_judgment", wraps=services.apply_closure_judgment
+        ) as apply,
+    ):
+        result = ActLoopMode()._finalize_seeded_success(
+            ctx, loop_outcome=outcome, advance_outcome="missing_plan"
+        )
+    evaluate.assert_not_called()
+    apply.assert_not_called()
 
     assert result.status == "waiting_user"
     assert result.working_state.status == "waiting_user"
@@ -2629,8 +2711,8 @@ def test_act_adaptive_seeded_confirmation_replay_reopens_missing_plan_wait_state
             action_result,
             force_replan: bool = False,
             logger=None,
-        ) -> None:
-            advance_after_action(
+        ) -> Literal["missing_plan"] | None:
+            return advance_after_action(
                 SimpleNamespace(
                     options=SimpleNamespace(
                         plan_consecutive_failure_limit=3,
@@ -2702,8 +2784,8 @@ def test_act_adaptive_seeded_confirmation_replay_close_disposition_reopens_auton
             action_result,
             force_replan: bool = False,
             logger=None,
-        ) -> None:
-            advance_after_action(
+        ) -> Literal["missing_plan"] | None:
+            return advance_after_action(
                 SimpleNamespace(
                     options=SimpleNamespace(
                         plan_consecutive_failure_limit=3,
@@ -2750,13 +2832,23 @@ def test_act_adaptive_seeded_confirmation_replay_close_disposition_reopens_auton
         )
     ]
 
-    result = ActLoopMode().execute(ctx)
+    with (
+        patch.object(
+            services, "evaluate_turn_closure", wraps=services.evaluate_turn_closure
+        ) as evaluate,
+        patch.object(
+            services, "apply_closure_judgment", wraps=services.apply_closure_judgment
+        ) as apply,
+    ):
+        result = ActLoopMode().execute(ctx)
 
     assert result.status == "active"
     assert result.working_state.status == "active"
     assert result.message is None
     assert ctx.state.last_result is not None
     assert ctx.state.last_result.summary == "wrote pyproject"
+    evaluate.assert_not_called()
+    apply.assert_not_called()
 
 
 def test_act_adaptive_seeded_confirmation_replay_verification_close_uses_final_answer() -> (
@@ -2770,8 +2862,8 @@ def test_act_adaptive_seeded_confirmation_replay_verification_close_uses_final_a
             action_result,
             force_replan: bool = False,
             logger=None,
-        ) -> None:
-            advance_after_action(
+        ) -> Literal["missing_plan"] | None:
+            return advance_after_action(
                 SimpleNamespace(
                     options=SimpleNamespace(
                         plan_consecutive_failure_limit=3,
@@ -2935,6 +3027,218 @@ def test_act_adaptive_seeded_entry_mutation_batch_uses_closure_judge() -> None:
     result = ActLoopMode().execute(ctx)
 
     assert result.status == "done"
+
+
+@pytest.mark.parametrize("later_event", ["unchanged", "advance", "policy_denied"])
+def test_seeded_finalizer_reads_current_adapter_fact(
+    monkeypatch: pytest.MonkeyPatch, later_event: str
+) -> None:
+    command = ToolCommand(title="read", tool_name="file.read", args={"path": "x"})
+    action_result = ActionResult(command_id=command.command_id, status="success")
+    executor = _FakeCommandExecutor()
+    advance = MagicMock(side_effect=["missing_plan", None])
+    monkeypatch.setattr(executor, "advance_after_action", advance, raising=False)
+    ctx, services = _ctx(_FakeLLMClient(), executor)
+    ctx.decision._seeded_commands = [command]
+    ctx.state.status = BRAIN_STATE_WAITING_USER
+    ctx.state.post_action_user_message = "Different guidance."
+
+    def run_loop(adapter, **kwargs):
+        assert adapter.advance_outcome is None
+        adapter.advance_after_action(action_result=action_result)
+        if later_event == "advance":
+            adapter.advance_after_action(action_result=action_result)
+        elif later_event == "policy_denied":
+            executor.outcomes = [
+                CommandExecutionOutcome(
+                    approved_command=AskUserCommand(
+                        title="Choose action",
+                        question="Choose another action.",
+                        disposition="policy_denied",
+                    ),
+                    action_result=action_result,
+                )
+            ]
+            adapter.execute_command(command=command)
+        outcome = AdaptiveToolLoopOutcome(
+            profile_name="general_seeded_v1",
+            mode_name=BRAIN_INTERNAL_MODE_ACT_ADAPTIVE,
+            termination_reason=ADAPTIVE_TERM_FINAL_TEXT,
+            state=AdaptiveToolLoopState(),
+            allowed_tools=frozenset({"file.read"}),
+            action_result=action_result,
+        )
+        outcome.mode_result = kwargs["finalizer"](outcome)
+        return outcome
+
+    with (
+        patch(
+            "openminion.modules.brain.loop.adaptive.run_adaptive_tool_loop",
+            side_effect=run_loop,
+        ) as loop,
+        patch.object(
+            services, "evaluate_turn_closure", wraps=services.evaluate_turn_closure
+        ) as evaluate,
+        patch.object(
+            services, "apply_closure_judgment", wraps=services.apply_closure_judgment
+        ) as apply,
+    ):
+        result = ActLoopMode().execute(ctx)
+
+    loop.assert_called_once()
+    assert result.status == ("done" if later_event == "unchanged" else "waiting_user")
+    assert evaluate.call_count == apply.call_count == int(later_event == "unchanged")
+    assert advance.call_count == (2 if later_event == "advance" else 1)
+
+
+def test_seeded_legacy_reload_does_not_reconstruct_advance_fact() -> None:
+    ctx, _ = _ctx(_FakeLLMClient(), _FakeCommandExecutor())
+    ctx.state.status = BRAIN_STATE_WAITING_USER
+    ctx.state.post_action_user_message = (
+        "I no longer have an active plan for that result, so I need guidance."
+    )
+    snapshot = LoopSnapshot(
+        turn_scope_id="legacy-turn",
+        iteration_index=1,
+        message_transcript=[],
+        tool_call_history=[],
+        budgets_consumed={},
+        profile_name="general_seeded_v1",
+        model="fake",
+        allowed_tools=frozenset({"file.read"}),
+    )
+    ctx.state.module_state["adaptive_loop"] = snapshot.to_dict()
+    serialized = ctx.state.model_dump_json()
+    adapter = _AdaptiveLoopContextAdapter(ctx)
+    adapter.advance_outcome = "missing_plan"
+    assert ctx.state.model_dump_json() == serialized
+    assert "advance_outcome" not in serialized
+    assert LoopSnapshot.from_json(snapshot.to_json()).to_dict() == snapshot.to_dict()
+
+    restored = WorkingState.model_validate_json(serialized)
+    restored_ctx, services = _ctx(
+        _FakeLLMClient(), _FakeCommandExecutor(), state=restored
+    )
+    restored_adapter = _AdaptiveLoopContextAdapter(restored_ctx)
+    assert restored_adapter.advance_outcome is None
+    mode = ActLoopMode()
+    outcome = AdaptiveToolLoopOutcome(
+        profile_name="general_seeded_v1",
+        mode_name=BRAIN_INTERNAL_MODE_ACT_ADAPTIVE,
+        termination_reason=ADAPTIVE_TERM_FINAL_TEXT,
+        state=mode._seeded_replay_initial_state(restored_ctx),
+        allowed_tools=frozenset({"file.read"}),
+    )
+    with (
+        patch.object(
+            services, "evaluate_turn_closure", wraps=services.evaluate_turn_closure
+        ) as evaluate,
+        patch.object(
+            services, "apply_closure_judgment", wraps=services.apply_closure_judgment
+        ) as apply,
+    ):
+        result = mode._finalize_seeded_success(
+            restored_ctx,
+            loop_outcome=outcome,
+            advance_outcome=restored_adapter.advance_outcome,
+        )
+    assert result.status == "waiting_user"
+    assert result.message == ctx.state.post_action_user_message
+    evaluate.assert_not_called()
+    apply.assert_not_called()
+
+
+@pytest.mark.parametrize("superseded", [False, True])
+def test_seeded_same_loop_recovery_preserves_only_current_fact(
+    monkeypatch: pytest.MonkeyPatch, superseded: bool
+) -> None:
+    command = ToolCommand(title="read", tool_name="file.read", args={"path": "x"})
+    denied = AskUserCommand(
+        title="Choose action",
+        question="Choose another action.",
+        disposition="policy_denied",
+    )
+    executor = _FakeCommandExecutor(
+        outcomes=[
+            CommandExecutionOutcome(
+                approved_command=command,
+                action_result=ActionResult(
+                    command_id=new_uuid(), status="success", summary="read"
+                ),
+            ),
+            CommandExecutionOutcome(
+                approved_command=denied if superseded else command,
+                action_result=ActionResult(
+                    command_id=new_uuid(),
+                    status="blocked",
+                    summary="Use an allowed tool.",
+                    error=ActionError(
+                        code="POLICY_DENIED",
+                        message="Use an allowed tool.",
+                        details={
+                            "tool_name": "file.read",
+                            "suggested_tool": "file.read",
+                        },
+                    ),
+                ),
+            ),
+        ]
+    )
+    llm_client = _FakeLLMClient(
+        responses=[
+            LLMResponse(
+                ok=True,
+                provider="fake",
+                model="fake",
+                output_text="Recovery checkpoint.",
+                finalization_status={
+                    "status": "final_answer",
+                    "reasoning": "Checkpoint reached.",
+                },
+                finish_reason="stop",
+            )
+        ]
+    )
+    ctx, services = _ctx(llm_client, executor)
+    ctx.decision.reason_code = "confirmation_replay"
+    ctx.decision._seeded_commands = [
+        command,
+        command.model_copy(update={"command_id": new_uuid()}),
+    ]
+
+    def advance(**kwargs):
+        ctx.state.status = BRAIN_STATE_WAITING_USER
+        ctx.state.post_action_user_message = "Different guidance."
+        return "missing_plan"
+
+    advance_mock = MagicMock(side_effect=advance)
+    monkeypatch.setattr(executor, "advance_after_action", advance_mock, raising=False)
+    mode = ActLoopMode()
+    with (
+        patch.object(
+            mode, "_finalize_seeded_success", wraps=mode._finalize_seeded_success
+        ) as finalize,
+        patch.object(
+            services, "evaluate_turn_closure", wraps=services.evaluate_turn_closure
+        ) as evaluate,
+        patch.object(
+            services, "apply_closure_judgment", wraps=services.apply_closure_judgment
+        ) as apply,
+    ):
+        result = mode.execute(ctx)
+
+    assert result.status == ("waiting_user" if superseded else "active")
+    assert len(executor.calls) == 2
+    assert len(llm_client.calls) == 1
+    advance_mock.assert_called_once()
+    finalize.assert_called_once()
+    assert finalize.call_args.kwargs["advance_outcome"] == (
+        None if superseded else "missing_plan"
+    )
+    loop_state = finalize.call_args.kwargs["loop_outcome"].state
+    assert loop_state.scratchpad["seeded_recovery_cleared_direct_tool_turn"] is True
+    evaluate.assert_not_called()
+    apply.assert_not_called()
 
 
 def test_act_adaptive_seeded_entry_tool_defers_final_text_to_closure_contract() -> None:

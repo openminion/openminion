@@ -86,8 +86,8 @@ runtime. Inspect readiness, create a plan, then run the exact reviewed hash:
 ```bash
 opsctl status --config /path/to/openminion.yaml
 opsctl target-inspect staging-web --probe --config /path/to/openminion.yaml
-opsctl command-plan staging-web uname -a --session SESSION_ID \
-  --config /path/to/openminion.yaml
+opsctl command-plan staging-web --session SESSION_ID \
+  --config /path/to/openminion.yaml -- uname -a
 opsctl command-run opplan-... PLAN_HASH --session SESSION_ID --confirm \
   --config /path/to/openminion.yaml
 opsctl job-inspect opjob-... --config /path/to/openminion.yaml
@@ -186,7 +186,7 @@ Use the narrowest existing owner for each question:
 | Reproduce, diagnose, patch, and verify an application failure | `/fix <symptom or failing test>` |
 | Review ordered durable events for one session | `openminion debug timeline --session <id>` |
 | Aggregate executions, model/tool calls, policy, failures, timing, and usage for one invocation | `telemetryctl invocation list`, then `show` or `graph` |
-| Inspect current OpenMinion runtime wiring | `openminion debug modules` and `openminion debug module <name>` |
+| Inspect current OpenMinion runtime wiring | `openminion debug modules` and `openminion debug module --name <name>` |
 | Inspect normalized runtime readiness and health | `openminion doctor` and current health/status surfaces |
 | Inspect a configured host, service, log window, process, or port | the exact `ops.*` observation tool |
 

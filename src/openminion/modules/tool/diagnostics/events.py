@@ -1,15 +1,21 @@
+import asyncio
 import re
 import json
 import hashlib
 import logging
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from typing import TYPE_CHECKING, Any
 
+from openminion.modules.runtime.sync import raise_if_cancelled
 from openminion.modules.tool.contracts.model_ids import SECURITY_MODEL_TOOL_IDS
 from openminion.modules.telemetry.events.module import (
     emit_module_operation as _emit_module_operation_impl,
     emit_module_telemetry as _emit_module_telemetry_impl,
 )
+
+if TYPE_CHECKING:
+    from openminion.modules.tool.contracts import ProviderToolCall
 
 _LOGGER = logging.getLogger(__name__)
 _MODULE_ID = "openminion-tool"
@@ -169,6 +175,9 @@ def structural_result_fields(data: Mapping[str, Any]) -> dict[str, Any]:
             fields["cleanup_completed"] = provenance["cleanup_completed"]
     if isinstance(data.get("truncated"), bool):
         fields["truncated"] = data["truncated"]
+    report = data.get("source_report_ref")
+    if isinstance(report, str) and _CANONICAL_ARTIFACT_REF.fullmatch(report):
+        fields["source_report_ref"] = report
     refs = data.get("artifact_refs")
     if isinstance(refs, list):
         artifact_refs = [
@@ -184,6 +193,12 @@ def structural_result_fields(data: Mapping[str, Any]) -> dict[str, Any]:
 
 def is_structural_security_tool(tool_name: str) -> bool:
     return tool_name in _STRUCTURAL_SECURITY_TOOLS
+
+
+def security_receipt_fields(tool_name: str, data: Mapping[str, Any]) -> dict[str, Any]:
+    if not is_structural_security_tool(tool_name):
+        return {}
+    return structural_result_fields(data)
 
 
 def structural_security_tool_result(
@@ -356,6 +371,48 @@ def emit_tool_invoke_operation_for_context(
         status=status,
         error_code=error_code,
         extra=extra,
+    )
+
+
+@contextmanager
+def track_tool_cancellation(ctx: Any, tool_name: str, call_id: str) -> Iterator[None]:
+    try:
+        raise_if_cancelled()
+        yield
+        raise_if_cancelled()
+    except asyncio.CancelledError:
+        emit_tool_execution_event(
+            ctx=ctx,
+            event_type="tool.execution.failed",
+            status="cancelled",
+            payload={
+                "tool_call_id": call_id,
+                "tool_name": tool_name,
+                "error_code": "CANCELLED",
+            },
+        )
+        raise
+
+
+def emit_tool_execution_started(
+    context: Any,
+    *,
+    call: "ProviderToolCall",
+) -> None:
+    arguments = call.arguments if isinstance(call.arguments, Mapping) else {}
+    emit_tool_execution_event(
+        ctx=context,
+        event_type="tool.execution.started",
+        status="running",
+        payload={
+            "tool_call_id": str(call.id or ""),
+            "tool_name": str(call.name or "").strip() or "unknown",
+            "source": str(call.source or ""),
+            "argument_count": len(arguments),
+            "argument_bytes": len(
+                json.dumps(arguments, sort_keys=True, default=str).encode()
+            ),
+        },
     )
 
 

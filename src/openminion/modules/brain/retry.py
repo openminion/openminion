@@ -580,6 +580,7 @@ def call_structured_with_retry(
     schema: Any,
     temperature: float = 0.0,
     on_response: Callable[[LLMResponse], None] | None = None,
+    before_attempt: Callable[[], None] | None = None,
 ) -> Any:
     schema_name = str(getattr(schema, "__name__", "") or "")
     del temperature
@@ -612,20 +613,34 @@ def call_structured_with_retry(
     response_options = {"on_response": on_response} if on_response is not None else {}
     attempt_index = 0
     active_context = context
-    active_schema = schema_sequence[attempt_index]
-    result = llm_api.call_structured(
-        model=model,
-        purpose=purpose,
-        context=active_context,
-        schema=active_schema,
-        **response_options,
-    )
-    _write_attempt_trace(
-        result=result,
-        outcome=("retryable" if is_retryable_structured_result(result) else "accepted"),
-    )
-
     while True:
+        active_schema = schema_sequence[attempt_index]
+        if before_attempt is not None:
+            before_attempt()
+        try:
+            result = llm_api.call_structured(
+                model=model,
+                purpose=purpose,
+                context=active_context,
+                schema=active_schema,
+                **response_options,
+            )
+            _write_attempt_trace(
+                result=result,
+                outcome="retryable"
+                if is_retryable_structured_result(result)
+                else "accepted",
+            )
+        except Exception:
+            if attempt_index == 0 or not _is_decision_schema(schema_name):
+                raise
+            _write_attempt_trace(
+                result=result,
+                outcome="fail_closed",
+                fail_closed_reason="retry_call_exception",
+            )
+            return build_decide_fail_closed_result(result)
+
         active_schema_name = _schema_name(active_schema)
         if not is_retryable_structured_result(result):
             finalized = _finalize_result_for_schema(
@@ -670,29 +685,3 @@ def call_structured_with_retry(
             schema=active_schema,
         )
         attempt_index += 1
-        active_schema = schema_sequence[attempt_index]
-        try:
-            result = llm_api.call_structured(
-                model=model,
-                purpose=purpose,
-                context=active_context,
-                schema=active_schema,
-                **response_options,
-            )
-            _write_attempt_trace(
-                result=result,
-                outcome=(
-                    "retryable"
-                    if is_retryable_structured_result(result)
-                    else "accepted"
-                ),
-            )
-        except Exception:
-            if _is_decision_schema(schema_name):
-                _write_attempt_trace(
-                    result=result,
-                    outcome="fail_closed",
-                    fail_closed_reason="retry_call_exception",
-                )
-                return build_decide_fail_closed_result(result)
-            raise
