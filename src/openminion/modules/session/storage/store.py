@@ -841,8 +841,10 @@ class SQLiteSessionStore(SessionStore):
     def get_total_turn_count(self, session_id: str) -> int:
         return self._event_store.get_total_turn_count(session_id)
 
-    def get_active_task_plan(self, session_id: str) -> dict[str, Any] | None:
-        return self._event_store.get_active_task_plan(session_id)
+    def get_active_task_plan(
+        self, session_id: str, *, before_id: str | None = None
+    ) -> dict[str, Any] | None:
+        return self._event_store.get_active_task_plan(session_id, before_id=before_id)
 
     def latest_event_seq(self, session_id: str) -> int:
         return self._latest_event_seq(session_id)

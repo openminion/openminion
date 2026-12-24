@@ -263,7 +263,7 @@ def test_room_handoff_rejects_dependency_blocked_step_before_write(tmp_path) -> 
     source_id = _seed_source(store, session_id="room-source")
     store.append_event(
         source_id,
-        event_type="task_plan.revised",
+        event_type="task_plan.declared",
         payload={
             "plan": {
                 "plan_id": "plan-2",

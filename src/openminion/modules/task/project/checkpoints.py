@@ -13,6 +13,7 @@ from openminion.modules.task.plan import (
     TaskPlan,
     TaskPlanRevision,
     apply_task_plan_signals,
+    validate_task_plan_progress,
 )
 from openminion.modules.task.runtime.lifecycle import (
     ProjectCycleClaim,
@@ -409,6 +410,10 @@ def plan_checkpoint_payload(
     }
 
 
+def _step_dependencies(plan: TaskPlan) -> dict[str, set[str]]:
+    return {step.step_id: set(step.depends_on) for step in plan.steps}
+
+
 def updated_checkpoint_task_plan(
     checkpoint: ProjectCheckpoint,
     turn: ProjectTurnResult,
@@ -435,15 +440,11 @@ def updated_checkpoint_task_plan(
 
     incoming_plan = turn.task_plan
     if incoming_plan is not None:
-        if (
-            plan is not None
-            and incoming_plan.plan_id == plan.plan_id
-            and incoming_plan.criterion_ids != plan.criterion_ids
-        ):
-            raise ValueError("task plan criterion_ids are immutable")
-        plan = incoming_plan
-        if revision is not None and revision.plan_id != plan.plan_id:
+        if plan is None or incoming_plan.plan_id != plan.plan_id:
+            plan = incoming_plan
             revision = None
+        elif incoming_plan.criterion_ids != plan.criterion_ids:
+            raise ValueError("task plan criterion_ids are immutable")
 
     incoming_revisions = turn.task_plan_revisions or (
         (turn.task_plan_revision,) if turn.task_plan_revision is not None else ()
@@ -457,7 +458,7 @@ def updated_checkpoint_task_plan(
             not reference.strip() for reference in incoming.verifier_refs
         ):
             raise ValueError("plan revision requires verifier_refs")
-        if checkpoint.payload.get("plan_revision_required") is True:
+        if revision_only:
             failed_verifier_refs = {
                 reference
                 for reference in checkpoint.project_run.verifier_refs
@@ -479,14 +480,22 @@ def updated_checkpoint_task_plan(
         revision = incoming.model_copy(
             update={"criterion_ids": incoming.criterion_ids or plan.criterion_ids}
         )
-        if incoming_plan is None or revision_only:
-            plan = revision.to_task_plan(
-                fallback_objective=plan.objective,
-                fallback_workflow_id=plan.workflow_id,
-                fallback_workflow_version_hash=plan.workflow_version_hash,
-                fallback_criterion_ids=plan.criterion_ids,
-            )
+        plan = revision.to_task_plan(
+            fallback_objective=plan.objective,
+            fallback_workflow_id=plan.workflow_id,
+            fallback_workflow_version_hash=plan.workflow_version_hash,
+            fallback_criterion_ids=plan.criterion_ids,
+            fallback_root_goal_id=plan.root_goal_id,
+        )
+        validate_task_plan_progress(plan)
         revision_count += 1
+
+    if incoming_plan is not None and plan is not None:
+        validate_task_plan_progress(incoming_plan)
+        if _step_dependencies(incoming_plan) != _step_dependencies(plan):
+            raise ValueError("task plan snapshot must match current step dependencies")
+        if not revision_only:
+            plan = incoming_plan.model_copy(update={"root_goal_id": plan.root_goal_id})
 
     plan = apply_task_plan_signals(
         plan,

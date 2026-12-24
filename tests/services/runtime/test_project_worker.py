@@ -1837,6 +1837,59 @@ def test_repository_project_requires_completed_public_task_plan(tmp_path) -> Non
     assert checkpoint.payload["task_plan"]["status"] == "completed"
 
 
+def test_project_worker_pauses_without_saving_invalid_plan_progress(tmp_path) -> None:
+    store, manager, run = _project(tmp_path, task_plan_required=True)
+    plan = TaskPlan(
+        plan_id="plan-1",
+        objective="Ship",
+        steps=[{"step_id": "build", "description": "Build"}],
+    )
+    turns = iter(
+        (
+            ProjectTurnResult(summary="planned", task_plan=plan),
+            ProjectTurnResult(
+                summary="shipped",
+                task_plan_revision=TaskPlanRevision(
+                    plan_id=plan.plan_id,
+                    revision_id="revision-1",
+                    verifier_refs=["verify:failed"],
+                    revised_steps=[
+                        *plan.steps,
+                        {
+                            "step_id": "ship",
+                            "description": "Ship",
+                            "depends_on": ["build"],
+                        },
+                    ],
+                ),
+                task_plan_step_completed=TaskPlanStepCompleted(
+                    plan_id=plan.plan_id, step_id="ship"
+                ),
+            ),
+        )
+    )
+    worker = ProjectWorker(
+        task_manager=manager,
+        autonomy_store=store,
+        turn=lambda _request: next(turns),
+        verify=lambda: (_evidence(_TestEvidenceStatus.PASSED),),
+    )
+    assert worker.run_cycle(run.run_id).decision == ProjectCycleDecision.CONTINUE
+    with pytest.raises(ValueError, match="depend"):
+        worker.run_cycle(run.run_id)
+
+    reopened = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    checkpoint = load_latest_project_checkpoint(reopened, task_id="task-1")
+    assert checkpoint is not None
+    assert checkpoint.payload["decision_reason"] == "project_cycle_interrupted"
+    assert checkpoint.payload["task_plan"] == plan.model_dump(mode="json")
+    assert checkpoint.payload["plan_revision_count"] == 0
+    assert "task_plan_revision" not in checkpoint.payload
+    assert checkpoint.project_run.status == AutonomyRunStatus.BLOCKED
+    assert checkpoint.project_run.next_wake_job_id is None
+    assert reopened.get_task("task-1").state == TaskLifecycleState.PAUSED
+
+
 def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     tmp_path,
 ) -> None:
