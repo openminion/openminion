@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol, runtime_checkable
 
 from openminion.modules.brain.schemas import (
+    ActionError,
     ActionResult,
     AdaptiveBudgetConfig,
     Command,
@@ -124,6 +125,7 @@ class CommandExecutionOutcome:
     policy_approval_id: str | None = None
     policy_confirmation_preview: ToolConfirmationPreview | None = None
     policy_facts: dict[str, Any] = field(default_factory=dict)
+    dispatch_skipped: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -513,6 +515,37 @@ class AdaptiveToolLoopOutcome:
         return payload
 
 
+def invalid_dependency_outcome(
+    profile: AdaptiveToolLoopProfile,
+    state: AdaptiveToolLoopState,
+    allowed_tools: frozenset[str],
+    reason: str,
+) -> AdaptiveToolLoopOutcome:
+    message = f"Invalid tool dependency graph: {reason}."
+    state.termination_reason = ADAPTIVE_TERM_TOOL_FAILURE_NO_RECOVERY
+    return AdaptiveToolLoopOutcome(
+        profile_name=profile.profile_name,
+        mode_name=profile.mode_name,
+        termination_reason=state.termination_reason,
+        state=state,
+        allowed_tools=allowed_tools,
+        error_message=message,
+        action_result=ActionResult(
+            command_id="invalid_dependency_graph",
+            status="failed",
+            summary=message,
+            error=ActionError(
+                code=reason,
+                message=message,
+                details={
+                    "error_code": "invalid_dependency_graph",
+                    "reason_code": reason,
+                },
+            ),
+        ),
+    )
+
+
 def loop_parallel_payload(scratchpad: Mapping[str, Any] | None) -> dict[str, Any]:
     data = dict(scratchpad or {})
     return {
@@ -661,7 +694,21 @@ def semantic_batch_signature(tool_calls: Any) -> str:
     """
     if not isinstance(tool_calls, Iterable) or isinstance(tool_calls, (str, bytes)):
         raise AdaptiveToolLoopError("tool_calls must be an iterable of tool calls")
-    ordered_signatures = [_semantic_tool_call_signature(item) for item in tool_calls]
+    calls = list(tool_calls)
+    ordered_signatures = [_semantic_tool_call_signature(item) for item in calls]
+    if any(getattr(call, "depends_on", None) for call in calls):
+        positions = {(call.id or "").strip(): i for i, call in enumerate(calls)}
+        edges = [
+            sorted(
+                {
+                    positions.get(dep.strip(), -1)
+                    for dep in call.depends_on
+                    if dep.strip()
+                }
+            )
+            for call in calls
+        ]
+        return json.dumps([ordered_signatures, edges], separators=(",", ":"))
     return json.dumps(
         ordered_signatures,
         separators=(",", ":"),

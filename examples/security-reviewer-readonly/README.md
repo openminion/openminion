@@ -59,7 +59,24 @@ candidate needs exactly one decision:
 The result supplies an immutable `review_ref` and an accepted-only
 `remediation_brief`. The original report remains unreviewed and unchanged.
 Partial, truncated, wrong-producer, deleted, active-lab and self-authored reports
-cannot enter this lifecycle. Missing evidence requires a fresh complete audit.
+cannot enter this lifecycle.
+
+### Respond to an evidence request
+
+For a pending finding, supply a new complete report from the same author
+at the same revision and scope. Keep all candidate IDs and settled findings
+unchanged. For each pending finding, update only its evidence summary or
+scanner evidence reference. If a new scanner reference would also change
+a settled finding, request a fresh independent review of the full report.
+Give the same independent reviewer both reports,
+the original review and the supporting evidence.
+
+Use `review_kind=initial` with the new `report_ref`, the original
+`prior_review_ref` and decisions for exactly the pending IDs. OpenMinion
+carries forward the settled decisions and includes the prior review reference
+in the new Markdown export. Each review chain allows one response. Leave
+insufficiently supported findings as `needs_more_evidence`. Acceptance is
+source-only and grants no write permission.
 
 ## Approve one bounded repair
 
@@ -195,6 +212,10 @@ Follow-up requires an agent different from both source-report authors. The same
 independent reviewer may perform both reviews. Residual or newly accepted work
 requires a new operator decision. Use the existing Git/GitHub workflow for PR,
 required CI and separately authorized merge; publication is not merge approval.
+
+The read-only reviewer never publishes. To update an existing PR separately,
+approve the exact destination and the text after `github.update_pr` trims
+surrounding whitespace, including the CLI's final newline.
 
 ## Rollback and limits
 

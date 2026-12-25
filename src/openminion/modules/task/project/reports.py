@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from enum import StrEnum
 from typing import cast
 
@@ -308,8 +309,11 @@ def render_project_report(report: ProjectReport) -> str:
             (
                 f"security_source_task: {repair.source_task_id}",
                 f"security_finding: {repair.finding_id}",
+                f"security_report: {repair.report_ref}",
                 f"security_review: {repair.review_ref}",
+                f"base_revision: {repair.base_revision}",
                 f"candidate_workspace: {repair.repository}",
+                f"approved_write_paths: {json.dumps(repair.write_paths)}",
                 "Candidate verification does not resolve the monitored finding; inspect the source task's follow-up review.",
                 "baseline_verification:",
                 *(

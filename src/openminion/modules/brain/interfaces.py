@@ -129,7 +129,9 @@ class SessionAPI(Protocol):
         limit: int | None = 100,
     ) -> list[dict[str, Any]]: ...
 
-    def get_active_task_plan(self, session_id: str) -> dict[str, Any] | None: ...
+    def get_active_task_plan(
+        self, session_id: str, *, before_id: str | None = None
+    ) -> dict[str, Any] | None: ...
 
     def get_slice(
         self,
