@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Module storage restore verifies and reports the requested target database,
+  including when it differs from the module's configured database. Later module
+  operations retain their original database binding (Refs #1317).
+
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent
   calls can still run. Cancellation stops new child work, not effects already
