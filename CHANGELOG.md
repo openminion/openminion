@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- The exec-validation CI runner now invokes its selected tests and propagates
+  their exit status instead of returning success without running them (Refs #1334).
+
 - SQLite restore validates snapshots and restores in place under SQLite exclusive
   access, preserving committed data on interrupted copies and refusing contention
   without automatic retries. Invalid target headers and orphan sidecars require
