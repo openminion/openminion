@@ -386,6 +386,8 @@ def _normalize_submit_output_final_answer_response(
     if len(tool_calls) != 1:
         return response
     tool_call = tool_calls[0]
+    if getattr(tool_call, "depends_on", None):
+        return response
     if str(getattr(tool_call, "name", "") or "").strip() != "submit_output":
         return response
     arguments = getattr(tool_call, "arguments", {}) or {}

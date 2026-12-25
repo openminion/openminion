@@ -10,7 +10,9 @@ from typing import Any
 import pytest
 from pydantic import ValidationError
 
+from openminion.base.config import OpenMinionConfig
 from openminion.base.config.env import EnvironmentConfig
+from openminion.modules.artifact.config import from_base_config
 from openminion.modules.artifact.control import ArtifactCtl
 from openminion.modules.brain.adapters.tool.runtime import ToolAdapter
 from openminion.modules.brain.loop.tools.messages import action_result_to_tool_message
@@ -29,6 +31,7 @@ from openminion.tools.security.plugin import (
     _handler,
 )
 from openminion.tools.security.providers.trivy import TRIVY_FIXED_FLAGS
+from openminion.tools.security.review import render_security_report
 from openminion.tools.security.schemas import (
     LocalScanArgs,
     ScanError,
@@ -38,7 +41,6 @@ from openminion.tools.security.schemas import (
     SecurityFinding,
     SecurityScanResult,
 )
-from tests.artifact.utils import make_config
 
 _GIT = shutil.which("git")
 _CHECK_TO_TOOL = {
@@ -82,7 +84,11 @@ def audit_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     data_root = tmp_path / "cas"
     monkeypatch.setenv("OPENMINION_HOME", str(home_root))
     monkeypatch.setenv("OPENMINION_DATA_ROOT", str(data_root))
-    ctl = ArtifactCtl(make_config(data_root))
+    ctl = ArtifactCtl(
+        from_base_config(
+            base_config=OpenMinionConfig(), home_root=home_root, data_root=data_root
+        )
+    )
     ctx = RuntimeContext(
         policy=Policy(raw={"workspace_root": str(workspace)}),
         workspace=workspace,
@@ -421,6 +427,9 @@ def test_report_derives_execution_status(
 ) -> None:
     ctx, revision = audit_context
     check_names = ("code", "dependencies")[: len(statuses)]
+    ctx.agent_id = "author"
+    ctx.trace_id = "report-trace"
+    ctx.tool_name = "security.publish_report"
     refs = {
         check: _store_scan(
             ctx,
@@ -442,6 +451,14 @@ def test_report_derives_execution_status(
     assert result["artifact_refs"] == [result["report_ref"]]
     assert report["execution_status"] == expected
     assert report["review_status"] == "unreviewed"
+    output = render_security_report(ctx.artifactctl, result["report_ref"])
+    assert "Source security report — unreviewed" in output
+    assert "No findings recorded within this coverage." in output
+    assert expected in output and revision in output
+    assert ("truncated" in output) == truncated
+    assert all(status in output for status in statuses)
+    assert all(ref in output for ref in refs.values())
+    assert "scanner failed" not in output
 
 
 def test_report_accepts_version_check_unavailable_as_terminal_evidence(

@@ -330,6 +330,7 @@ def test_goal_cli_live_driver_inspect_evidence_pause_resume(tmp_path: Path) -> N
     )
     assert tone == "success"
     assert "status=completed" in output
+    assert "simulation" in output
     assert "turns=2/3" in output
 
     tone, evidence = execute_goal_cli_command(

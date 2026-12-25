@@ -1,12 +1,14 @@
 import json
 from openminion.modules.brain.execution.task_context import execution_task_text
 from dataclasses import replace
-from typing import Any
+from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from openminion.modules.brain.constants import (
     BRAIN_DECISION_ROUTE_ACT,
+    BRAIN_STATE_DONE,
+    BRAIN_STATE_STOPPED,
     DELEGATION_TEXT_MAX_CHARS,
     BRAIN_INTERNAL_MODE_ACT_ORCHESTRATE,
     BRAIN_INTERNAL_MODE_ACT_RESEARCH,
@@ -26,7 +28,7 @@ from openminion.modules.brain.schemas import (
 )
 from openminion.modules.brain.execution.loop_contracts import ExecutionResult
 from openminion.modules.brain.loop.services import runner_from_context
-from openminion.modules.brain.execution.child_tasks import (
+from ..child_tasks import (
     BudgetAllocator,
     CancellationPolicy,
     ChildResultCollector,
@@ -70,23 +72,18 @@ class SequentialStrategy(ExecutionStrategy):
                 results=list(results),
                 attempts=index,
             ):
-                results.append(
-                    ChildTaskResult(
-                        subtask_id=subtask.subtask_id or f"subtask-{index}",
-                        task_id=None,
-                        was_promoted=False,
-                        result=SubtaskResult(
-                            subtask_id=subtask.subtask_id or f"subtask-{index}",
-                            goal=subtask.goal,
-                            status="cancelled",
-                            mode_used=str(subtask.suggested_mode or "act"),
-                            error="Cancelled before execution.",
-                        ),
+                if not subtask.subtask_id:
+                    subtask = subtask.model_copy(
+                        update={"subtask_id": f"subtask-{index}"}
                     )
+                results.append(
+                    ChildTaskResult.cancelled(subtask, "Cancelled before execution.")
                 )
                 break
             result = run_subtask(subtask, budget, index, total, list(results))
             results.append(result)
+            if result.result.status == "cancelled":
+                break
             if result.result.status == "failed":
                 action = failure_policy.on_failure(subtask=subtask, result=result)
                 if action == FailureAction.ABORT:
@@ -371,6 +368,78 @@ def apply_subtask_act_profile(decision: Any, subtask: SubtaskSpec) -> None:
         )
 
 
+def child_result_from_execution(
+    *,
+    subtask: SubtaskSpec,
+    task_id: str | None,
+    mode_name: str,
+    budget: BudgetCounters,
+    child_state: WorkingState,
+    result: ExecutionResult,
+    child_artifact: dict[str, Any] | None = None,
+) -> ChildTaskResult:
+    action = result.action_result
+    pending = (
+        child_state.pending_jobs
+        or child_state.delegation_job_id
+        or child_state.pending_confirmation_command
+        or child_state.pending_policy_approval_id
+    )
+    status: Literal["completed", "failed", "cancelled"] = "completed"
+    if result.status == BRAIN_STATE_STOPPED:
+        status = "cancelled"
+    elif (
+        pending
+        or result.status != BRAIN_STATE_DONE
+        or (action is not None and action.status != "success")
+    ):
+        status = "failed"
+    output = (result.message or "").strip()
+    if not output and action is not None:
+        output = action.summary.strip()
+    metrics = action.metrics if action else None
+    tokens_used = max(
+        (metrics.tokens_used or 0) if metrics else 0,
+        budget.tokens - child_state.budgets_remaining.tokens,
+    )
+    retry_budget = None
+    # Target resolution precedes the delegation projection and any dispatch.
+    if (
+        mode_name == BRAIN_INTERNAL_MODE_EXECUTION_TARGET_DELEGATED
+        and result.status == "error"
+        and action is not None
+        and action.status == "failed"
+        and action.error is not None
+        and action.error.code == "DELEGATE_TARGET_INVALID"
+        and not child_state.module_state.get("delegation_policy")
+        and not pending
+        and child_state.llm_calls_used < child_state.llm_calls_max
+    ):
+        retry_budget = bounded_child_budget(budget, child_state.budgets_remaining)
+        retry_budget.tokens = max(0, budget.tokens - tokens_used)
+    error = None
+    if status != "completed":
+        error = action.error.message if action and action.error else result.message
+        error = (error or "").strip() or "Subtask failed."
+    subtask_result = SubtaskResult(
+        subtask_id=subtask.subtask_id,
+        goal=subtask.goal,
+        status=status,
+        mode_used=mode_name,
+        output=output,
+        error=error,
+        tokens_used=tokens_used,
+        child_artifact=child_artifact,
+    )
+    return ChildTaskResult(
+        subtask_id=subtask.subtask_id,
+        task_id=task_id,
+        result=subtask_result,
+        was_promoted=task_id is not None,
+        retry_budget=retry_budget,
+    )
+
+
 def debit_parent_budget(
     ctx: Any,
     *,
@@ -426,6 +495,9 @@ def build_child_state(
     child_state.clarify_responses = {}
     child_state.open_questions = []
     child_state.active_mode_name = None
+    child_state.llm_calls_max = max(
+        0, parent_state.llm_calls_max - parent_state.llm_calls_used
+    )
     child_state.llm_calls_used = 0
     child_state.decision_sub_intents = []
     child_state.decision_sub_intent_refs = []
@@ -439,7 +511,22 @@ def build_child_state(
     return child_state
 
 
+class SynthesisStopped(Exception):
+    pass
+
+
+def has_model_budget(state: WorkingState) -> bool:
+    return bool(
+        state.llm_calls_used < state.llm_calls_max
+        and state.budgets_remaining.tokens > 0
+        and state.budgets_remaining.time_ms > 0
+    )
+
+
 class LLMSynthesizer(ResultSynthesizer):
+    def __init__(self, should_cancel: Callable[[], bool] | None = None) -> None:
+        self._should_cancel = should_cancel
+
     def synthesize(
         self,
         *,
@@ -476,8 +563,16 @@ class LLMSynthesizer(ResultSynthesizer):
         }
         if llm_api is None or not callable(getattr(llm_api, "call_structured", None)):
             raise RuntimeError("Orchestration synthesis requires an LLM service")
+
+        def charge_attempt() -> None:
+            cancelled = self._should_cancel is not None and self._should_cancel()
+            if cancelled or not has_model_budget(ctx.state):
+                raise SynthesisStopped
+            ctx.state.llm_calls_used += 1
+
         raw = call_structured_with_retry(
             llm_api,
+            before_attempt=charge_attempt,
             model=model,
             purpose="summarize",
             context=context,
@@ -532,10 +627,15 @@ class BlockingWait(TaskWaitPolicy):
                 or "act"
             )
             state_text = str(getattr(record, "state", "") or "").strip().lower()
+            status: Literal["completed", "failed", "cancelled"] = "failed"
+            if state_text == "done":
+                status = "completed"
+            elif state_text == "cancelled":
+                status = "cancelled"
             result = SubtaskResult(
                 subtask_id=subtask_id,
                 goal=goal or subtask_id,
-                status="completed" if state_text == "done" else "failed",
+                status=status,
                 mode_used=mode_used,
                 output=str(progress.get("message") or "").strip(),
                 error=str(getattr(record, "failure_reason", "") or "").strip() or None,

@@ -272,6 +272,7 @@ class TaskPlanRevision(BaseModel):
         fallback_workflow_id: str | None = None,
         fallback_workflow_version_hash: str | None = None,
         fallback_criterion_ids: list[str] | None = None,
+        fallback_root_goal_id: str | None = None,
     ) -> TaskPlan:
         return TaskPlan(
             plan_id=self.plan_id,
@@ -280,7 +281,7 @@ class TaskPlanRevision(BaseModel):
             workflow_version_hash=(
                 self.workflow_version_hash or fallback_workflow_version_hash
             ),
-            root_goal_id=None,
+            root_goal_id=fallback_root_goal_id,
             criterion_ids=self.criterion_ids or list(fallback_criterion_ids or []),
             status="active",
             steps=list(self.revised_steps),
@@ -303,6 +304,25 @@ class TaskPlanTerminalSignal(BaseModel):
         return _trimmed_non_empty(value)
 
 
+def _completed_step_ids(plan: TaskPlan) -> set[str]:
+    return {step.step_id for step in plan.steps if step.status == "completed"}
+
+
+def _require_completed_dependencies(step: TaskPlanStep, completed: set[str]) -> None:
+    if not completed.issuperset(step.depends_on):
+        raise ValueError("task plan step requires completed dependencies")
+
+
+def validate_task_plan_progress(plan: TaskPlan) -> None:
+    """Check new snapshots without changing how historical plans deserialize."""
+    completed = _completed_step_ids(plan)
+    for step in plan.steps:
+        if step.step_id in completed:
+            _require_completed_dependencies(step, completed)
+    if plan.status == "completed" and len(completed) != len(plan.steps):
+        raise ValueError("task plan completion requires every step to be completed")
+
+
 def apply_task_plan_signals(
     plan: TaskPlan | None,
     *,
@@ -322,6 +342,10 @@ def apply_task_plan_signals(
         raise ValueError("task plan progress requires a checkpoint task plan")
     if any(signal.plan_id != plan.plan_id for signal in signals):
         raise ValueError("task plan progress must match the checkpoint task plan")
+    if (completed or plan.status == "completed") and (
+        abandoned or plan.status == "abandoned"
+    ):
+        raise ValueError("conflicting task plan terminal signals")
 
     steps = list(plan.steps)
     for signal, step_status in (
@@ -333,6 +357,8 @@ def apply_task_plan_signals(
         matching = [step for step in steps if step.step_id == signal.step_id]
         if not matching:
             raise ValueError(f"unknown task plan step: {signal.step_id}")
+        if step_status == "completed":
+            _require_completed_dependencies(matching[0], _completed_step_ids(plan))
         steps = [
             step.model_copy(
                 update={
@@ -363,10 +389,11 @@ def apply_task_plan_signals(
     if abandoned is not None:
         status = "abandoned"
     if completed is not None:
-        if any(step.status != "completed" for step in steps):
-            raise ValueError("task plan completion requires every step to be completed")
         status = "completed"
-    return plan.model_copy(update={"steps": steps, "status": status})
+    updated = plan.model_copy(update={"steps": steps, "status": status})
+    if updated.status == "completed":
+        validate_task_plan_progress(updated)
+    return updated
 
 
 def apply_task_plan_assignment(
@@ -381,8 +408,7 @@ def apply_task_plan_assignment(
     selected = matching[0]
     if selected.status != "pending":
         raise ValueError("task plan assignment requires a pending step")
-    completed = {step.step_id for step in plan.steps if step.status == "completed"}
-    if any(dependency not in completed for dependency in selected.depends_on):
+    if not _completed_step_ids(plan).issuperset(selected.depends_on):
         raise ValueError("task plan assignment requires completed dependencies")
     steps = [
         step.model_copy(
@@ -402,6 +428,7 @@ def apply_task_plan_assignment(
 __all__ = [
     "apply_task_plan_assignment",
     "apply_task_plan_signals",
+    "validate_task_plan_progress",
     "TaskPlan",
     "TaskPlanDifficulty",
     "TaskPlanRevision",

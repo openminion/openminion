@@ -9,7 +9,11 @@ from openminion.modules.brain.loop.services import runner_from_context
 from openminion.modules.brain.schemas.base import new_uuid
 from openminion.modules.brain.schemas.state import ActionError, ActionResult
 from openminion.modules.task.schemas import TaskOps
-from openminion.modules.task.plan import TaskPlan
+from openminion.modules.task.plan import (
+    TaskPlan,
+    TaskPlanRevision,
+    validate_task_plan_progress,
+)
 
 from .task_ops import (
     PLAN_TASK_OPS_OUTPUT_KEY,
@@ -30,13 +34,13 @@ _CANONICAL_TO_PROGRESS_KIND: dict[str, str] = {
 def _payload_is_active(
     loop_ctx: Any,
     *,
+    active_plan: dict[str, Any] | None,
     event_type: str,
     plan_id: str,
     step_id: str,
     require_step: bool,
     payload: dict[str, Any],
 ) -> bool:
-    active_plan = _current_active_plan(loop_ctx)
     active_plan_id = _active_plan_id(active_plan)
     if not active_plan_id or str(plan_id or "").strip() != active_plan_id:
         _append_invalid_task_plan_event(
@@ -58,9 +62,9 @@ def _payload_is_active(
 
 
 def _current_active_plan(loop_ctx: Any) -> dict[str, Any] | None:
-    override = _get_active_plan_override(loop_ctx)
+    override = getattr(loop_ctx, "_plan_tool_active_plan_override", None)
     if isinstance(override, dict):
-        return dict(override)
+        return dict(override) if override else None
     session_api = _resolve_session_api(loop_ctx)
     store = getattr(session_api, "store", None)
     get_active_task_plan = getattr(store or session_api, "get_active_task_plan", None)
@@ -97,54 +101,14 @@ def _current_active_plan(loop_ctx: Any) -> dict[str, Any] | None:
     return dict(active) if isinstance(active, dict) else None
 
 
-def _get_active_plan_override(loop_ctx: Any) -> dict[str, Any] | None:
-    override = getattr(loop_ctx, "_plan_tool_active_plan_override", None)
-    return dict(override) if isinstance(override, dict) else None
-
-
 def _set_active_plan_override(loop_ctx: Any, plan: dict[str, Any]) -> None:
     setattr(loop_ctx, "_plan_tool_active_plan_override", dict(plan))
 
 
 def _clear_active_plan_override(loop_ctx: Any) -> None:
     if hasattr(loop_ctx, "_plan_tool_active_plan_override"):
-        setattr(loop_ctx, "_plan_tool_active_plan_override", None)
-
-
-def _update_active_plan_step_status(
-    loop_ctx: Any,
-    *,
-    plan_id: str,
-    step_id: str,
-    status: str,
-    output_summary: str | None = None,
-    blocker_type: str | None = None,
-    blocker_details: str | None = None,
-) -> None:
-    active_plan = _get_active_plan_override(loop_ctx) or _current_active_plan(loop_ctx)
-    if not isinstance(active_plan, dict):
-        return
-    if str(active_plan.get("plan_id", "") or "").strip() != str(plan_id or "").strip():
-        return
-    steps = list(active_plan.get("steps") or [])
-    updated = False
-    next_steps: list[dict[str, Any]] = []
-    for raw_step in steps:
-        step = dict(raw_step) if isinstance(raw_step, dict) else {}
-        if str(step.get("step_id", "") or "").strip() == str(step_id or "").strip():
-            step["status"] = status
-            if output_summary is not None:
-                step["output_summary"] = output_summary
-            if blocker_type is not None:
-                step["blocker_type"] = blocker_type
-            if blocker_details is not None:
-                step["blocker_details"] = blocker_details
-            updated = True
-        next_steps.append(step)
-    if not updated:
-        return
-    active_plan["steps"] = next_steps
-    _set_active_plan_override(loop_ctx, active_plan)
+        # Mask a stale session snapshot for the rest of the turn.
+        _set_active_plan_override(loop_ctx, {})
 
 
 def _append_invalid_task_plan_event(
@@ -272,25 +236,28 @@ def _trace_id(loop_ctx: Any) -> str:
 
 
 def _active_plan_id(active_plan: dict[str, Any] | None) -> str:
-    if not isinstance(active_plan, dict):
+    if (
+        not isinstance(active_plan, dict)
+        or active_plan.get("status", "active") != "active"
+    ):
         return ""
     return str(active_plan.get("plan_id") or "").strip()
 
 
-def _active_plan_workflow_id(active_plan: dict[str, Any] | None) -> str | None:
-    if not isinstance(active_plan, dict):
-        return None
-    workflow_id = str(active_plan.get("workflow_id") or "").strip()
-    return workflow_id or None
-
-
-def _active_plan_workflow_version_hash(
-    active_plan: dict[str, Any] | None,
-) -> str | None:
-    if not isinstance(active_plan, dict):
-        return None
-    version_hash = str(active_plan.get("workflow_version_hash") or "").strip()
-    return version_hash or None
+def _revised_task_plan(
+    active_plan: dict[str, Any] | None, revision: TaskPlanRevision
+) -> TaskPlan:
+    if active_plan is None or revision.plan_id != _active_plan_id(active_plan):
+        raise ValueError("Revision does not match the active plan.")
+    plan = revision.to_task_plan(
+        fallback_objective=active_plan.get("objective") or "",
+        fallback_workflow_id=active_plan.get("workflow_id"),
+        fallback_workflow_version_hash=active_plan.get("workflow_version_hash"),
+        fallback_criterion_ids=active_plan.get("criterion_ids"),
+        fallback_root_goal_id=active_plan.get("root_goal_id"),
+    )
+    validate_task_plan_progress(plan)
+    return plan
 
 
 def _active_step_ids(active_plan: dict[str, Any] | None) -> set[str]:
@@ -328,8 +295,14 @@ def _merge_redeclared_active_plan(
     for raw_step in merged_payload.get("steps") or []:
         step = dict(raw_step) if isinstance(raw_step, dict) else {}
         step_id = str(step.get("step_id") or "").strip()
-        existing = existing_steps.get(step_id)
-        if existing and str(existing.get("status") or "") in {
+        existing = existing_steps[step_id]
+        for key in (
+            "assigned_participant_id",
+            "worker_session_id",
+            "continuation_packet_id",
+        ):
+            step[key] = existing.get(key)
+        if str(existing.get("status") or "") in {
             "in_progress",
             "completed",
             "blocked",
@@ -344,41 +317,11 @@ def _merge_redeclared_active_plan(
                     step[key] = existing[key]
         merged_steps.append(step)
     merged_payload["steps"] = merged_steps
+    if active_plan.get("root_goal_id"):
+        merged_payload["root_goal_id"] = active_plan["root_goal_id"]
     if bool(active_plan.get("continue_plan_autonomously")):
         merged_payload["continue_plan_autonomously"] = True
     return TaskPlan.model_validate(merged_payload)
-
-
-def _active_plan_continues_after_step(
-    active_plan: dict[str, Any] | None,
-    *,
-    plan_id: str,
-    step_id: str,
-    continue_requested: bool = False,
-) -> bool:
-    if not isinstance(active_plan, dict):
-        return False
-    if str(active_plan.get("plan_id") or "").strip() != str(plan_id or "").strip():
-        return False
-    if not (continue_requested or bool(active_plan.get("continue_plan_autonomously"))):
-        return False
-    steps = [
-        dict(step)
-        for step in list(active_plan.get("steps") or [])
-        if isinstance(step, dict)
-    ]
-    if not steps:
-        return False
-    has_remaining = False
-    for step in steps:
-        current_step_id = str(step.get("step_id") or "").strip()
-        status = str(step.get("status") or "pending").strip()
-        if current_step_id == str(step_id or "").strip():
-            status = "completed"
-        if status not in {"completed", "blocked"}:
-            has_remaining = True
-            break
-    return has_remaining
 
 
 def _validate_workflow_id(
@@ -510,44 +453,21 @@ def _resolve_task_ctl(loop_ctx: Any) -> Any | None:
     )
 
 
-def _sync_goal_plan_declare(loop_ctx: Any, *, plan: TaskPlan) -> None:
+def _sync_goal_plan(loop_ctx: Any, *, plan: TaskPlan, terminal_status: str) -> None:
     runner = runner_from_context(loop_ctx) or getattr(loop_ctx, "_runner", None)
-    goal_runtime = getattr(runner, "goal_runtime", None) if runner is not None else None
-    if goal_runtime is None:
-        return
+    goal_runtime = getattr(runner, "goal_runtime", None)
     sync = getattr(goal_runtime, "apply_task_plan_signal", None)
     if not callable(sync):
         return
     sync(
         plan_id=plan.plan_id,
         root_goal_id=plan.root_goal_id,
-        terminal_status="active",
-        reason="task_plan_declared",
-    )
-
-
-def _sync_goal_plan_step(
-    loop_ctx: Any,
-    *,
-    plan_id: str,
-    terminal_status: str,
-) -> None:
-    runner = runner_from_context(loop_ctx) or getattr(loop_ctx, "_runner", None)
-    goal_runtime = getattr(runner, "goal_runtime", None) if runner is not None else None
-    if goal_runtime is None:
-        return
-    active_plan = _current_active_plan(loop_ctx)
-    root_goal_id = None
-    if isinstance(active_plan, dict):
-        root_goal_id = str(active_plan.get("root_goal_id") or "").strip() or None
-    sync = getattr(goal_runtime, "apply_task_plan_signal", None)
-    if not callable(sync):
-        return
-    sync(
-        plan_id=plan_id,
-        root_goal_id=root_goal_id,
         terminal_status=terminal_status,
-        reason=f"task_plan_{terminal_status}",
+        reason=(
+            "task_plan_declared"
+            if terminal_status == "active"
+            else f"task_plan_{terminal_status}"
+        ),
     )
 
 

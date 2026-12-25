@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass, field
 import time
 from types import SimpleNamespace
@@ -51,6 +52,7 @@ from openminion.modules.brain.schemas.plan import Plan
 from openminion.modules.brain.tools.executor import CommandExecutionOutcome
 from openminion.modules.llm.schemas import LLMRequest, LLMResponse, ToolCall, UsageInfo
 from openminion.modules.llm.transcript import validate_tool_transcript
+from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 from openminion.modules.brain.execution.advance import advance_after_action
 from openminion.modules.brain.constants import (
     BRAIN_INTERNAL_MODE_ACT_ADAPTIVE,
@@ -2164,6 +2166,73 @@ def test_act_adaptive_seeded_confirmation_replay_continue_stays_autonomous() -> 
     assert "Continue the original task: inspect workspace and summarize" in str(
         ctx.state.post_action_user_message
     )
+
+
+@pytest.mark.parametrize("step_status", ["pending", "completed"])
+def test_seeded_success_projects_only_accepted_plan_completion(
+    tmp_path, step_status
+) -> None:
+    ctx, services = _ctx(_FakeLLMClient(), _FakeCommandExecutor())
+    plan = {
+        "plan_id": "p",
+        "root_goal_id": "goal-1",
+        "objective": "Inspect workspace",
+        "steps": [{"step_id": "x", "description": "Inspect", "status": step_status}],
+    }
+    sync = MagicMock()
+    with closing(SQLiteSessionStore(tmp_path / "session.db")) as session:
+        session_id = session.create_session(
+            initial_agent_id="agent", profile_version="v1"
+        )
+        ctx.state.session_id = session_id
+        ctx.state.status = "done"
+        services.runner = SimpleNamespace(
+            session_api=session,
+            goal_runtime=SimpleNamespace(apply_task_plan_signal=sync),
+        )
+        session.append_event(session_id, "task_plan.declared", {"plan": plan})
+        outcome = AdaptiveToolLoopOutcome(
+            profile_name="general_seeded_v1",
+            mode_name=BRAIN_INTERNAL_MODE_ACT_ADAPTIVE,
+            termination_reason=ADAPTIVE_TERM_FINAL_TEXT,
+            state=AdaptiveToolLoopState(task_plan=plan),
+            allowed_tools=frozenset({"file.read"}),
+            task_plan_completed={"plan_id": "p"},
+            action_result=ActionResult(
+                command_id="read",
+                status="success",
+                summary="Read workspace",
+                outputs={"path": "a.txt", "task_plan.completed": {"plan_id": "p"}},
+            ),
+        )
+
+        result = ActLoopMode()._finalize_seeded_success(
+            ctx, loop_outcome=outcome, advance_outcome=None
+        )
+
+        outputs = result.action_result.outputs
+        assert outputs["path"] == "a.txt"
+        assert ctx.state.last_result.outputs == outputs
+        completed = session.list_events(session_id, event_type="task_plan.completed")
+        invalid = session.list_events(
+            session_id, event_type="task_plan.invalid_trailer"
+        )
+        if step_status == "pending":
+            assert len(invalid) == 1
+            assert completed == []
+            sync.assert_not_called()
+            assert "task_plan.completed" not in outputs
+            assert "task_plan" not in outputs
+        else:
+            assert invalid == []
+            assert len(completed) == 1
+            assert outputs["task_plan.completed"] == {"plan_id": "p"}
+            sync.assert_called_once_with(
+                plan_id="p",
+                root_goal_id="goal-1",
+                terminal_status="completed",
+                reason="task_plan_completed",
+            )
 
 
 def test_seeded_continuation_preserves_new_confirmation_wait() -> None:

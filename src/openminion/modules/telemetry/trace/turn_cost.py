@@ -6,6 +6,14 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from typing import Any
 
+from openminion.modules.telemetry.usage.coverage import (
+    CACHE_READ_TOKEN_KEYS,
+    CACHE_WRITE_TOKEN_KEYS,
+    INPUT_TOKEN_KEYS,
+    OUTPUT_TOKEN_KEYS,
+    observed_token_value,
+)
+
 
 _DELIVERY_EVENT_TYPES = frozenset(
     {"turn.assistant", "gateway.final_message", "assistant.final", "turn.completed"}
@@ -60,7 +68,7 @@ def project_turn_cost(
     normalized = sorted((_normalize_event(event) for event in events), key=_sort_key)
     (
         delivery_timestamp,
-        completed,
+        calls,
         post_delivery,
         purposes,
         timing,
@@ -76,7 +84,7 @@ def project_turn_cost(
         provider_calls_post_delivery=post_delivery,
         provider_calls_total=provider_calls_total,
         provider_calls_auxiliary=sum(
-            1 for event in completed if bool(event["payload"].get("auxiliary"))
+            1 for event in calls if bool(event["payload"].get("auxiliary"))
         ),
         provider_retries=sum(
             1 for event in normalized if event["event_type"] == "llm.call.retry"
@@ -85,32 +93,32 @@ def project_turn_cost(
         delivery_boundary_timestamp=delivery_timestamp,
         input_tokens=_prefer_total(
             timing.get("provider_input_tokens"),
-            _sum_usage(completed, "input_tokens"),
+            _sum_usage(calls, INPUT_TOKEN_KEYS),
         ),
         output_tokens=_prefer_total(
             timing.get("provider_output_tokens"),
-            _sum_usage(completed, "output_tokens"),
+            _sum_usage(calls, OUTPUT_TOKEN_KEYS),
         ),
         request_bytes=_prefer_total(
             timing.get("provider_request_bytes"),
-            _sum_optional(completed, "request_bytes"),
+            _sum_optional(calls, "request_bytes"),
         ),
         response_bytes=_prefer_total(
             timing.get("provider_response_bytes"),
-            _sum_optional(completed, "response_bytes"),
+            _sum_optional(calls, "response_bytes"),
         ),
-        context_segment_count=_sum_optional(completed, "context_segment_count"),
-        context_tokens=_sum_optional(completed, "context_tokens"),
-        context_bytes=_sum_optional(completed, "context_bytes"),
+        context_segment_count=_sum_optional(calls, "context_segment_count"),
+        context_tokens=_sum_optional(calls, "context_tokens"),
+        context_bytes=_sum_optional(calls, "context_bytes"),
         tool_schema_count=_prefer_total(
             timing.get("tool_schema_count_max"),
-            _max_optional(completed, "tool_schema_count"),
+            _max_optional(calls, "tool_schema_count"),
         ),
         tool_schema_bytes=_prefer_total(
             timing.get("tool_schema_bytes_total"),
-            _sum_optional(completed, "tool_schema_bytes"),
+            _sum_optional(calls, "tool_schema_bytes"),
         ),
-        exposed_tool_count=_max_optional(completed, "exposed_tool_count"),
+        exposed_tool_count=_max_optional(calls, "exposed_tool_count"),
         invoked_tool_count=sum(
             1
             for event in normalized
@@ -126,8 +134,8 @@ def project_turn_cost(
             for event in normalized
             if event["event_type"] in {"policy.denied", "tool.call.blocked"}
         ),
-        cache_read_tokens=_sum_usage(completed, "cached_tokens"),
-        cache_write_tokens=_sum_usage(completed, "cache_creation_tokens"),
+        cache_read_tokens=_sum_usage(calls, CACHE_READ_TOKEN_KEYS),
+        cache_write_tokens=_sum_usage(calls, CACHE_WRITE_TOKEN_KEYS),
         provider_token_ttft_ms=_optional_int(timing.get("provider_token_ttft_ms")),
         visible_text_ttft_ms=_optional_int(timing.get("time_to_first_text_ms")),
         total_wall_ms=_optional_int(timing.get("total_turn_ms")),
@@ -157,16 +165,28 @@ def _turn_cost_inputs(
     completed = [
         event for event in normalized if event["event_type"] == "llm.call.completed"
     ]
+    calls = []
+    for event in normalized:
+        if event["event_type"] not in {"llm.call.completed", "llm.call.failed"}:
+            continue
+        # Empty-entry exhaustion emits a status receipt after its last completion.
+        if (
+            event["event_type"] == "llm.call.failed"
+            and "usage" not in event["payload"]
+            and sum(_same_call(event, other) for other in completed) == 1
+        ):
+            continue
+        calls.append(event)
     post_delivery = sum(
         1
-        for event in completed
+        for event in calls
         if delivery_dt is not None
         and (event_dt := _parse_timestamp(event["timestamp"])) is not None
         and event_dt > delivery_dt
     )
     purposes = tuple(
         str(event["payload"].get("purpose", "") or "").strip()
-        for event in completed
+        for event in calls
         if str(event["payload"].get("purpose", "") or "").strip()
     )
     timing = next(
@@ -186,7 +206,7 @@ def _turn_cost_inputs(
         {},
     )
     timing_call_total = _optional_int(timing.get("provider_calls_total")) or 0
-    provider_calls_total = max(len(completed), timing_call_total)
+    provider_calls_total = max(len(calls), timing_call_total)
     timing_purposes = tuple(
         str(item or "").strip()
         for item in list(timing.get("provider_call_purposes") or [])
@@ -196,13 +216,29 @@ def _turn_cost_inputs(
         purposes = timing_purposes
     return (
         delivery_timestamp,
-        completed,
+        calls,
         post_delivery,
         purposes,
         timing,
         quality,
         provider_calls_total,
     )
+
+
+def _same_call(left: dict[str, Any], right: dict[str, Any]) -> bool:
+    call_id = left["payload"].get("llm_call_id")
+    if not call_id or call_id != right["payload"].get("llm_call_id"):
+        return False
+    shared_scope = False
+    for key in ("session_id", "trace_id", "run_id"):
+        left_id = left.get(key) or left["payload"].get(key)
+        right_id = right.get(key) or right["payload"].get(key)
+        if left_id and right_id:
+            if left_id != right_id:
+                return False
+            if key in {"trace_id", "run_id"}:
+                shared_scope = True
+    return shared_scope
 
 
 def _normalize_event(event: dict[str, Any]) -> dict[str, Any]:
@@ -215,6 +251,8 @@ def _normalize_event(event: dict[str, Any]) -> dict[str, Any]:
             event.get("timestamp") or event.get("created_at") or event.get("ts") or ""
         ),
         "payload": payload if isinstance(payload, dict) else {},
+        "trace_id": event.get("trace_id"),
+        "session_id": event.get("session_id"),
         "seq": event.get("seq"),
     }
 
@@ -274,15 +312,15 @@ def _max_optional(events: list[dict[str, Any]], key: str) -> int | None:
     return max(values) if values else None
 
 
-def _sum_usage(events: list[dict[str, Any]], key: str) -> int | None:
+def _sum_usage(events: list[dict[str, Any]], keys: tuple[str, ...]) -> int | None:
     values: list[int] = []
     for event in events:
         usage = event["payload"].get("usage")
         if not isinstance(usage, dict):
             continue
-        value = _optional_int(usage.get(key))
-        if value is not None:
-            values.append(value)
+        observed = observed_token_value(usage, keys)
+        if observed.state == "reported":
+            values.append(observed.value)
     return sum(values) if values else None
 
 

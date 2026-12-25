@@ -54,6 +54,7 @@ from openminion.modules.task.plan import (
     TaskPlanStepBlocked,
     TaskPlanStepCompleted,
     TaskPlanTerminalSignal,
+    apply_task_plan_signals,
 )
 from openminion.modules.task.project import checkpoints as project_checkpoints
 from openminion.modules.task.project.turn import ProjectTurnResult
@@ -686,6 +687,159 @@ def test_repository_lifecycle_payload_bounds_and_redacts_text() -> None:
     assert len(objective) == 4_000
     assert "super-secret" not in objective
     assert "[REDACTED]" in objective
+
+
+def _build_and_ship_plan() -> TaskPlan:
+    return TaskPlan(
+        plan_id="plan-1",
+        objective="Ship",
+        steps=[
+            {"step_id": "build", "description": "Build it"},
+            {"step_id": "ship", "description": "Ship it", "depends_on": ["build"]},
+        ],
+    )
+
+
+@pytest.mark.parametrize("status", ["pending", "blocked"])
+def test_task_plan_rejects_step_before_dependency(status) -> None:
+    plan = _build_and_ship_plan()
+    plan.steps[0].status = status
+    signal = TaskPlanStepCompleted(plan_id=plan.plan_id, step_id="ship")
+
+    with pytest.raises(ValueError, match="depend|prerequisite"):
+        apply_task_plan_signals(plan, step_completed=signal)
+    assert plan.steps[1].status == "pending"
+
+
+def test_task_plan_accepts_step_after_dependency() -> None:
+    plan = _build_and_ship_plan()
+    built = apply_task_plan_signals(
+        plan,
+        step_completed=TaskPlanStepCompleted(plan_id=plan.plan_id, step_id="build"),
+    )
+    shipped = apply_task_plan_signals(
+        built,
+        step_completed=TaskPlanStepCompleted(plan_id=plan.plan_id, step_id="ship"),
+        completed=TaskPlanTerminalSignal(plan_id=plan.plan_id),
+    )
+
+    assert shipped is not None and shipped.status == "completed"
+    assert [step.status for step in shipped.steps] == ["completed", "completed"]
+
+
+@pytest.mark.parametrize("snapshot", [False, True], ids=["signal", "snapshot"])
+def test_project_checkpoint_rejects_progress_before_revised_dependency(
+    tmp_path, snapshot
+) -> None:
+    manager, project_run = _create_project_task(tmp_path)
+    revised = _build_and_ship_plan()
+    original = revised.model_copy(deep=True)
+    original.steps[1].depends_on = []
+    initial = save_project_run_checkpoint(
+        manager,
+        project_run,
+        checkpoint_id="checkpoint-plan",
+        payload={
+            "task_plan": original.model_dump(mode="json"),
+            "plan_revision_count": 0,
+        },
+    )
+    signal = None
+    if snapshot:
+        original.steps[1].status = "completed"
+    else:
+        signal = TaskPlanStepCompleted(plan_id=revised.plan_id, step_id="ship")
+    turn = ProjectTurnResult(
+        summary="Shipped before build",
+        task_plan_revision=TaskPlanRevision(
+            plan_id=revised.plan_id,
+            revision_id="revision-1",
+            verifier_refs=["verification:failed"],
+            revised_steps=revised.steps,
+        ),
+        task_plan=original if snapshot else None,
+        task_plan_step_completed=signal,
+    )
+
+    with pytest.raises(ValueError):
+        project_checkpoints.plan_checkpoint_payload(initial, turn)
+    saved = load_latest_project_checkpoint(manager, task_id=project_run.task_id)
+    assert saved == initial
+
+
+def test_task_plan_rejects_contradictory_terminal_signals() -> None:
+    plan = _build_and_ship_plan()
+    for step in plan.steps:
+        step.status = "completed"
+    terminal = TaskPlanTerminalSignal(plan_id=plan.plan_id)
+    with pytest.raises(ValueError):
+        apply_task_plan_signals(plan, completed=terminal, abandoned=terminal)
+
+
+def test_project_checkpoint_revises_before_step_and_terminal(tmp_path) -> None:
+    manager, project_run = _create_project_task(tmp_path)
+    plan = _build_and_ship_plan()
+    plan.root_goal_id = "goal-1"
+    initial = save_project_run_checkpoint(
+        manager,
+        project_run,
+        checkpoint_id="checkpoint-plan",
+        payload={"task_plan": plan.model_dump(mode="json")},
+    )
+    turn = ProjectTurnResult(
+        summary="Delivered",
+        task_plan_revision=TaskPlanRevision(
+            plan_id=plan.plan_id,
+            revision_id="revision-1",
+            verifier_refs=["verify:failed"],
+            revised_steps=[{"step_id": "deliver", "description": "Deliver"}],
+        ),
+        task_plan_step_completed=TaskPlanStepCompleted(
+            plan_id=plan.plan_id, step_id="deliver"
+        ),
+        task_plan_completed=TaskPlanTerminalSignal(plan_id=plan.plan_id),
+    )
+    payload = project_checkpoints.plan_checkpoint_payload(initial, turn)
+    assert payload["plan_revision_count"] == 1
+    assert payload["task_plan"]["status"] == "completed"
+    assert payload["task_plan"]["root_goal_id"] == "goal-1"
+    assert payload["task_plan"]["steps"][0]["step_id"] == "deliver"
+
+
+def test_checkpoint_replacement_does_not_inherit_goal_or_revision(tmp_path) -> None:
+    manager, project_run = _create_project_task(tmp_path)
+    old = _build_and_ship_plan()
+    old.root_goal_id = "goal-1"
+    revision = TaskPlanRevision(
+        plan_id=old.plan_id,
+        revision_id="revision-1",
+        verifier_refs=["verify:failed"],
+        revised_steps=old.steps,
+    )
+    checkpoint = save_project_run_checkpoint(
+        manager,
+        project_run,
+        checkpoint_id="old",
+        payload={
+            "task_plan": old.model_dump(mode="json"),
+            "task_plan_revision": revision.model_dump(mode="json"),
+            "plan_revision_count": 1,
+        },
+    )
+    replacement = _build_and_ship_plan()
+    replacement.plan_id = "new"
+    with pytest.raises(ValueError, match="must match the checkpoint task plan"):
+        project_checkpoints.plan_checkpoint_payload(
+            checkpoint,
+            ProjectTurnResult(
+                summary="stale", task_plan=replacement, task_plan_revision=revision
+            ),
+        )
+    payload = project_checkpoints.plan_checkpoint_payload(
+        checkpoint, ProjectTurnResult(summary="new", task_plan=replacement)
+    )
+    assert payload["task_plan"]["root_goal_id"] is None
+    assert "task_plan_revision" not in payload
 
 
 def test_project_checkpoint_applies_public_task_plan_terminal_signals(tmp_path) -> None:

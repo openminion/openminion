@@ -185,7 +185,7 @@ canonical CLI, bounded resource commands, and typed APIs:
 
 Interactive sessions show a compact live token line when the active runtime has
 usage facts. Inside the interactive CLI, `/cost` shows durable current-session
-token/call context and separately labels available provider or configured-rate
+token/event context and separately labels available provider or configured-rate
 estimated cost. It says cost is unavailable when neither source can supply one.
 The live context indicator shows occupancy only when the runtime has an actual
 context measurement; a known limit without measured occupancy is labeled
@@ -193,8 +193,8 @@ context measurement; a known limit without measured occupancy is labeled
 `/tokens` renders a compact durable token report for the active session.
 `/tokens recent` shows the newest 10 sessions for the active agent, and
 `/tokens recent <count>` accepts 1 through 20. Its daily rows group metered
-model calls by their UTC event date across those sessions; unmetered calls remain
-visible in the call counts but cannot contribute token totals. Before the first
+model events by their UTC event date across those sessions; unmetered events remain
+visible in the event counts but cannot contribute token totals. Before the first
 model call,
 `/telemetry`, `/tokens`, and `/context` explain that no turn data exists and
 tell the operator what to do next instead of showing an empty or dash-only
@@ -226,12 +226,15 @@ configured data root. With `--run-id` and no session id, it resolves the owning
 session from the run record. Text output is the human insight view: provider
 and derived totals, provider-reported and explicitly estimated cost, cache and
 reasoning dimensions, context estimates, context buckets, metered and unmetered
-completed/failed call coverage,
+completed/failed event coverage,
 coverage/correlation warnings, outcome signals for run-scoped reports, advisory
 recommendations, and next-step hints. Use `--recent <count>` for a read-only
 rollup across the newest sessions before drilling into one session or run.
 Those selected sessions are ordered by their latest token observation, and the
 text report shows the normalized UTC observation window.
+Coverage counts recorded events, not unique provider calls: a completion and a
+later failure status can describe the same attempt. Token and cost totals use
+the recorded usage facts; an event without usage does not imply a free call.
 Add `--agent-id <agent-id>` to scope that recent-session view to one agent.
 Token reports read at most 10,000 relevant events per session by default; use
 `--event-limit` to choose a different positive bound. Limited reports are
@@ -267,7 +270,7 @@ efficiency: llm=13,760 context_estimated=6,400 provider_total=93% derived_total=
 session trends: session-a=provider:6,300 derived:0 context:0 llm_delta:+2,080 cost:$0.042/-; session-b=provider:0 derived:920 context:3,300 llm_delta:-410 cost:-/$0.012 warnings:derived_total_tokens,context_dominates
 top sessions: session-a=6,300, session-b=920
 provider coverage: openai/gpt-4.1=records:8 provider:9,200 derived:0 cache_read:1,200; local/echo=records:2 provider:0 derived:920 cache_read:0
-coverage health: llm_calls=19 metered=18/19 unmetered=1 provider=18/18 model=18/18 usage_events=22 run_id=21/22 trace_id=22/22 llm_call_id=19/22
+coverage health: llm_events=19 metered=18/19 unmetered=1 provider=18/18 model=18/18 usage_events=22 run_id=21/22 trace_id=22/22 llm_call_id=19/22
 recommendations: [missing_call_correlation] some usage events lack llm_call_id correlation; [context_dominates] context packing dominates recent usage; inspect bucket totals
 drilldown: `openminion status tokens --session-id session-a` | `openminion status tokens --session-id session-b`
 ```

@@ -3,6 +3,10 @@ from __future__ import annotations
 import time
 from typing import Any
 
+import pytest
+
+from openminion.modules.controlplane.adapters.client import OpenMinionBrainClient
+from openminion.modules.controlplane.contracts.models import BrainClient
 from openminion.modules.controlplane.runtime.dispatcher import ControlPlaneDispatcher
 from openminion.modules.controlplane.runtime.router import Router
 from openminion.modules.controlplane.runtime import EchoBrain
@@ -35,6 +39,7 @@ from tests.controlplane.telegram.integration.fixtures import (
 from tests.controlplane.telegram.integration.transports import (
     DeterministicTelegramTransport,
 )
+from tests.e2e import dependent_reads
 
 
 ALLOWED_GROUP_ID = -100123
@@ -94,6 +99,7 @@ def _build_runner(
     config: TelegramChannelConfig,
     transport: DeterministicTelegramTransport,
     audit: CapturingAuditLogger,
+    brain_client: BrainClient,
 ) -> tuple[
     TelegramPollingRunner,
     CapturingOutboundSender,
@@ -109,7 +115,7 @@ def _build_runner(
         router=router,
         parser=MockCommandParser(),
         command_registry=MockCommandRegistry(),
-        brain_client=EchoBrain(),
+        brain_client=brain_client,
         outbound_sender=outbound,
         audit_logger=audit,
     )
@@ -137,8 +143,8 @@ def _build_runner(
     return runner, outbound, sqlite_store, inbox_worker, outbox_worker
 
 
-def test_group_chat_allowlisted_dispatches_and_denied_short_circuits(tmp_path) -> None:
-    config = TelegramChannelConfig(
+def _group_config() -> TelegramChannelConfig:
+    return TelegramChannelConfig(
         enabled=True,
         bot_token="test-token",
         mode="polling",
@@ -167,13 +173,16 @@ def test_group_chat_allowlisted_dispatches_and_denied_short_circuits(tmp_path) -
         ),
     )
 
+
+def test_group_chat_allowlisted_dispatches_and_denied_short_circuits(tmp_path) -> None:
     transport = DeterministicTelegramTransport(bot_token="test-token")
     audit = CapturingAuditLogger()
     runner, outbound, sqlite_store, inbox_worker, outbox_worker = _build_runner(
         tmp_path=tmp_path,
-        config=config,
+        config=_group_config(),
         transport=transport,
         audit=audit,
+        brain_client=EchoBrain(),
     )
 
     try:
@@ -221,3 +230,48 @@ def test_group_chat_allowlisted_dispatches_and_denied_short_circuits(tmp_path) -
         assert outbound.get_all() == []
     finally:
         sqlite_store.close()
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["success", "missing"])
+def test_group_chat_dependent_reads(tmp_path, missing: bool) -> None:
+    from openminion.services.runtime.controlplane import _runtime_factory
+
+    config_path = dependent_reads.configure(tmp_path)
+    if missing:
+        (tmp_path / "workspace/a.txt").unlink()
+    transport = DeterministicTelegramTransport(bot_token="test-token")
+    with dependent_reads.observe_reads(tmp_path):
+        brain = OpenMinionBrainClient(
+            config_path=str(config_path),
+            runtime_factory=_runtime_factory(
+                home_root=tmp_path / "workspace", data_root=tmp_path / "data"
+            ),
+            deliver=False,
+        )
+        runner, outbound, store, inbox, outbox = _build_runner(
+            tmp_path=tmp_path,
+            config=_group_config(),
+            transport=transport,
+            audit=CapturingAuditLogger(),
+            brain_client=brain,
+        )
+        try:
+            _inject_group_message(
+                transport,
+                chat_id=ALLOWED_GROUP_ID,
+                user_id=GROUP_USER_ID,
+                text=dependent_reads.PROMPT,
+                message_id=1,
+            )
+            assert runner.run_once() == 1
+            drain_inbox(inbox)
+            drain_outbox(outbox)
+            replies = transport.get_outbound_texts()
+            assert outbound.get_all() == []
+        finally:
+            store.close()
+            brain.close()
+
+    expected = dependent_reads.FAILURE if missing else dependent_reads.SUCCESS
+    assert replies == [f"agent:default: {expected}"]
+    dependent_reads.assert_reads(tmp_path, missing=missing)

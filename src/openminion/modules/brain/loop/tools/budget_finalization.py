@@ -143,6 +143,8 @@ def _retry_answer_only_completion_if_needed(
     allowed_tools: list[str],
     stop_outcome: Any,
 ) -> tuple[Any, AdaptiveToolLoopOutcome | None]:
+    if any(call.depends_on for call in response.tool_calls):
+        return response, None
     has_tool_attempt = (
         bool(list(getattr(response, "tool_calls", []) or []))
         or detect_raw_tool_payload_json(_extract_visible_response_text(response))
@@ -297,6 +299,9 @@ def _submit_output_response(
         return None
     _debit_llm_usage(loop_ctx, response)
     loop_state.llm_calls += 1
+    if any(call.depends_on for call in response.tool_calls):
+        loop_state.scratchpad["submit_output_error"] = "INVALID_DEPENDENCY_GRAPH"
+        return None
     return response
 
 
@@ -382,6 +387,7 @@ def _recover_budget_finalization_status(
     public_mode_tag: str,
 ) -> dict[str, Any] | None:
     loop_state.scratchpad["budget_finalization_status_retry_used"] = True
+    loop_state.scratchpad.pop("submit_output_error", None)
     structured = structured_mode_response(
         loop_ctx,
         prompt=BUDGET_FINALIZATION_STATUS_RETRY_PROMPT,

@@ -381,6 +381,87 @@ def _loop_state_obj(
     )
 
 
+@pytest.mark.parametrize(
+    "pre_debited, stop_after_x", [(False, False), (True, False), (True, True)]
+)
+def test_interrupted_dependent_preserves_completed_prerequisite(
+    tmp_path: Path, pre_debited: bool, stop_after_x: bool
+) -> None:
+    db_path = tmp_path / "interrupted-graph.db"
+    store = SQLiteSessionStore(db_path)
+    session_id = store.create_session(
+        initial_agent_id="agent.main", profile_version="pv1"
+    )
+    invoked = []
+    cancelled = False
+
+    def execute(*, command, include_reflect):
+        nonlocal cancelled
+        invoked.append(command.command_id)
+        if command.command_id == "Y":
+            assert ctx.state.budgets_remaining.tool_calls == 5
+            raise asyncio.CancelledError
+        if pre_debited:
+            ctx.state.budgets_remaining.tool_calls -= 1
+        cancelled = stop_after_x
+        return CommandExecutionOutcome(
+            approved_command=command,
+            action_result=_result(command.command_id, success=True),
+            tool_budget_debited=pre_debited,
+        )
+
+    ctx = SimpleNamespace(
+        state=_loop_state_obj(
+            session_id, trace_id="turn-graph", research_invocation_id="inv-graph"
+        ),
+        session_api=SessctlAdapter(store),
+        provider_retry_max_attempts=1,
+        emit_status=lambda **_: None,
+        apply_turn_steering=lambda messages: messages,
+        execute_command=execute,
+    )
+    calls = [
+        ToolCall(
+            id="Y", name="file.read", arguments={"path": "b.txt"}, depends_on=["X"]
+        ),
+        ToolCall(id="X", name="file.read", arguments={"path": "a.txt"}),
+    ]
+    token = _turn_cancellations.set((SimpleNamespace(is_set=lambda: cancelled),))
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            run_adaptive_tool_loop(
+                ctx,
+                profile=_adaptive_profile("file.read"),
+                runtime=_SingleBatchRuntime(calls),
+                model="fake-model",
+                initial_messages=[Message(role="user", content="Read a then b")],
+                tool_specs=_tool_specs("file.read"),
+            )
+    finally:
+        _turn_cancellations.reset(token)
+        store.close()
+
+    assert invoked == (["X"] if stop_after_x else ["X", "Y"])
+    assert ctx.state.budgets_remaining.tool_calls == 5
+    snapshot = ctx.state.module_state["adaptive_loop"]
+    assert snapshot["budgets_consumed"]["tool_calls"] == 1
+    history = snapshot["tool_call_history"]
+    assert [item["tool_name"] for item in history] == ["file.read"]
+    assert [item["call_id"] for item in snapshot["tool_results"]] == ["X"]
+    reopened = SessctlAdapter(db_path)
+    try:
+        messages = replay_tool_messages(reopened, session_id)
+        assert len(reopened.get_tool_transcript(session_id)["events"]) == 4
+    finally:
+        reopened.store.close()
+    assert [call.id for call in messages[0].tool_calls] == ["Y", "X"]
+    assert [(m.tool_call_id, m.tool_status) for m in messages[1:]] == [
+        ("X", "success"),
+        ("Y", "blocked"),
+    ]
+    assert messages[2].tool_error["code"] == "TURN_INTERRUPTED"
+
+
 def test_run_adaptive_tool_loop_preserves_failure_and_snapshot_on_recovery_errors(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

@@ -353,23 +353,44 @@ def test_cost_without_known_provenance_is_not_reported() -> None:
     assert record.cost_source == ""
 
 
-def test_provider_reported_zero_cost_stays_distinct_from_unavailable() -> None:
-    reported = TokenUsageSummary(
+@pytest.mark.parametrize("event_type", ["llm.call.completed", "llm.call.failed"])
+@pytest.mark.parametrize(
+    "cost_payload, expected_source",
+    [
+        ({"cost_usd": 0, "cost_source": "provider"}, "provider"),
+        ({"cost_usd": 0, "cost_source": "estimated"}, "estimated"),
+        ({"estimated_cost_usd": 0}, "estimated"),
+        ({"cost_usd": 0, "cost_source": "unknown"}, None),
+        ({"cost_usd": 0}, None),
+        ({"cost_usd": -1, "cost_source": "provider"}, None),
+        ({}, None),
+    ],
+)
+def test_zero_cost_event_stays_distinct_from_unavailable(
+    event_type: str, cost_payload: dict[str, object], expected_source: str | None
+) -> None:
+    records = records_from_session_event(
+        {
+            "event_type": event_type,
+            "payload": {
+                "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+                **cost_payload,
+            },
+        },
         session_id="session-1",
-        records=(
-            TokenUsageRecord(
-                session_id="session-1",
-                surface="llm_total",
-                total_tokens=1,
-                cost_usd=0,
-                cost_source="provider",
-            ),
-        ),
     )
-    unavailable = TokenUsageSummary(session_id="session-2")
+    summary = TokenUsageSummary(session_id="session-1", records=records)
 
-    assert reported.as_payload()["costs"]["provider_cost_usd"] == 0
-    assert unavailable.as_payload()["costs"]["provider_cost_usd"] is None
+    assert len(records) == int(expected_source is not None)
+    if expected_source is not None:
+        assert records[0].surface == "llm_total"
+        assert records[0].cost_source == expected_source
+    assert summary.total_provider_tokens == 0
+    assert summary.total_derived_tokens == 0
+    assert summary.as_payload()["costs"] == {
+        "provider_cost_usd": 0 if expected_source == "provider" else None,
+        "estimated_cost_usd": 0 if expected_source == "estimated" else None,
+    }
 
 
 def test_context_manifest_preserves_opaque_cache_correlation() -> None:
