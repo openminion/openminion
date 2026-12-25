@@ -15,7 +15,8 @@ def main() -> int:
 
     with Agent(agent_id=args.agent, session_id=args.session) as agent:
         first = agent.run("Remember that the launch color is teal.")
-        second = agent.run("What is the launch color?")
+        # resume=True continues the session's latest resolved thread.
+        second = agent.run("What is the launch color?", resume=True)
         isolated = agent.run(
             "What is the launch color?",
             session_id="sdk-isolated-session",
