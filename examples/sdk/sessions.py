@@ -15,8 +15,7 @@ def main() -> int:
 
     with Agent(agent_id=args.agent, session_id=args.session) as agent:
         first = agent.run("Remember that the launch color is teal.")
-        # A bare session_id starts a new thread on every run(); resume=True
-        # continues the session's latest thread, so turn 1 is in the prompt.
+        # resume=True continues the session's latest resolved thread.
         second = agent.run("What is the launch color?", resume=True)
         isolated = agent.run(
             "What is the launch color?",
