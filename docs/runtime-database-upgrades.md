@@ -456,6 +456,31 @@ To roll back:
 5. Check that no `<file>-journal`, `<file>-wal` or `<file>-shm` is next to a
    restored file before you start any process.
 
+### SQLite restore admission (Unreleased)
+
+Stop all database users before restoring; CLI confirmation does not stop them.
+Restore validates the snapshot on the same read transaction used for copying,
+then acquires SQLite exclusive target access and copies in place. SQLite handles
+committed WAL frames and hot journals; OpenMinion does not replace the target
+file or delete its companions. Contention fails without an automatic retry.
+The original WAL mode is restored before returning. A mode-restoration failure
+is an error even if the data copy completed; inspect the target before resuming.
+
+A target with an invalid SQLite header, or a missing target with orphan
+companions, is refused. Preserve the file set and snapshot and use the offline
+procedure above. Automatic migration rollback uses the same admission: ordinary
+failures and damaged pages that SQLite can open and exclusively lock can still
+be recovered; an unreadable header is no longer silently overwritten. A refused
+rollback reports the original migration error and retained snapshot location.
+
+A failed copy to a previously missing target can leave an empty file. That file
+is not evidence of success and is deliberately not removed by pathname. Verify
+the command result and restored contents before starting any process. SQLite
+may recover/checkpoint journals during admission, so preservation means retaining
+committed data, not byte-identical journal files. These locks coordinate SQLite
+clients on supported local filesystems; they do not protect against raw file
+replacement, non-cooperating writers or unsupported network-filesystem locking.
+
 ## Brain working state fields
 
 The brain saves each session's working state as JSON: in the `working_state`

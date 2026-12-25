@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- SQLite restore validates snapshots and restores in place under SQLite exclusive
+  access, preserving committed data on interrupted copies and refusing contention
+  without automatic retries. Invalid target headers and orphan sidecars require
+  explicit offline recovery; automatic migration rollback reports that refusal
+  with the retained snapshot. Failed creation may leave an empty target file;
+  file existence does not mean restore succeeded (Refs #1318, #1200, #1059).
+
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent
   calls can still run. Cancellation stops new child work, not effects already

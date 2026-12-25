@@ -214,3 +214,80 @@ def test_runtime_store_file_can_be_renamed_after_close_without_gc(
             gc.enable()
 
     assert store.with_name("store.moved.sqlite").is_file()
+
+
+@pytest.mark.parametrize("corrupt", [False, True])
+def test_failed_migration_recovers_or_preserves_offline_recovery_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, corrupt: bool
+) -> None:
+    from openminion.modules.storage.migrations import RecoveryError
+
+    runner, db_path = _module_runner(tmp_path)
+    failure = RuntimeError("injected migration failure")
+    opened = _track_connections(monkeypatch)
+
+    def fail_upgrade(*, target: str) -> None:
+        if corrupt:
+            db_path.write_bytes(b"invalid sqlite header")
+        else:
+            with sqlite3.connect(db_path) as connection:
+                connection.execute(
+                    "INSERT INTO om_meta VALUES ('probe', 'migration write')"
+                )
+            connection.close()
+        raise failure
+
+    monkeypatch.setattr(runner, "_apply_alembic_upgrade", fail_upgrade)
+    if corrupt:
+        with pytest.raises(RecoveryError, match="offline recovery") as caught:
+            runner.migrate_with_verify()
+        assert caught.value.__cause__ is failure
+        assert "injected migration failure" in str(caught.value)
+        assert db_path.read_bytes() == b"invalid sqlite header"
+        snapshots = list(runner.snapshot_root.glob("module.db.bak/*.sqlite"))
+        assert len(snapshots) == 1
+        assert str(snapshots[0]) in str(caught.value)
+        assert _om_meta(snapshots[0]) == {"module_id": "sessctl"}
+    else:
+        report = runner.migrate_with_verify()
+        assert report.success is False
+        assert report.rolled_back is True
+        assert report.error == "injected migration failure"
+        assert report.verification.ok is True
+        assert _om_meta(db_path) == {"module_id": "sessctl"}
+    assert opened
+    assert not any(_is_open(connection) for connection in opened)
+
+
+def test_migration_recovers_damaged_pages_after_sqlite_exclusive_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner, db_path = _module_runner(tmp_path)
+    failure = RuntimeError("migration damaged a data page")
+    with sqlite3.connect(db_path) as connection:
+        page_size = connection.execute("PRAGMA page_size").fetchone()[0]
+        root_page = connection.execute(
+            "SELECT rootpage FROM sqlite_master WHERE name = 'om_meta'"
+        ).fetchone()[0]
+    connection.close()
+    observed = []
+
+    def fail_upgrade(*, target: str) -> None:
+        with db_path.open("r+b") as database:
+            database.seek((root_page - 1) * page_size)
+            database.write(b"\xff")
+        with sqlite3.connect(db_path) as connection:
+            with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+                connection.execute("SELECT * FROM om_meta").fetchall()
+            observed.append("corruption confirmed")
+        connection.close()
+        raise failure
+
+    monkeypatch.setattr(runner, "_apply_alembic_upgrade", fail_upgrade)
+    report = runner.migrate_with_verify()
+    assert observed == ["corruption confirmed"]
+    assert report.success is False
+    assert report.rolled_back is True
+    assert report.error == str(failure)
+    assert report.verification.ok is True
+    assert _om_meta(db_path) == {"module_id": "sessctl"}
