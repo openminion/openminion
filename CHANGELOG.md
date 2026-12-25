@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- The exec-validation CI runner now invokes its selected tests and propagates
+  their exit status instead of returning success without running them (Refs #1334).
+
 - Module storage restore verifies and reports the requested target database,
   including when it differs from the module's configured database. Later module
   operations retain their original database binding (Refs #1317).
