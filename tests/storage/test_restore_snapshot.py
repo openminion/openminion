@@ -149,7 +149,7 @@ def test_interrupted_copy_preserves_target_and_closes_connections(
         restore_snapshot(snapshot_path=snapshot_path, target_db_path=target)
     assert caught.value is error
     assert copied == [True]
-    assert len(opened) == 2
+    assert len(opened) == (3 if target_exists else 2)
     for connection in opened:
         with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
             connection.execute("SELECT 1")
@@ -249,15 +249,19 @@ def test_restore_refusal_preserves_recovery_files(tmp_path: Path, failure: str) 
             Path(f"{db_path}-{failure.split('-')[1]}").write_bytes(
                 b"orphan recovery data"
             )
-        before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
-        expected = (
-            BackupError
-            if failure.startswith("orphan-") or failure == "corrupt-target"
-            else sqlite3.Error
-        )
+        before = {
+            p: p.read_bytes()
+            for p in tmp_path.rglob("*")
+            if p.is_file() and not p.name.endswith("-shm")
+        }
+        expected = BackupError if failure.startswith("orphan-") else sqlite3.Error
         with pytest.raises(expected):
             restore_snapshot(snapshot_path=snapshot_path, target_db_path=db_path)
-        after = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+        after = {
+            p: p.read_bytes()
+            for p in tmp_path.rglob("*")
+            if p.is_file() and not p.name.endswith("-shm")
+        }
         assert after == before
 
 
@@ -442,3 +446,40 @@ restore_snapshot(snapshot_path=Path(sys.argv[1]), target_db_path=Path(sys.argv[2
     assert Path(f"{db_path}-journal").exists()
     assert _rows(db_path) == _COMMITTED_AFTER_SNAPSHOT_ROWS
     assert _rows(snapshot_path) == _SNAPSHOT_ROWS
+
+
+def test_refused_restore_keeps_existing_writer_locked_against_other_processes(
+    tmp_path: Path,
+) -> None:
+    db_path, snapshot_path = _snapshot_then_commit_to_wal(tmp_path)
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as writer:
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            restore_snapshot(snapshot_path=snapshot_path, target_db_path=db_path)
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                """
+import sqlite3
+import sys
+from contextlib import closing
+with closing(sqlite3.connect(sys.argv[1], timeout=0.0)) as contender:
+    try:
+        contender.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as error:
+        assert "locked" in str(error)
+    else:
+        contender.rollback()
+        raise AssertionError("restore dropped the original writer lock")
+""",
+                str(db_path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        assert result.returncode == 0, result.stderr
+    assert _rows(db_path) == _COMMITTED_AFTER_SNAPSHOT_ROWS

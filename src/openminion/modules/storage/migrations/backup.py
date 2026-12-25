@@ -103,13 +103,17 @@ def restore_snapshot(*, snapshot_path: Path, target_db_path: Path) -> None:
     if target_db_path.exists():
         if snapshot_path.samefile(target_db_path):
             raise BackupError("Snapshot and restore target must be different databases")
-        # A writable SQLite open can replay sidecars even before reporting a bad header.
-        with target_db_path.open("rb") as target_file:
-            header = target_file.read(16)
-        if header and header != b"SQLite format 3\x00":
-            raise BackupError(
-                "Invalid target header; preserve files for offline recovery"
-            )
+        # Use SQLite: closing a raw file handle can release another connection's locks.
+        with closing(
+            sqlite3.connect(target_db_path.as_uri() + "?mode=ro", uri=True, timeout=0.0)
+        ) as target_conn:
+            try:
+                target_conn.execute("PRAGMA schema_version").fetchone()
+            except sqlite3.DatabaseError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_READONLY_ROLLBACK:
+                    raise
+                # A hot journal needs SQLite's writable recovery below.
+
     elif any(
         Path(f"{target_db_path}{suffix}").exists()
         for suffix in ("-wal", "-shm", "-journal")

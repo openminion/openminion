@@ -476,8 +476,9 @@ rollback reports the original migration error and retained snapshot location.
 A failed copy to a previously missing target can leave an empty file. That file
 is not evidence of success and is deliberately not removed by pathname. Verify
 the command result and restored contents before starting any process. SQLite
-may recover/checkpoint journals during admission, so preservation means retaining
-committed data, not byte-identical journal files. These locks coordinate SQLite
+may rebuild its shared-memory cache during read-only admission and recover or
+checkpoint valid journals after acquiring write access. Preservation means
+retaining committed data, not byte-identical cache or recovered journal files. These locks coordinate SQLite
 clients on supported local filesystems; they do not protect against raw file
 replacement, non-cooperating writers or unsupported network-filesystem locking.
 
