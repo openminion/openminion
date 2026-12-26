@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -138,3 +139,41 @@ def test_append_event_does_not_add_artifact_edges_when_persist_fails(
         assert artifactctl.calls == []
     finally:
         session_store.close()
+
+
+def test_append_event_stores_datetime_and_date_payload_values_as_iso_8601(
+    store: SQLiteSessionStore,
+) -> None:
+    session_id = store.create_session(
+        initial_agent_id="agent.main", profile_version="pv1"
+    )
+
+    event_id = store.append_event(
+        session_id,
+        event_type="tool.call",
+        payload={
+            "due_at": datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc),
+            "local_at": datetime(2026, 11, 20, 9, 0),
+            "due_on": date(2026, 11, 20),
+        },
+    )
+
+    event = next(e for e in store.get_events(session_id) if e["event_id"] == event_id)
+    assert event["payload"] == {
+        "due_at": "2026-11-20T09:00:00+00:00",
+        "local_at": "2026-11-20T09:00:00",
+        "due_on": "2026-11-20",
+    }
+
+
+def test_append_event_still_rejects_other_non_json_payload_values(
+    store: SQLiteSessionStore,
+) -> None:
+    session_id = store.create_session(
+        initial_agent_id="agent.main", profile_version="pv1"
+    )
+
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        store.append_event(
+            session_id, event_type="tool.call", payload={"value": object()}
+        )
