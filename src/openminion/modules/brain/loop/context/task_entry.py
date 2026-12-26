@@ -104,6 +104,20 @@ def append_required_task_messages(
     return None
 
 
+def _producer_clarify(
+    reason_code: str, question: str, *, admitted: bool = True
+) -> RespondDecision:
+    decision = RespondDecision(
+        confidence=1.0,
+        reason_code=reason_code,
+        respond_kind="clarify",
+        question=question,
+    )
+    if admitted:
+        decision._task_context_wait_reason = reason_code
+    return decision
+
+
 def apply_entry_task_context(
     state: Any,
     response: Any,
@@ -148,15 +162,14 @@ def apply_entry_task_context(
             trace_id=state.trace_id,
             status="warning",
         )
-        return RespondDecision(
-            confidence=1.0,
-            reason_code="task_context_capacity_exceeded",
-            respond_kind="clarify",
-            question=(
+        return _producer_clarify(
+            "task_context_capacity_exceeded",
+            (
                 f"This request is too long to start as a task: it has {len(user_input or ''):,} "
                 f"characters, and the task context holds a new request word for word only up to "
                 f"{TASK_CONTEXT_MAX_CHARS:,}. Please shorten it or split it into smaller requests."
             ),
+            admitted=not recovery_only,
         )
     except ValueError:
         state.task_context_needs_update = True
@@ -166,11 +179,10 @@ def apply_entry_task_context(
             trace_id=state.trace_id,
             status="warning",
         )
-        return RespondDecision(
-            confidence=1.0,
-            reason_code="invalid_task_context_update",
-            respond_kind="clarify",
-            question="I could not safely update the task conditions. Please restate the current task and its required conditions.",
+        return _producer_clarify(
+            "invalid_task_context_update",
+            "I could not safely update the task conditions. Please restate the current task and its required conditions.",
+            admitted=not recovery_only,
         )
     if replacing:
         detach_replaced_task_execution(state)
@@ -294,11 +306,9 @@ def task_context_recovery_messages(state: Any) -> list[Message]:
 
 def entry_task_preflight(state: Any, *, has_new_input: bool) -> RespondDecision | None:
     if state.task_context_needs_update and not has_new_input:
-        return RespondDecision(
-            confidence=1.0,
-            reason_code="task_context_update_required",
-            respond_kind="clarify",
-            question="Please restate the current task and its conditions before execution can continue.",
+        return _producer_clarify(
+            "task_context_update_required",
+            "Please restate the current task and its conditions before execution can continue.",
         )
     if has_new_input and state.resolved_task_context is not None:
         state.task_context_needs_update = True

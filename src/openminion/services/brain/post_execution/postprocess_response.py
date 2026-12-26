@@ -142,17 +142,18 @@ def _build_postprocess_response_metadata(
     )
     metadata["respond_kind"] = str(getattr(step_out, "kind", "") or "assistant")
     metadata.update(self._identity_metadata())
-    memory_policy_metadata = self._extract_memory_policy_metadata(
-        response_text=response_text
+    metadata.update(
+        self._extract_memory_policy_metadata(response_text=response_text) or {}
     )
-    if memory_policy_metadata:
-        metadata.update(memory_policy_metadata)
     _attach_finish_reason(
         metadata=metadata,
         step_out=step_out,
         tool_results_payload=tool_results_payload,
         termination_reason=termination_reason,
     )
+    wait_reason = getattr(step_out, "_task_context_wait_reason", "")
+    if wait_reason:
+        metadata["task_context_wait_reason"] = wait_reason
     self._attach_clarify_request_metadata(
         metadata=metadata,
         clarify_request=self._build_clarify_request_payload(
