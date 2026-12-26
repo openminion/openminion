@@ -18,6 +18,10 @@ This file tracks package-facing release notes for `openminion`.
   toolchain-not-found classification; parser and host trust restrictions
   are unchanged (Refs #1334).
 
+- Module storage restore verifies and reports the requested target database,
+  including when it differs from the module's configured database. Later module
+  operations retain their original database binding (Refs #1317).
+
 - SQLite restore validates snapshots and restores in place under SQLite exclusive
   access, preserving committed data on interrupted copies and refusing contention
   without automatic retries. Invalid target headers and orphan sidecars require

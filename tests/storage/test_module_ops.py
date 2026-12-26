@@ -17,10 +17,12 @@ from openminion.modules.storage.interfaces import (
 from openminion.modules.storage.migrations.models import (
     BackupArtifact,
     DbState,
+    Finding,
     RehydrateReport,
     VerificationReport,
 )
 from openminion.modules.storage.migrations.backup import backup_online
+from openminion.modules.storage.migrations.errors import BackupError
 from openminion.modules.storage.migrations.module_ids import (
     MODULE_APPLICATION_IDS,
     get_module_application_id,
@@ -235,6 +237,110 @@ class TestStorageModuleOps:
         env = ops.restore_envelope(snapshot_path=artifact.snapshot_path)
         assert env.ok is True
         assert env.operation == "restore"
+
+    @pytest.mark.parametrize("target_name", [None, "", "test.db", "restored.db"])
+    def test_restore_reports_verified_target(
+        self, tmp_path: Path, target_name: str | None
+    ) -> None:
+        db_path = tmp_path / "test.db"
+        snapshot_path = tmp_path / "snapshot.db"
+        _create_test_db(db_path, user_version=1)
+        _create_test_db(snapshot_path, user_version=7)
+        original_bytes = db_path.read_bytes()
+        verified_paths = []
+        connections = []
+
+        def verifier_hook(conn):
+            verified_paths.append(conn.execute("PRAGMA database_list").fetchone()[2])
+            connections.append(conn)
+            return []
+
+        ops = StorageModuleOps(
+            module_id="secret",
+            db_path=db_path,
+            module_application_id=get_module_application_id("secret"),
+            verifier_hook=verifier_hook,
+        )
+        target_db_path = tmp_path / target_name if target_name else target_name
+        restored_path = Path(target_db_path or db_path)
+        env = ops.restore_envelope(
+            snapshot_path=snapshot_path, target_db_path=target_db_path
+        )
+
+        assert env.ok is True
+        assert env.data["db_path"] == str(restored_path)
+        assert env.data["user_version"] == 7
+        assert env.data["application_id"] == get_module_application_id("secret")
+        assert env.data["application_id_matches"] is True
+        assert env.data["alembic_revision"] == "0001_baseline"
+        assert env.data["om_meta"]["module_id"] == "secret"
+        assert verified_paths == [str(restored_path)]
+        with closing(sqlite3.connect(str(restored_path))) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 7
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            connections[0].execute("SELECT 1")
+        assert ops.detect().db_path == str(db_path)
+        if restored_path != db_path:
+            assert db_path.read_bytes() == original_bytes
+            assert ops.detect().user_version == 1
+        assert ops.verify().db_path == str(db_path)
+        assert verified_paths == [str(restored_path), str(db_path)]
+
+    @pytest.mark.parametrize("distinct_target", [False, True])
+    def test_restore_invalid_snapshot_fails(
+        self, tmp_path: Path, distinct_target: bool
+    ) -> None:
+        ops = _build_ops(tmp_path)
+        snapshot_path = tmp_path / "invalid.db"
+        snapshot_path.write_bytes(b"invalid sqlite snapshot")
+        target_db_path = tmp_path / "restored.db" if distinct_target else None
+
+        with pytest.raises(sqlite3.DatabaseError, match="not a database"):
+            ops.restore(snapshot_path=snapshot_path, target_db_path=target_db_path)
+        env = ops.restore_envelope(
+            snapshot_path=snapshot_path, target_db_path=target_db_path
+        )
+        assert env.ok is False
+        assert env.error.code == "DatabaseError"
+        assert env.data == {}
+
+    @pytest.mark.parametrize("hook_raises", [False, True])
+    def test_restore_target_verifier_failure(
+        self, tmp_path: Path, hook_raises: bool
+    ) -> None:
+        db_path = tmp_path / "test.db"
+        snapshot_path = tmp_path / "snapshot.db"
+        target_db_path = tmp_path / "restored.db"
+        _create_test_db(db_path)
+        _create_test_db(snapshot_path, user_version=7)
+        connections = []
+
+        def verifier_hook(conn):
+            connections.append(conn)
+            assert conn.execute("PRAGMA database_list").fetchone()[2] == str(
+                target_db_path
+            )
+            if hook_raises:
+                raise ValueError("verifier failed")
+            return [Finding(severity="fatal", code="invalid", message="invalid data")]
+
+        ops = StorageModuleOps(
+            module_id="secret",
+            db_path=db_path,
+            module_application_id=get_module_application_id("secret"),
+            verifier_hook=verifier_hook,
+        )
+        env = ops.restore_envelope(
+            snapshot_path=snapshot_path, target_db_path=target_db_path
+        )
+        assert env.ok is False
+        assert env.error.code == ("ValueError" if hook_raises else "RuntimeError")
+        assert env.error.message == (
+            "verifier failed" if hook_raises else "Post-restore verification failed"
+        )
+        assert ops.detect().user_version == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            connections[0].execute("SELECT 1")
 
     def test_export_creates_omx(self, tmp_path: Path) -> None:
         ops = _build_ops(tmp_path)
@@ -496,10 +602,21 @@ class TestRollbackSafety:
         state = ops.detect()
         assert state.exists is True
 
-    def test_restore_nonexistent_snapshot_fails(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("distinct_target", [False, True])
+    def test_restore_nonexistent_snapshot_fails(
+        self, tmp_path: Path, distinct_target: bool
+    ) -> None:
         ops = _build_ops(tmp_path)
-        with pytest.raises(Exception):
-            ops.restore(snapshot_path=tmp_path / "nonexistent.sqlite")
+        db_path = tmp_path / "test.db"
+        original_bytes = db_path.read_bytes()
+        target_db_path = tmp_path / "restored.db" if distinct_target else None
+        with pytest.raises(BackupError, match="Snapshot not found"):
+            ops.restore(
+                snapshot_path=tmp_path / "nonexistent.sqlite",
+                target_db_path=target_db_path,
+            )
+        assert db_path.read_bytes() == original_bytes
+        assert not (tmp_path / "restored.db").exists()
 
 
 class TestE2ESmoke:
