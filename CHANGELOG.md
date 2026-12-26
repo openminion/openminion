@@ -28,6 +28,11 @@ This file tracks package-facing release notes for `openminion`.
   scripted modes are simulations that can change saved state. Use
   `/project start` for actual project execution.
 
+- Keep exact custom tool names that normalize to a built-in underscore alias
+  (for example `git_log`) through provider tool-call resolution, while canonical
+  built-in names keep precedence when explicitly offered (Refs #1294).
+
+
 - Independent source reviewers can decide pending findings once more when
   the author supplies new evidence at the same revision.
 - Invocation inspection shows usage by execution, keeps missing usage

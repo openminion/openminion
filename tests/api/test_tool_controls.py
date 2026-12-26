@@ -652,3 +652,33 @@ def test_sdk_tool_receives_nested_alias_model_argument(sdk_tools):
     assert received == [_AliasedFilter(minTotal=7)]
     assert type(received[0]) is _AliasedFilter
     assert "FILTER min=7 status=open" in result.text
+
+
+def test_custom_tool_named_like_builtin_alias_runs_end_to_end(sdk_tools):
+    runtime, requests, state = sdk_tools
+    calls: list[tuple[str, str]] = []
+    state["tool_name"] = "git_log"
+    state["tool_arguments"] = {"since_ref": "v0.1.0"}
+
+    @tool(min_scope="READ_ONLY", idempotent=True, description="Return commits.")
+    def git_log(since_ref: str, until_ref: str = "HEAD") -> str:
+        calls.append((since_ref, until_ref))
+        return "abc123 | dev | feat: something"
+
+    agent = Agent(
+        runtime=runtime,
+        session_id="custom-git-log",
+        tools=[git_log],
+        forced_tools=["git_log"],
+    )
+    result = agent.run("Show commits v0.1.0..HEAD")
+    assert calls == [("v0.1.0", "HEAD")]
+    assert "does not expose tool 'git.log'" not in result.text
+    offered = [
+        item["function"]["name"]
+        for request in requests
+        for item in request.get("tools", [])
+        if item["function"]["name"] != "submit_output"
+    ]
+    assert "git_log" in offered
+    assert "git.log" not in offered
