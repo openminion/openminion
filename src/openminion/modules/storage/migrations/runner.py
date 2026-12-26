@@ -1,3 +1,5 @@
+"""Module database migration, verification and recovery orchestration."""
+
 from __future__ import annotations
 
 import sqlite3
@@ -17,8 +19,10 @@ from openminion.modules.storage.migrations.backup import (
     restore_snapshot,
 )
 from openminion.modules.storage.migrations.errors import (
+    BackupError,
     DbIdentityError,
     MigrationApplyError,
+    RecoveryError,
     RehydrateError,
     SchemaOwnershipError,
     VerificationError,
@@ -289,10 +293,17 @@ class MigrationRunner:
             except Exception as exc:  # noqa: BLE001
                 error = str(exc)
                 if auto_rollback:
-                    restore_snapshot(
-                        snapshot_path=Path(backup_artifact.snapshot_path),
-                        target_db_path=self.db_path,
-                    )
+                    try:
+                        restore_snapshot(
+                            snapshot_path=Path(backup_artifact.snapshot_path),
+                            target_db_path=self.db_path,
+                        )
+                    except (sqlite3.Error, OSError, BackupError) as recovery_exc:
+                        raise RecoveryError(
+                            f"Migration failed: {exc}; automatic rollback failed: {recovery_exc}. "
+                            f"Preserve {self.db_path} and its sidecars for offline recovery; "
+                            f"snapshot retained at {backup_artifact.snapshot_path}"
+                        ) from exc
                     rolled_back = True
                 verification = self.verify(level="quick")
 
