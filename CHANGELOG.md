@@ -7,9 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- The runtime client now preserves explicit tool dependencies when passing
-  calls to the adaptive loop. A dependent call waits for its prerequisite
-  and does not run if that prerequisite fails.
+- File-backed session todo plans now persist LRU order across reopen,
+  including read touches; a failed read-touch save is retried on the next
+  read of that session instead of leaving the persisted order stale
+  (Refs #1299).
 
 - SQLite runtime migrations recheck a pending version after acquiring the
   database write transaction, avoiding duplicate schema or ledger writes by
@@ -44,6 +45,8 @@ This file tracks package-facing release notes for `openminion`.
   with the retained snapshot. Failed creation may leave an empty target file;
   file existence does not mean restore succeeded (Refs #1318, #1200, #1059).
 
+- The runtime client now preserves explicit tool dependencies when passing
+  calls to the adaptive loop, so a failed prerequisite prevents dispatch.
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent
   calls can still run. Cancellation stops new child work, not effects already
