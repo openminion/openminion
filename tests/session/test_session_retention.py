@@ -333,25 +333,39 @@ def _hold_rows(store, session_id: str) -> list[dict]:
 
 
 def _fail_append_event(store, monkeypatch) -> None:
+    append_event = store.append_event
+
     def fail(*args, **kwargs) -> str:
+        append_event(*args, **kwargs)
         raise RuntimeError("append_event unavailable")
 
     monkeypatch.setattr(store, "append_event", fail)
 
 
-def test_retention_hold_direct_release_then_readd(tmp_path) -> None:
+def test_retention_hold_direct_release_then_readd(tmp_path, monkeypatch) -> None:
     store = _store(tmp_path / "sessions.db")
     sid = store.create_session(session_id="retention-hold-direct-readd")
     service = SessionRetentionService(store)
 
+    created_at = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    now = created_at
+    monkeypatch.setattr("openminion.modules.session.retention._utc_now", lambda: now)
+    monkeypatch.setattr(store._event_writer, "_utc_now_iso", lambda: now.isoformat())
     hold_id = service.add_hold(session_id=sid, reason="legal")
+    now += timedelta(days=1)
     assert service.release_hold(hold_id) is True
+    now += timedelta(days=1)
     assert service.add_hold(session_id=sid, reason="legal") == hold_id
 
     rows = _hold_rows(store, sid)
     assert len(rows) == 1
+    assert rows[0]["created_at"] == created_at.isoformat()
     assert rows[0]["released_at"] is None
-    assert len(store.get_events(sid, types=["session.retention.hold_added"])) == 2
+    added = store.get_events(sid, types=["session.retention.hold_added"])
+    assert [event["timestamp"] for event in added] == [
+        created_at.isoformat(),
+        now.isoformat(),
+    ]
     assert len(store.get_events(sid, types=["session.retention.hold_released"])) == 1
 
 

@@ -105,7 +105,7 @@ class SessionRetentionService:
                 record_store.update_rows(
                     "session_retention_holds",
                     {"hold_id": hold_id},
-                    {"created_at": now, "released_at": None},
+                    {"released_at": None},
                 )
             else:
                 record_store.insert(
