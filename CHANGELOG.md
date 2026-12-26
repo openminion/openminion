@@ -9,6 +9,9 @@ This file tracks package-facing release notes for `openminion`.
 
 - The exec-validation CI runner now invokes its selected tests and propagates
   their exit status instead of returning success without running them (Refs #1334).
+- Exec session termination on Windows uses native process termination without
+  looking up unavailable POSIX signals, including during timeout and cleanup.
+  POSIX process-group signaling is unchanged (Refs #1334).
 
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent

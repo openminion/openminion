@@ -1,3 +1,5 @@
+"""Own shell selection and local exec process sessions."""
+
 import os
 import shutil
 import signal
@@ -393,18 +395,15 @@ class ProcessManager:
         if process is None:
             return
         entry.killed = True
-        signal_obj = _resolve_signal(signal_name)
         try:
-            if os.name != "nt":
+            if _is_windows_platform():
+                process.terminate()
+            else:
+                signal_obj = _resolve_signal(signal_name)
                 try:
                     os.killpg(process.pid, signal_obj)
                 except Exception:
                     process.send_signal(signal_obj)
-            else:
-                if signal_obj == signal.SIGKILL:
-                    process.kill()
-                else:
-                    process.terminate()
         except Exception:
             try:
                 process.kill()

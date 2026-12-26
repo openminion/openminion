@@ -162,7 +162,7 @@ def test_exec_run_foreground_returns_ok_and_preview(tmp_path):
     ctx = _ctx(tmp_path)
     result = _h_exec_run({"command": "printf 'hello\\n'"}, ctx)
 
-    assert result["status"] == "ok"
+    assert result["status"] == "ok", result
     assert result["exit_code"] == 0
     assert "hello" in str(result.get("stdout_preview") or "")
 
@@ -173,7 +173,7 @@ def test_exec_run_invokes_system_ssh_client(tmp_path):
 
     result = _h_exec_run({"command": "ssh -V"}, _ctx(tmp_path))
 
-    assert result["status"] == "ok"
+    assert result["status"] == "ok", result
     assert result["exit_code"] == 0
     assert result["stdout_preview"] or result["stderr_preview"]
 
@@ -225,7 +225,7 @@ def test_exec_run_missing_toolchain_discovery_result_stops_retry_loop(tmp_path):
     result = _h_exec_run({"command": f"command -v {missing_tool}"}, ctx)
 
     assert result["status"] == "ok"
-    assert result["exit_code"] == 1
+    assert result["exit_code"] == 1, result
     assert result["summary"] == f"Toolchain discovery did not find {missing_tool}."
     assert result["error"] is None
 
