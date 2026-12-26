@@ -18,6 +18,8 @@ from openminion.modules.brain.adapters.tool.runtime import ToolAdapter
 from openminion.modules.brain.loop.tools import engine
 from openminion.modules.brain.schemas import FinalizationStatus
 from openminion.modules.llm.providers.base import ProviderRequest, ProviderResponse
+from openminion.modules.llm.runtime.client import LLMClient
+from openminion.modules.llm.schemas import LLMResponse, ToolCall
 from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 from openminion.modules.tool.contracts import ProviderToolCall
 from openminion.services.brain.client import OpenMinionLLMClient
@@ -61,6 +63,7 @@ def observe_reads(root: Path):
             stream.write(json.dumps(event) + "\n")
 
     answer = ""
+    invoke_provider = OpenMinionLLMClient._invoke
 
     async def reply(self, request: ProviderRequest) -> ProviderResponse:
         nonlocal answer
@@ -115,19 +118,23 @@ def observe_reads(root: Path):
                     )
                 ],
             )
-        return ProviderResponse(
+        response = LLMResponse(
+            ok=True,
+            provider="fixture",
             model="local",
-            text="",
+            finish_reason="tool_calls",
             tool_calls=[
-                ProviderToolCall(
+                ToolCall(
                     id="Y",
                     name="file.read",
                     arguments={"path": "b.txt"},
                     depends_on=["X"],
                 ),
-                ProviderToolCall(id="X", name="file.read", arguments={"path": "a.txt"}),
+                ToolCall(id="X", name="file.read", arguments={"path": "a.txt"}),
             ],
         )
+        with patch.object(LLMClient, "complete", return_value=response):
+            return await invoke_provider(self, request)
 
     persist = engine.persist_requested_tool_calls
     execute = ToolAdapter.execute

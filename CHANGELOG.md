@@ -1,11 +1,15 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-22
+Last updated: 2026-12-26
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- The runtime client now preserves explicit tool dependencies when passing
+  calls to the adaptive loop. A dependent call waits for its prerequisite
+  and does not run if that prerequisite fails.
 
 - SQLite runtime migrations recheck a pending version after acquiring the
   database write transaction, avoiding duplicate schema or ledger writes by

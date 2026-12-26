@@ -277,6 +277,7 @@ def test_sidecar_approval_runs_when_security_policy_adapter_is_absent() -> None:
             min_scope="READ_ONLY",
             handler=_handler,
             sidecar="pinchtab",
+            prompt_visible_runtime_name=True,
         )
     )
     registry.bind_sidecar_autostart(
