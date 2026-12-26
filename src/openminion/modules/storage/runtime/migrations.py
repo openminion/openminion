@@ -658,7 +658,12 @@ def run_migrations(
             continue
 
         try:
-            connection.execute("BEGIN")
+            connection.execute("BEGIN IMMEDIATE")
+            if migration.version in _load_applied_versions(connection):
+                # Another connection applied it while this one waited for the lock.
+                connection.rollback()
+                applied_versions.add(migration.version)
+                continue
             for statement in migration.statements:
                 connection.execute(statement)
             if migration.backfill is not None:
