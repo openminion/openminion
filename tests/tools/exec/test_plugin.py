@@ -248,6 +248,7 @@ def test_exec_run_discovery_failure_uses_shell_contract(tmp_path):
     ctx = _ctx(tmp_path)
     missing_tool = "openminion_missing_toolchain_probe_zzzz"
     ctx.policy.raw["commands"]["known_tools"] = [missing_tool]
+    ctx.policy.raw["commands"]["allow"].append(missing_tool)
     assert shutil.which(missing_tool) is None
     command = missing_tool if os.name == "nt" else f"command -v {missing_tool}"
 
