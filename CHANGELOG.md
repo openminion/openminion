@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion storage verify` now reads the verification report's `ok`
+  result: a SQLite file that opens but fails `PRAGMA quick_check` is reported
+  as `failed` and exits 1 instead of `passed` and 0. Healthy files and files
+  SQLite cannot read keep their results (Refs #1097, #1321).
+
 - The exec-validation CI runner now invokes its selected tests and propagates
   their exit status instead of returning success without running them (Refs #1334).
 - Exec session termination on Windows uses native process termination without
