@@ -12,6 +12,11 @@ This file tracks package-facing release notes for `openminion`.
 - Exec session termination on Windows uses native process termination without
   looking up unavailable POSIX signals, including during timeout and cleanup.
   POSIX process-group signaling is unchanged (Refs #1334).
+- Windows exec inherits native executable lookup settings and reads only
+  available pipe output, so input, polling and timeout handling can proceed
+  while a child is running. Windows command errors no longer receive POSIX
+  toolchain-not-found classification; parser and host trust restrictions
+  are unchanged (Refs #1334).
 
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent

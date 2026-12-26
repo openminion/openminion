@@ -4,6 +4,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -23,6 +24,10 @@ from openminion.tools.exec.constants import (
 if os.name != "nt":
     import fcntl
     import pty
+else:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
 
 
 _READ_CHUNK_SIZE = 64 * 1024
@@ -139,6 +144,13 @@ class ProcessManager:
 
         shell_argv, shell_family = _select_shell(command)
         process_env = build_subprocess_env(overlay=env)
+        if _is_windows_platform():
+            environment_keys = {key.upper() for key in process_env}
+            for key, value in build_subprocess_env(
+                inherit_parent=("SystemRoot", "PATHEXT")
+            ).items():
+                if key.upper() not in environment_keys:
+                    process_env[key] = value
 
         now = time.time()
         session_id = f"execproc_{uuid.uuid4().hex[:16]}"
@@ -381,7 +393,22 @@ class ProcessManager:
             fd = pipe.fileno()
             while True:
                 try:
-                    chunk = os.read(fd, _READ_CHUNK_SIZE)
+                    read_size = _READ_CHUNK_SIZE
+                    if sys.platform == "win32":
+                        available = wintypes.DWORD()
+                        if not ctypes.windll.kernel32.PeekNamedPipe(
+                            wintypes.HANDLE(msvcrt.get_osfhandle(fd)),
+                            None,
+                            0,
+                            None,
+                            ctypes.byref(available),
+                            None,
+                        ):
+                            raise ctypes.WinError()
+                        if available.value == 0:
+                            break
+                        read_size = min(read_size, available.value)
+                    chunk = os.read(fd, read_size)
                 except BlockingIOError:
                     break
                 except OSError:

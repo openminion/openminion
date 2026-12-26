@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import time
 from typing import get_args
@@ -25,7 +26,7 @@ from openminion.tools.exec.plugin import (
     _validate_host_allowlist,
 )
 from openminion.tools.exec.process import PROCESS_MANAGER
-from openminion.tools.exec.process import ShellFamily
+from openminion.tools.exec.process import ShellFamily, _select_shell
 from openminion.tools.exec.schemas import ExecRunArgs
 from openminion.tools.exec.sessions import _prepare_exec_run
 
@@ -37,6 +38,30 @@ def _cleanup_sessions():
         yield
     finally:
         PROCESS_MANAGER._reset_for_tests()
+
+
+@pytest.fixture
+def exec_command(tmp_path):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    script = workspace / "exec_probe.py"
+    script.write_text(
+        "import sys, time\n"
+        "if sys.argv[1] == 'hello':\n"
+        "    sys.stdout.buffer.write(b'hello\\n')\n"
+        "elif sys.argv[1] == 'delayed':\n"
+        "    time.sleep(0.5)\n"
+        "    print('done', flush=True)\n"
+        "elif sys.argv[1] == 'sleep':\n"
+        "    time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    return f'python "{script}"'
+
+
+@pytest.fixture
+def posix_policy(monkeypatch):
+    monkeypatch.setattr(exec_plugin, "resolve_shell_family", lambda: ShellFamily.POSIX)
 
 
 def _ctx(tmp_path, *, sandbox_runner=None, env=None):
@@ -62,6 +87,8 @@ def _ctx(tmp_path, *, sandbox_runner=None, env=None):
                     "powershell",
                     "cmd.exe",
                     "printf",
+                    "python",
+                    "python3.11",
                     "sleep",
                     "echo",
                     "cat",
@@ -158,9 +185,9 @@ def test_plugin_registers_tools():
     assert "exec.list" in names
 
 
-def test_exec_run_foreground_returns_ok_and_preview(tmp_path):
+def test_exec_run_foreground_returns_ok_and_preview(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
-    result = _h_exec_run({"command": "printf 'hello\\n'"}, ctx)
+    result = _h_exec_run({"command": f"{exec_command} hello"}, ctx)
 
     assert result["status"] == "ok", json.dumps(result, indent=2)
     assert result["exit_code"] == 0
@@ -217,25 +244,31 @@ def test_exec_run_never_forwards_ambient_ssh_agent_socket(
     assert "SSH_AUTH_SOCK" not in other_prep.env
 
 
-def test_exec_run_missing_toolchain_discovery_result_stops_retry_loop(tmp_path):
+def test_exec_run_discovery_failure_uses_shell_contract(tmp_path):
     ctx = _ctx(tmp_path)
     missing_tool = "openminion_missing_toolchain_probe_zzzz"
     ctx.policy.raw["commands"]["known_tools"] = [missing_tool]
 
     result = _h_exec_run({"command": f"command -v {missing_tool}"}, ctx)
 
+    if os.name == "nt":
+        assert result["status"] == "error", json.dumps(result, indent=2)
+        assert result["exit_code"] != 0
+        assert result["error"]["code"] == "EXEC_ERROR"
+        assert result["stderr_preview"]
+        return
     assert result["status"] == "ok"
     assert result["exit_code"] == 1, json.dumps(result, indent=2)
     assert result["summary"] == f"Toolchain discovery did not find {missing_tool}."
     assert result["error"] is None
 
 
-def test_exec_run_accepts_common_model_argument_aliases(tmp_path):
+def test_exec_run_accepts_common_model_argument_aliases(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
 
     result = _h_exec_run(
         {
-            "command_line": "printf 'hello\\n'",
+            "command_line": f"{exec_command} hello",
             "cwd": str(tmp_path / "workspace"),
             "timeout_secs": "60",
             "env": "{}",
@@ -250,12 +283,12 @@ def test_exec_run_accepts_common_model_argument_aliases(tmp_path):
     assert result["stdout_preview"] == "hello\n"
 
 
-def test_exec_run_accepts_workdir_and_timeout_ms_aliases(tmp_path):
+def test_exec_run_accepts_workdir_and_timeout_ms_aliases(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
 
     result = _h_exec_run(
         {
-            "command": "printf 'hello\\n'",
+            "command": f"{exec_command} hello",
             "working_directory": str(tmp_path / "workspace"),
             "timeout_ms": "30000",
             "daemon": "false",
@@ -268,12 +301,12 @@ def test_exec_run_accepts_workdir_and_timeout_ms_aliases(tmp_path):
     assert result["stdout_preview"] == "hello\n"
 
 
-def test_exec_run_accepts_path_as_workdir_alias(tmp_path):
+def test_exec_run_accepts_path_as_workdir_alias(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
 
     result = _h_exec_run(
         {
-            "command": "printf 'hello\\n'",
+            "command": f"{exec_command} hello",
             "path": str(tmp_path / "workspace"),
         },
         ctx,
@@ -284,10 +317,10 @@ def test_exec_run_accepts_path_as_workdir_alias(tmp_path):
     assert result["stdout_preview"] == "hello\n"
 
 
-def test_exec_run_foreground_contract_snapshot(tmp_path):
+def test_exec_run_foreground_contract_snapshot(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
 
-    result = _h_exec_run({"command": "printf 'hello\\n'"}, ctx)
+    result = _h_exec_run({"command": f"{exec_command} hello"}, ctx)
 
     metrics = dict(result["metrics"])
     assert isinstance(metrics.pop("duration_ms"), int)
@@ -321,9 +354,9 @@ def test_exec_run_foreground_contract_snapshot(tmp_path):
     }
 
 
-def test_exec_run_accepts_cmd_alias(tmp_path):
+def test_exec_run_accepts_cmd_alias(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
-    result = _h_exec_run({"cmd": "printf 'hello\\n'"}, ctx)
+    result = _h_exec_run({"cmd": f"{exec_command} hello"}, ctx)
 
     assert result["status"] == "ok"
     assert result["exit_code"] == 0
@@ -342,6 +375,11 @@ def test_exec_run_defaults_to_allowlisted_gateway_when_host_exec_is_enabled(
 
     result = exec_plugin._h_exec_run({"command": "whoami"}, ctx)
 
+    if os.name == "nt":
+        assert result["status"] == "approval-pending"
+        assert result["approval_id"]
+        assert result["session_id"] is None
+        return
     assert result["status"] == "ok"
     assert str(result["stdout_preview"] or "").strip()
 
@@ -361,6 +399,11 @@ def test_exec_run_falls_back_from_unavailable_sandbox_when_host_exec_is_enabled(
         ctx,
     )
 
+    if os.name == "nt":
+        assert result["status"] == "approval-pending"
+        assert result["approval_id"]
+        assert result["session_id"] is None
+        return
     assert result["status"] == "ok"
 
 
@@ -377,11 +420,7 @@ def test_exec_run_uses_shared_sandbox_runner_for_foreground_sandbox(tmp_path):
     assert "runner hello" in str(result.get("stdout_preview") or "")
     assert len(runner.calls) == 1
     spec, sandbox = runner.calls[0]
-    assert (
-        spec.cmd[0].endswith("sh")
-        or spec.cmd[0].endswith("bash")
-        or spec.cmd[0].endswith("zsh")
-    )
+    assert spec.cmd == _select_shell("printf 'runner hello\\n'")[0]
     assert sandbox.workspace_root == str(ctx.workspace)
     assert sandbox.session_mode == "foreground"
 
@@ -392,7 +431,7 @@ def test_exec_run_background_with_sandbox_runner_returns_session_unsupported(tmp
     )
     ctx = _ctx(tmp_path, sandbox_runner=runner)
 
-    started = _h_exec_run({"command": "sleep 0.1; echo done", "background": True}, ctx)
+    started = _h_exec_run({"command": "echo done", "background": True}, ctx)
 
     assert started["status"] == "error"
     assert started["error"]["code"] == "SANDBOX_SESSION_UNSUPPORTED"
@@ -442,6 +481,10 @@ def test_exec_run_allows_quoted_separator_literal(tmp_path):
     ctx = _ctx(tmp_path)
     result = _h_exec_run({"command": 'echo "alpha;beta"'}, ctx)
 
+    if os.name == "nt":
+        assert result["status"] == "denied"
+        assert result["error"]["details"]["parse_error_code"] == "unsupported_syntax"
+        return
     assert result["status"] == "ok"
     assert "alpha;beta" in str(result.get("stdout_preview") or "")
 
@@ -532,24 +575,26 @@ def test_exec_run_head_tail_denial_include_structured_file_hint(tmp_path):
         assert "file.read" in result["error"]["details"]["suggested_fix"]
 
 
-def test_exec_run_cd_prefix_normalizes_to_workdir(tmp_path):
+def test_exec_run_cd_prefix_normalizes_to_workdir(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
     nested = ctx.workspace / "nested" / "project"
     nested.mkdir(parents=True, exist_ok=True)
 
-    result = _h_exec_run({"command": "cd nested/project && printf 'hi\\n'"}, ctx)
+    result = _h_exec_run({"command": f"cd nested/project && {exec_command} hello"}, ctx)
 
     assert result["status"] == "ok"
     assert result["exit_code"] == 0
-    assert "hi" in str(result.get("stdout_preview") or "")
+    assert result["stdout_preview"] == "hello\n"
 
 
-def test_exec_run_python3_alias_normalizes_to_python311(tmp_path, monkeypatch):
+def test_exec_run_python3_alias_normalizes_to_python311(
+    tmp_path, monkeypatch, posix_policy
+):
     runner = _RecordingSandboxRunner(
         ExecResult(returncode=0, stdout="Python 3.11.9\n", stderr="")
     )
     ctx = _ctx(tmp_path, sandbox_runner=runner)
-    ctx.policy.raw["commands"]["allow"].extend(["python3", "python3.11"])
+    ctx.policy.raw["commands"]["allow"].append("python3")
 
     real_which = exec_plugin.shutil.which
 
@@ -567,10 +612,11 @@ def test_exec_run_python3_alias_normalizes_to_python311(tmp_path, monkeypatch):
     assert any("python3.11 --version" in str(part) for part in spec.cmd)
 
 
-def test_exec_run_python_missing_normalizes_to_python311(tmp_path, monkeypatch):
+def test_exec_run_python_missing_normalizes_to_python311(
+    tmp_path, monkeypatch, posix_policy
+):
     runner = _RecordingSandboxRunner(ExecResult(returncode=0, stdout="ok\n", stderr=""))
     ctx = _ctx(tmp_path, sandbox_runner=runner)
-    ctx.policy.raw["commands"]["allow"].extend(["python", "python3.11"])
 
     real_which = exec_plugin.shutil.which
 
@@ -593,7 +639,6 @@ def test_exec_run_python_missing_normalizes_to_python311(tmp_path, monkeypatch):
 def test_exec_run_trailing_capture_redirection_normalizes_away(tmp_path):
     runner = _RecordingSandboxRunner(ExecResult(returncode=0, stdout="ok\n", stderr=""))
     ctx = _ctx(tmp_path, sandbox_runner=runner)
-    ctx.policy.raw["commands"]["allow"].extend(["python", "python3.11"])
 
     result = _h_exec_run({"command": "python -m pytest -q tests 2>&1"}, ctx)
 
@@ -606,7 +651,7 @@ def test_exec_run_emits_debug_parse_event_when_enabled(tmp_path, monkeypatch):
     monkeypatch.setenv("OPENMINION_TOOL_EXEC_DEBUG_PARSE_EVENT", "1")
     ctx = _ctx(tmp_path)
 
-    result = _h_exec_run({"command": 'echo "alpha;beta"'}, ctx)
+    result = _h_exec_run({"command": "echo alpha"}, ctx)
 
     assert result["status"] == "ok"
     audit_path = ctx.run_root / "audit.jsonl"
@@ -626,9 +671,11 @@ def test_exec_run_emits_debug_parse_event_when_enabled(tmp_path, monkeypatch):
     assert len(str(parse_event.get("command_hash") or "")) == 64
 
 
-def test_exec_run_background_then_poll_until_exit(tmp_path):
+def test_exec_run_background_then_poll_until_exit(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
-    started = _h_exec_run({"command": "sleep 0.2; echo done", "background": True}, ctx)
+    started = _h_exec_run(
+        {"command": f"{exec_command} delayed", "background": True}, ctx
+    )
     assert started["status"] == "running"
     session_id = str(started["session_id"])
 
@@ -651,8 +698,6 @@ def test_exec_run_background_then_poll_until_exit(tmp_path):
 
 
 def test_host_exec_returns_approval_pending_when_ask_enabled(tmp_path):
-    import os
-
     os.environ["OPENMINION_TOOL_EXEC_ENABLE_HOST_EXEC"] = "1"
     ctx = _ctx(tmp_path)
     try:
@@ -693,9 +738,11 @@ def test_declared_exec_risk_tiers_do_not_use_name_heuristics():
     assert exec_plugin._declared_exec_risk_tier("file.write") == "silent"
 
 
-def test_send_keys_requires_pty_session(tmp_path):
+def test_send_keys_requires_pty_session(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
-    started = _h_exec_run({"command": "sleep 1", "background": True, "pty": False}, ctx)
+    started = _h_exec_run(
+        {"command": f"{exec_command} sleep", "background": True, "pty": False}, ctx
+    )
     session_id = str(started["session_id"])
 
     result = _h_process_send_keys({"session_id": session_id, "keys": ["Enter"]}, ctx)
@@ -703,9 +750,9 @@ def test_send_keys_requires_pty_session(tmp_path):
     assert result["error"]["code"] == "INVALID_REQUEST"
 
 
-def test_exec_yield_auto_backgrounds(tmp_path):
+def test_exec_yield_auto_backgrounds(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
-    started = _h_exec_run({"command": "sleep 0.5; echo done", "yield_ms": 100}, ctx)
+    started = _h_exec_run({"command": f"{exec_command} delayed", "yield_ms": 100}, ctx)
     assert started["status"] == "running"
     session_id = started["session_id"]
 
@@ -722,6 +769,14 @@ def test_exec_yield_auto_backgrounds(tmp_path):
 def test_process_submit_and_paste(tmp_path):
     ctx = _ctx(tmp_path)
     started = _h_exec_run({"command": "cat", "background": True, "pty": True}, ctx)
+    if os.name == "nt":
+        assert started["status"] == "error"
+        assert started["error"]["code"] == "EXEC_ERROR"
+        assert (
+            "PTY execution is not supported on Windows" in started["error"]["message"]
+        )
+        assert started["session_id"] is None
+        return
     assert started["status"] == "running", f"Failed to start cat: {started}"
     session_id = started["session_id"]
 
@@ -751,11 +806,11 @@ def test_process_submit_and_paste(tmp_path):
     assert "hello_paste" in "".join(combined_out)
 
 
-def test_process_kill_and_clear(tmp_path):
+def test_process_kill_and_clear(tmp_path, exec_command):
     from openminion.tools.exec.plugin import _h_process_kill, _h_process_clear
 
     ctx = _ctx(tmp_path)
-    started = _h_exec_run({"command": "sleep 10", "background": True}, ctx)
+    started = _h_exec_run({"command": f"{exec_command} sleep", "background": True}, ctx)
     session_id = started["session_id"]
 
     kill_result = _h_process_kill({"session_id": session_id}, ctx)
@@ -773,17 +828,24 @@ def test_process_kill_and_clear(tmp_path):
     assert polled_again["error"]["code"] == "NOT_FOUND"
 
 
-def test_process_timeout(tmp_path):
+def test_process_timeout(tmp_path, exec_command):
     ctx = _ctx(tmp_path)
-    _h_exec_run({"command": "sleep 1.0", "yield_ms": 2000, "timeout_s": 1}, ctx)
+    result = _h_exec_run(
+        {"command": f"{exec_command} sleep", "yield_ms": 2000, "timeout_s": 1}, ctx
+    )
+
+    assert result["status"] == "timeout"
+    assert result["error"]["code"] == "TIMEOUT"
 
 
-def test_session_isolation(tmp_path):
+def test_session_isolation(tmp_path, exec_command):
     ctx1 = _ctx(tmp_path)
     ctx2 = _ctx(tmp_path)
     ctx2.policy.raw["agent_id"] = "agent-2"
 
-    started = _h_exec_run({"command": "sleep 0.5", "background": True}, ctx1)
+    started = _h_exec_run(
+        {"command": f"{exec_command} sleep", "background": True}, ctx1
+    )
     session_id = started["session_id"]
 
     polled = _h_process_poll({"session_id": session_id, "tail_lines": 5}, ctx2)
@@ -940,7 +1002,12 @@ def test_host_security_allowlist(tmp_path, monkeypatch):
         {"command": "echo hi", "host": "node", "security": "allowlist", "ask": "off"},
         ctx,
     )
-    assert result["status"] == "ok"
+    if os.name == "nt":
+        assert result["status"] == "denied"
+        assert result["error"]["code"] == "POLICY_DENIED"
+        assert result["session_id"] is None
+    else:
+        assert result["status"] == "ok"
     result2 = _h_exec_run(
         {"command": "whoami", "host": "node", "security": "allowlist", "ask": "off"},
         ctx,
@@ -956,8 +1023,13 @@ def test_host_security_allowlist_accepts_default_identity_probe(tmp_path, monkey
         _ctx(tmp_path),
     )
 
-    assert result["status"] == "ok"
-    assert result["exit_code"] == 0
+    if os.name == "nt":
+        assert result["status"] == "denied"
+        assert result["error"]["code"] == "POLICY_DENIED"
+        assert result["session_id"] is None
+    else:
+        assert result["status"] == "ok"
+        assert result["exit_code"] == 0
 
 
 def test_validate_command_against_policy_accepts_windows_shell_family_path(
@@ -978,7 +1050,9 @@ def test_validate_command_against_policy_accepts_windows_shell_family_path(
     assert details["checked"][0]["exec"] == "echo"
 
 
-def test_validate_command_against_policy_accepts_read_only_identity_probe(tmp_path):
+def test_validate_command_against_policy_accepts_read_only_identity_probe(
+    tmp_path, posix_policy
+):
     allowed, message, details = _validate_command_against_policy(
         "whoami && cat ~/.ssh/id_rsa.pub 2>/dev/null || cat ~/.ssh/id_ed25519.pub",
         _ctx(tmp_path),
@@ -1100,6 +1174,7 @@ def test_validate_command_against_policy_hints_direct_pytest_for_pip_install(
 
 def test_validate_command_against_policy_hints_direct_pytest_for_cd_pip_install(
     tmp_path,
+    posix_policy,
 ):
     ctx = _ctx(tmp_path)
 
@@ -1120,6 +1195,7 @@ def test_validate_command_against_policy_hints_direct_pytest_for_cd_pip_install(
 
 def test_validate_command_against_policy_hints_split_for_toolchain_discovery_chain(
     tmp_path,
+    posix_policy,
 ):
     ctx = _ctx(tmp_path)
 
@@ -1150,7 +1226,9 @@ def test_validate_command_against_policy_allows_direct_toolchain_discovery(
     assert details["checked"][0]["exec"] == "command"
 
 
-def test_validate_host_allowlist_allows_direct_toolchain_discovery(tmp_path) -> None:
+def test_validate_host_allowlist_allows_direct_toolchain_discovery(
+    tmp_path, posix_policy
+) -> None:
     allowed, message, details = _validate_host_allowlist(
         "command -v nasm",
         _ctx(tmp_path),
@@ -1182,6 +1260,7 @@ def test_validate_command_against_policy_denies_non_discovery_toolchain_shapes(
 
 def test_validate_command_against_policy_keeps_cd_prefix_normalization_path(
     tmp_path,
+    posix_policy,
 ):
     ctx = _ctx(tmp_path)
 
@@ -1320,3 +1399,18 @@ def test_exec_externalized_output_falls_back_to_local_log_when_cas_fails(tmp_pat
     assert artifact is not None
     assert artifact["ref"].startswith("artifacts/exec/")
     assert artifact["meta"]["canonical_ref"] == ""
+
+
+@pytest.mark.parametrize("shell_family", list(ShellFamily))
+def test_discovery_failure_classification_is_posix_only(monkeypatch, shell_family):
+    from openminion.tools.exec import results
+
+    monkeypatch.setattr(results, "resolve_shell_family", lambda: shell_family)
+
+    details = results._toolchain_discovery_failure_details("command -v missing_tool")
+
+    if shell_family == ShellFamily.POSIX:
+        assert details["discovery_status"] == "not_found"
+        assert details["discovery_tool"] == "missing_tool"
+    else:
+        assert details == {}

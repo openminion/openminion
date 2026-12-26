@@ -175,3 +175,89 @@ def test_reset_terminates_native_child_and_closes_stdin(session):
         if child.poll() is None:
             child.kill()
         child.wait(timeout=3)
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_process_environment_preserves_windows_lookup_and_overlay(monkeypatch, windows):
+    monkeypatch.setattr(process, "_is_windows_platform", lambda: windows)
+    monkeypatch.setenv("SystemRoot", "system-root")
+    monkeypatch.setenv("PATHEXT", ".EXE;.CMD")
+    monkeypatch.setenv("SSH_AUTH_SOCK", "agent-socket")
+    monkeypatch.setenv("UNRELATED_SECRET", "not-inherited")
+    monkeypatch.delenv("OPENMINION_SUBPROCESS_ENV_ALLOW", raising=False)
+    monkeypatch.setattr(
+        process, "_select_shell", lambda command: (["shell", command], ShellFamily.CMD)
+    )
+    child = Mock(stdin=None, stdout=None, stderr=None)
+    child.poll.return_value = 0
+    popen = Mock(return_value=child)
+    monkeypatch.setattr(process.subprocess, "Popen", popen)
+    manager = process.ProcessManager()
+
+    for overlay in ({}, {"PATHEXT": ".EXE"}, {"pathext": ".EXE"}):
+        manager.start(
+            agent_id="agent",
+            command="echo hi",
+            cwd=".",
+            env=overlay,
+            use_pty=False,
+            timeout_s=5,
+            host="gateway",
+        )
+        environment = popen.call_args.kwargs["env"]
+        assert environment.get("SystemRoot") == ("system-root" if windows else None)
+        lookup_keys = [key for key in environment if key.upper() == "PATHEXT"]
+        assert len(lookup_keys) == int(windows or bool(overlay))
+        if lookup_keys:
+            assert environment[lookup_keys[0]] == (".EXE" if overlay else ".EXE;.CMD")
+        assert "SSH_AUTH_SOCK" not in environment
+        assert "UNRELATED_SECRET" not in environment
+
+
+def test_process_pipes_do_not_block_input_or_lose_output(monkeypatch, tmp_path):
+    code = (
+        "import os, sys, threading\n"
+        "timer = threading.Timer(5, lambda: os._exit(2))\n"
+        "timer.start()\n"
+        "sys.stdout.buffer.write(b'ready\\n')\n"
+        "sys.stdout.buffer.flush()\n"
+        "sys.stderr.buffer.write(b'waiting\\n')\n"
+        "sys.stderr.buffer.flush()\n"
+        "line = sys.stdin.buffer.readline()\n"
+        "sys.stdout.buffer.write(line)\n"
+        "sys.stdout.buffer.flush()\n"
+        "timer.cancel()\n"
+    )
+    monkeypatch.setattr(
+        process,
+        "_select_shell",
+        lambda _command: ([sys.executable, "-c", code], ShellFamily.UNKNOWN),
+    )
+    manager = process.ProcessManager()
+    try:
+        entry = manager.start(
+            agent_id="agent",
+            command="probe",
+            cwd=str(tmp_path),
+            env={},
+            use_pty=False,
+            timeout_s=10,
+            host="gateway",
+        )
+        assert entry.exit_code is None
+        ok, _message = manager.send_input(
+            session_id=entry.session_id, agent_id="agent", payload=b"finish\n"
+        )
+        assert ok
+        assert manager.wait(
+            session_id=entry.session_id, agent_id="agent", wait_seconds=3
+        )
+        assert entry.exit_code == 0
+        assert bytes(entry.stdout_buffer) == b"ready\nfinish\n"
+        assert bytes(entry.stderr_buffer) == b"waiting\n"
+        assert entry.process is None
+        assert entry.stdin_pipe is None
+        assert entry.stdout_pipe is None
+        assert entry.stderr_pipe is None
+    finally:
+        manager._reset_for_tests()
