@@ -1,4 +1,5 @@
-import shutil
+"""SQLite snapshot creation and transactional restoration."""
+
 import sqlite3
 import subprocess
 from contextlib import closing
@@ -99,10 +100,78 @@ def restore_snapshot(*, snapshot_path: Path, target_db_path: Path) -> None:
     if not snapshot_path.exists():
         raise BackupError(f"Snapshot not found: {snapshot_path}")
 
-    tmp_target = target_db_path.with_suffix(target_db_path.suffix + ".restore.tmp")
-    target_db_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(snapshot_path, tmp_target)
-    tmp_target.replace(target_db_path)
+    if target_db_path.exists():
+        if snapshot_path.samefile(target_db_path):
+            raise BackupError("Snapshot and restore target must be different databases")
+        # Use SQLite: closing a raw file handle can release another connection's locks.
+        with closing(
+            sqlite3.connect(target_db_path.as_uri() + "?mode=ro", uri=True, timeout=0.0)
+        ) as target_conn:
+            try:
+                target_conn.execute("PRAGMA schema_version").fetchone()
+            except sqlite3.DatabaseError as exc:
+                if exc.sqlite_errorcode != sqlite3.SQLITE_READONLY_ROLLBACK:
+                    raise
+                # A hot journal needs SQLite's writable recovery below.
+
+    elif any(
+        Path(f"{target_db_path}{suffix}").exists()
+        for suffix in ("-wal", "-shm", "-journal")
+    ):
+        raise BackupError(
+            "Restore target has orphan sidecars; preserve them for offline recovery"
+        )
+
+    def check_progress(status: int, remaining: int, total: int) -> None:
+        if status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise BackupError("Restore is busy; stop database users before restoring")
+
+    with closing(
+        sqlite3.connect(snapshot_path.as_uri() + "?mode=ro", uri=True, timeout=0.0)
+    ) as source_conn:
+        # Keep validation and copying on the same read transaction.
+        source_conn.execute("BEGIN")
+        if source_conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise BackupError("Snapshot integrity check failed")
+        target_db_path.parent.mkdir(parents=True, exist_ok=True)
+        with closing(
+            sqlite3.connect(str(target_db_path), timeout=0.0, isolation_level=None)
+        ) as dest_conn:
+            dest_conn.execute("PRAGMA locking_mode=EXCLUSIVE")
+            original_mode = dest_conn.execute("PRAGMA journal_mode").fetchone()[0]
+            primary_error: BaseException | None = None
+            try:
+                if original_mode == "wal":
+                    if (
+                        dest_conn.execute("PRAGMA journal_mode=DELETE").fetchone()[0]
+                        != "delete"
+                    ):
+                        raise BackupError(
+                            "Cannot acquire restore target for offline recovery"
+                        )
+                # EXCLUSIVE mode retains the lock after ROLLBACK, including during backup.
+                dest_conn.execute("BEGIN EXCLUSIVE")
+                dest_conn.execute("ROLLBACK")
+                source_conn.backup(dest_conn, progress=check_progress, sleep=0.0)
+                if dest_conn.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                    raise BackupError("Restored target integrity check failed")
+            except BaseException as exc:
+                primary_error = exc
+                raise
+            finally:
+                if original_mode == "wal":
+                    try:
+                        if (
+                            dest_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                            != "wal"
+                        ):
+                            raise BackupError("Could not restore target WAL mode")
+                    except (sqlite3.Error, BackupError) as exc:
+                        if primary_error is None:
+                            raise
+                        primary_error.add_note(
+                            f"Restoring target WAL mode also failed: {exc}"
+                        )
 
 
 def backup_online(source_db_path: Path, destination_path: Path) -> None:
