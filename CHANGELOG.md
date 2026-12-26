@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-22
+Last updated: 2026-12-26
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -45,6 +45,8 @@ This file tracks package-facing release notes for `openminion`.
   with the retained snapshot. Failed creation may leave an empty target file;
   file existence does not mean restore succeeded (Refs #1318, #1200, #1059).
 
+- The runtime client now preserves explicit tool dependencies when passing
+  calls to the adaptive loop, so a failed prerequisite prevents dispatch.
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent
   calls can still run. Cancellation stops new child work, not effects already
