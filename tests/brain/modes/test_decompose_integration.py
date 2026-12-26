@@ -14,6 +14,8 @@ from openminion.modules.brain.bootstrap.route_catalog import (
     get_route_descriptor,
 )
 from openminion.modules.brain.bootstrap.resolve import ResolvedActRoute
+from openminion.modules.brain.constants import BRAIN_INTERNAL_MODE_ACT_RESEARCH
+from openminion.modules.brain.execution.dispatch import invoke_decision_direct
 from openminion.modules.brain.execution.loop_contracts import (
     ExecutionContext,
     ExecutionResult,
@@ -23,11 +25,21 @@ from openminion.modules.brain.execution.orchestrate.handler import (
     OrchestrateMode,
 )
 from openminion.modules.brain.execution.orchestrate.parallel import (
+    ContinueOnErrorPolicy,
     EvenSplitBudgetAllocator,
     ParallelExecutionStrategy,
 )
-from openminion.modules.brain.execution.orchestrate.strategies import LLMSynthesizer
-from openminion.modules.brain.execution.orchestrate.strategies import build_child_state
+from openminion.modules.brain.execution.orchestrate.strategies import (
+    HeuristicPromoter,
+    LLMSynthesizer,
+    build_child_state,
+)
+from openminion.modules.brain.execution.targets.delegated.contracts import (
+    DelegatePayload,
+)
+from openminion.modules.brain.execution.targets.delegated.strategies import (
+    DirectStatusMapper,
+)
 from openminion.modules.brain.execution.worktree_children import (
     accept_child_worktree_artifact,
     allocate_child_worktree,
@@ -47,6 +59,7 @@ from openminion.modules.brain.schemas import (
     AgentProfile,
     BudgetCounters,
     ExecutionTargetPayload,
+    JobHandle,
     ModeProfileConfig,
     RespondDecision,
     WorkingState,
@@ -542,6 +555,7 @@ def test_decompose_debits_child_a2a_and_token_usage(monkeypatch) -> None:
     def _fake_invoke(runner, *, state, decision, user_input, logger, depth=0):
         del runner, decision, user_input, logger, depth
         state.budgets_remaining.a2a_calls -= 1
+        state.llm_calls_used += 1
         return _mode_result(state, "child", tokens_used=781)
 
     _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
@@ -549,6 +563,7 @@ def test_decompose_debits_child_a2a_and_token_usage(monkeypatch) -> None:
     result = OrchestrateMode().execute(ctx)
 
     assert ctx.state.budgets_remaining.a2a_calls == 4
+    assert ctx.state.llm_calls_used == 3
     assert ctx.state.budgets_remaining.tokens == 4_438
     assert result.action_result.metrics.tokens_used == 1_562
 
@@ -1057,7 +1072,7 @@ def test_orchestrate_final_child_cancellation_is_not_success(monkeypatch) -> Non
     ("disposition", "expected_invocations", "expected_statuses"),
     [
         ("continue", ["x", "y"], ["failed", "completed"]),
-        ("retry_once", ["x", "retry", "y"], ["completed", "completed"]),
+        ("retry_once", ["x"], ["failed"]),
         ("stop", ["x"], ["failed"]),
     ],
 )
@@ -1067,11 +1082,6 @@ def test_orchestrate_child_failure_dispositions_are_bounded(
     expected_invocations: list[str],
     expected_statuses: list[str],
 ) -> None:
-    reasons = {
-        "continue": ["x", "y"],
-        "retry_once": ["x", "retry", "y"],
-        "stop": ["x"],
-    }[disposition]
     decisions = [
         ActDecision(
             confidence=0.8,
@@ -1080,7 +1090,7 @@ def test_orchestrate_child_failure_dispositions_are_bounded(
             execution_target=ExecutionTargetPayload(kind="local"),
             sub_intents=[reason],
         )
-        for reason in reasons
+        for reason in ("x", "y")
     ]
     ctx, runner, _services = _ctx(
         subtasks=[
@@ -1114,38 +1124,535 @@ def test_orchestrate_child_failure_dispositions_are_bounded(
     )
 
 
-def test_parallel_retry_runs_unexecuted_dependent(monkeypatch) -> None:
-    ctx, _runner, _services = _ctx(
+@pytest.fixture(params=["sequential", "parallel"])
+def orchestration_mode(request) -> OrchestrateMode:
+    if request.param == "parallel":
+        return OrchestrateMode(
+            strategy=ParallelExecutionStrategy(),
+            allocator=EvenSplitBudgetAllocator(),
+        )
+    return OrchestrateMode()
+
+
+@pytest.mark.parametrize("pre_cancelled", [True, False], ids=["before-x", "after-x"])
+def test_parent_stop_prevents_dispatch_recovery_and_synthesis(
+    monkeypatch, orchestration_mode, pre_cancelled: bool
+) -> None:
+    ctx, runner, _services = _ctx(
         subtasks=[
-            {"subtask_id": "x", "goal": "Research X", "suggested_mode": "act"},
-            {
-                "subtask_id": "y",
-                "goal": "Use X",
-                "suggested_mode": "act",
-                "depends_on": ["x"],
-            },
+            {"subtask_id": "x", "goal": "Read X"},
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
         ],
-        decisions=[
-            ActDecision(
-                confidence=0.8,
-                reason_code=reason,
-                act_profile="general",
-                execution_target=ExecutionTargetPayload(kind="local"),
-                sub_intents=[reason],
-            )
-            for reason in ("x", "retry", "y")
+        failure_decisions=[{"disposition": "retry_once"}],
+    )
+    ctx.options.decompose_cancel_requested = pre_cancelled
+    initial_tokens = ctx.state.budgets_remaining.tokens
+    invoked: list[str] = []
+
+    def _fake_invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        ctx.options.decompose_cancel_requested = True
+        return _mode_result(state, state.goal, tokens_used=10)
+
+    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+
+    result = orchestration_mode.execute(ctx)
+
+    assert invoked == ([] if pre_cancelled else ["Read X"])
+    assert runner.llm_api.calls == []
+    assert result.status == "failed"
+    assert initial_tokens - ctx.state.budgets_remaining.tokens == 10 * len(invoked)
+    outputs = result.action_result.outputs
+    assert "child_recovery" not in outputs
+    results = outputs["subtask_results"]
+    assert [(item["subtask_id"], item["status"]) for item in results] == (
+        [("x", "cancelled")]
+        if pre_cancelled
+        else [("x", "completed"), ("y", "cancelled")]
+    )
+    validation = orchestration_mode.validate(ctx)
+    assert validation is not None
+    assert not validation.passed
+    assert not validation.should_retry
+
+
+def test_parent_stop_after_decision_cancels_promoted_task(monkeypatch) -> None:
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Research X",
+                "suggested_mode": BRAIN_INTERNAL_MODE_ACT_RESEARCH,
+            },
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+        ]
+    )
+    decide = runner._decide
+
+    def _decide(**kwargs):
+        decision = decide(**kwargs)
+        ctx.options.decompose_cancel_requested = True
+        return decision
+
+    monkeypatch.setattr(runner, "_decide", _decide)
+    _patch_orchestrate_child_invoke(
+        monkeypatch, lambda *args, **kwargs: pytest.fail("invoked after stop")
+    )
+
+    result = OrchestrateMode(promoter=HeuristicPromoter()).execute(ctx)
+
+    assert result.status == "failed"
+    assert runner.llm_api.calls == []
+    assert list(ctx.state.child_tasks) == ["x"]
+    record = runner.task_manager.get_task(ctx.state.child_tasks["x"])
+    assert record.state == "cancelled"
+    assert record.metadata["progress"]["child_task_result"]["status"] == "cancelled"
+    assert result.action_result.outputs["subtask_results"][0]["status"] == "cancelled"
+
+
+def test_parent_stop_drains_active_child_and_releases_worktree(
+    monkeypatch, tmp_path
+) -> None:
+    repo = _git_repo(tmp_path)
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Patch X",
+                "inputs": {"code_bearing": True, "workspace_root": str(repo)},
+            },
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+        ]
+    )
+    runner.tool_api = _WorkspaceWritingToolAPI(repo)
+    before = ctx.state.budgets_remaining.model_copy()
+    invoked: list[str] = []
+
+    def _fake_invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        state.budgets_remaining.ticks -= 1
+        ctx.options.decompose_cancel_requested = True
+        result = _mode_result(state, "partial", tokens_used=17)
+        result.status = "continue"
+        return result
+
+    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        runner.artifactctl = ctl
+        result = OrchestrateMode().execute(ctx)
+
+    assert invoked == ["Patch X"]
+    assert runner.llm_api.calls == []
+    assert result.status == "failed"
+    assert result.action_result.outputs["subtask_results"][0]["status"] == "cancelled"
+    assert ctx.state.budgets_remaining.ticks == before.ticks - 1
+    assert ctx.state.budgets_remaining.tokens == before.tokens - 17
+    assert result.action_result.metrics.tokens_used == 17
+    (record,) = ctx.state.module_state["worktree_children"]["children"]
+    assert record["status"] == "stopped"
+    assert record["cleaned_up"] is True
+    assert not Path(record["workspace"]).exists()
+    assert runner.tool_api.workspace_root == repo
+
+
+@pytest.mark.parametrize("on_retry", [False, True], ids=["initial", "retry"])
+def test_delegated_stop_never_unlocks_dependent(
+    monkeypatch, orchestration_mode, on_retry: bool
+) -> None:
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Read X",
+                "suggested_mode": "execution_target_delegated",
+                "inputs": {"target_agent_id": "agent.reader"},
+            },
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
         ],
         failure_decisions=[{"disposition": "retry_once"}],
     )
     invoked: list[str] = []
 
-    def _fake_invoke(runner, *, state, decision, user_input, logger, depth=0):
-        del runner, user_input, logger, depth
-        label = str(getattr(decision, "reason_code", "") or "child")
-        invoked.append(label)
-        return _mode_result(state, label, failed=label == "x")
+    def _fake_invoke(runner, *, state, decision, **kwargs):
+        invoked.append(state.goal)
+        if on_retry and len(invoked) == 1:
+            return invoke_decision_direct(
+                runner, state=state, decision=decision, **kwargs
+            )
+        return DirectStatusMapper().map_job_status(
+            ctx=SimpleNamespace(state=state),
+            payload=DelegatePayload(
+                target_agent_id=decision.target_agent_id, goal=state.goal
+            ),
+            resolved_agent_id=decision.target_agent_id,
+            job_id="job-x",
+            job_status="cancelled",
+            summary="Job ended.",
+        )
 
     _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+
+    result = orchestration_mode.execute(ctx)
+
+    assert invoked == (["Read X", "Read X"] if on_retry else ["Read X"])
+    assert result.status == "failed"
+    outputs = result.action_result.outputs
+    (child,) = outputs["subtask_results"]
+    assert (child["subtask_id"], child["status"], child["error"]) == (
+        "x",
+        "cancelled",
+        "Job ended.",
+    )
+    if on_retry:
+        assert outputs["child_recovery"]["outcome"] == "cancelled"
+    else:
+        assert "child_recovery" not in outputs
+    validation = orchestration_mode.validate(ctx)
+    assert not validation.passed
+    assert not validation.should_retry
+
+
+@pytest.mark.parametrize("stop_at", ["failure", "retry_once", "reassign_exact"])
+def test_parent_stop_blocks_child_recovery(monkeypatch, stop_at: str) -> None:
+    recovery = {"disposition": "retry_once"}
+    if stop_at == "reassign_exact":
+        recovery = {"disposition": "reassign_exact", "target_agent_id": "agent.reader"}
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Read X",
+                "inputs": {"target_agent_id": "agent.missing"},
+            },
+            {"subtask_id": "y", "goal": "Read Y"},
+        ],
+        failure_decisions=[recovery],
+    )
+    runner.agent_registry = {"agent.reader": {"state": "healthy"}}
+    invoked: list[str] = []
+    call_structured = runner.llm_api.call_structured
+
+    def _fake_invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        failed = invoke_decision_direct(runner, state=state, **kwargs)
+        state.budgets_remaining.tokens -= 7
+        ctx.options.decompose_cancel_requested = stop_at == "failure"
+        return failed
+
+    def _stop_after_choice(**kwargs):
+        decision = call_structured(**kwargs)
+        ctx.options.decompose_cancel_requested = True
+        return decision
+
+    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+    monkeypatch.setattr(runner.llm_api, "call_structured", _stop_after_choice)
+
+    result = OrchestrateMode().execute(ctx)
+
+    assert invoked == ["Read X"]
+    assert [call["schema"] for call in runner.llm_api.calls] == (
+        [] if stop_at == "failure" else ["ChildFailureDecision"]
+    )
+    assert result.status == "failed"
+    assert result.action_result.metrics.tokens_used == 7
+    (child,) = result.action_result.outputs["subtask_results"]
+    assert child["status"] == "failed"
+    assert child["error"] == "Unknown delegate target agent: agent.missing"
+
+
+def test_continue_skips_failed_prerequisite_dependents(
+    monkeypatch, orchestration_mode
+) -> None:
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {"subtask_id": "x", "goal": "Read X"},
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+            {"subtask_id": "z", "goal": "Read Z"},
+        ],
+        failure_decisions=[{"disposition": "continue"}],
+    )
+    invoked: list[str] = []
+
+    def _fake_invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        return _mode_result(state, state.goal, failed=state.goal == "Read X")
+
+    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+
+    result = orchestration_mode.execute(ctx)
+
+    assert invoked == ["Read X", "Read Z"]
+    assert result.status == "failed"
+    outputs = result.action_result.outputs
+    assert outputs["child_recovery"]["disposition"] == "continue"
+    assert (
+        sum(call["schema"] == "ChildFailureDecision" for call in runner.llm_api.calls)
+        == 1
+    )
+    results = outputs["subtask_results"]
+    assert [(item["subtask_id"], item["status"]) for item in results] == [
+        ("x", "failed"),
+        ("z", "completed"),
+        ("y", "skipped"),
+    ]
+
+
+def _delegated_pair():
+    return [
+        {
+            "subtask_id": "x",
+            "goal": "Read X",
+            "inputs": {"target_agent_id": "agent.reader"},
+        },
+        {
+            "subtask_id": "y",
+            "goal": "Use X",
+            "inputs": {"target_agent_id": "agent.research"},
+            "depends_on": ["x"],
+        },
+    ]
+
+
+def test_missing_completed_child_cannot_be_replayed_on_continue() -> None:
+    subtasks = _delegated_pair()
+    subtasks[1]["depends_on"] = []
+    ctx, runner, services = _ctx(
+        subtasks=subtasks, failure_decisions=[{"disposition": "continue"}]
+    )
+    runner.agent_registry = {"agent.reader": {"state": "healthy"}}
+
+    class MissingSuccess:
+        def merge(self, *, results, original_order):
+            assert results["x"].result.status == "completed"
+            assert results["y"].result.status == "failed"
+            return [results["y"]]
+
+    mode = OrchestrateMode(
+        strategy=ParallelExecutionStrategy(result_merger=MissingSuccess())
+    )
+    result = mode.execute(ctx)
+
+    assert [call.target_agent_id for call in services.command_calls] == ["agent.reader"]
+    assert result.action_result.error.code == "invalid_subtask_result"
+    assert not mode.validate(ctx).should_retry
+    assert not runner.llm_api.calls
+
+
+@pytest.mark.parametrize("remaining", [0, 1, 2])
+def test_recovery_and_synthesis_share_parent_call_budget(remaining) -> None:
+    ctx, runner, services = _ctx(
+        subtasks=_delegated_pair(),
+        failure_decisions=[
+            {"disposition": "reassign_exact", "target_agent_id": "agent.research"}
+        ],
+    )
+    runner.agent_registry = {"agent.research": {"state": "healthy"}}
+    ctx.state.llm_calls_used = ctx.state.llm_calls_max - remaining
+
+    mode = OrchestrateMode()
+    result = mode.execute(ctx)
+
+    assert [call["schema"] for call in runner.llm_api.calls] == [
+        "ChildFailureDecision",
+        "_SynthesisResponse",
+    ][:remaining]
+    assert ctx.state.llm_calls_used == ctx.state.llm_calls_max
+    if remaining == 2:
+        assert result.status == "done"
+        assert len(services.command_calls) == 2
+    else:
+        assert not services.command_calls
+        assert result.status == "failed"
+        assert result.action_result.error.code == "BUDGET_EXCEEDED"
+        (child,) = result.action_result.outputs["subtask_results"]
+        assert child["status"] == "failed"
+        assert not mode.validate(ctx).should_retry
+
+
+def test_continue_stops_before_exhausted_local_decision(monkeypatch) -> None:
+    ctx, runner, _ = _ctx(
+        subtasks=[_delegated_pair()[0], {"goal": "Z"}, {"goal": "W"}],
+        failure_decisions=[{"disposition": "continue"}],
+    )
+    ctx.state.llm_calls_used = ctx.state.llm_calls_max - 2
+    decisions = []
+    decide = runner._decide
+
+    def local_decision(*, state, **kwargs):
+        decisions.append((state.goal, state.llm_calls_max))
+        state.llm_calls_used += 1
+        return decide(state=state, **kwargs)
+
+    def invoke(runner, *, state, **kwargs):
+        if state.goal == "Read X":
+            return invoke_decision_direct(runner, state=state, **kwargs)
+        return _mode_result(state, state.goal)
+
+    monkeypatch.setattr(runner, "_decide", local_decision)
+    _patch_orchestrate_child_invoke(monkeypatch, invoke)
+    result = OrchestrateMode().execute(ctx)
+
+    assert decisions == [("Z", 1)]
+    assert ctx.state.llm_calls_used == ctx.state.llm_calls_max
+    assert [call["schema"] for call in runner.llm_api.calls] == ["ChildFailureDecision"]
+    assert result.action_result.error.code == "BUDGET_EXCEEDED"
+    children = result.action_result.outputs["subtask_results"]
+    assert [child["goal"] for child in children] == ["Read X", "Z"]
+
+
+@pytest.mark.parametrize(
+    ("remaining", "cancel"), [(0, False), (1, False), (2, False), (2, True)]
+)
+def test_synthesis_retry_respects_remaining_calls(
+    monkeypatch, remaining, cancel
+) -> None:
+    ctx, runner, services = _ctx(subtasks=_delegated_pair())
+    runner.agent_registry = {
+        "agent.reader": {"state": "healthy"},
+        "agent.research": {"state": "healthy"},
+    }
+    initial_calls = ctx.state.llm_calls_max - remaining
+    ctx.state.llm_calls_used = initial_calls
+    call_structured = runner.llm_api.call_structured
+
+    def retry_first(**kwargs):
+        response = call_structured(**kwargs)
+        if len(runner.llm_api.calls) == 1:
+            ctx.options.decompose_cancel_requested = cancel
+            return {"_structured_retryable": True}
+        return response
+
+    monkeypatch.setattr(runner.llm_api, "call_structured", retry_first)
+    mode = OrchestrateMode()
+    result = mode.execute(ctx)
+
+    assert len(services.command_calls) == 2
+    expected_calls = 1 if cancel else remaining
+    assert len(runner.llm_api.calls) == expected_calls
+    assert ctx.state.llm_calls_used == initial_calls + expected_calls
+    assert result.action_result.outputs["completed_subtasks"] == 2
+    if remaining == 2 and not cancel:
+        assert result.status == "done"
+    else:
+        assert result.status == "failed"
+        assert result.action_result.error.code == (
+            "orchestrate_cancelled" if cancel else "BUDGET_EXCEEDED"
+        )
+        validation = mode.validate(ctx)
+        assert not validation.passed
+        assert not validation.should_retry
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        "invalid_target",
+        "parent_budget",
+        "child_budget",
+        "approval",
+        "pending_job",
+        "policy",
+        "uncertain_write",
+    ],
+)
+def test_recovery_requires_safe_dispatch_and_capacity(monkeypatch, blocker) -> None:
+    ctx, runner, services = _ctx(
+        subtasks=_delegated_pair(),
+        failure_decisions=[
+            {"disposition": "reassign_exact", "target_agent_id": "agent.research"}
+        ],
+    )
+    if blocker != "invalid_target":
+        runner.agent_registry = {"agent.research": {"state": "healthy"}}
+    invoked: list[str] = []
+
+    def _invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        if blocker == "uncertain_write":
+            return _mode_result(
+                state, "No receipt", failed=True, outputs={"idempotency_key": "key"}
+            )
+        result = invoke_decision_direct(runner, state=state, **kwargs)
+        if blocker == "parent_budget":
+            ctx.state.budgets_remaining.a2a_calls = 0
+        elif blocker == "child_budget":
+            state.budgets_remaining.tokens = 0
+        elif blocker == "approval":
+            result.status = "waiting_user"
+            state.pending_policy_approval_id = "approval-x"
+        elif blocker == "pending_job":
+            state.pending_jobs = [
+                JobHandle(
+                    task_id="job-x", command_id="x", provider="a2actl", status="running"
+                )
+            ]
+        elif blocker == "policy":
+            result.action_result.status = "blocked"
+        return result
+
+    _patch_orchestrate_child_invoke(monkeypatch, _invoke)
+
+    result = OrchestrateMode().execute(ctx)
+
+    assert invoked == ["Read X"]
+    assert services.command_calls == []
+    assert result.status == "failed"
+    outputs = result.action_result.outputs
+    assert outputs["child_recovery"]["outcome"] == "stopped"
+    (child,) = outputs["subtask_results"]
+    assert (child["subtask_id"], child["status"]) == ("x", "failed")
+
+
+def test_retry_does_not_replay_a_second_failed_child(monkeypatch) -> None:
+    subtasks = _delegated_pair()
+    subtasks[1]["depends_on"] = []
+    ctx, runner, services = _ctx(
+        subtasks=subtasks, failure_decisions=[{"disposition": "retry_once"}]
+    )
+    invoked: list[str] = []
+
+    def _invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        result = invoke_decision_direct(runner, state=state, **kwargs)
+        if len(invoked) == 2:
+            runner.agent_registry["agent.reader"] = {"state": "healthy"}
+        return result
+
+    _patch_orchestrate_child_invoke(monkeypatch, _invoke)
+
+    result = OrchestrateMode(failure_policy=ContinueOnErrorPolicy()).execute(ctx)
+
+    assert invoked == ["Read X", "Use X", "Read X"]
+    assert [call.target_agent_id for call in services.command_calls] == ["agent.reader"]
+    assert result.status == "failed"
+    children = result.action_result.outputs["subtask_results"]
+    assert [(item["subtask_id"], item["status"]) for item in children] == [
+        ("x", "completed"),
+        ("y", "failed"),
+    ]
+    schemas = [call["schema"] for call in runner.llm_api.calls]
+    assert schemas.count("ChildFailureDecision") == 1
+
+
+def test_parallel_retry_runs_unexecuted_dependent(monkeypatch) -> None:
+    ctx, runner, services = _ctx(
+        subtasks=_delegated_pair(),
+        failure_decisions=[{"disposition": "retry_once"}],
+    )
+    runner.agent_registry = {"agent.research": {"state": "healthy"}}
+    attempts = []
+
+    def _invoke(runner, *, state, **kwargs):
+        attempts.append((state.goal, state.budgets_remaining.tokens))
+        result = invoke_decision_direct(runner, state=state, **kwargs)
+        if len(attempts) == 1:
+            assert result.action_result.error.code == "DELEGATE_TARGET_INVALID"
+            assert not services.command_calls
+            state.budgets_remaining.tokens -= 17
+            runner.agent_registry["agent.reader"] = {"state": "healthy"}
+        return result
+
+    _patch_orchestrate_child_invoke(monkeypatch, _invoke)
     mode = OrchestrateMode(
         strategy=ParallelExecutionStrategy(),
         allocator=EvenSplitBudgetAllocator(),
@@ -1153,53 +1660,38 @@ def test_parallel_retry_runs_unexecuted_dependent(monkeypatch) -> None:
 
     result = mode.execute(ctx)
 
-    assert invoked == ["x", "retry", "y"]
+    assert attempts == [("Read X", 3000), ("Read X", 2983), ("Use X", 3000)]
+    assert [call.target_agent_id for call in services.command_calls] == [
+        "agent.reader",
+        "agent.research",
+    ]
+    assert ctx.state.budgets_remaining.tokens == 5983
+    assert result.action_result.metrics.tokens_used == 17
+    assert result.status == "done"
     assert [
         item["status"] for item in result.action_result.outputs["subtask_results"]
     ] == ["completed", "completed"]
 
 
-def test_orchestrate_reassigns_failed_child_to_one_exact_target(monkeypatch) -> None:
-    ctx, runner, _services = _ctx(
-        subtasks=[
-            {"subtask_id": "x", "goal": "Research X", "suggested_mode": "act"},
-            {"subtask_id": "y", "goal": "Research Y", "suggested_mode": "act"},
-        ],
-        decisions=[
-            ActDecision(
-                confidence=0.8,
-                reason_code="x",
-                act_profile="general",
-                execution_target=ExecutionTargetPayload(kind="local"),
-                sub_intents=["x"],
-            ),
-            ActDecision(
-                confidence=0.8,
-                reason_code="y",
-                act_profile="general",
-                execution_target=ExecutionTargetPayload(kind="local"),
-                sub_intents=["y"],
-            ),
-        ],
+def test_orchestrate_reassigns_failed_child_to_one_exact_target() -> None:
+    ctx, runner, services = _ctx(
+        subtasks=_delegated_pair(),
         failure_decisions=[
             {"disposition": "reassign_exact", "target_agent_id": "agent.research"}
         ],
     )
     runner.agent_registry = {"agent.research": {"state": "healthy"}}
-    invoked: list[str] = []
-
-    def _fake_invoke(runner, *, state, decision, user_input, logger, depth=0):
-        del runner, user_input, logger, depth
-        target = str(getattr(decision, "target_agent_id", "") or "")
-        label = target or str(getattr(decision, "reason_code", "") or "child")
-        invoked.append(label)
-        return _mode_result(state, label, failed=label == "x")
-
-    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
 
     result = OrchestrateMode().execute(ctx)
 
-    assert invoked == ["x", "agent.research", "y"]
+    assert result.status == "done"
+    commands = [
+        (call.target_agent_id, call.params["goal"]) for call in services.command_calls
+    ]
+    assert commands == [
+        ("agent.research", "Read X"),
+        ("agent.research", "Use X"),
+    ]
     assert result.action_result.outputs["child_recovery"] == {
         "disposition": "reassign_exact",
         "failed_subtask_id": "x",

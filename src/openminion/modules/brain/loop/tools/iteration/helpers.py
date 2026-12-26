@@ -78,7 +78,13 @@ def _execute_plan_action(
             code="PLAN_ALREADY_COMPLETED",
             summary="The task plan is already complete for this turn.",
         )
-    return handle_plan_tool_call(loop_ctx=loop_ctx, arguments=arguments)
+    return handle_plan_tool_call(
+        loop_ctx=loop_ctx,
+        arguments=arguments,
+        checkpoint_plan=loop_state.task_plan
+        if loop_state.scratchpad.get("project.plan_revision_required") is True
+        else None,
+    )
 
 
 def _finish_terminal_plan_revision(
@@ -92,7 +98,7 @@ def _finish_terminal_plan_revision(
         turn_scope_id=str(getattr(loop_ctx.state, "trace_id", "") or ""),
         tool_calls=tool_calls,
         code="PROJECT_PLAN_REVISION_TERMINAL",
-        message="The accepted project plan revision ended this turn.",
+        message="A required project plan revision must run alone.",
     )
     loop_state.messages.extend(
         action_result_to_tool_message(call.id, call.name, result)

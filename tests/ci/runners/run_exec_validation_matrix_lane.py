@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+"""Run the existing exec validation tests and return their exit status."""
+
 from __future__ import annotations
 
 import os
@@ -37,3 +39,7 @@ def main() -> int:
     )
     completed = subprocess.run(cmd, cwd=repo_root, env=env, check=False)
     return int(completed.returncode)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -372,48 +372,32 @@ def test_fixed_readonly_reviewer_rejects_mismatched_input_digest() -> None:
 
 
 @pytest.mark.parametrize(
-    "outputs",
+    "invalid_fields",
     (
-        {
-            "child_agent_id": "",
-            "findings": [],
-            "passed": True,
-            "target_digest": _APP_DIGEST,
-            "verifier_refs": ["pytest:app"],
-        },
-        {
-            "child_agent_id": "child-1",
-            "findings": {},
-            "passed": True,
-            "target_digest": _APP_DIGEST,
-            "verifier_refs": ["pytest:app"],
-        },
-        {
-            "child_agent_id": "child-1",
-            "findings": [42],
-            "passed": True,
-            "target_digest": _APP_DIGEST,
-            "verifier_refs": ["pytest:app"],
-        },
-        {
-            "child_agent_id": "child-1",
-            "findings": [{"priority": "P1", "owner": "", "message": "gap"}],
-            "passed": True,
-            "target_digest": _APP_DIGEST,
-            "verifier_refs": ["pytest:app"],
-        },
-        {
-            "child_agent_id": "child-1",
-            "findings": [],
-            "passed": True,
-            "target_digest": "stale-digest",
-            "verifier_refs": ["pytest:app"],
-        },
+        pytest.param({"child_agent_id": ""}, id="missing-reviewer"),
+        pytest.param({"child_agent_id": "child-1"}, id="foreign-reviewer"),
+        pytest.param({"findings": {}}, id="findings-not-list"),
+        pytest.param({"findings": [42]}, id="finding-not-object"),
+        pytest.param(
+            {"findings": [{"priority": "P1", "owner": "", "message": "gap"}]},
+            id="missing-finding-owner",
+        ),
+        pytest.param({"passed": "true"}, id="passed-not-bool"),
+        pytest.param({"target_digest": "stale-digest"}, id="stale-digest"),
+        pytest.param({"verifier_refs": ["pytest:apq"]}, id="verifier-reference-typo"),
     ),
 )
 def test_fixed_readonly_reviewer_rejects_invalid_result(
-    outputs: dict[str, Any],
+    invalid_fields: dict[str, Any],
 ) -> None:
+    outputs = {
+        "child_agent_id": "readonly-reviewer",
+        "findings": [],
+        "passed": True,
+        "target_digest": _APP_DIGEST,
+        "verifier_refs": ["pytest:app"],
+        **invalid_fields,
+    }
     call = _RecordingCall(
         {
             "status": BRAIN_ACTION_STATUS_SUCCESS,

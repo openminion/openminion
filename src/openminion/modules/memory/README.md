@@ -195,6 +195,40 @@ whole-store backup and restore.
   records as new candidates; bundle `candidates`, `relations`, and
   `tier_transitions` are skipped in that mode and reported back to the operator.
 
+## Manual consolidation
+
+`memctl consolidate` runs one memory-consolidation cycle for an
+operator-selected session, agent and target scope through the existing runtime
+coordinator, candidate eligibility, extraction, merge and write owners:
+
+```bash
+memctl consolidate \
+  --session-id session-1 \
+  --agent-id agent-1 \
+  --target-scope agent:agent-1
+```
+
+`--target-scope` must be `agent:<agent-id>`. The command reports the eligibility
+reason and the manual gating contract. No live rate-limit probe is supplied, so
+the checker treats remaining rate limit as 100 percent and only the idle gate
+can block. `--force` zeroes both manual gate thresholds and says so, but the
+observable manual effect is the idle gate. `--json` emits the typed cycle facts.
+`--model` overrides the configured `consolidation.consolidation_model`, which
+otherwise falls back to the configured primary runtime model. Missing or invalid
+configuration is reported before provider construction; the command does not
+substitute default credentials, model or routing.
+
+Each invocation uses a fresh in-memory working state and writes no durable
+marker. Repeated runs re-read the store and are not deduplicated by
+`ALREADY_CONSOLIDATED`; an unchanged all-keep batch calls the model again.
+Concurrent manual runs are not serialized end to end; the existing per-session
+and per-agent merge lock covers only the merge call. Partial writes leave the
+marker unrecorded and a later eligible run reconsiders deferred or failed
+candidates.
+This command does not reproduce the scheduled maintenance gating. The scheduled
+`task.consolidate_memory` agent-turn path and its cron behavior are separate and
+unchanged.
+
 ## Write-time poisoning defense (shipped)
 
 Write-time defense against contradictory memory injection is implemented at

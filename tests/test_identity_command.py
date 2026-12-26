@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -501,6 +502,41 @@ def test_identity_inspect_cli_emits_structured_json(
     assert payload["render"]["profile_version"] == payload["profile_version"]
 
 
+def test_identity_cli_adopts_default_profile_through_inspect_and_apply(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ctl = IdentityCtl(
+        store=SQLiteIdentityStore(sqlite_path=str(tmp_path / "identity.db"))
+    )
+    identity_root = tmp_path / "identity"
+    profile = _seed_profile(ctl).model_copy(update={"meta": {"source": "default"}})
+    ctl.upsert_profile(profile)
+    monkeypatch.setattr(
+        identity_editor,
+        "get_identity_context",
+        lambda **_kwargs: (ctl, identity_root),
+    )
+
+    identity_command.run_identity_inspect(agent_id="ops-agent", json_output=True)
+    inspected = json.loads(capsys.readouterr().out)
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text(inspected["authored_yaml"], encoding="utf-8")
+
+    identity_command.run_identity_apply(
+        str(candidate),
+        expected_profile_version=inspected["profile_version"],
+        expected_source_sha256=inspected["source_sha256"],
+        json_output=True,
+    )
+
+    applied = json.loads(capsys.readouterr().out)
+    assert inspected["editable"] is True
+    assert applied["source"] == "yaml"
+    assert applied["editable"] is True
+
+
 def test_identity_validate_file_does_not_open_the_canonical_store(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -625,7 +661,7 @@ def test_run_identity_list_empty_db_prints_header_only(
     ctl = IdentityCtl(
         store=SQLiteIdentityStore(sqlite_path=str(tmp_path / "identity.db"))
     )
-    monkeypatch.setattr(identity_command, "_get_identityctl", lambda: ctl)
+    monkeypatch.setattr(identity_command, "_get_identityctl", lambda **_kwargs: ctl)
 
     identity_command.run_identity_list()
 
@@ -818,7 +854,9 @@ def test_run_identity_upsert_missing_path_exits_one(
 
 
 def test_run_identity_upsert_rejects_symlink_before_store_mutation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     ctl = IdentityCtl(
         store=SQLiteIdentityStore(sqlite_path=str(tmp_path / "identity.db"))
@@ -842,10 +880,156 @@ def test_run_identity_upsert_rejects_symlink_before_store_mutation(
     linked = tmp_path / "linked.yaml"
     linked.symlink_to(external)
 
-    with pytest.raises(ValueError, match="must not be a symlink"):
+    with pytest.raises(SystemExit) as exc_info:
         identity_command.run_identity_upsert(str(linked))
 
+    assert exc_info.value.code == 1
+    assert "must not be a symlink" in capsys.readouterr().err
     assert ctl.get_profile("ops-agent") is None
+
+
+def test_run_identity_upsert_bounds_invalid_yaml(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ctl = IdentityCtl(
+        store=SQLiteIdentityStore(sqlite_path=str(tmp_path / "identity.db"))
+    )
+    monkeypatch.setattr(identity_command, "_get_identityctl", lambda: ctl)
+    profile_path = tmp_path / "invalid.yaml"
+    profile_path.write_text("agent_id: [\n", encoding="utf-8")
+
+    with pytest.raises(SystemExit) as exc_info:
+        identity_command.run_identity_upsert(str(profile_path))
+
+    captured = capsys.readouterr()
+    assert exc_info.value.code == 1
+    assert captured.err.startswith("ERROR: ")
+    assert "Traceback" not in captured.err
+    assert ctl.list_profiles() == []
+
+
+def test_run_identity_upsert_does_not_swallow_unexpected_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctl = IdentityCtl(
+        store=SQLiteIdentityStore(sqlite_path=str(tmp_path / "identity.db"))
+    )
+    profile_path = tmp_path / "profile.yaml"
+    profile_path.write_text("agent_id: ops-agent\n", encoding="utf-8")
+
+    def raise_unexpected(*_args, **_kwargs):
+        raise RuntimeError("unexpected store failure")
+
+    monkeypatch.setattr(ctl, "load_profiles_from_path", raise_unexpected)
+
+    with pytest.raises(RuntimeError, match="unexpected store failure"):
+        identity_command.run_identity_upsert(
+            str(profile_path),
+            ctl=ctl,
+        )
+
+
+def test_missing_read_only_identity_commands_do_not_create_database(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    identity_root = tmp_path / "identity"
+    identity_db = tmp_path / "state" / "identity.db"
+    config_path = tmp_path / "openminion.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "identity": {
+                    "bundle_root": str(identity_root),
+                    "db_path": str(identity_db),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    list_args = argparse.Namespace(
+        identity_command="list",
+        config=str(config_path),
+        home_root=tmp_path,
+        data_root=None,
+    )
+    assert identity_command._run_registered_identity_command(list_args) == 0
+    assert "Agent ID" in capsys.readouterr().out
+    assert not identity_db.exists()
+
+    read_only_args = [
+        argparse.Namespace(identity_command="show", agent_id="missing-agent"),
+        argparse.Namespace(
+            identity_command="export",
+            agent_id="missing-agent",
+            output=None,
+            output_dir=None,
+            force=False,
+        ),
+        argparse.Namespace(
+            identity_command="diff",
+            agent_id="missing-agent",
+            bundle_dir=str(identity_root),
+        ),
+        argparse.Namespace(
+            identity_command="render",
+            agent_id="missing-agent",
+            purpose="act",
+            max_tokens=180,
+        ),
+    ]
+    for args in read_only_args:
+        args.config = str(config_path)
+        args.home_root = tmp_path
+        args.data_root = None
+        with pytest.raises(SystemExit) as exc_info:
+            identity_command._run_registered_identity_command(args)
+        assert exc_info.value.code == 1
+        capsys.readouterr()
+        assert not identity_db.exists()
+
+    inspect_args = argparse.Namespace(
+        identity_command="inspect",
+        agent_id="missing-agent",
+        json=True,
+        config=str(config_path),
+        home_root=tmp_path,
+        data_root=None,
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        identity_command._run_registered_identity_command(inspect_args)
+
+    assert exc_info.value.code == 1
+    assert not identity_db.exists()
+
+
+@pytest.mark.parametrize("invalid_kind", ["directory", "broken_symlink"])
+def test_read_only_identity_rejects_invalid_database_paths(
+    tmp_path: Path,
+    invalid_kind: str,
+) -> None:
+    identity_db = tmp_path / "state" / "identity.db"
+    identity_db.parent.mkdir()
+    if invalid_kind == "directory":
+        identity_db.mkdir()
+    else:
+        identity_db.symlink_to(tmp_path / "missing.db")
+    config_path = tmp_path / "openminion.json"
+    config_path.write_text(
+        json.dumps({"identity": {"db_path": str(identity_db)}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="identity database path"):
+        identity_editor.get_identity_context(
+            config_path=config_path,
+            home_root=tmp_path,
+            read_only=True,
+        )
 
 
 # ── IRGR-05: delete ────────────────────────────────────────────────────────

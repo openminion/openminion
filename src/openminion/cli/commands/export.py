@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -94,6 +95,38 @@ def run_export(args) -> int:
     return 0
 
 
+def run_export_security(args: argparse.Namespace) -> int:
+    from pydantic import ValidationError
+
+    from openminion.cli.config import load_cli_manager_from_args
+    from openminion.modules.artifact.config import from_base_config
+    from openminion.modules.artifact.control import ArtifactCtl
+    from openminion.modules.tool.errors import ToolRuntimeError
+    from openminion.tools.security.review import (
+        render_security_report,
+        render_security_review,
+    )
+
+    config = load_cli_manager_from_args(args)
+    artifacts = from_base_config(
+        base_config=config.base_config,
+        home_root=config.home_root,
+        data_root=config.data_root,
+    )
+    is_report = args.export_command == "security-report"
+    with ArtifactCtl(artifacts) as ctl:
+        try:
+            if is_report:
+                print(render_security_report(ctl, args.report_ref))
+            else:
+                print(render_security_review(ctl, args.review_ref))
+        except (ToolRuntimeError, ValidationError):
+            name = "report" if is_report else "review"
+            print(f"Security {name} unavailable or invalid.", file=sys.stderr)
+            return 1
+    return 0
+
+
 def _transcript_key(record: dict[str, Any]) -> str:
     return str(record["created_at"])
 
@@ -175,3 +208,19 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--include-events", action="store_true", help="Include session events"
     )
     export_transcript.set_defaults(handler=run_export, needs_app=False)
+
+    report = export_subcommands.add_parser(
+        "security-report", help="Print a saved source security report as Markdown"
+    )
+    report.add_argument(
+        "--report-ref", required=True, help="Source report artifact reference"
+    )
+    report.set_defaults(handler=run_export_security, needs_app=False)
+
+    review = export_subcommands.add_parser(
+        "security-review", help="Print a saved security review as Markdown"
+    )
+    review.add_argument(
+        "--review-ref", required=True, help="Security review artifact reference"
+    )
+    review.set_defaults(handler=run_export_security, needs_app=False)

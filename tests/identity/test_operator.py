@@ -152,6 +152,155 @@ def test_apply_writes_canonical_yaml_store_and_sidecars(tmp_path: Path) -> None:
     assert ctl.get_profile("ops-agent").role.mission == "Apply this identity precisely."
 
 
+def test_inspect_and_apply_adopt_default_profile(tmp_path: Path) -> None:
+    ctl = _ctl(tmp_path)
+    identity_root = tmp_path / "identity"
+    profile = AgentProfile.model_validate(_profile_payload()).model_copy(
+        update={"meta": {"source": "default"}}
+    )
+    ctl.upsert_profile(profile)
+
+    inspected = inspect_identity(
+        ctl,
+        identity_root=identity_root,
+        agent_id="ops-agent",
+    )
+
+    candidate_payload = yaml.safe_load(inspected["authored_yaml"])
+    assert inspected["editable"] is True
+    assert inspected["read_only_reason"] is None
+    assert inspected["source_path"] == str(identity_root / "ops-agent" / "profile.yaml")
+    assert inspected["source_sha256"] == "missing"
+    assert candidate_payload["agent_id"] == "ops-agent"
+    assert candidate_payload["role"]["mission"] == "Keep systems safe."
+    assert candidate_payload["personality"]["tone"] == "Precise"
+    assert candidate_payload["meta"]["source"] == "yaml"
+
+    candidate = tmp_path / "candidate.yaml"
+    candidate.write_text(inspected["authored_yaml"], encoding="utf-8")
+    applied = apply_identity_candidate(
+        ctl,
+        identity_root=identity_root,
+        candidate_path=candidate,
+        expected_profile_version=inspected["profile_version"],
+        expected_source_sha256="missing",
+    )
+
+    profile_root = identity_root / "ops-agent"
+    assert applied["source"] == "yaml"
+    assert applied["editable"] is True
+    assert (profile_root / "profile.yaml").is_file()
+    assert (profile_root / "AGENT.md").is_file()
+    assert (profile_root / "SOUL.md").is_file()
+    assert (profile_root / "README.md").is_file()
+
+
+def test_default_adoption_rejects_stale_profile_version(tmp_path: Path) -> None:
+    ctl = _ctl(tmp_path)
+    identity_root = tmp_path / "identity"
+    profile = AgentProfile.model_validate(_profile_payload()).model_copy(
+        update={"meta": {"source": "default"}}
+    )
+    ctl.upsert_profile(profile)
+    candidate = tmp_path / "candidate.yaml"
+    _write_profile(candidate, _profile_payload())
+
+    with pytest.raises(IdentityOperatorError) as exc_info:
+        apply_identity_candidate(
+            ctl,
+            identity_root=identity_root,
+            candidate_path=candidate,
+            expected_profile_version="stale-version",
+            expected_source_sha256="missing",
+        )
+
+    assert exc_info.value.code == "stale_profile_version"
+    assert not (identity_root / "ops-agent" / "profile.yaml").exists()
+
+
+def test_default_adoption_rejects_appeared_source(tmp_path: Path) -> None:
+    ctl = _ctl(tmp_path)
+    identity_root = tmp_path / "identity"
+    profile = AgentProfile.model_validate(_profile_payload()).model_copy(
+        update={"meta": {"source": "default"}}
+    )
+    ctl.upsert_profile(profile)
+    summary = ctl.get_profile_summary("ops-agent")
+    assert summary is not None
+    candidate = tmp_path / "candidate.yaml"
+    _write_profile(candidate, _profile_payload())
+    source = identity_root / "ops-agent" / "profile.yaml"
+    _write_profile(source, _profile_payload(mission="Concurrent source."))
+
+    with pytest.raises(IdentityOperatorError) as exc_info:
+        apply_identity_candidate(
+            ctl,
+            identity_root=identity_root,
+            candidate_path=candidate,
+            expected_profile_version=summary.profile_version,
+            expected_source_sha256="missing",
+        )
+
+    assert exc_info.value.code == "stale_source_sha256"
+    assert yaml.safe_load(source.read_text(encoding="utf-8"))["role"]["mission"] == (
+        "Concurrent source."
+    )
+
+
+def test_default_adoption_rejects_symlinked_source(tmp_path: Path) -> None:
+    ctl = _ctl(tmp_path)
+    identity_root = tmp_path / "identity"
+    profile = AgentProfile.model_validate(_profile_payload()).model_copy(
+        update={"meta": {"source": "default"}}
+    )
+    ctl.upsert_profile(profile)
+    summary = ctl.get_profile_summary("ops-agent")
+    assert summary is not None
+    candidate = tmp_path / "candidate.yaml"
+    external = tmp_path / "external.yaml"
+    _write_profile(candidate, _profile_payload())
+    _write_profile(external, _profile_payload(mission="External source."))
+    source = identity_root / "ops-agent" / "profile.yaml"
+    source.parent.mkdir(parents=True)
+    source.symlink_to(external)
+
+    with pytest.raises(IdentityOperatorError) as exc_info:
+        apply_identity_candidate(
+            ctl,
+            identity_root=identity_root,
+            candidate_path=candidate,
+            expected_profile_version=summary.profile_version,
+            expected_source_sha256="missing",
+        )
+
+    assert exc_info.value.code == "profile_read_only"
+    assert source.is_symlink()
+
+
+def test_apply_rejects_non_default_non_yaml_profile(tmp_path: Path) -> None:
+    ctl = _ctl(tmp_path)
+    identity_root = tmp_path / "identity"
+    profile = AgentProfile.model_validate(_profile_payload()).model_copy(
+        update={"meta": {"source": "bundle"}}
+    )
+    ctl.upsert_profile(profile)
+    summary = ctl.get_profile_summary("ops-agent")
+    assert summary is not None
+    candidate = tmp_path / "candidate.yaml"
+    _write_profile(candidate, _profile_payload())
+
+    with pytest.raises(IdentityOperatorError) as exc_info:
+        apply_identity_candidate(
+            ctl,
+            identity_root=identity_root,
+            candidate_path=candidate,
+            expected_profile_version=summary.profile_version,
+            expected_source_sha256="missing",
+        )
+
+    assert exc_info.value.code == "profile_read_only"
+
+
 def test_stale_apply_preserves_yaml_and_store(tmp_path: Path) -> None:
     ctl = _ctl(tmp_path)
     identity_root = tmp_path / "identity"
@@ -537,6 +686,42 @@ def test_apply_replaces_generated_symlinks_without_touching_external_files(
     assert not generated_path.is_symlink()
 
 
+def test_unchanged_sync_rejects_and_replaces_symlinked_identity_lockfile(
+    tmp_path: Path,
+) -> None:
+    ctl = _ctl(tmp_path)
+    identity_root = tmp_path / "identity"
+    candidate = tmp_path / "candidate.yaml"
+    _write_profile(candidate, _profile_payload())
+    apply_identity_candidate(
+        ctl,
+        identity_root=identity_root,
+        candidate_path=candidate,
+        expected_profile_version="missing",
+        expected_source_sha256="missing",
+    )
+    profile_path = identity_root / "ops-agent" / "profile.yaml"
+    lock_path = identity_root / "ops-agent" / ".identity-lock.json"
+    external = tmp_path / "external-lock.json"
+    external.write_bytes(lock_path.read_bytes())
+    lock_path.unlink()
+    lock_path.symlink_to(external)
+
+    inspected = inspect_identity(ctl, identity_root=identity_root, agent_id="ops-agent")
+    assert inspected["verification"]["ok"] is False
+    assert inspected["generated_sidecars"]["status"] == "invalid"
+
+    ctl.load_profiles_from_path(
+        profile_path,
+        identity_root=identity_root,
+        skip_unchanged=True,
+    )
+
+    assert lock_path.is_file()
+    assert not lock_path.is_symlink()
+    assert external.is_file()
+
+
 def test_apply_rejects_symlinked_profile_lock(tmp_path: Path) -> None:
     ctl = _ctl(tmp_path)
     identity_root = tmp_path / "identity"
@@ -635,6 +820,55 @@ def test_reload_runtime_identity_uses_recorded_external_yaml(tmp_path: Path) -> 
     assert profile is not None
     assert profile.role.mission == "Reloaded external mission."
     assert not (external_root / "AGENT.md").exists()
+
+
+def test_reload_inherited_profile_uses_root_batch(tmp_path: Path) -> None:
+    ctl = _ctl(tmp_path)
+    identity_root = tmp_path / "identity"
+    base = identity_root / "base" / "profile.yaml"
+    child = identity_root / "child" / "profile.yaml"
+    _write_profile(base, _profile_payload("base", mission="Base mission."))
+    _write_profile(
+        child,
+        {
+            "agent_id": "child",
+            "inherits": "base",
+            "personality": {"tone": "Calm"},
+        },
+    )
+    ctl.load_profiles_from_path(identity_root)
+    _write_profile(
+        child,
+        {
+            "agent_id": "child",
+            "inherits": "base",
+            "personality": {"tone": "Direct"},
+        },
+    )
+
+    reload_runtime_identity(ctl, identity_root=identity_root, agent_id="child")
+
+    profile = ctl.get_profile("child")
+    assert profile is not None
+    assert profile.role.mission == "Base mission."
+    assert profile.personality.tone == "Direct"
+
+
+def test_reload_parent_refreshes_inherited_descendants(tmp_path: Path) -> None:
+    ctl = _ctl(tmp_path)
+    identity_root = tmp_path / "identity"
+    base = identity_root / "base" / "profile.yaml"
+    child = identity_root / "child" / "profile.yaml"
+    _write_profile(base, _profile_payload("base", mission="Original mission."))
+    _write_profile(child, {"agent_id": "child", "inherits": "base"})
+    ctl.load_profiles_from_path(identity_root)
+    _write_profile(base, _profile_payload("base", mission="Updated mission."))
+
+    reload_runtime_identity(ctl, identity_root=identity_root, agent_id="base")
+
+    child_profile = ctl.get_profile("child")
+    assert child_profile is not None
+    assert child_profile.role.mission == "Updated mission."
 
 
 @pytest.mark.parametrize(

@@ -21,6 +21,7 @@ from ..message_payloads import (
     _extract_ollama_thinking_blocks,
     _sanitize_visible_assistant_text,
     _coerce_tool_calls,
+    _http_json_get,
     _http_json_post,
     _list_models_from_config,
     _messages_openai_like,
@@ -361,6 +362,26 @@ class OllamaProvider:
 
     def list_models(self, config: dict[str, Any]) -> list[str]:
         return _list_models_from_config(config)
+
+    def discover_models(self, base_url: str) -> list[str]:
+        payload = _http_json_get(
+            url=f"{base_url.rstrip('/')}/api/tags",
+            headers={},
+            timeout_seconds=5,
+            provider_name=self.name,
+        )
+        models = payload.get("models")
+        if not isinstance(models, list):
+            return []
+        return [
+            name.strip()
+            for item in models
+            if isinstance(item, dict)
+            if isinstance(name := item.get("name"), str)
+            and name.strip()
+            and "\n" not in name
+            and "\r" not in name
+        ]
 
     def healthcheck(self, config: dict[str, Any]) -> dict[str, Any]:
         del config

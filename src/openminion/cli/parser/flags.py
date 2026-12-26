@@ -84,7 +84,13 @@ def add_interactive_session_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--demo",
         action="store_true",
-        help="Use the built-in demo provider without external credentials",
+        help=(
+            "Bare `openminion` launch only: skip setup checks and start the "
+            "interactive session. "
+            "Subcommands such as `run` ignore it and keep the configured "
+            "provider; for a credential-free config use "
+            "`openminion config init --provider echo`."
+        ),
     )
     parser.add_argument(
         "--no-context",

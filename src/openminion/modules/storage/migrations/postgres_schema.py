@@ -79,7 +79,7 @@ def _catalog() -> _Catalog:
         for owner, ledgers in by_owner.items()
     }
     names: dict[str, frozenset[str]] = {}
-    sigs: dict[str, set[str]] = {}
+    table_signatures: dict[str, set[str]] = {}
     for owner, ledgers in histories.items():
         names[owner] = frozenset(
             table for items in ledgers.values() for h in items for table in h.tables
@@ -87,7 +87,9 @@ def _catalog() -> _Catalog:
         for items in ledgers.values():
             for h in items:
                 for table, signature in h.tables.items():
-                    sigs.setdefault(f"{owner}/{table}", set()).add(signature)
+                    table_signatures.setdefault(f"{owner}/{table}", set()).add(
+                        signature
+                    )
     return _Catalog(
         engine_tables={
             table: frozenset(listed) for table, listed in data["engine_tables"].items()
@@ -95,7 +97,7 @@ def _catalog() -> _Catalog:
         runtime_versions={int(k): v for k, v in data["runtime_versions"].items()},
         histories=histories,
         names=names,
-        signatures={key: frozenset(value) for key, value in sigs.items()},
+        signatures={key: frozenset(value) for key, value in table_signatures.items()},
     )
 
 
@@ -358,7 +360,10 @@ def complete_history(owner: str, layout: SchemaLayout) -> History | None:
     matches = [
         history
         for history in _catalog().histories.get(owner, {}).get(ledger, ())
-        if all(layout.tables.get(t) == sig for t, sig in history.tables.items())
+        if all(
+            layout.tables.get(t) == table_signature
+            for t, table_signature in history.tables.items()
+        )
     ]
     if not matches:
         return None
@@ -385,8 +390,10 @@ def _attribution(layout: SchemaLayout) -> dict[str, list[str]]:
     for owner in sorted(catalog.histories, key=lambda o: (o != RUNTIME, o)):
         ledger = layout.ledger(owner)
         listed = catalog.histories[owner].get(ledger or "", ())
-        for table, sig in layout.tables.items():
-            if sig is not None and any(h.tables.get(table) == sig for h in listed):
+        for table, table_signature in layout.tables.items():
+            if table_signature is not None and any(
+                h.tables.get(table) == table_signature for h in listed
+            ):
                 result.setdefault(table, []).append(owner)
     return result
 
@@ -436,11 +443,12 @@ def _facts(
         elif any(table in h.tables for h in listed):
             facts.append(f"{table} has other columns than {name} {ledger} lists")
         else:
-            sig = layout.tables[table]
+            table_signature = layout.tables[table]
             listed_for = [
                 _name(o)
                 for o in sorted(catalog.names)
-                if sig in catalog.signatures.get(f"{o}/{table}", frozenset())
+                if table_signature
+                in catalog.signatures.get(f"{o}/{table}", frozenset())
             ]
             facts.append(
                 f"{table} matches no recorded ledger ("
@@ -459,8 +467,8 @@ def _bad_engine_tables(layout: SchemaLayout) -> list[str]:
     engine_tables = _catalog().engine_tables
     return sorted(
         t
-        for t, sig in layout.tables.items()
-        if t in engine_tables and sig not in engine_tables[t]
+        for t, table_signature in layout.tables.items()
+        if t in engine_tables and table_signature not in engine_tables[t]
     )
 
 

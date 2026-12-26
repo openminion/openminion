@@ -15,6 +15,10 @@ from openminion.modules.brain.loop.context.pending_turn import (
     PENDING_TURN_CONTEXT_MAX_STALE_TURNS,
 )
 from openminion.modules.brain.schemas import BudgetCounters, ToolCommand, WorkingState
+from openminion.modules.brain.adapters.tool.runtime import (
+    ToolAdapter,
+    current_repository_root,
+)
 from openminion.modules.tool import ToolRegistry, ToolSpec
 from openminion.modules.tool.diagnostics.events import structural_tool_result
 from openminion.modules.storage.runtime.migrations import migrate_database
@@ -40,7 +44,7 @@ from tests._csc_fixtures import _csc_install_default_agent
 
 
 class DummyBridge(BrainBridgeTurnMixin):
-    pass
+    _runtime_handle = None
 
 
 class _NoArgs(BaseModel):
@@ -189,14 +193,14 @@ class _DummySessionAPI:
         *,
         event_type: str | None = None,
         trace_id: str | None = None,
-        limit: int | None = None,
+        limit: int | None = 100,
     ) -> list[dict]:
         events = [item for item in self.events if item.get("session_id") == session_id]
         if event_type is not None:
             events = [item for item in events if item.get("type") == event_type]
         if trace_id is not None:
             events = [item for item in events if item.get("trace_id") == trace_id]
-        return events[-(limit or 100) :]
+        return events if limit is None else events[-limit:]
 
     def append_turn(
         self,
@@ -373,11 +377,40 @@ def test_resolve_turn_session_ids_defaults_to_runtime_session() -> None:
     assert brain_session_id == "s1"
 
 
-def test_run_turn_accepts_and_forwards_approval_callback() -> None:
+@pytest.mark.parametrize("binding", ["repository", "non_git", "missing"])
+def test_run_turn_accepts_and_forwards_approval_callback(tmp_path, binding) -> None:
     bridge = DummyBridge()
     bridge._logger = SimpleNamespace(info=lambda *args, **kwargs: None)  # type: ignore[attr-defined]
-    message = Message(channel="console", target="focus", body="hello")
-    runner = SimpleNamespace()
+    trusted = tmp_path / "trusted"
+    trusted.mkdir()
+    if binding == "repository":
+        (trusted / ".git").mkdir()
+    forged = tmp_path / "forged"
+    forged.mkdir()
+    (forged / ".git").mkdir()
+    message = Message(
+        channel="console",
+        target="focus",
+        body="hello",
+        metadata={
+            "session_id": "runtime-session",
+            "workspace_root": str(forged),
+        },
+    )
+
+    def get_session(session_id):
+        assert session_id == "runtime-session"
+        return (
+            SimpleNamespace(metadata={"repository_root": str(trusted)})
+            if binding != "missing"
+            else None
+        )
+
+    bridge._runtime_handle = SimpleNamespace(
+        sessions=SimpleNamespace(get_session=get_session)
+    )
+    adapter = ToolAdapter(workspace_root=forged, artifactctl=SimpleNamespace())
+    runner = SimpleNamespace(tool_api=adapter)
     approval_callback = object()
     captured: dict[str, object] = {}
 
@@ -386,6 +419,7 @@ def test_run_turn_accepts_and_forwards_approval_callback() -> None:
 
     def _execute_turn(**kwargs):
         captured["approval_callback"] = kwargs.get("approval_callback")
+        captured["repository_root"] = current_repository_root()
         return SimpleNamespace(message="done")
 
     async def _postprocess_turn(**_kwargs):
@@ -403,7 +437,12 @@ def test_run_turn_accepts_and_forwards_approval_callback() -> None:
     )
 
     assert captured["approval_callback"] is approval_callback
+    assert captured["repository_root"] == (
+        str(trusted) if binding == "repository" else None
+    )
+    assert current_repository_root() is None
     assert response.text == "done"
+    adapter.close()
 
 
 def test_execute_turn_forwards_explicit_runtime_conversation_id() -> None:
@@ -707,6 +746,10 @@ def test_build_turn_response_metadata_includes_turn_progress_summary() -> None:
 
 
 def test_build_turn_response_metadata_projects_session_plan_facts() -> None:
+    from openminion.services.brain.post_execution.postprocess_metadata import (
+        _attach_structured_action_output_metadata,
+    )
+
     bridge = DummyBridge()
     bridge._config = SimpleNamespace(
         agent=SimpleNamespace(name="agent-1"),
@@ -748,6 +791,18 @@ def test_build_turn_response_metadata_projects_session_plan_facts() -> None:
         termination_reason="model_final",
     )
 
+    _attach_structured_action_output_metadata(
+        metadata=metadata,
+        action_result=SimpleNamespace(
+            outputs={
+                "task_plan": {"plan_id": "old"},
+                "task_plan.completed": {"plan_id": "old"},
+                "task_plan.step_completed": {"plan_id": "plan-1", "step_id": "repair"},
+            }
+        ),
+    )
+    assert "task_plan.completed" not in metadata
+    assert "task_plan.step_completed" not in metadata
     assert json.loads(metadata["task_plan"])["plan_id"] == "plan-1"
     assert json.loads(metadata["task_plan.revision"])["revision_id"] == ("revision-1")
 
@@ -845,8 +900,10 @@ def test_build_turn_response_metadata_recovers_terminal_plan_signal() -> None:
     }
 
 
-@pytest.mark.parametrize("complete", [False, True])
-def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, complete):
+@pytest.mark.parametrize(
+    "end", ["open", "complete", "revise", "revise_completed", "revise_blocked"]
+)
+def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, end):
     from openminion.modules.brain.loop.tools.plan_control import handle_plan_tool_call
     from openminion.modules.session import SQLiteSessionStore
     from openminion.modules.task.project.checkpoints import (
@@ -864,7 +921,14 @@ def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, comp
     sessions.create_session(session_id="s-plan", initial_agent_id="agent")
     manager, project_run = _create_project_task(tmp_path)
     ctx = _Ctx(session_api=sessions)
-    steps = [{"step_id": "repair", "description": "Repair the fixture"}]
+    steps = [
+        {"step_id": "inspect", "description": "Inspect the fixture"},
+        {
+            "step_id": "repair",
+            "description": "Repair the fixture",
+            "depends_on": ["inspect"],
+        },
+    ]
     try:
         for plan_id in ("old-plan", "new-plan"):
             declared = handle_plan_tool_call(
@@ -902,13 +966,46 @@ def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, comp
                 arguments={
                     "action": "step_completed",
                     "plan_id": "new-plan",
-                    "step_id": "repair",
-                    "output_summary": "fixed",
+                    "step_id": "inspect",
                 },
             ).status
             == "success"
         )
-        if complete:
+        progress = (
+            {
+                "action": "step_blocked",
+                "blocker_type": "input",
+                "blocker_details": "old",
+            }
+            if end == "revise_blocked"
+            else {"action": "step_completed", "output_summary": "fixed"}
+        )
+        result = handle_plan_tool_call(
+            loop_ctx=ctx,
+            arguments={"plan_id": "new-plan", "step_id": "repair", **progress},
+        )
+        assert result.status == "success"
+        if end.startswith("revise"):
+            if end != "revise":
+                steps[0]["status"] = "completed"
+                steps[1]["status"] = end.removeprefix("revise_")
+                if end == "revise_blocked":
+                    steps[1].update(blocker_type="input", blocker_details="revised")
+                else:
+                    steps[1]["output_summary"] = "revised"
+            revised = handle_plan_tool_call(
+                loop_ctx=ctx,
+                arguments={
+                    "action": "revise",
+                    "plan_id": "new-plan",
+                    "revision_id": "reset",
+                    "predecessor_revision_id": "new-plan-revision",
+                    "verifier_refs": ["verify:failed"],
+                    "revised_steps": steps,
+                },
+            )
+            assert revised.status == "success"
+        if end == "complete":
             assert (
                 handle_plan_tool_call(
                     loop_ctx=ctx,
@@ -928,13 +1025,28 @@ def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, comp
             request_id="trace",
         )
         assert "task_plan.abandoned" not in metadata
+        if end.startswith("revise"):
+            turn = project_turn_result_from_response(response={"metadata": metadata})
+            plan, revision, count = updated_checkpoint_task_plan(checkpoint, turn)
+            if end == "revise":
+                assert [step.status for step in plan.steps] == ["pending", "pending"]
+            elif end == "revise_blocked":
+                assert plan.steps[1].blocker_details == "revised"
+            else:
+                assert plan.steps[1].output_summary == "revised"
+            assert "task_plan.step_completed" not in metadata
+            assert "task_plan.step_blocked" not in metadata
+            assert revision.revision_id == "reset" and count == 2
+            return
         assert [
             item["plan_id"] for item in json.loads(metadata["task_plan.revisions"])
         ] == ["new-plan"]
         turn = project_turn_result_from_response(response={"metadata": metadata})
+        assert turn.task_plan_step_completed.output_summary == "fixed"
         plan, revision, count = updated_checkpoint_task_plan(checkpoint, turn)
-        assert plan.plan_id == "new-plan" and plan.steps[0].status == "completed"
-        assert plan.status == ("completed" if complete else "active")
+        assert plan.plan_id == "new-plan"
+        assert [step.status for step in plan.steps] == ["completed", "completed"]
+        assert plan.status == ("completed" if end == "complete" else "active")
         assert revision.plan_id == "new-plan" and count == 1
         assert (
             sessions.list_events("s-plan", event_type="task_plan.abandoned")[0][
@@ -1298,6 +1410,39 @@ def test_prepare_turn_injects_runtime_memory_context_for_in_process_bridge() -> 
     assert "prior_context_policy:" not in captured["system_prompt"]
     assert "scoped-agent@example.com" in gateway_captured["context"]
     assert "scoped-agent@example.com" in runner._pending_gateway_system_context
+
+
+def test_runtime_memory_spans_follow_gateway_prefix_and_clear_with_empty_memory():
+    bridge = DummyBridge()
+    bridge._runtime_system_prompt = lambda **_: "system"
+    bridge._prepare_runtime_system_prompt = lambda **_: "system"
+    bridge._collect_system_history_context = lambda **_: "prefix"
+    runner = SimpleNamespace(
+        memory_api=_DummyMemoryApi(
+            "record text",
+            meta={
+                "memory_context_spans": json.dumps(
+                    [{"record_id": "record-id", "start": 0, "end": 11}]
+                )
+            },
+        )
+    )
+    args = dict(
+        runner=runner,
+        session_id="session",
+        history=[],
+        message=Message(channel="console", target="user", body="recall"),
+    )
+    _, context = bridge._prepare_runtime_contexts(**args)
+    assert context == "prefix\n\nrecord text"
+    assert runner._pending_gateway_memory_spans == [
+        {"record_id": "record-id", "start": 8, "end": 19}
+    ]
+    runner.memory_api = None
+    bridge._collect_system_history_context = lambda **_: ""
+    _, context = bridge._prepare_runtime_contexts(**args)
+    assert context == runner._pending_gateway_system_context == ""
+    assert runner._pending_gateway_memory_spans == []
 
 
 def test_prepare_turn_adds_descriptive_prior_context_grounding_when_flagged() -> None:
@@ -3790,7 +3935,8 @@ def test_postprocess_turn_attaches_watch_outcome_metadata() -> None:
     assert response.metadata["watch_summary"] == "Deployment is unhealthy."
 
 
-def test_postprocess_turn_attaches_structured_action_output_metadata() -> None:
+@pytest.mark.parametrize("rejected", [False, True])
+def test_postprocess_turn_attaches_structured_action_output_metadata(rejected) -> None:
     bridge = DummyBridge()
     bridge._config = OpenMinionConfig()
     _csc_install_default_agent(bridge._config)
@@ -3798,6 +3944,13 @@ def test_postprocess_turn_attaches_structured_action_output_metadata() -> None:
     bridge._telemetryctl = None
     bridge._identity_metadata = dict
     runner = _DummyRunner({})
+    if rejected:
+        runner.session_api.append_event(
+            "s-finalization",
+            "task_plan.invalid_trailer",
+            {},
+            trace_id="trace-finalization",
+        )
     step_out = SimpleNamespace(
         message="## PLAN\n1. Compare tools.\n## TABLE\n...\n## UNCERTAINTIES\n...",
         status="done",
@@ -3879,8 +4032,12 @@ def test_postprocess_turn_attaches_structured_action_output_metadata() -> None:
     assert response.metadata["memory_consolidation.target_scope"] == "agent:agent-a"
     assert response.metadata["memory_consolidation.candidate_ids"] == '["cand-1"]'
     assert response.metadata["memory_consolidation.state_hash"] == "hash-123"
-    assert '"criterion_ids": ["criterion-table"]' in response.metadata["task_plan"]
-    assert '"revision_id": "revision-1"' in response.metadata["task_plan.revision"]
+    if rejected:
+        assert "task_plan" not in response.metadata
+        assert "task_plan.revision" not in response.metadata
+    else:
+        assert '"criterion_ids": ["criterion-table"]' in response.metadata["task_plan"]
+        assert '"revision_id": "revision-1"' in response.metadata["task_plan.revision"]
 
 
 def test_postprocess_turn_salvages_finalization_status_trailer_from_message() -> None:

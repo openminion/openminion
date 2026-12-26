@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from http import HTTPStatus
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -84,6 +87,7 @@ def _well_formed_body(decision: str = "allow_once") -> dict:
 @pytest.fixture
 def fake_runtime():
     runtime = MagicMock()
+    runtime.sessions = _FakeApprovalStore()
     runtime.runtime_manager.get_turn_handle.return_value.session_id = "s-1"
     runtime.runtime_manager.get_turn_handle.return_value.resolve_approval.return_value = True
     runtime.action_policy = MagicMock()
@@ -483,3 +487,293 @@ def test_non_typed_decision_rejected_no_inference(
     assert result["ok"] is False
     assert result["error"]["code"] == "INVALID_DECISION"
     fake_runtime.action_policy.create_grant_from_confirmation.assert_not_called()
+
+
+class _FakeApprovalStore:
+    def __init__(self, events: list[Any] | None = None) -> None:
+        self.events = list(events or [])
+        self.session = SimpleNamespace(id="s-1", owner_agent_id="openminion")
+        self.appended: list[dict[str, Any]] = []
+
+    def get_session(self, session_id: str) -> Any:
+        return self.session if session_id == self.session.id else None
+
+    def list_events(
+        self,
+        *,
+        session_id: str,
+        limit: int,
+        event_type_prefix: str | None = None,
+    ) -> list[Any]:
+        return self._matching_events(
+            after_id=0,
+            high_water_id=self.event_high_water(session_id=session_id),
+            limit=limit,
+            event_type_prefix=event_type_prefix,
+        )
+
+    def event_high_water(self, *, session_id: str) -> int:
+        return max((int(event.id) for event in self.events), default=0)
+
+    def list_events_after_id(
+        self,
+        *,
+        session_id: str,
+        after_id: int,
+        high_water_id: int,
+        limit: int,
+        event_type_prefix: str | None = None,
+    ) -> list[Any]:
+        return self._matching_events(
+            after_id=after_id,
+            high_water_id=high_water_id,
+            limit=limit,
+            event_type_prefix=event_type_prefix,
+        )
+
+    def get_event_by_canonical_id(self, canonical_event_id: str) -> Any:
+        return next(
+            (
+                event
+                for event in self.events
+                if event.canonical_event_id == canonical_event_id
+            ),
+            None,
+        )
+
+    def _matching_events(
+        self,
+        *,
+        after_id: int,
+        high_water_id: int,
+        limit: int,
+        event_type_prefix: str | None,
+    ) -> list[Any]:
+        prefix = str(event_type_prefix or "")
+        return [
+            event
+            for event in sorted(self.events, key=lambda item: item.id)
+            if after_id < event.id <= high_water_id
+            and (not prefix or event.event_type.startswith(prefix))
+        ][:limit]
+
+    def append_event(
+        self,
+        *,
+        session_id: str,
+        event_type: str,
+        payload: dict[str, Any],
+        canonical_event_id: str | None = None,
+    ) -> Any:
+        if canonical_event_id is not None:
+            existing = self.get_event_by_canonical_id(canonical_event_id)
+            if existing is not None:
+                return existing
+        self.appended.append(
+            {
+                "session_id": session_id,
+                "event_type": event_type,
+                "payload": dict(payload),
+                "canonical_event_id": canonical_event_id,
+            }
+        )
+        event = SimpleNamespace(
+            id=max((int(item.id) for item in self.events), default=0) + 1,
+            session_id=session_id,
+            event_type=event_type,
+            payload=dict(payload),
+            created_at=datetime.now(timezone.utc).isoformat(),
+            canonical_event_id=canonical_event_id,
+        )
+        self.events.append(event)
+        return event
+
+
+def _approval_event(
+    *,
+    approval_id: str,
+    phase: str,
+    expires_at: str | None = None,
+    trace_id: str = "t-1",
+    canonical: bool = True,
+) -> Any:
+    payload: dict[str, Any] = {
+        "phase": phase,
+        "approval_id": approval_id,
+        "session_id": "s-1",
+        "trace_id": trace_id,
+        "agent_id": "openminion",
+        "tool_name": "lookup_order",
+        "consent_preview": 'lookup_order({"order_id":"A-104"})',
+        "requested_at": "2026-11-30T12:00:00+00:00",
+    }
+    if phase == "requested":
+        payload["expires_at"] = expires_at or "2099-01-01T00:00:00+00:00"
+    else:
+        payload.update(
+            {
+                "decision": "allow_once",
+                "outcome": "applied",
+                "resolved_at": "2026-11-30T12:00:01+00:00",
+                "live": True,
+            }
+        )
+    return SimpleNamespace(
+        id=len(approval_id) * 10 + (1 if phase == "requested" else 2),
+        session_id="s-1",
+        event_type=f"approval.{phase}",
+        payload=payload,
+        created_at="2026-11-30T12:00:00+00:00",
+        canonical_event_id=f"approval:{approval_id}:{phase}" if canonical else None,
+    )
+
+
+def _approval_runtime(store: _FakeApprovalStore) -> SimpleNamespace:
+    return SimpleNamespace(
+        sessions=store,
+        runtime_manager=SimpleNamespace(get_turn_handle=lambda _trace_id: None),
+    )
+
+
+def test_pending_approvals_route_lists_unresolved_non_expired_requests():
+    store = _FakeApprovalStore(
+        [
+            _approval_event(approval_id="ap-live", phase="requested"),
+            _approval_event(
+                approval_id="ap-expired",
+                phase="requested",
+                expires_at="2020-01-01T00:00:00+00:00",
+            ),
+            _approval_event(approval_id="ap-done", phase="requested"),
+            _approval_event(approval_id="ap-done", phase="resolved"),
+        ]
+    )
+    runtime = _approval_runtime(store)
+
+    result = handle_request(
+        APIRouteContext(
+            config_path=None,
+            runtime=runtime,
+            runtime_bootstrap_error=None,
+            request_headers=None,
+            request_id="pending-approvals-route",
+        ),
+        method_name="GET",
+        path="/v1/approvals/pending",
+        body=None,
+        query="session_id=s-1",
+    )
+
+    assert result is not None
+    assert result.status == HTTPStatus.OK
+    assert result.payload["ok"] is True
+    assert result.payload["count"] == 1
+    assert result.payload["complete"] is True
+    row = result.payload["approvals"][0]
+    assert row["approval_id"] == "ap-live"
+    assert row["trace_id"] == "t-1"
+    assert row["agent_id"] == "openminion"
+    assert row["tool_name"] == "lookup_order"
+    assert row["consent_preview"] == 'lookup_order({"order_id":"A-104"})'
+    assert row["requested_at"] == "2026-11-30T12:00:00+00:00"
+    assert row["expires_at"] == "2099-01-01T00:00:00+00:00"
+    assert row["status"] == "pending"
+    assert row["expired"] is False
+    assert row["live"] is False
+
+
+def test_pending_approvals_route_filters_by_agent_and_requires_session():
+    store = _FakeApprovalStore(
+        [_approval_event(approval_id="ap-live", phase="requested")]
+    )
+    runtime = _approval_runtime(store)
+    ctx = APIRouteContext(
+        config_path=None,
+        runtime=runtime,
+        runtime_bootstrap_error=None,
+        request_headers=None,
+        request_id="pending-approvals-route",
+    )
+
+    filtered = handle_request(
+        ctx,
+        method_name="GET",
+        path="/v1/approvals/pending",
+        body=None,
+        query="session_id=s-1&agent_id=someone-else",
+    )
+    missing = handle_request(
+        ctx,
+        method_name="GET",
+        path="/v1/approvals/pending",
+        body=None,
+        query=None,
+    )
+    unknown = handle_request(
+        ctx,
+        method_name="GET",
+        path="/v1/approvals/pending",
+        body=None,
+        query="session_id=missing",
+    )
+
+    assert filtered is not None and filtered.payload["count"] == 0
+    assert missing is not None
+    assert missing.status == HTTPStatus.BAD_REQUEST
+    assert missing.payload["error"]["code"] == "invalid_request"
+    assert unknown is not None
+    assert unknown.status == HTTPStatus.NOT_FOUND
+    assert unknown.payload["error"]["code"] == "session_not_found"
+
+
+def test_durable_resolution_appends_resolved_event_without_live_handle(monkeypatch):
+    store = _FakeApprovalStore(
+        [_approval_event(approval_id="ap-durable", phase="requested")]
+    )
+    runtime = _approval_runtime(store)
+    monkeypatch.setattr(
+        "openminion.api.operations.approve_pending.resolve_runtime_manager",
+        lambda *, config_path, runtime: (runtime.runtime_manager, runtime, False),
+    )
+
+    result = process_approval_decision(
+        config_path=None,
+        runtime=runtime,
+        body={
+            "approval_id": "ap-durable",
+            "decision": "deny",
+            "trace_id": "t-1",
+            "session_id": "s-1",
+        },
+    )
+
+    assert result["ok"] is True
+    assert result["live"] is False
+    assert result["durable_only"] is True
+    assert result["outcome"] == "denied"
+    assert result["durable_recorded"] is True
+    assert len(store.appended) == 1
+    appended = store.appended[0]
+    assert appended["event_type"] == "approval.resolved"
+    assert appended["canonical_event_id"] == "approval:ap-durable:resolved"
+    assert appended["payload"]["live"] is False
+    assert appended["payload"]["outcome"] == "denied"
+    assert appended["payload"]["decision"] == "deny"
+
+
+def test_pending_approvals_route_is_registered():
+    store = _FakeApprovalStore(
+        [_approval_event(approval_id="ap-route", phase="requested")]
+    )
+    runtime = _approval_runtime(store)
+
+    status, payload = dispatch_request(
+        "GET",
+        "/v1/approvals/pending",
+        None,
+        query="session_id=s-1",
+        runtime=runtime,
+    )
+
+    assert status == HTTPStatus.OK
+    assert payload["approvals"][0]["approval_id"] == "ap-route"

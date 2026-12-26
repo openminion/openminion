@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
-from openminion.modules.tool.cli import app
+from openminion.modules.tool.cli import app, main
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool.registry import ToolRegistry, ToolSpec
 from openminion.modules.tool.contracts.schemas import SysInfoArgs
@@ -56,6 +60,74 @@ def _build_test_registry(_policy):
     registry = ToolRegistry()
     registry.add(ToolSpec("sys.info", SysInfoArgs, "READ_ONLY", lambda _args, _ctx: {}))
     return registry, []
+
+
+@pytest.mark.parametrize("tool, expected_code", [("sys.info", 0), ("blocked.info", 1)])
+def test_main_preserves_policy_result_exit_code(
+    monkeypatch, tmp_path, capsys, tool, expected_code
+):
+    def build_registry(policy):
+        registry, statuses = _build_test_registry(policy)
+        registry.add(
+            ToolSpec("blocked.info", SysInfoArgs, "READ_ONLY", lambda _args, _ctx: {})
+        )
+        return registry, statuses
+
+    monkeypatch.setattr("openminion.modules.tool.cli._build_registry", build_registry)
+    result = main(
+        [
+            "call",
+            json.dumps({"tool": tool, "args": {}}),
+            "--policy",
+            str(_policy_file(tmp_path)),
+        ]
+    )
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is (expected_code == 0)
+    if expected_code:
+        assert payload["error"]["code"] == "POLICY_DENIED"
+    assert result == expected_code
+
+
+@pytest.mark.parametrize("outside_workspace", [False, True])
+def test_module_exit_matches_file_policy_result(tmp_path, outside_workspace):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    source = (tmp_path if outside_workspace else workspace) / "input.txt"
+    source.write_text("file contents")
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "openminion.modules.tool",
+            "call",
+            json.dumps({"tool": "file.read", "args": {"path": str(source)}}),
+            "--policy",
+            str(_policy_file(tmp_path)),
+            "--workspace",
+            str(workspace),
+        ],
+        env={
+            "PATH": os.defpath,
+            "HOME": str(tmp_path),
+            "OPENMINION_HOME": str(tmp_path),
+            "OPENMINION_DATA_ROOT": str(tmp_path / ".openminion"),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src"),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+    payload = json.loads(result.stdout)
+    assert payload["ok"] is not outside_workspace
+    if outside_workspace:
+        assert payload["error"]["code"] == "POLICY_DENIED"
+        assert "file contents" not in result.stdout
+    assert result.returncode == int(outside_workspace)
 
 
 def test_call_returns_json_envelope_when_run_root_creation_fails(monkeypatch, tmp_path):

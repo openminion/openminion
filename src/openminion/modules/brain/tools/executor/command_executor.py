@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Literal, Protocol, cast
 
 from ...diagnostics.events import CanonicalEventLogger
 from ...constants import (
@@ -79,7 +79,7 @@ class CommandExecutor(Protocol):
         action_result: ActionResult,
         force_replan: bool = False,
         logger: CanonicalEventLogger | None = None,
-    ) -> None: ...
+    ) -> Literal["missing_plan"] | None: ...
 
 
 @dataclass(slots=True)
@@ -169,12 +169,15 @@ class RunnerCommandExecutor:
         action_result: ActionResult,
         force_replan: bool = False,
         logger: CanonicalEventLogger | None = None,
-    ) -> None:
-        self.runner._advance_after_action(
-            state=state,
-            action_result=action_result,
-            force_replan=force_replan,
-            logger=logger,
+    ) -> Literal["missing_plan"] | None:
+        return cast(
+            Literal["missing_plan"] | None,
+            self.runner._advance_after_action(
+                state=state,
+                action_result=action_result,
+                force_replan=force_replan,
+                logger=logger,
+            ),
         )
 
     def prepare_tool_dispatch(

@@ -498,6 +498,18 @@ def test_local_debug_provider_uses_configured_roots(monkeypatch) -> None:
         )
 
 
+def test_debug_module_selects_module_with_name_option() -> None:
+    parser = build_parser()
+
+    args = parser.parse_args(["debug", "module", "--name", "openminion-brain"])
+
+    assert args.debug_command == "module"
+    assert args.module_name == "openminion-brain"
+    with pytest.raises(SystemExit) as excinfo:
+        parser.parse_args(["debug", "module", "openminion-brain"])
+    assert excinfo.value.code == 2
+
+
 def test_debug_module_errors_write_to_stderr(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
         debug_command,

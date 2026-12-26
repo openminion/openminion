@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from tests.e2e import dependent_reads
 from tests.e2e.cli.focus.harness import FocusProbe, FocusScenario, PtySession
 from tests.e2e.cli.focus.harness.assertions import visible_text
 from tests.e2e.cli.focus.harness.artifacts import artifact_root, write_transcript
@@ -71,6 +72,53 @@ def test_focus_pty_launches_and_handles_help(
         focus_probe.wait_ready(session)
         transcript = focus_probe.run_slash(session, "/help", marker="/exit")
         write_transcript(artifact_root(tmp_path), "local-help", transcript)
+
+
+@pytest.fixture
+def read_probe(tmp_path, python_bin, openminion_root, framework_root) -> FocusProbe:
+    return FocusProbe(
+        python_bin=python_bin,
+        openminion_root=openminion_root,
+        framework_root=framework_root,
+        data_root=tmp_path / "data",
+        config_path=dependent_reads.configure(tmp_path),
+        agent_id="agent:default",
+        workdir=tmp_path / "workspace",
+        session_id="dependent-reads",
+        entrypoint_module=dependent_reads.__name__,
+        allow_unsandboxed_exec=False,
+    )
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["success", "missing"])
+def test_focus_pty_dependent_reads(
+    read_probe: FocusProbe, tmp_path, missing: bool
+) -> None:
+    if missing:
+        (read_probe.workdir / "a.txt").unlink()
+    scenario = FocusScenario("dependent-reads", dependent_reads.PROMPT, timeout=30)
+    with read_probe.session() as session:
+        read_probe.wait_ready(session)
+        transcript = read_probe.run_turn(session, scenario)
+    expected = dependent_reads.FAILURE if missing else dependent_reads.SUCCESS
+    assert expected in transcript
+    if missing:
+        assert dependent_reads.SUCCESS not in transcript
+    dependent_reads.assert_reads(tmp_path, missing=missing)
+
+
+def test_focus_pty_read_inventory(read_probe: FocusProbe, tmp_path) -> None:
+    with read_probe.session() as session:
+        read_probe.wait_ready(session)
+        inventory = read_probe.run_slash(session, "/tools", marker="file.read")
+    tools = visible_text(inventory)
+    assert re.search(r"file\.read\s+│ enabled", tools)
+    assert set(re.findall(r"graph\.\w+", tools)) == {
+        "graph.neighborhood",
+        "graph.query",
+        "graph.refresh",
+    }
+    assert not (tmp_path / "observations.jsonl").read_text()
 
 
 def test_focus_pty_shows_observation_only_learning_handoff(
@@ -442,13 +490,13 @@ def test_focus_pty_renders_durable_token_report(
             "/tokens",
             marker="Token usage",
         )
-        assert "No model calls in this session yet." in transcript
+        assert "No recorded model events in this session yet." in transcript
         history = focus_probe.run_slash(
             session,
             "/tokens recent 3",
             marker="Token history",
         )
-        assert "No model calls in the newest" in history
+        assert "No recorded model events in the newest" in history
         telemetry = focus_probe.run_slash(
             session,
             "/telemetry",
@@ -503,9 +551,9 @@ def test_focus_pty_inspects_telemetry_after_a_turn(
 
     assert "agent.invocation.completed" in events
     assert "status: completed" in telemetry
-    assert "No model calls in this session yet." not in tokens
-    assert "Calls:" in tokens
-    assert "sessions with model calls" in history
+    assert "No recorded model events in this session yet." not in tokens
+    assert "Model events:" in tokens
+    assert "sessions with model events" in history
     write_transcript(
         artifact_root(tmp_path),
         "local-telemetry-post-turn",

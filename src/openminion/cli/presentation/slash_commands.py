@@ -37,6 +37,11 @@ SLASH_COMMANDS: tuple[SlashCommandMetadata, ...] = (
         "/sessions", "List sessions", ("/sessions", "/session"), aliases=("/session",)
     ),
     SlashCommandMetadata(
+        "/timeline",
+        "Show a compact timeline for a session",
+        ("/timeline", "/timeline <session-id>"),
+    ),
+    SlashCommandMetadata(
         "/room",
         "Create or open a collaboration room",
         ("/room", "/room create", "/room open"),
@@ -170,12 +175,14 @@ SLASH_COMMANDS: tuple[SlashCommandMetadata, ...] = (
     ),
     SlashCommandMetadata(
         "/goal",
-        "Create, bind, inspect, or run a session goal",
+        "Manage session goals. Bare run starts at zero turns. Simulations change saved state.",
         (
             "/goal [list|all|status|inspect|evidence|pause|resume|stop|clear]",
             "/goal create <description> [--id <goal-id>]",
             "/goal bind|show|abort|verify <goal-id>",
-            "/goal run <goal-id> [--replay outcome:reason,...]",
+            "/goal run <goal-id>",
+            "/goal run <goal-id> --replay outcome:reason,... (simulation)",
+            "/goal run <goal-id> --live outcome:reason,... (scripted simulation)",
         ),
     ),
     SlashCommandMetadata(

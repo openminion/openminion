@@ -225,6 +225,7 @@ class TestCLIReadCommands(unittest.TestCase):
                 "gc",
                 "provenance",
                 "forget",
+                "consolidate",
                 "review",
                 "storage",
                 "trace",

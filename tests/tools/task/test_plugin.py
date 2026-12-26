@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -408,6 +410,35 @@ def test_schedule_persists_agent_and_retains_user_task_jobs(
     assert "check_command" not in every["scheduler"]
     assert "daemon" in every["scheduler_note"].lower()
     assert "openminion daemon start" not in every["scheduler_note"]
+
+
+def test_schedule_reports_paused_dispatch_even_when_daemon_is_ready(
+    tmp_path: Path,
+) -> None:
+    manager = TaskManager.from_cron_repository(
+        create_sqlite_cron_repository(db_path=tmp_path / "tasks.db")
+    )
+    control = manager.scheduler_control_status()
+    manager.pause_scheduler(
+        reason="maintenance",
+        expected_updated_at=control["updated_at"],
+        actor="operator",
+    )
+    ctx = _ctx(tmp_path, agent_id="agent-a")
+    ctx.task_manager = manager
+    ctx.scheduler_readiness = lambda: {"state": "ready", "hosted_by": "daemon"}
+
+    result = _h_task_schedule(
+        {
+            "instruction": "check status",
+            "schedule": {"kind": "every", "every_ms": 60_000},
+        },
+        ctx,
+    )
+
+    assert result["ok"] is True
+    assert result["scheduler"]["state"] == "ready"
+    assert "dispatch is paused" in result["scheduler_note"].lower()
 
 
 def test_generic_tool_context_uses_canonical_task_database(
@@ -1706,6 +1737,47 @@ def _watch_args(**overrides: object) -> dict[str, object]:
     }
     base.update(overrides)
     return base
+
+
+@pytest.mark.parametrize(
+    ("handler", "args"),
+    [
+        (_h_task_watch, _watch_args()),
+        (_h_task_consolidate_memory, {"interval_hours": 12}),
+    ],
+)
+@pytest.mark.parametrize("paused", [False, True])
+@pytest.mark.parametrize("scheduler_state", ["ready", "unknown"])
+def test_background_task_confirmation_reflects_scheduler_state(
+    tmp_path: Path,
+    handler: Callable[[dict[str, Any], RuntimeContext], dict[str, Any]],
+    args: dict[str, Any],
+    paused: bool,
+    scheduler_state: str,
+) -> None:
+    manager = TaskManager.from_cron_repository(
+        create_sqlite_cron_repository(db_path=tmp_path / "tasks.db")
+    )
+    if paused:
+        control = manager.scheduler_control_status()
+        manager.pause_scheduler(
+            reason="maintenance",
+            expected_updated_at=control["updated_at"],
+            actor="operator",
+        )
+    ctx = _ctx(tmp_path, agent_id="agent-a")
+    ctx.task_manager = manager
+    ctx.scheduler_readiness = lambda: {
+        "state": scheduler_state,
+        "hosted_by": "daemon",
+    }
+
+    result = handler(args, ctx)
+
+    assert ("dispatch is paused" in result["scheduler_note"].lower()) is paused
+    assert ("openminion daemon start" in result["scheduler_note"]) is (
+        scheduler_state != "ready" and not paused
+    )
 
 
 def test_task_watch_blocks_when_policy_suggest_and_goal_origin_watch(

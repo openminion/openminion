@@ -4,6 +4,8 @@ import asyncio
 from contextvars import copy_context
 import json
 import logging
+import multiprocessing
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -37,7 +39,10 @@ from openminion.modules.llm.schemas import (
     ToolCall,
     ToolSpec,
 )
-from openminion.modules.llm.transcript import validate_tool_transcript
+from openminion.modules.llm.transcript import (
+    ToolTranscriptError,
+    validate_tool_transcript,
+)
 from openminion.modules.runtime.sync import _turn_cancellations, _turn_deadline
 from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 from openminion.modules.storage.backends.postgres import RecordStorePostgres
@@ -381,6 +386,172 @@ def _loop_state_obj(
     )
 
 
+def _run_dependent_reads(state, session_api, execute) -> None:
+    ctx = SimpleNamespace(
+        state=state,
+        session_api=session_api,
+        provider_retry_max_attempts=1,
+        emit_status=lambda **_: None,
+        apply_turn_steering=lambda messages: messages,
+        execute_command=execute,
+    )
+    calls = [
+        ToolCall(
+            id="Y", name="file.read", arguments={"path": "b.txt"}, depends_on=["X"]
+        ),
+        ToolCall(id="X", name="file.read", arguments={"path": "a.txt"}),
+    ]
+    run_adaptive_tool_loop(
+        ctx,
+        profile=_adaptive_profile("file.read"),
+        runtime=_SingleBatchRuntime(calls),
+        model="fake-model",
+        initial_messages=[Message(role="user", content="Read a then b")],
+        tool_specs=_tool_specs("file.read"),
+    )
+
+
+@pytest.mark.parametrize(
+    "pre_debited, stop_after_x", [(False, False), (True, False), (True, True)]
+)
+def test_interrupted_dependent_preserves_completed_prerequisite(
+    tmp_path: Path, pre_debited: bool, stop_after_x: bool
+) -> None:
+    db_path = tmp_path / "interrupted-graph.db"
+    store = SQLiteSessionStore(db_path)
+    session_id = store.create_session(
+        initial_agent_id="agent.main", profile_version="pv1"
+    )
+    invoked = []
+    cancelled = False
+    state = _loop_state_obj(
+        session_id, trace_id="turn-graph", research_invocation_id="inv-graph"
+    )
+
+    def execute(*, command, include_reflect):
+        nonlocal cancelled
+        invoked.append(command.command_id)
+        if command.command_id == "Y":
+            assert state.budgets_remaining.tool_calls == 5
+            raise asyncio.CancelledError
+        if pre_debited:
+            state.budgets_remaining.tool_calls -= 1
+        cancelled = stop_after_x
+        return CommandExecutionOutcome(
+            approved_command=command,
+            action_result=_result(command.command_id, success=True),
+            tool_budget_debited=pre_debited,
+        )
+
+    token = _turn_cancellations.set((SimpleNamespace(is_set=lambda: cancelled),))
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            _run_dependent_reads(state, SessctlAdapter(store), execute)
+    finally:
+        _turn_cancellations.reset(token)
+        store.close()
+
+    assert invoked == (["X"] if stop_after_x else ["X", "Y"])
+    assert state.budgets_remaining.tool_calls == 5
+    snapshot = state.module_state["adaptive_loop"]
+    assert snapshot["budgets_consumed"]["tool_calls"] == 1
+    history = snapshot["tool_call_history"]
+    assert [item["tool_name"] for item in history] == ["file.read"]
+    assert [item["call_id"] for item in snapshot["tool_results"]] == ["X"]
+    reopened = SessctlAdapter(db_path)
+    try:
+        messages = replay_tool_messages(reopened, session_id)
+        assert len(reopened.get_tool_transcript(session_id)["events"]) == 4
+    finally:
+        reopened.store.close()
+    assert [call.id for call in messages[0].tool_calls] == ["Y", "X"]
+    assert [(m.tool_call_id, m.tool_status) for m in messages[1:]] == [
+        ("X", "success"),
+        ("Y", "blocked"),
+    ]
+    assert messages[2].tool_error["code"] == "TURN_INTERRUPTED"
+
+
+def _interrupt_read_batch(db_path: Path, session_id: str, stop: str) -> None:
+    class StopAfterReceipt(SessctlAdapter):
+        def append_event(self, session_id, type, payload, **kwargs):
+            event_id = super().append_event(session_id, type, payload, **kwargs)
+            if type in {"tool.call.completed", "tool.call.blocked"}:
+                os._exit(72)
+            return event_id
+
+    def execute(*, command, include_reflect):
+        with db_path.with_suffix(".calls").open("a") as witness:
+            print(command.command_id, os.getpid(), file=witness)
+        if stop == "before_receipt":
+            os._exit(71)
+        return CommandExecutionOutcome(
+            approved_command=command,
+            action_result=_result(command.command_id, success=stop == "success"),
+        )
+
+    state = _loop_state_obj(
+        session_id, trace_id="turn-graph", research_invocation_id="inv-graph"
+    )
+    _run_dependent_reads(state, StopAfterReceipt(db_path), execute)
+
+
+@pytest.mark.parametrize("stop", ["before_receipt", "success", "failure"])
+def test_transcript_after_process_exit(
+    tmp_path: Path, stop: str, record_property
+) -> None:
+    db_path = tmp_path / "turn.db"
+    store = SQLiteSessionStore(db_path)
+    session_id = store.create_session(initial_agent_id="agent.main")
+    store.close()
+    ctx = multiprocessing.get_context("spawn")
+    args = (db_path, session_id, stop)
+    writer = ctx.Process(target=_interrupt_read_batch, args=args)
+    reader = ctx.Process(target=_replay_interrupted_reads, args=args)
+    for child, code in [(writer, 71 if stop == "before_receipt" else 72), (reader, 0)]:
+        child.start()
+        child.join(timeout=30)
+        if child.is_alive():
+            child.kill()
+            child.join(timeout=10)
+        assert child.exitcode == code
+    record_property("writer_pid", writer.pid)
+    record_property("reader_pid", reader.pid)
+    assert db_path.with_suffix(".calls").read_text().splitlines() == [
+        f"X {writer.pid}",
+        f"replay {reader.pid}",
+    ]
+
+
+def _replay_interrupted_reads(db_path: Path, session_id: str, stop: str) -> None:
+    reopened = SessctlAdapter(db_path)
+    try:
+        events = reopened.get_tool_transcript(session_id)["events"]
+        messages = replay_tool_messages(reopened, session_id)
+    finally:
+        reopened.store.close()
+    with db_path.with_suffix(".calls").open("a") as witness:
+        print("replay", os.getpid(), file=witness)
+    assert [call.id for call in messages[0].tool_calls] == ["Y", "X"]
+    assert messages[0].tool_calls[0].depends_on == ["X"]
+    if stop == "before_receipt":
+        assert len(events) == 2
+        assert len(messages) == 1
+    else:
+        _, request, receipt = events
+        assert receipt["parent_event_id"] == request["event_id"]
+        assert messages[1].tool_call_id == "X"
+        if stop == "success":
+            assert messages[1].tool_status == "success"
+            assert messages[1].tool_output["outputs"] == {"value": "X"}
+        else:
+            assert messages[1].tool_status == "error"
+            assert messages[1].tool_error["code"] == "FIXTURE_FAILURE"
+    with pytest.raises(ToolTranscriptError) as exc:
+        validate_tool_transcript(LLMRequest(messages=messages))
+    assert exc.value.reason_code == "missing_result"
+
+
 def test_run_adaptive_tool_loop_preserves_failure_and_snapshot_on_recovery_errors(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -608,6 +779,7 @@ def test_run_adaptive_tool_loop_preserves_failure_and_snapshot_on_recovery_error
 class _BridgeHarness(BrainBridgeTurnMixin):
     def __init__(self, runner: Any) -> None:
         self._runner = runner
+        self._runtime_handle = None
         self._telemetryctl = object()
         self._identity_agent_id = "agent.bridge"
         self._logger = logging.getLogger("openminion.test.bridge")

@@ -686,6 +686,57 @@ def test_agent_run_serializes_truncation_facts_into_outbound_provider_request(
         nonlocal sent_call
         assert request.url.host == "truncation-probe.invalid"
         payload = json.loads(request.read())
+        tool_choice = payload.get("tool_choice")
+        forced_name = (
+            tool_choice.get("function", {}).get("name")
+            if isinstance(tool_choice, dict)
+            else ""
+        )
+        submit_tool = next(
+            (
+                spec
+                for spec in payload.get("tools", [])
+                if spec.get("function", {}).get("name") == "submit_output"
+            ),
+            None,
+        )
+        if forced_name == "submit_output" and submit_tool is not None:
+            schema = submit_tool["function"].get("parameters", {})
+            title = schema.get("title")
+            if title in {"ClosureJudgment", "FinalizationStatus"}:
+                arguments = (
+                    {"satisfied": True, "next_action": "close"}
+                    if title == "ClosureJudgment"
+                    else {"status": "final_answer", "reasoning": "answered"}
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "probe-submit",
+                        "object": "chat.completion",
+                        "model": "local",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": None,
+                                    "tool_calls": [
+                                        {
+                                            "id": "call-submit",
+                                            "type": "function",
+                                            "function": {
+                                                "name": "submit_output",
+                                                "arguments": json.dumps(arguments),
+                                            },
+                                        }
+                                    ],
+                                },
+                                "finish_reason": "tool_calls",
+                            }
+                        ],
+                    },
+                )
         names = {
             spec["function"]["name"]
             for spec in payload.get("tools", [])

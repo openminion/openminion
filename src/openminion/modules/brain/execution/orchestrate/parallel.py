@@ -1,3 +1,5 @@
+from collections import deque
+from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
@@ -12,15 +14,22 @@ from openminion.modules.brain.execution.public_taxonomy import (
     public_mode_name_for_mode_name,
 )
 from openminion.modules.brain.schemas import BudgetCounters
+from ..loop_contracts import ExecutionContext
 from ..child_tasks import (
+    CancellationPolicy,
     ChildTaskResult,
     ExecutionStrategy,
     FailureAction,
     FailurePolicy,
+    ProgressMonitor,
     SubtaskExecutor,
     SubtaskResult,
     SubtaskSpec,
 )
+
+
+class InvalidChildResult(ValueError):
+    """An identity mismatch is not a retryable child failure."""
 
 
 class CyclicDependencyError(ValueError):
@@ -249,13 +258,13 @@ class ParallelExecutionStrategy(ExecutionStrategy):
     def execute(
         self,
         *,
-        ctx,
+        ctx: ExecutionContext,
         subtasks: list[SubtaskSpec],
         budgets: list[BudgetCounters],
-        run_subtask,
+        run_subtask: SubtaskExecutor,
         failure_policy: FailurePolicy,
-        progress_monitor,
-        cancellation_policy,
+        progress_monitor: ProgressMonitor,
+        cancellation_policy: CancellationPolicy,
     ) -> list[ChildTaskResult]:
         del progress_monitor
         if len(subtasks) != len(budgets):
@@ -271,23 +280,15 @@ class ParallelExecutionStrategy(ExecutionStrategy):
         results: dict[str, ChildTaskResult] = {}
         groups = self._analyzer.analyze(subtasks)
         total = len(subtasks)
-        abort = False
 
-        for group in groups:
-            if abort:
-                break
-            if cancellation_policy.should_cancel(
+        def should_cancel() -> bool:
+            return cancellation_policy.should_cancel(
                 ctx=ctx,
                 results=list(results.values()),
                 attempts=len(results) + 1,
-            ):
-                for subtask in group.subtasks:
-                    results[subtask.subtask_id] = _error_child_result(
-                        subtask=subtask,
-                        error="Cancelled before parallel execution.",
-                    )
-                break
+            )
 
+        for group in groups:
             group_subtasks = list(group.subtasks)
             workers = self._concurrency_policy.max_workers(len(group_subtasks))
             safe = all(
@@ -297,6 +298,7 @@ class ParallelExecutionStrategy(ExecutionStrategy):
             if workers <= 1 or len(group_subtasks) <= 1 or not safe:
                 abort = self._run_sequential_group(
                     group_subtasks=group_subtasks,
+                    should_cancel=should_cancel,
                     budget_by_id=budget_by_id,
                     index_by_id=index_by_id,
                     total=total,
@@ -304,18 +306,20 @@ class ParallelExecutionStrategy(ExecutionStrategy):
                     failure_policy=failure_policy,
                     results=results,
                 )
-                continue
-
-            abort = self._run_parallel_group(
-                group_subtasks=group_subtasks,
-                workers=workers,
-                budget_by_id=budget_by_id,
-                index_by_id=index_by_id,
-                total=total,
-                run_subtask=run_subtask,
-                failure_policy=failure_policy,
-                results=results,
-            )
+            else:
+                abort = self._run_parallel_group(
+                    group_subtasks=group_subtasks,
+                    workers=workers,
+                    should_cancel=should_cancel,
+                    budget_by_id=budget_by_id,
+                    index_by_id=index_by_id,
+                    total=total,
+                    run_subtask=run_subtask,
+                    failure_policy=failure_policy,
+                    results=results,
+                )
+            if abort:
+                break
 
         return self._result_merger.merge(results=results, original_order=original_order)
 
@@ -323,6 +327,7 @@ class ParallelExecutionStrategy(ExecutionStrategy):
         self,
         *,
         group_subtasks: list[SubtaskSpec],
+        should_cancel: Callable[[], bool],
         budget_by_id: dict[str, BudgetCounters],
         index_by_id: dict[str, int],
         total: int,
@@ -331,6 +336,11 @@ class ParallelExecutionStrategy(ExecutionStrategy):
         results: dict[str, ChildTaskResult],
     ) -> bool:
         for subtask in group_subtasks:
+            if should_cancel():
+                results[subtask.subtask_id] = ChildTaskResult.cancelled(
+                    subtask, "Cancelled before execution."
+                )
+                return True
             result = run_subtask(
                 subtask,
                 budget_by_id[subtask.subtask_id],
@@ -339,6 +349,8 @@ class ParallelExecutionStrategy(ExecutionStrategy):
                 list(results.values()),
             )
             results[subtask.subtask_id] = result
+            if result.result.status == "cancelled":
+                return True
             if result.result.status == "failed":
                 action = failure_policy.on_failure(subtask=subtask, result=result)
                 if action == FailureAction.ABORT:
@@ -350,6 +362,7 @@ class ParallelExecutionStrategy(ExecutionStrategy):
         *,
         group_subtasks: list[SubtaskSpec],
         workers: int,
+        should_cancel: Callable[[], bool],
         budget_by_id: dict[str, BudgetCounters],
         index_by_id: dict[str, int],
         total: int,
@@ -359,47 +372,49 @@ class ParallelExecutionStrategy(ExecutionStrategy):
     ) -> bool:
         with ThreadPoolExecutor(max_workers=workers) as executor:
             pending: dict[Future[ChildTaskResult], SubtaskSpec] = {}
-            for subtask in group_subtasks:
-                future = executor.submit(
-                    run_subtask,
-                    subtask,
-                    budget_by_id[subtask.subtask_id],
-                    index_by_id[subtask.subtask_id],
-                    total,
-                    list(results.values()),
-                )
-                pending[future] = subtask
-
-            abort = False
-            while pending:
-                done, _ = wait(set(pending.keys()), return_when=FIRST_COMPLETED)
+            queued = deque(group_subtasks)
+            completed = list(results.values())
+            stop_reason = ""
+            while True:
+                while queued and not stop_reason and len(pending) < workers:
+                    if should_cancel():
+                        stop_reason = "Cancelled before parallel execution."
+                        break
+                    subtask = queued.popleft()
+                    future = executor.submit(
+                        run_subtask,
+                        subtask,
+                        budget_by_id[subtask.subtask_id],
+                        index_by_id[subtask.subtask_id],
+                        total,
+                        list(completed),
+                    )
+                    pending[future] = subtask
+                if not pending:
+                    break
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     subtask = pending.pop(future)
                     try:
                         result = future.result()
+                    except InvalidChildResult:
+                        raise
                     except Exception as exc:  # pragma: no cover - defensive
                         result = _error_child_result(subtask=subtask, error=str(exc))
                     results[subtask.subtask_id] = result
-                    if result.result.status != "failed":
-                        continue
-                    action = failure_policy.on_failure(subtask=subtask, result=result)
-                    if action == FailureAction.ABORT:
-                        abort = True
-                        for pending_future, pending_subtask in list(pending.items()):
-                            if pending_future.cancel():
-                                results[pending_subtask.subtask_id] = (
-                                    _error_child_result(
-                                        subtask=pending_subtask,
-                                        error=(
-                                            "Cancelled after sibling parallel failure."
-                                        ),
-                                    )
-                                )
-                                pending.pop(pending_future)
-                        break
-                if abort and not pending:
-                    break
-        return abort
+                    if result.result.status == "cancelled":
+                        stop_reason = "Cancelled after sibling cancellation."
+                    elif result.result.status == "failed":
+                        action = failure_policy.on_failure(
+                            subtask=subtask, result=result
+                        )
+                        if action == FailureAction.ABORT:
+                            stop_reason = "Cancelled after sibling parallel failure."
+            for subtask in queued:
+                results[subtask.subtask_id] = ChildTaskResult.cancelled(
+                    subtask, stop_reason
+                )
+        return bool(stop_reason)
 
 
 __all__ = [

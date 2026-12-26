@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -16,6 +16,7 @@ from openminion.modules.brain.constants import (
     STATE_KEY_MODULE_STATE,
 )
 from openminion.modules.brain.loop.constants import WORKFLOW_OBSERVATION_ENABLED_KEY
+from openminion.modules.task.plan import TaskPlan
 from openminion.modules.brain.execution.closure import final_close_message
 from openminion.modules.brain.execution.loop_contracts import (
     ExecutionContext,
@@ -58,13 +59,11 @@ from openminion.modules.brain.loop.tools import (
 )
 from ..services import runner_from_context
 
-from .context import (
-    _adaptive_loop_metadata,
-    _sync_adaptive_intent_tracking,
-)
+from .context import _adaptive_loop_metadata, _sync_adaptive_intent_tracking
 from .events import (
     _postprocess_adaptive_response_trailers,
-    _stage_task_plan_events,
+    _reconcile_successful_task_plan,
+    _stage_task_plan_outputs,
 )
 from .termination import (
     _append_partial_success,
@@ -76,9 +75,7 @@ from .termination import (
 from . import modes as _adaptive_modes  # noqa: E402
 
 adaptive_modes: Any = _adaptive_modes
-from .tool_scope import (  # noqa: E402
-    _public_act_tag,
-)
+from .tool_scope import _public_act_tag  # noqa: E402
 from ..tools.iteration.helpers import (  # noqa: E402
     _requires_typed_finalization_contract,
 )
@@ -87,21 +84,8 @@ from ..tools.evidence import (  # noqa: E402
     successful_substantive_tool_names,
 )
 from ..tools.plan_control import (  # noqa: E402
-    complete_active_plan_if_ready,
     unresolved_active_plan_step_ids,
 )
-
-
-def _reconcile_successful_task_plan(
-    ctx: ExecutionContext,
-    loop_outcome: AdaptiveToolLoopOutcome,
-    telemetry_payload: dict[str, Any],
-) -> None:
-    if not isinstance(loop_outcome.task_plan_completed, dict):
-        completed_plan = complete_active_plan_if_ready(ctx)
-        if completed_plan is not None:
-            telemetry_payload["task_plan.completed"] = completed_plan
-    _stage_task_plan_events(ctx, loop_outcome)
 
 
 def _finalization_contract_missing_result(
@@ -118,6 +102,71 @@ def _finalization_contract_missing_result(
             "act_finalization_contract_missing",
         ),
     )
+
+
+@dataclass(frozen=True)
+class _ClosureFailure:
+    code: str
+    error_type: str
+
+
+def _mark_closure_unverified(
+    action: ActionResult,
+    failure: _ClosureFailure,
+) -> ActionResult:
+    outputs = dict(action.outputs or {})
+    outputs["closure.verdict"] = "unverified"
+    error = action.error
+    if error is not None:
+        details = dict(error.details or {})
+        details["closure_reason_code"] = failure.code
+        details["closure_error_type"] = failure.error_type
+        error = error.model_copy(update={"details": details})
+    return action.model_copy(
+        update={"outputs": outputs, "error": error},
+        deep=True,
+    )
+
+
+def _closure_unverified_result(
+    ctx: ExecutionContext,
+    *,
+    failure: _ClosureFailure,
+) -> ExecutionResult:
+    message = (
+        f"{_public_act_tag()} closure judgment unavailable; turn marked unverified "
+        "and stopped. Inspect the closure judge before retrying; earlier tool side "
+        "effects may exist."
+    )
+    action = _mark_closure_unverified(
+        _build_error_result(message, "act_closure_unverified"),
+        failure,
+    )
+    return ExecutionResult(
+        status=BRAIN_STATE_ERROR,
+        working_state=ctx.state,
+        message=message,
+        action_result=action,
+    )
+
+
+def _evaluate_closure_or_unverified(
+    ctx: ExecutionContext,
+    *,
+    action_result: ActionResult,
+    completion_reason: str,
+) -> tuple[Any, str] | _ClosureFailure:
+    try:
+        judgment = ctx.evaluate_turn_closure(
+            action_result=action_result,
+            completion_reason=completion_reason,
+        )
+        return judgment, ctx.apply_closure_judgment(judgment=judgment)
+    except Exception as exc:  # noqa: BLE001
+        return _ClosureFailure(
+            code="closure_judge_exception",
+            error_type=type(exc).__name__,
+        )
 
 
 def _closure_final_answer(judgment: Any, disposition: str) -> str:
@@ -178,6 +227,7 @@ def _record_workflow_observation(
 def _finalize_closed_observation(
     ctx: ExecutionContext,
     loop_outcome: AdaptiveToolLoopOutcome,
+    staged_plan: tuple[bool, TaskPlan | None],
     disposition: str,
     closure_final_answer: str,
     final_text: str,
@@ -188,6 +238,9 @@ def _finalize_closed_observation(
         final_text = closure_final_answer
         final_action.summary = final_text
     if disposition == BRAIN_DISPOSITION_CLOSE:
+        _reconcile_successful_task_plan(
+            ctx, loop_outcome, telemetry_payload, staged_plan
+        )
         _record_workflow_observation(
             ctx,
             loop_outcome=loop_outcome,
@@ -276,15 +329,14 @@ class ActLoopFinalizationMixin:
                 details={"reason_code": code},
             ),
         )
-        try:
-            judgment = ctx.evaluate_turn_closure(
-                action_result=blocked_action,
-                completion_reason=code,
-            )
-            disposition = ctx.apply_closure_judgment(judgment=judgment)
-        except Exception:  # noqa: BLE001
-            judgment = None
-            disposition = ""
+        closure = _evaluate_closure_or_unverified(
+            ctx,
+            action_result=blocked_action,
+            completion_reason=code,
+        )
+        if isinstance(closure, _ClosureFailure):
+            return None, _mark_closure_unverified(blocked_action, closure)
+        judgment, disposition = closure
         if (
             judgment is None
             or disposition != BRAIN_DISPOSITION_CLOSE
@@ -371,17 +423,12 @@ class ActLoopFinalizationMixin:
             loop_state=loop_outcome.state,
         )
         completed_ids, remaining_ids = _sync_adaptive_intent_tracking(
-            ctx=ctx,
-            loop_state=loop_outcome.state,
+            ctx=ctx, loop_state=loop_outcome.state
         )
         telemetry_payload = loop_outcome.telemetry_payload()
-        telemetry_payload.update(
-            {
-                "completed_intent_ids": list(completed_ids),
-                "remaining_intent_ids": list(remaining_ids),
-            }
-        )
-        _reconcile_successful_task_plan(ctx, loop_outcome, telemetry_payload)
+        telemetry_payload["completed_intent_ids"] = list(completed_ids)
+        telemetry_payload["remaining_intent_ids"] = list(remaining_ids)
+        staged_plan = _stage_task_plan_outputs(ctx, loop_outcome, telemetry_payload)
         _postprocess_adaptive_response_trailers(
             ctx,
             loop_outcome,
@@ -398,10 +445,8 @@ class ActLoopFinalizationMixin:
                 loop_outcome.pending_turn_context
             )
             ctx.state.pending_turn_context_stale_turns = 0
-        if str(loop_outcome.session_work_summary or "").strip():
-            ctx.state.session_work_summary = str(
-                loop_outcome.session_work_summary or ""
-            ).strip()
+        if summary := str(loop_outcome.session_work_summary or "").strip():
+            ctx.state.session_work_summary = summary
         if isinstance(loop_outcome.meta_rule_preference, dict):
             runner = runner_from_context(ctx)
             if runner is not None and getattr(runner, "memory_api", None) is not None:
@@ -586,17 +631,14 @@ class ActLoopFinalizationMixin:
             if loop_outcome.termination_reason == ADAPTIVE_TERM_CONFIDENT_COMPLETE
             else "act_adaptive_final_text"
         )
-        judgment = None
-        disposition = ""
-        try:
-            judgment = ctx.evaluate_turn_closure(
-                action_result=final_action,
-                completion_reason=completion_reason,
-            )
-            disposition = ctx.apply_closure_judgment(judgment=judgment)
-        except Exception:  # noqa: BLE001
-            judgment = None
-            disposition = ""
+        closure = _evaluate_closure_or_unverified(
+            ctx,
+            action_result=final_action,
+            completion_reason=completion_reason,
+        )
+        if isinstance(closure, _ClosureFailure):
+            return _closure_unverified_result(ctx, failure=closure)
+        judgment, disposition = closure
         closure_final_answer = _closure_final_answer(judgment, disposition)
         if (
             requires_typed_finalization
@@ -621,6 +663,7 @@ class ActLoopFinalizationMixin:
         final_text = _finalize_closed_observation(
             ctx,
             loop_outcome,
+            staged_plan,
             disposition,
             closure_final_answer,
             final_text,
@@ -652,16 +695,11 @@ class ActLoopFinalizationMixin:
         outcome: AdaptiveToolLoopOutcome,
     ) -> ExecutionResult:
         completed_ids, remaining_ids = _sync_adaptive_intent_tracking(
-            ctx=ctx,
-            loop_state=outcome.state,
+            ctx=ctx, loop_state=outcome.state
         )
         telemetry_payload = outcome.telemetry_payload()
-        telemetry_payload.update(
-            {
-                "completed_intent_ids": list(completed_ids),
-                "remaining_intent_ids": list(remaining_ids),
-            }
-        )
+        telemetry_payload["completed_intent_ids"] = list(completed_ids)
+        telemetry_payload["remaining_intent_ids"] = list(remaining_ids)
         if outcome.termination_reason in {
             ADAPTIVE_TERM_FINAL_TEXT,
             ADAPTIVE_TERM_CONFIDENT_COMPLETE,

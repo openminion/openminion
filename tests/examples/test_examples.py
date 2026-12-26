@@ -150,6 +150,7 @@ def test_sdk_examples_expose_help_without_provider_calls() -> None:
         "delegation.py",
         "error_handling.py",
         "provider_switching.py",
+        "resume.py",
         "sessions.py",
         "streaming_progress.py",
         "structured_output.py",

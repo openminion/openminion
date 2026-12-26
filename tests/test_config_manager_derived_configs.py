@@ -183,7 +183,7 @@ def test_config_manager_load_parses_identity_budget() -> None:
                 {
                     "context": {
                         "identity_budget": {
-                            "total_tokens": 240,
+                            "total_tokens": 250,
                             "section_order": ["constraints", "mission", "notes"],
                             "section_priority": {"constraints": 99, "mission": 80},
                             "section_caps": {"constraints": 120, "mission": 80},
@@ -206,7 +206,7 @@ def test_config_manager_load_parses_identity_budget() -> None:
         manager = ConfigManager.load(str(config_path))
         identity_budget = manager.base_config.context.identity_budget
         assert identity_budget is not None
-        assert identity_budget.total_tokens == 240
+        assert identity_budget.total_tokens == 250
         assert identity_budget.section_order == ["constraints", "mission", "notes"]
         assert identity_budget.section_priority["constraints"] == 99
         assert identity_budget.section_caps["constraints"] == 120
@@ -215,25 +215,41 @@ def test_config_manager_load_parses_identity_budget() -> None:
         assert identity_budget.compaction.max_tokens == 80
         assert (
             manager.base_config.to_dict()["context"]["identity_budget"]["total_tokens"]
-            == 240
+            == 250
         )
 
 
-def test_config_manager_load_rejects_malformed_identity_budget() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
-        config_path = root / "agent.json"
-        config_path.write_text(
-            json.dumps(
-                {
-                    "context": {
-                        "identity_budget": {
-                            "section_order": "constraints,mission",
-                        }
-                    }
-                }
-            ),
-            encoding="utf-8",
-        )
-        with pytest.raises(ConfigError, match="section_order"):
-            ConfigManager.load(str(config_path))
+@pytest.mark.parametrize(
+    ("identity_budget", "message"),
+    [
+        (100, "context.identity_budget must be an object"),
+        (
+            {"section_order": "constraints,mission"},
+            "context.identity_budget.section_order must be a list",
+        ),
+        (
+            {"section_order": []},
+            "context.identity_budget.section_order cannot be empty",
+        ),
+        (
+            {"section_priority": []},
+            "context.identity_budget.section_priority must be an object",
+        ),
+        (
+            {"section_caps": []},
+            "context.identity_budget.section_caps must be an object",
+        ),
+        ({"compaction": []}, "context.identity_budget.compaction must be an object"),
+    ],
+)
+def test_config_manager_load_rejects_malformed_identity_budget(
+    tmp_path: Path, identity_budget: object, message: str
+) -> None:
+    config_path = tmp_path / "agent.json"
+    config_path.write_text(
+        json.dumps({"context": {"identity_budget": identity_budget}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError) as exc_info:
+        ConfigManager.load(str(config_path))
+    assert str(exc_info.value) == message

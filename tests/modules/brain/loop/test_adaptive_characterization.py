@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from asyncio import CancelledError
 from dataclasses import dataclass, field
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock
 
 import pytest
 
 from openminion.modules.brain.constants import (
     BRAIN_ACT_PROFILE_CODING,
+    BRAIN_STATE_ACTIVE,
     BRAIN_STATE_DONE,
     BRAIN_STATE_ERROR,
     BRAIN_STATE_JOB_PENDING,
@@ -63,6 +65,7 @@ from openminion.modules.brain.loop.tools import (
     ADAPTIVE_TERM_NEEDS_USER,
     ADAPTIVE_TERM_REQUESTED_TOOL_NOT_EXECUTED,
     ADAPTIVE_TERM_TOOL_FAILURE_NO_RECOVERY,
+    PLAN_TOOL_ATTEMPTED_SCRATCHPAD_KEY,
     AdaptiveToolLoopOutcome,
     AdaptiveToolLoopState,
 )
@@ -79,6 +82,7 @@ from openminion.modules.brain.runtime.reconciliation import (
 from openminion.modules.brain.schemas import (
     ActionError,
     ActionResult,
+    AskUserCommand,
     AdaptiveBudgetConfig,
     BudgetCounters,
     IntentExecutionState,
@@ -87,6 +91,7 @@ from openminion.modules.brain.schemas import (
     new_uuid,
 )
 from openminion.modules.brain.schemas.closure import ClosureJudgment
+from openminion.modules.brain.schemas.plan import Plan
 from openminion.modules.brain.trailers import EXPECTED_TRAILERS_METADATA_KEY
 from openminion.modules.context.compress.eligibility import (
     DefaultCompactionEligibility,
@@ -116,6 +121,13 @@ class _FakeSessionAPI:
                 "kwargs": dict(kwargs),
             }
         )
+
+    def list_events(self, session_id: str, *, event_type: str) -> list[dict[str, Any]]:
+        return [
+            event
+            for event in self.events
+            if event["session_id"] == session_id and event["event_type"] == event_type
+        ]
 
     def get_slice(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         if self.raise_exception:
@@ -488,50 +500,588 @@ def test_helper_branches_and_task_plan_validation_paths() -> None:
     ]
 
 
-def test_stage_task_plan_events_declares_replaces_and_revises_active_plan() -> None:
+def _plan_session():
     session_api = _FakeSessionAPI(
         active_plan={
-            "plan_id": "old-plan",
-            "objective": "old objective",
-            "steps": [{"step_id": "s1"}],
+            "plan_id": "p",
+            "objective": "Check both files",
+            "root_goal_id": "goal",
+            "steps": [
+                {"step_id": "x", "description": "Read A"},
+                {"step_id": "y", "description": "Read B", "depends_on": ["x"]},
+            ],
         }
     )
     ctx = _ctx(services=_FakeServices(runner=SimpleNamespace(session_api=session_api)))
+    return ctx, session_api
+
+
+def test_stage_task_plan_events_replacement_rejects_stale_revision_and_step() -> None:
+    ctx, session = _plan_session()
     outcome = _outcome(
         ADAPTIVE_TERM_FINAL_TEXT,
         task_plan={
             "plan_id": "new-plan",
             "objective": "new objective",
-            "steps": [{"step_id": "s2"}],
+            "steps": [{"step_id": "x", "description": "New step"}],
         },
-        task_plan_step_completed={"plan_id": "old-plan", "step_id": "s1"},
-        task_plan_step_blocked={
-            "plan_id": "old-plan",
-            "step_id": "s1",
-            "reason": "blocked",
-        },
-        task_plan_abandoned={"plan_id": "old-plan", "reason": "stale"},
-        task_plan_completed={"plan_id": "old-plan"},
         task_plan_revision={
-            "plan_id": "old-plan",
-            "objective": "revised objective",
-            "revised_steps": [{"step_id": "s3"}],
-            "reason": "updated",
+            "plan_id": "p",
+            "revised_steps": [{"step_id": "x", "description": "Old step"}],
+        },
+        task_plan_step_completed={"plan_id": "p", "step_id": "x"},
+        task_plan_completed={"plan_id": "p"},
+    )
+
+    assert _stage_task_plan_events(ctx, outcome) == (False, None)
+
+    assert [event["event_type"] for event in session.events] == [
+        "task_plan.abandoned",
+        "task_plan.declared",
+        "task_plan.invalid_trailer",
+    ]
+    assert not session.events[1]["payload"]["plan"].get("root_goal_id")
+    assert session.events[-1]["payload"]["reason"] == "plan_id_mismatch"
+
+
+def test_stage_task_plan_events_revises_replacement_without_old_linkage() -> None:
+    ctx, session = _plan_session()
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan={
+            "plan_id": "new",
+            "objective": "Read files",
+            "steps": [{"step_id": "a", "description": "Read A"}],
+        },
+        task_plan_revision={
+            "plan_id": "new",
+            "revision_id": "r1",
+            "revised_steps": [{"step_id": "b", "description": "Read B"}],
         },
     )
 
-    _stage_task_plan_events(ctx, outcome)
-
-    assert [event["event_type"] for event in session_api.events] == [
+    assert _stage_task_plan_events(ctx, outcome) == (True, None)
+    assert [event["event_type"] for event in session.events] == [
         "task_plan.abandoned",
         "task_plan.declared",
-        "task_plan.step_completed",
-        "task_plan.step_blocked",
-        "task_plan.abandoned",
-        "task_plan.completed",
         "task_plan.revised",
     ]
-    assert session_api.events[-1]["payload"]["plan"]["steps"] == [{"step_id": "s3"}]
+    revised = session.events[-1]["payload"]["plan"]
+    assert revised["steps"][0]["step_id"] == "b"
+    assert revised["root_goal_id"] is None
+
+
+def test_stage_task_plan_events_revises_then_completes_new_step_and_plan() -> None:
+    ctx, session = _plan_session()
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan_revision={
+            "plan_id": "p",
+            "revision_id": "r1",
+            "reason": "Check C instead",
+            "revised_steps": [
+                {"step_id": "x", "description": "Read A", "status": "completed"},
+                {"step_id": "z", "description": "Read C", "depends_on": ["x"]},
+            ],
+        },
+        task_plan_step_completed={"plan_id": "p", "step_id": "z"},
+        task_plan_completed={"plan_id": "p"},
+    )
+
+    _close_plan_turn(ctx, outcome)
+
+    assert [
+        event["event_type"]
+        for event in session.events
+        if event["event_type"].startswith("task_plan.")
+    ] == [
+        "task_plan.revised",
+        "task_plan.step_completed",
+        "task_plan.completed",
+    ]
+    payload = session.events[0]["payload"]
+    plan = payload["plan"]
+    assert payload["revision"]["revision_id"] == "r1"
+    assert payload["revision"]["revised_steps"] == plan["steps"]
+    assert payload["reason"] == "Check C instead"
+    assert plan["root_goal_id"] == "goal"
+    assert plan["objective"] == "Check both files"
+    assert plan["steps"][1]["status"] == "pending"
+    assert session.events[1]["payload"]["step_id"] == "z"
+
+
+@pytest.mark.parametrize(
+    ("signals", "reason"),
+    [
+        (
+            {"task_plan_step_completed": {"plan_id": "p", "step_id": "y"}},
+            "invalid_progress",
+        ),
+        ({"task_plan_completed": {"plan_id": "p"}}, "invalid_progress"),
+        (
+            {
+                "task_plan_completed": {"plan_id": "p"},
+                "task_plan_abandoned": {"plan_id": "p"},
+            },
+            "conflicting_terminal_signals",
+        ),
+        (
+            {
+                "task_plan_step_completed": {"plan_id": "p", "step_id": "x"},
+                "task_plan_step_blocked": {
+                    "plan_id": "p",
+                    "step_id": "x",
+                    "blocker_type": "input",
+                },
+            },
+            "conflicting_step_signals",
+        ),
+    ],
+    ids=["unmet-dependency", "pending-terminal", "terminal-conflict", "step-conflict"],
+)
+def test_stage_task_plan_events_rejects_invalid_progress(signals, reason) -> None:
+    ctx, session = _plan_session()
+    outcome = _outcome(ADAPTIVE_TERM_FINAL_TEXT, **signals)
+    assert _stage_task_plan_events(ctx, outcome) == (False, None)
+    assert [event["event_type"] for event in session.events] == [
+        "task_plan.invalid_trailer"
+    ]
+    assert session.events[0]["payload"]["reason"] == reason
+
+
+def test_stage_task_plan_events_checks_revised_dependencies() -> None:
+    ctx, session = _plan_session()
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan_revision={
+            "plan_id": "p",
+            "revised_steps": [
+                {"step_id": "z", "description": "Inspect C first"},
+                {"step_id": "x", "description": "Read A", "depends_on": ["z"]},
+            ],
+        },
+        task_plan_step_completed={"plan_id": "p", "step_id": "x"},
+        task_plan_completed={"plan_id": "p"},
+    )
+    assert _stage_task_plan_events(ctx, outcome) == (False, None)
+    assert [event["event_type"] for event in session.events] == [
+        "task_plan.revised",
+        "task_plan.invalid_trailer",
+    ]
+    assert session.events[-1]["payload"]["trailer_type"] == "task_plan.step_completed"
+
+
+def test_stage_task_plan_events_allows_block_then_abandon() -> None:
+    ctx, session = _plan_session()
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan_step_blocked={
+            "plan_id": "p",
+            "step_id": "x",
+            "blocker_type": "input",
+        },
+        task_plan_abandoned={"plan_id": "p", "reason": "No input"},
+    )
+    assert _stage_task_plan_events(ctx, outcome) == (True, None)
+    assert [event["event_type"] for event in session.events] == [
+        "task_plan.step_blocked",
+        "task_plan.abandoned",
+    ]
+
+
+@pytest.mark.parametrize("revision", [False, True])
+def test_stage_task_plan_events_rejects_injected_progress(revision: bool) -> None:
+    ctx, session = _plan_session()
+    steps = session.active_plan["steps"]
+    steps = [steps[0], {**steps[1], "status": "completed"}]
+    if revision:
+        signals = {"task_plan_revision": {"plan_id": "p", "revised_steps": steps}}
+    else:
+        signals = {
+            "task_plan": {"plan_id": "other", "objective": "Replace", "steps": steps}
+        }
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan_step_completed={"plan_id": "p", "step_id": "x"},
+        **signals,
+    )
+
+    assert _stage_task_plan_events(ctx, outcome) == (False, None)
+
+    assert [event["event_type"] for event in session.events] == [
+        "task_plan.invalid_trailer"
+    ]
+
+
+def test_stage_task_plan_events_failed_write_stops_terminal(monkeypatch) -> None:
+    ctx, session = _plan_session()
+    session.active_plan["steps"][0]["status"] = "completed"
+    append = session.append_event
+
+    def reject_step(session_id, event_type, payload, **kwargs):
+        if event_type == "task_plan.step_completed":
+            raise ValueError("stale step")
+        append(session_id, event_type, payload, **kwargs)
+
+    monkeypatch.setattr(session, "append_event", reject_step)
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan_step_completed={"plan_id": "p", "step_id": "y"},
+        task_plan_completed={"plan_id": "p"},
+    )
+    assert _stage_task_plan_events(ctx, outcome) == (False, None)
+    assert [event["event_type"] for event in session.events] == [
+        "task_plan.invalid_trailer"
+    ]
+    assert session.events[0]["payload"]["reason"] == "write_rejected"
+
+
+def _close_plan_turn(ctx, outcome):
+    outcome.finalization_status = {"status": "final_answer"}
+    result = ActLoopMode()._finalize_success(ctx, loop_outcome=outcome)
+    return result.action_result.outputs
+
+
+@pytest.fixture
+def linked_plan(tmp_path):
+    from openminion.modules.brain.adapters.session.runtime import SessctlAdapter
+    from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
+
+    store = SQLiteSessionStore(tmp_path / "plans.db")
+    try:
+        session_id = store.create_session(initial_agent_id="agent", profile_version="1")
+        ctx = _ctx(state=_state(session_id=session_id))
+        runner = ctx._services.runner
+        runner.session_api = SessctlAdapter(store)
+        runner.goal_runtime = MagicMock()
+        runner.session_api.append_event(
+            session_id,
+            "task_plan.declared",
+            {
+                "plan": {
+                    "plan_id": "p",
+                    "objective": "Check file",
+                    "root_goal_id": "goal",
+                    "steps": [{"step_id": "x", "description": "Read A"}],
+                }
+            },
+        )
+        yield ctx, store, runner.goal_runtime.apply_task_plan_signal
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("invalid", ["predecessor", "step_id", "dependency"])
+def test_adaptive_revision_rejects_invalid_progress_before_writing(
+    linked_plan, invalid
+) -> None:
+    ctx, store, sync = linked_plan
+    session_id = ctx.state.session_id
+    original = store.get_active_task_plan(session_id)
+    steps = [
+        {"step_id": "x", "description": "Read A"},
+        {"step_id": "y", "description": "Read B", "depends_on": ["x"]},
+    ]
+    revision = {"plan_id": "p", "revision_id": "r1", "revised_steps": steps}
+    snapshot = None
+    if invalid == "predecessor":
+        revision["predecessor_revision_id"] = "missing"
+        steps[0]["status"] = "completed"
+    else:
+        snapshot = {
+            "plan_id": "p",
+            "objective": "Read both",
+            "steps": [
+                {**steps[0], "status": "completed"},
+                {
+                    **steps[1],
+                    "step_id": "old" if invalid == "step_id" else "y",
+                    "depends_on": [] if invalid == "dependency" else ["x"],
+                },
+            ],
+        }
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan=snapshot,
+        task_plan_revision=revision,
+        task_plan_step_completed={"plan_id": "p", "step_id": "y"},
+        task_plan_completed={"plan_id": "p"},
+    )
+    telemetry = _close_plan_turn(ctx, outcome)
+
+    assert store.get_active_task_plan(session_id) == original
+    assert [
+        event["type"]
+        for event in store.list_events(session_id)
+        if event["type"].startswith("task_plan.")
+    ] == ["task_plan.declared", "task_plan.invalid_trailer"]
+    assert "task_plan.completed" not in telemetry
+    sync.assert_not_called()
+
+
+@pytest.mark.parametrize("prior_status", ["pending", "in_progress"])
+@pytest.mark.parametrize("explicit", [False, True], ids=["reconcile", "terminal"])
+def test_adaptive_revision_keeps_same_turn_progress_and_linkage(
+    linked_plan, explicit, prior_status
+) -> None:
+    ctx, store, sync = linked_plan
+    session_id = ctx.state.session_id
+    x = {"step_id": "x", "description": "Read A", "status": prior_status}
+    y = {"step_id": "y", "description": "Read B", "depends_on": ["x"]}
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan={
+            "plan_id": "p",
+            "objective": "Read both",
+            "steps": [{**x, "status": "completed", "output_summary": "A"}, y],
+        },
+        task_plan_revision={
+            "plan_id": "p",
+            "revision_id": "r1",
+            "revised_steps": [{**x, "worker_session_id": "worker"}, y],
+        },
+        task_plan_step_completed={"plan_id": "p", "step_id": "y"},
+        task_plan_completed={"plan_id": "p"} if explicit else None,
+    )
+    telemetry = _close_plan_turn(ctx, outcome)
+
+    events = [
+        event
+        for event in store.list_events(session_id)
+        if event["type"].startswith("task_plan.")
+    ]
+    assert [event["type"] for event in events] == [
+        "task_plan.declared",
+        "task_plan.revised",
+        "task_plan.step_completed",
+        "task_plan.completed",
+    ]
+    revised = events[1]["payload"]["plan"]
+    assert revised["root_goal_id"] == "goal"
+    assert revised["steps"][0]["status"] == "completed"
+    assert revised["steps"][0]["output_summary"] == "A"
+    assert revised["steps"][0]["worker_session_id"] == "worker"
+    assert telemetry["task_plan.completed"]["plan_id"] == "p"
+    sync.assert_called_once_with(
+        plan_id="p",
+        root_goal_id="goal",
+        terminal_status="completed",
+        reason="task_plan_completed",
+    )
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["reconcile", "terminal"])
+def test_reconcile_successful_task_plan_syncs_after_terminal(
+    linked_plan, explicit: bool
+) -> None:
+    ctx, store, sync = linked_plan
+    session_id = ctx.state.session_id
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan_revision={
+            "plan_id": "p",
+            "revised_steps": [{"step_id": "y", "description": "Read B"}],
+        },
+        task_plan_step_completed={"plan_id": "p", "step_id": "y"},
+        task_plan_completed={"plan_id": "p"} if explicit else None,
+    )
+
+    def check_terminal(**kwargs):
+        assert store.get_active_task_plan(session_id) is None
+        assert len(store.list_events(session_id, event_type="task_plan.completed")) == 1
+
+    sync.side_effect = check_terminal
+    telemetry = _close_plan_turn(ctx, outcome)
+    _close_plan_turn(ctx, _outcome(ADAPTIVE_TERM_FINAL_TEXT))
+
+    sync.assert_called_once_with(
+        plan_id="p",
+        root_goal_id="goal",
+        terminal_status="completed",
+        reason="task_plan_completed",
+    )
+    assert telemetry["task_plan.completed"]["plan_id"] == "p"
+    assert len(store.list_events(session_id, event_type="task_plan.completed")) == 1
+
+
+@pytest.mark.parametrize(
+    "case", ["replacement", "revision", "abandon", "stale", "conflict", "rejected"]
+)
+def test_reconcile_successful_task_plan_does_not_close_old_plan(
+    linked_plan, case: str
+) -> None:
+    ctx, store, sync = linked_plan
+    session_id = ctx.state.session_id
+    ctx._services.runner.session_api.append_event(
+        session_id, "task_plan.step_completed", {"plan_id": "p", "step_id": "x"}
+    )
+    steps = [{"step_id": "y", "description": "Read B"}]
+    outcome = _outcome(ADAPTIVE_TERM_FINAL_TEXT)
+    if case == "replacement":
+        outcome.task_plan = {"plan_id": "next", "objective": "Check B", "steps": steps}
+    elif case == "revision":
+        outcome.task_plan_revision = {"plan_id": "p", "revised_steps": steps}
+    elif case == "abandon":
+        outcome.task_plan_abandoned = {"plan_id": "p"}
+    elif case == "stale":
+        outcome.task_plan_step_completed = {"plan_id": "old", "step_id": "x"}
+    elif case == "conflict":
+        outcome.task_plan_completed = {"plan_id": "p"}
+        outcome.task_plan_abandoned = {"plan_id": "p"}
+    else:
+        outcome.state.scratchpad[PLAN_TOOL_ATTEMPTED_SCRATCHPAD_KEY] = True
+
+    telemetry = _close_plan_turn(ctx, outcome)
+
+    sync.assert_not_called()
+    assert not store.list_events(session_id, event_type="task_plan.completed")
+    assert "task_plan.completed" not in telemetry
+    assert "task_plan.step_completed" not in telemetry
+    active = store.get_active_task_plan(session_id)
+    if case == "abandon":
+        assert active is None
+    elif case in {"replacement", "revision"}:
+        assert active["steps"][0]["step_id"] == "y"
+    else:
+        assert active["plan_id"] == "p"
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["reconcile", "terminal"])
+@pytest.mark.parametrize(
+    "decision",
+    ["close", "continue", "replan", "judge_error", "apply_error", "missing_contract"],
+)
+def test_adaptive_completion_waits_for_closure(
+    linked_plan, monkeypatch, explicit, decision
+):
+    ctx, store, sync = linked_plan
+    session_id = ctx.state.session_id
+    services = ctx._services
+    if decision in {"continue", "replan"}:
+        services.disposition = decision
+    if decision == "apply_error":
+        monkeypatch.setattr(
+            services,
+            "apply_closure_judgment",
+            MagicMock(side_effect=RuntimeError("apply")),
+        )
+    observed = []
+
+    def evaluate(**kwargs):
+        active = store.get_active_task_plan(session_id)
+        observed.append(
+            (
+                active["steps"][0]["status"],
+                "task_plan.completed" in kwargs["action_result"].outputs,
+            )
+        )
+        if decision == "judge_error":
+            raise RuntimeError("judge")
+        return ClosureJudgment(satisfied=True, reason="next", next_action="close")
+
+    monkeypatch.setattr(services, "evaluate_turn_closure", evaluate)
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        final_text="Read A",
+        task_plan_step_completed={"plan_id": "p", "step_id": "x"},
+        task_plan_completed={"plan_id": "p"} if explicit else None,
+        finalization_status=None
+        if decision == "missing_contract"
+        else {"status": "final_answer"},
+    )
+    result = ActLoopMode()._finalize_success(ctx, loop_outcome=outcome)
+    assert observed == [("completed", False)]
+    assert (
+        len(store.list_events(session_id, event_type="task_plan.step_completed")) == 1
+    )
+    accepted = decision == "close"
+    assert len(store.list_events(session_id, event_type="task_plan.completed")) == int(
+        accepted
+    )
+    assert sync.call_count == int(accepted)
+    assert ("task_plan.completed" in result.action_result.outputs) == accepted
+
+
+@pytest.mark.parametrize("decision", ["close", "continue", "replan"])
+@pytest.mark.parametrize("explicit", [False, True])
+def test_seeded_completion_waits_for_closure(
+    linked_plan, monkeypatch, decision, explicit
+):
+    ctx, store, sync = linked_plan
+    ctx.state.status = BRAIN_STATE_DONE
+
+    def apply(*, state, judgment):
+        if decision != "close":
+            state.status = BRAIN_STATE_ACTIVE
+        return decision
+
+    monkeypatch.setattr(ctx._services, "apply_closure_judgment", apply)
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        final_text="Read A",
+        task_plan_step_completed={"plan_id": "p", "step_id": "x"},
+        task_plan_completed={"plan_id": "p"} if explicit else None,
+    )
+    result = ActLoopMode()._finalize_seeded_success(
+        ctx, loop_outcome=outcome, advance_outcome=None
+    )
+    accepted = decision == "close" and explicit
+    assert (
+        len(
+            store.list_events(
+                ctx.state.session_id, event_type="task_plan.step_completed"
+            )
+        )
+        == 1
+    )
+    assert len(
+        store.list_events(ctx.state.session_id, event_type="task_plan.completed")
+    ) == int(accepted)
+    assert sync.call_count == int(accepted)
+    assert ("task_plan.completed" in result.action_result.outputs) == accepted
+
+
+def test_reconcile_successful_task_plan_rejected_terminal_write(
+    linked_plan, monkeypatch
+) -> None:
+    ctx, store, sync = linked_plan
+    session = ctx._services.runner.session_api
+    append = session.append_event
+
+    def reject_terminal(session_id, event_type, payload, **kwargs):
+        if event_type == "task_plan.completed":
+            raise ValueError("stale terminal")
+        return append(session_id, event_type, payload, **kwargs)
+
+    monkeypatch.setattr(session, "append_event", reject_terminal)
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan_step_completed={"plan_id": "p", "step_id": "x"},
+        task_plan_completed={"plan_id": "p"},
+    )
+    telemetry = _close_plan_turn(ctx, outcome)
+
+    sync.assert_not_called()
+    assert "task_plan.completed" not in telemetry
+    assert not store.list_events(ctx.state.session_id, event_type="task_plan.completed")
+    assert store.get_active_task_plan(ctx.state.session_id)["steps"][0]["status"] == (
+        "completed"
+    )
+
+
+def test_reconcile_successful_task_plan_surfaces_sync_failure(linked_plan) -> None:
+    ctx, store, sync = linked_plan
+    sync.side_effect = RuntimeError("goal unavailable")
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        task_plan_step_completed={"plan_id": "p", "step_id": "x"},
+        task_plan_completed={"plan_id": "p"},
+    )
+    with pytest.raises(RuntimeError, match="goal unavailable"):
+        _close_plan_turn(ctx, outcome)
+    sync.assert_called_once()
+    events = store.list_events(ctx.state.session_id, event_type="task_plan.completed")
+    assert len(events) == 1
 
 
 def test_profile_overrides_and_metadata_paths() -> None:
@@ -786,6 +1336,104 @@ def test_context_adapter_fallback_has_no_profile_dependency() -> None:
     assert adaptive_modes._tool_result_scratchpad(None) == {
         "telemetry.structural_tool_results": False
     }
+
+
+def test_context_adapter_advance_fact_is_invocation_local(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ctx = _ctx()
+    adapter = _AdaptiveLoopContextAdapter(ctx)
+    result = ActionResult(command_id=new_uuid(), status="success", summary="ok")
+    advance = MagicMock(side_effect=["missing_plan", None])
+    monkeypatch.setattr(ctx.command_executor, "advance_after_action", advance)
+
+    assert adapter.advance_outcome is None
+    adapter.advance_after_action(action_result=result)
+    assert adapter.advance_outcome == "missing_plan"
+    assert _AdaptiveLoopContextAdapter(ctx).advance_outcome is None
+    adapter.advance_after_action(action_result=result)
+    assert adapter.advance_outcome is None
+    assert advance.call_count == 2
+
+
+@pytest.mark.parametrize("error_type", [RuntimeError, CancelledError])
+def test_context_adapter_clears_fact_before_failed_advance(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[BaseException]
+) -> None:
+    ctx = _ctx()
+    adapter = _AdaptiveLoopContextAdapter(ctx)
+    adapter.advance_outcome = "missing_plan"
+    error = error_type("interrupted")
+
+    def fail_advance(**kwargs: Any) -> None:
+        assert adapter.advance_outcome is None
+        raise error
+
+    monkeypatch.setattr(ctx.command_executor, "advance_after_action", fail_advance)
+    with pytest.raises(error_type) as caught:
+        adapter.advance_after_action(
+            action_result=ActionResult(command_id=new_uuid(), status="success")
+        )
+    assert caught.value is error
+    assert adapter.advance_outcome is None
+
+
+@pytest.mark.parametrize("path", ["direct", "prepared", "prepare_outcome"])
+@pytest.mark.parametrize("replacement", ["none", "policy_denied", "clarify", "confirm"])
+def test_context_adapter_clears_only_superseded_fact(
+    monkeypatch: pytest.MonkeyPatch, path: str, replacement: str
+) -> None:
+    command = ToolCommand(title="read", tool_name="file.read", args={"path": "x"})
+    approved: ToolCommand | AskUserCommand = command
+    result = ActionResult(command_id=command.command_id, status="success")
+    if replacement in {"policy_denied", "clarify"}:
+        approved = AskUserCommand(
+            title="Choose action",
+            question="Choose another action.",
+            disposition=(
+                "policy_denied" if replacement == "policy_denied" else "clarify"
+            ),
+        )
+    elif replacement == "confirm":
+        result = ActionResult(
+            command_id=command.command_id,
+            status="needs_user",
+            error=ActionError(code="CONFIRM_REQUIRED", message="Confirm."),
+        )
+    outcome = CommandExecutionOutcome(approved_command=approved, action_result=result)
+    ctx = _ctx(command_executor=_FakeCommandExecutor(outcome=outcome))
+    adapter = _AdaptiveLoopContextAdapter(ctx)
+    adapter.advance_outcome = "missing_plan"
+    if path == "direct":
+        adapter.execute_command(command=command)
+    elif path == "prepared":
+        prepared = adapter.prepare_tool_dispatch(command=command)
+        raw = adapter.execute_prepared_tool_dispatch(prepared_dispatch=prepared)
+        monkeypatch.setattr(
+            ctx.command_executor,
+            "finalize_tool_result",
+            MagicMock(return_value=outcome),
+        )
+        adapter.finalize_tool_result(prepared_dispatch=prepared, raw_result=raw)
+    else:
+        adapter.finalize_prepare_outcome(
+            prepare_outcome=PrepareOutcome(
+                approved_command=approved,
+                original_command=command,
+                command_id=str(command.command_id),
+                tool_name=command.tool_name,
+                disposition="prepared",
+                action_result=result,
+            )
+        )
+    assert adapter.advance_outcome == (
+        "missing_plan" if replacement == "none" else None
+    )
+    if replacement != "none":
+        assert ctx.state.post_action_user_message
+    assert (ctx.state.pending_confirmation_command is not None) == (
+        replacement in {"clarify", "confirm"}
+    )
 
 
 def test_context_adapter_dispatch_fallbacks_and_confirmation_paths() -> None:
@@ -1402,6 +2050,41 @@ def test_result_from_outcome_decompose_handoff_and_missing_subtasks(
     assert ctx._services.statuses[-1]["mode_state"] == "decompose_handoff"
 
 
+@pytest.mark.parametrize("ids", [("x", "x"), ("x",), ("x", "other")])
+def test_adaptive_handoff_rejects_invalid_child_join(monkeypatch, ids) -> None:
+    from openminion.modules.brain.execution.child_tasks import (
+        ChildTaskResult,
+        SubtaskResult,
+    )
+    from openminion.modules.brain.execution.orchestrate.strategies import (
+        SequentialStrategy,
+    )
+    from tests.brain.modes.test_decompose_integration import _ctx as orchestrate_context
+
+    subtasks = [{"subtask_id": key, "goal": "Same goal"} for key in ("x", "y")]
+    ctx, runner, _ = orchestrate_context(subtasks=subtasks)
+    children = [
+        ChildTaskResult(
+            subtask_id=key,
+            was_promoted=False,
+            result=SubtaskResult(
+                subtask_id=key, goal="Same goal", status="completed", mode_used="act"
+            ),
+        )
+        for key in ids
+    ]
+    monkeypatch.setattr(SequentialStrategy, "execute", lambda self, **kwargs: children)
+    result = ActLoopMode()._result_from_outcome(
+        ctx,
+        outcome=_outcome(
+            ADAPTIVE_TERM_DECOMPOSE_REQUESTED, decompose_subtasks=subtasks
+        ),
+    )
+    assert result.status == "failed"
+    assert result.action_result.error.code == "invalid_subtask_result"
+    assert not runner.llm_api.calls
+
+
 def test_finalize_success_stages_metadata_and_memory_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1598,28 +2281,71 @@ def test_finalize_success_self_compaction_is_idempotent_for_same_state_hash() ->
     assert ctx.state.session_work_summary == "Checkpoint 1"
 
 
-def test_finalize_seeded_success_disposition_paths(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    mode = ActLoopMode()
-    monkeypatch.setattr(adaptive_modes, "transition", lambda *args, **kwargs: None)
-    for disposition, expected_status in [
+@pytest.mark.parametrize("advance_outcome", [None, "missing_plan"])
+@pytest.mark.parametrize(
+    ("disposition", "expected_status"),
+    [
         ("close", BRAIN_STATE_DONE),
         ("continue", BRAIN_STATE_WAITING_USER),
-        ("replan", BRAIN_STATE_DONE),
+        ("replan", BRAIN_STATE_ACTIVE),
         ("ask_user", BRAIN_STATE_WAITING_USER),
-    ]:
-        services = _FakeServices(disposition=disposition)
-        ctx = _ctx(services=services, state=_state(status=BRAIN_STATE_DONE))
-        outcome = _outcome(
-            ADAPTIVE_TERM_FINAL_TEXT,
-            final_text="done",
-            action_result=ActionResult(
-                command_id=new_uuid(), status="success", summary="ok"
-            ),
+    ],
+)
+def test_finalize_seeded_success_disposition_paths(
+    monkeypatch: pytest.MonkeyPatch,
+    advance_outcome: Literal["missing_plan"] | None,
+    disposition: str,
+    expected_status: str,
+) -> None:
+    mode = ActLoopMode()
+    services = _FakeServices(disposition=disposition)
+    ctx = _ctx(
+        services=services,
+        state=_state(
+            status=BRAIN_STATE_WAITING_USER if advance_outcome else BRAIN_STATE_DONE
+        ),
+    )
+
+    def apply_judgment(*, state: WorkingState, judgment: ClosureJudgment) -> str:
+        assert state.status == BRAIN_STATE_DONE
+        assert judgment is evaluate.return_value
+        state.status = {
+            "close": BRAIN_STATE_DONE,
+            "continue": BRAIN_STATE_ACTIVE,
+            "replan": BRAIN_STATE_ACTIVE,
+            "ask_user": BRAIN_STATE_WAITING_USER,
+        }[disposition]
+        return services.disposition
+
+    transition = MagicMock(wraps=adaptive_modes.transition)
+    evaluate = MagicMock(
+        return_value=ClosureJudgment(
+            satisfied=disposition == "close",
+            next_action="close" if disposition == "ask_user" else disposition,
+            reason="next",
         )
-        result = mode._finalize_seeded_success(ctx, loop_outcome=outcome)
-        assert result.status == expected_status
+    )
+    apply = MagicMock(side_effect=apply_judgment)
+    monkeypatch.setattr(adaptive_modes, "transition", transition)
+    monkeypatch.setattr(services, "evaluate_turn_closure", evaluate)
+    monkeypatch.setattr(services, "apply_closure_judgment", apply)
+    outcome = _outcome(
+        ADAPTIVE_TERM_FINAL_TEXT,
+        final_text="done",
+        action_result=ActionResult(
+            command_id=new_uuid(), status="success", summary="ok"
+        ),
+    )
+    result = mode._finalize_seeded_success(
+        ctx, loop_outcome=outcome, advance_outcome=advance_outcome
+    )
+    assert result.status == expected_status
+    evaluate.assert_called_once()
+    apply.assert_called_once()
+    completed = [
+        call for call in transition.call_args_list if call.args[1] == "task_completed"
+    ]
+    assert len(completed) == int(advance_outcome is not None)
 
 
 def test_single_failed_tool_and_waiting_helpers() -> None:
@@ -1662,4 +2388,25 @@ def test_single_failed_tool_and_waiting_helpers() -> None:
             post_action_user_message="I no longer have an active plan for that result.",
         )
     )
-    assert _waiting_without_plan_can_close(ctx=ctx, remaining_ids=[])
+    assert not _waiting_without_plan_can_close(
+        ctx=ctx, remaining_ids=[], advance_outcome=None
+    )
+
+
+@pytest.mark.parametrize("message", ["", "Different guidance."])
+@pytest.mark.parametrize("veto", [None, "plan", "remaining_intent", "status"])
+def test_waiting_without_plan_requires_fact_and_structural_predicates(
+    message: str, veto: str | None
+) -> None:
+    ctx = _ctx(
+        state=_state(status=BRAIN_STATE_WAITING_USER, post_action_user_message=message)
+    )
+    if veto == "plan":
+        ctx.state.plan = Plan(objective="remaining work", steps=[])
+    elif veto == "status":
+        ctx.state.status = BRAIN_STATE_DONE
+    assert _waiting_without_plan_can_close(
+        ctx=ctx,
+        remaining_ids=["pending"] if veto == "remaining_intent" else [],
+        advance_outcome="missing_plan",
+    ) is (veto is None)

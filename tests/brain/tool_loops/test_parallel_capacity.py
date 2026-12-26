@@ -3,7 +3,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from contextvars import ContextVar
 from typing import Any
+from unittest.mock import patch
 
+import pytest
+
+from openminion.modules.brain.loop.tools import (
+    ADAPTIVE_TERM_JOB_PENDING,
+    ADAPTIVE_TERM_TOOL_FAILURE_NO_RECOVERY,
+    engine,
+    run_adaptive_tool_loop,
+)
+from openminion.modules.brain.loop.tools.profiler import LoopProfiler
 from openminion.modules.brain.loop.tools.parallel import execute_parallel_tool_batch
 from openminion.modules.brain.loop.tools.contracts import (
     AdaptiveToolLoopProfile,
@@ -12,7 +22,20 @@ from openminion.modules.brain.loop.tools.contracts import (
     PrepareOutcome,
     RawToolResult,
 )
-from openminion.modules.brain.schemas import ActionResult, ToolCommand
+from openminion.modules.brain.schemas import (
+    ActionResult,
+    JobHandle,
+    ToolCommand,
+    iso_now,
+)
+from openminion.modules.llm.schemas import LLMResponse, Message, ToolCall
+from tests.brain.tool_loops.test_engine import (
+    _FakeRuntime,
+    _LoopContext,
+    _profile,
+    _state,
+    _tool_specs,
+)
 
 
 # Fake infrastructure
@@ -139,6 +162,97 @@ def _read_tool(path: str) -> _FakeTool:
 
 def _independent_reads(count: int) -> list[_FakeTool]:
     return [_read_tool(f"/src/file{i}.py") for i in range(count)]
+
+
+def _run_graph(loop_ctx, calls: list[ToolCall]):
+    names = frozenset(call.name for call in calls)
+    return run_adaptive_tool_loop(
+        loop_ctx,
+        profile=_profile(
+            allowed_tools=names,
+            provider_parallel_tool_capacity=2,
+            allow_llm_recovery_after_tool_failure=False,
+        ),
+        runtime=_FakeRuntime(
+            responses=[
+                LLMResponse(
+                    ok=True,
+                    provider="fake",
+                    model="local",
+                    output_text="",
+                    tool_calls=calls,
+                )
+            ]
+        ),
+        model="local",
+        initial_messages=[Message(role="user", content="Run the requested tools.")],
+        tool_specs=_tool_specs(*names),
+    )
+
+
+@pytest.mark.parametrize("pending", [True, False], ids=["job", "timeout"])
+def test_graph_skipped_dependent_never_masks_or_charges_before_prerequisite(
+    pending: bool,
+) -> None:
+    job = (
+        JobHandle(
+            task_id="job-1",
+            command_id="X",
+            provider="tool",
+            status="pending",
+            poll_after_ms=1000,
+            created_at=iso_now(),
+        )
+        if pending
+        else None
+    )
+    result = ActionResult(
+        command_id="X",
+        status="success" if pending else "timeout",
+        summary="started" if pending else "timeout",
+    )
+    ctx = _LoopContext(
+        state=_state(),
+        outcomes=[
+            CommandExecutionOutcome(
+                approved_command=ToolCommand(
+                    command_id="X", title="run", tool_name="exec.run"
+                ),
+                action_result=result,
+                job=job,
+            )
+        ],
+    )
+    calls = [
+        ToolCall(
+            id="Y", name="file.read", arguments={"path": "b.txt"}, depends_on=["X"]
+        ),
+        ToolCall(id="X", name="exec.run", arguments={"cmd": "build"}),
+    ]
+    with (
+        patch.object(LoopProfiler, "record_tool_call") as profile,
+        patch.object(
+            engine, "_build_tool_failure_recovery_message", return_value=None
+        ) as recover,
+    ):
+        outcome = _run_graph(ctx, calls)
+
+    assert [command.command_id for command in ctx.commands] == ["X"]
+    assert outcome.termination_reason == (
+        ADAPTIVE_TERM_JOB_PENDING if pending else ADAPTIVE_TERM_TOOL_FAILURE_NO_RECOVERY
+    )
+    assert outcome.job is job
+    assert outcome.action_result is result
+    assert ctx.state.budgets_remaining.tool_calls == 4
+    assert outcome.state.total_tool_calls == 1
+    assert outcome.state.tool_calls_made == ["exec.run"]
+    profile.assert_called_once_with("exec.run", 0)
+    assert [c.kwargs["tool_name"] for c in recover.call_args_list] == (
+        [] if pending else ["exec.run"]
+    )
+    messages = [m for m in outcome.state.messages if m.role == "tool"]
+    assert [m.tool_call_id for m in messages] == ["Y", "X"]
+    assert messages[0].tool_error["code"] == "DEPENDENCY_FAILED"
 
 
 # Test 1: Capacity=1 serializes all independent reads

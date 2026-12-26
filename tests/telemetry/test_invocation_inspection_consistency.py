@@ -4,8 +4,58 @@ import json
 from pathlib import Path
 
 from openminion.modules.telemetry.cli import main
+from openminion.modules.telemetry.invocation_inspection import build_invocation_snapshot
 from openminion.modules.telemetry.schemas import TelemetryEvent
 from openminion.modules.telemetry.service import TelemetryService
+
+
+def test_review_usage_separates_executions_and_preserves_unknowns(tmp_path):
+    service = TelemetryService(
+        str(tmp_path / ".openminion" / "telemetry.db"), include_local_content=True
+    )
+    try:
+        measured = {
+            "input_tokens": 12,
+            "output_tokens": 0,
+            "cached_tokens": 3,
+            "cache_write_tokens": 4,
+        }
+        for agent, usage in [
+            ("parent", measured),
+            ("parent", measured),
+            ("reviewer", None),
+        ]:
+            service.record_event_sync(
+                TelemetryEvent(
+                    session_id="session",
+                    turn_id=agent,
+                    invocation_id="invocation",
+                    execution_id=agent + "-execution",
+                    agent_id=agent,
+                    event_type="llm.call.completed",
+                    data={
+                        "llm_call_id": agent + "-call",
+                        "structural_only": True,
+                        "usage": usage,
+                        "response": "private",
+                    },
+                )
+            )
+        snapshot, events = build_invocation_snapshot(service, "invocation")
+    finally:
+        service.close_sync()
+    parent, reviewer = snapshot["segments"]
+    assert parent["agent_id"] == "parent" and reviewer["agent_id"] == "reviewer"
+    assert parent["usage"]["input_tokens"] == 12
+    assert parent["usage"]["output_tokens"] == 0
+    assert reviewer["usage"]["input_tokens"] is None
+    assert reviewer["usage"]["calls_with_usage"] == 0
+    assert snapshot["summary"]["input_tokens"] == 12
+    assert snapshot["summary"]["cache_read_tokens"] == 3
+    assert snapshot["summary"]["cache_write_tokens"] == 4
+    assert snapshot["summary"]["usage_complete"] is False
+    assert snapshot["summary"]["cost_usd"] is None
+    assert "private" not in str(events)
 
 
 def _record_invocation(db_path: Path, invocation_id: str) -> None:

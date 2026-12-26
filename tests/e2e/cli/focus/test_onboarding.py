@@ -486,8 +486,9 @@ def test_local_setup_is_keyless_and_cancellable(
         env=_environment(home_root=home_root, data_root=data_root),
     ) as session:
         _reply(session, "Choose your model provider:", "5")
-        _reply(session, "Model \\[")
         _reply(session, "Ollama base URL")
+        _reply(session, "List installed Ollama models", "n")
+        _reply(session, "Model \\[")
         _reply(session, r"Save this configuration\? \[Y/n\]:", "n")
         transcript = session.wait_for_after(
             "Setup cancelled; configuration not written.",
@@ -650,8 +651,9 @@ def test_local_ollama_check_failure_does_not_claim_readiness(
         env=_environment(home_root=home_root, data_root=data_root),
     ) as session:
         _reply(session, "Choose your model provider:", "5")
-        _reply(session, "Model \\[")
         _reply(session, "Ollama base URL", "http://127.0.0.1:1")
+        _reply(session, "List installed Ollama models", "n")
+        _reply(session, "Model \\[")
         _reply(session, r"Save this configuration\? \[Y/n\]:")
         _reply(session, r"Test Ollama now\? \[Y/n\]:", "y")
         transcript = session.wait_for_after(
@@ -694,8 +696,9 @@ def test_local_ollama_check_can_be_declined_after_config_is_saved(
         env=_environment(home_root=home_root, data_root=data_root),
     ) as session:
         _reply(session, "Choose your model provider:", "5")
-        _reply(session, "Model \\[")
         _reply(session, "Ollama base URL")
+        _reply(session, "List installed Ollama models", "n")
+        _reply(session, "Model \\[")
         _reply(session, r"Save this configuration\? \[Y/n\]:")
         _reply(session, r"Test Ollama now\? \[Y/n\]:", "n")
         transcript = session.wait_for_after(
@@ -743,12 +746,13 @@ def test_local_ollama_check_can_verify_against_fixture_server(
             ),
         ) as session:
             _reply(session, "Choose your model provider:", "5")
+            _reply(session, "Ollama base URL", base_url)
+            _reply(session, "List installed Ollama models", "n")
             _reply(
                 session,
                 "Model \\[",
                 "qwen2.5:14b",
             )
-            _reply(session, "Ollama base URL", base_url)
             _reply(session, r"Save this configuration\? \[Y/n\]:")
             _reply(session, r"Test Ollama now\? \[Y/n\]:", "y")
             session.wait_for_after("Entering OpenMinion", offset=0, timeout=120)
@@ -891,8 +895,9 @@ def test_setup_cancellation_after_write_preserves_saved_truth(
         env=_environment(home_root=home_root, data_root=data_root),
     ) as session:
         _reply(session, "Choose your model provider:", "5")
-        _reply(session, "Model \\[")
         _reply(session, "Ollama base URL")
+        _reply(session, "List installed Ollama models", "n")
+        _reply(session, "Model \\[")
         _reply(session, r"Save this configuration\? \[Y/n\]:")
         session.wait_for_after(
             r"Test Ollama now\? \[Y/n\]:",

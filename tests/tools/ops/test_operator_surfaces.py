@@ -443,6 +443,23 @@ def test_cli_plan_and_confirmed_run_share_service(monkeypatch) -> None:
     assert json.loads(completed.stdout)["status"] == "succeeded"
 
 
+def test_cli_command_plan_takes_dashed_argv_after_separator(monkeypatch) -> None:
+    service = local_ops_service()
+    monkeypatch.setattr(cli, "_configured_service", lambda _config: service)
+    runner = CliRunner()
+
+    unseparated = runner.invoke(
+        app, ["command-plan", "local", "uname", "-a", "--session", "session-1"]
+    )
+    separated = runner.invoke(
+        app, ["command-plan", "local", "--session", "session-1", "--", "uname", "-a"]
+    )
+
+    assert unseparated.exit_code == 2, unseparated.output
+    assert separated.exit_code == 0
+    assert json.loads(separated.stdout)["argv"] == ["uname", "-a"]
+
+
 def test_cli_stream_writes_chunks_only_to_stderr(monkeypatch) -> None:
     class StreamingTransport:
         def run(self, _target, argv, *, output_sink=None, **_kwargs):

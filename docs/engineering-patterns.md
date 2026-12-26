@@ -1,7 +1,7 @@
 # OpenMinion Engineering Patterns
 
 Status: active
-Last updated: 2026-09-06
+Last updated: 2026-12-04
 
 Purpose: give public contributors one package-local summary of the engineering
 patterns that shape `openminion` changes.
@@ -63,6 +63,11 @@ Use this source-tree ladder when deciding where code belongs:
    workarounds across callers.
 
 ## Comments and review
+
+Follow the [identifier and layout conventions](../CODE_QUALITY.md#4-keep-names-and-layout-honest)
+for variables, parameters, functions, classes, and all other names. Use the
+canonical owner's vocabulary and patterns; personal conventions and green CI
+do not waive a verified mismatch.
 
 Use names, types and direct structure to explain the code. Internal comments
 and helper docstrings are optional; keep concise rationale for non-obvious

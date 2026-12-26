@@ -86,7 +86,7 @@ class IdentityCtl:
             "render_version": self.render_version,
             "bullet_prefix": self.bullet_prefix,
             "section_headers": self.section_headers,
-            "algorithm": "identityctl-render-v1",
+            "algorithm": "identityctl-render-v2",
             "section_order": [
                 "role.mission",
                 "role.hard_constraints",
@@ -435,11 +435,10 @@ class IdentityCtl:
                 if existing is not None:
                     existing_version = self._compute_profile_version(existing)
                     if existing_version == incoming_version:
+                        profile_input = profile_inputs[agent_id]
                         self._materialize_generated_bundle_if_needed(
-                            source_path=profile_inputs[agent_id].source_path,
-                            materialize_bundle=profile_inputs[
-                                agent_id
-                            ].materialize_bundle,
+                            source_path=profile_input.source_path,
+                            materialize_bundle=profile_input.materialize_bundle,
                             profile=profile,
                             profile_version=incoming_version,
                         )
@@ -465,6 +464,13 @@ class IdentityCtl:
         if not src_path.exists():
             raise FileNotFoundError(f"profile path not found: {src_path}")
 
+        generated_root = (
+            Path(identity_root).expanduser().resolve(strict=False)
+            if identity_root is not None
+            else src_path
+            if src_path.is_dir()
+            else None
+        )
         if src_path.is_file():
             files = [src_path]
         else:
@@ -475,20 +481,13 @@ class IdentityCtl:
                     *src_path.glob("*/profile.yaml"),
                 }
             )
-        generated_root = (
-            Path(identity_root).expanduser().resolve(strict=False)
-            if identity_root is not None
-            else src_path
-            if src_path.is_dir()
-            else None
-        )
 
         profile_inputs: dict[str, _ProfileInputFile] = {}
         for file_path in files:
             if file_path.is_symlink() or file_path.parent.resolve() != file_path.parent:
                 raise ValueError(f"profile path must not be a symlink: {file_path}")
             raw = load_yaml_file(file_path)
-            payloads = self._extract_profile_payloads(raw)
+            payloads = self._extract_profile_payloads(raw, source_path=file_path)
             materialize_bundle = bool(
                 generated_root is not None
                 and file_path.name == "profile.yaml"
@@ -496,7 +495,10 @@ class IdentityCtl:
                 and len(payloads) == 1
             )
             for payload in payloads:
-                parsed = AgentProfileInput.model_validate(payload)
+                try:
+                    parsed = AgentProfileInput.model_validate(payload)
+                except ValidationError as exc:
+                    raise ValueError(f"{file_path}: {exc}") from exc
                 if (
                     materialize_bundle
                     and parsed.agent_id
@@ -511,6 +513,12 @@ class IdentityCtl:
                     else file_path.stem
                 )
                 agent_id = (parsed.agent_id or "").strip() or fallback_agent_id
+                existing = profile_inputs.get(agent_id)
+                if existing is not None:
+                    raise ValueError(
+                        f"duplicate agent_id {agent_id!r} in "
+                        f"{existing.source_path} and {file_path}"
+                    )
                 profile_inputs[agent_id] = _ProfileInputFile(
                     profile=parsed.model_copy(update={"agent_id": agent_id}),
                     source_path=file_path,
@@ -537,7 +545,9 @@ class IdentityCtl:
             profile_version=profile_version,
         )
 
-    def _extract_profile_payloads(self, raw: dict[str, Any]) -> list[dict[str, Any]]:
+    def _extract_profile_payloads(
+        self, raw: dict[str, Any], *, source_path: Path
+    ) -> list[dict[str, Any]]:
         if "profiles" not in raw:
             return [raw]
 
@@ -545,21 +555,26 @@ class IdentityCtl:
         profiles = raw["profiles"]
 
         if isinstance(profiles, list):
-            for item in profiles:
-                if isinstance(item, dict):
-                    payloads.append(item)
+            for index, item in enumerate(profiles):
+                if not isinstance(item, dict):
+                    raise ValueError(
+                        f"profile entry {index} in {source_path} must be an object"
+                    )
+                payloads.append(item)
             return payloads
 
         if isinstance(profiles, dict):
             for agent_id, payload in profiles.items():
                 if not isinstance(payload, dict):
-                    continue
+                    raise ValueError(
+                        f"profile entry {agent_id!r} in {source_path} must be an object"
+                    )
                 item = dict(payload)
                 item.setdefault("agent_id", str(agent_id))
                 payloads.append(item)
             return payloads
 
-        return [raw]
+        raise ValueError(f"profiles in {source_path} must be a list or object")
 
     def _refresh_versions(self) -> None:
         for row in self.store.list_profiles():

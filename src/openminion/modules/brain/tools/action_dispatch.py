@@ -172,7 +172,7 @@ def _emit_agent_request(
     )
 
 
-def _security_repair_active(runner: Any, state: WorkingState) -> bool:
+def security_repair_active(runner: Any, state: WorkingState) -> bool:
     if state.module_state.get("security_repair_binding"):
         return True
     manager = getattr(runner, "task_manager", None)
@@ -223,7 +223,7 @@ def execute_action_dispatch(
             None,
         )
 
-    if command.kind == BRAIN_COMMAND_KIND_AGENT and _security_repair_active(
+    if command.kind == BRAIN_COMMAND_KIND_AGENT and security_repair_active(
         runner, state
     ):
         return _security_repair_delegate_denied(command.command_id), None

@@ -255,9 +255,9 @@ class AgentIdentityMixin:
 
         profile_files_count = len(list(identity_root.glob("*/profile.yaml")))
         summary["profile_files_count"] = profile_files_count
-        removed_profile = self._remove_missing_current_yaml_profile(identity_root)
-        summary["removed_profiles"] = [removed_profile] if removed_profile else []
         if not profile_files_count:
+            removed_profiles = self._remove_missing_current_yaml_profile(identity_root)
+            summary["removed_profiles"] = removed_profiles
             summary["status"] = IDENTITY_RUNTIME_STATUS_NO_YAML_PROFILES
             return summary
 
@@ -268,29 +268,28 @@ class AgentIdentityMixin:
             )
         except yaml.YAMLError as exc:
             raise ValueError(f"{identity_root}: {exc}") from exc
+        removed_profiles = self._remove_missing_current_yaml_profile(identity_root)
+        summary["removed_profiles"] = removed_profiles
         upserted_ids = {str(loaded_id) for loaded_id in loaded_ids}
         summary["upserted_profiles"] = sorted(upserted_ids)
         summary["upserted_profiles_count"] = len(upserted_ids)
         summary["status"] = IDENTITY_RUNTIME_STATUS_SYNCED
         return summary
 
-    def _remove_missing_current_yaml_profile(self, identity_root: Path) -> str:
+    def _remove_missing_current_yaml_profile(self, identity_root: Path) -> list[str]:
         identityctl = self._identityctl
         if identityctl is None:
-            return ""
+            return []
         profile = identityctl.get_profile(self._identity_agent_id)
         meta = dict(profile.meta or {}) if profile else {}
         recorded = str(meta.get("source_path", "") or "").strip()
         canonical = (identity_root / self._identity_agent_id / "profile.yaml").resolve()
-        if (
-            str(meta.get("source", "") or "").strip().lower() != "yaml"
-            or not recorded
-            or Path(recorded).expanduser().resolve() != canonical
-            or canonical.is_file()
-        ):
-            return ""
+        if str(meta.get("source", "") or "").strip().lower() != "yaml" or not recorded:
+            return []
+        if Path(recorded).expanduser().resolve() != canonical or canonical.is_file():
+            return []
         identityctl.delete_profile(self._identity_agent_id)
-        return self._identity_agent_id
+        return [self._identity_agent_id]
 
     @staticmethod
     def _classify_profile_source(profile: Any) -> str:
@@ -543,16 +542,16 @@ class AgentIdentityMixin:
         if self._identityctl is None:
             return
         profile = self._identityctl.get_profile(self._identity_agent_id)
+        constraints: list[str] = []
         if profile is None:
+            self._identity_tool_filter, self._last_identity_snippet = None, None
             self._identity_llm_policy_ref = ""
             self._identity_llm_policy_ref_enforced = False
-            return
-        self._update_llm_policy_ref_diagnostics(profile=profile)
-        self._identity_tool_filter = profile.tool_posture.model_dump()
-        if self._security_policy is not None and hasattr(
-            self._security_policy, "update_identity_constraints"
-        ):
+        else:
+            self._update_llm_policy_ref_diagnostics(profile=profile)
+            self._identity_tool_filter = profile.tool_posture.model_dump()
             constraints = list(getattr(profile.role, "hard_constraints", []) or [])
+        if self._security_policy is not None:
             self._security_policy.update_identity_constraints(constraints)
 
     @staticmethod

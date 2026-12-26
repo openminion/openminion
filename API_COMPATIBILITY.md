@@ -203,8 +203,18 @@ Remote active-work inspection uses the existing durable owners:
    artifact-reference projection.
 3. Task responses include session, event, message, turn-input, and live-stream
    links only when their required identifiers are present in task metadata.
-4. `POST /v1/approvals/resume` applies an explicit typed approval decision;
-   deny decisions do not create a grant.
+4. `POST /v1/approvals/resume` applies an explicit typed approval decision to a
+   live turn. Without a live handle it records a durable-only decision for the
+   exact session, trace, and approval identity; that decision creates no grant,
+   runs no tool, and does not resume the turn. Deny decisions create no grant.
+5. `GET /v1/approvals/pending?session_id=...` lists unresolved, non-expired
+   approval requests for one session from the configured session event store.
+   `complete=false` means the bounded approval-event read did not reach the
+   session high-water mark; callers must not treat the rows as full history.
+
+The runtime approval producer writes bounded `approval.requested` and
+`approval.resolved` session events with a canonical `approval:<id>:<phase>` key;
+readers accept older rows that predate that key.
 
 The HTTP server requires `runtime.ipc_token` when bound to a non-loopback host,
 including when it is created through the Python server factory. Requests use
@@ -237,6 +247,22 @@ MCP server publication uses
 runtime-backed catalogs. `build_contract_fixture_published_tools()` is only for
 wire-shape tests, and `build_default_published_tools()` is a deprecated
 compatibility alias for that fixture catalog.
+
+## SQLite restore safety (Unreleased)
+
+SQLite restore now uses in-place copying under exclusive SQLite access instead
+of replacing a database pathname. Existing direct, module and CLI callers keep
+their signatures. Stop database users first; contention and invalid snapshots
+fail before copying. Corrupt target headers and missing targets with orphan
+sidecars require explicit offline recovery. Automatic migration rollback retains
+ordinary and SQLite-admissible recovery, but raises `RecoveryError` with the
+original migration failure and snapshot location when safe restoration fails.
+No unquiesced file-replacement fallback is provided.
+
+Failure can leave a newly created empty target. A cleanup failure can also be
+reported after the data copy has completed. Check the result and database contents,
+not file existence, before resuming. Preserve recovery files and follow the
+[SQLite recovery procedure](docs/runtime-database-upgrades.md#sqlite-restore-admission-unreleased).
 
 ## Non-promises
 

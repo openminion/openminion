@@ -6,15 +6,17 @@ import sys
 import time
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
-from openminion.modules.runtime.sync import raise_if_cancelled
 from openminion.modules.tool.base import ToolExecutionContext, ToolExecutionResult
 from openminion.modules.tool.contracts import ProviderToolCall
 from openminion.modules.tool.constants import OPENMINION_CONFIG_PATH_ENV
 from openminion.modules.tool.diagnostics.events import (
     emit_tool_execution_event,
+    emit_tool_execution_started,
     mcp_audit_fields,
+    security_receipt_fields,
+    track_tool_cancellation,
 )
 from openminion.modules.tool.registry.catalog import ToolSpec
 from openminion.modules.tool.runtime.blast_radius import (
@@ -70,15 +72,6 @@ class ToolExecutionBatch:
             ],
             sort_keys=True,
         )
-
-
-@dataclass
-class _DependencyGraph:
-    node_order: list[str]
-    call_by_node: dict[str, ProviderToolCall]
-    ref_to_node: dict[str, str]
-    deps_by_node: dict[str, list[str]]
-    result_by_node: dict[str, ToolExecutionResult]
 
 
 def _runtime_env_from_metadata(
@@ -402,31 +395,10 @@ def _stamp_and_emit_tool_result(
             ),
             "reason_code": reason_code,
             **mcp_audit_fields(data),
+            **security_receipt_fields(stamped.tool_name, data),
         },
     )
     return stamped
-
-
-def _emit_tool_execution_started(
-    context: ToolExecutionContext,
-    *,
-    call: ProviderToolCall,
-) -> None:
-    arguments = call.arguments if isinstance(call.arguments, Mapping) else {}
-    emit_tool_execution_event(
-        ctx=context,
-        event_type="tool.execution.started",
-        status="running",
-        payload={
-            "tool_call_id": str(call.id or ""),
-            "tool_name": str(call.name or "").strip() or "unknown",
-            "source": str(call.source or ""),
-            "argument_count": len(arguments),
-            "argument_bytes": len(
-                json.dumps(arguments, sort_keys=True, default=str).encode()
-            ),
-        },
-    )
 
 
 def _start_tool_execution(
@@ -435,7 +407,7 @@ def _start_tool_execution(
 ) -> tuple[float, str]:
     started_at = time.time()
     raw_tool_name = str(call.name).strip()
-    _emit_tool_execution_started(context, call=call)
+    emit_tool_execution_started(context, call=call)
     _emit_tool_execution_counter(
         context,
         counter_name="tool_execution_started",
@@ -644,17 +616,15 @@ def execute_single_call(
         if boundary_adapter is not None and isinstance(tool, ToolSpec):
             boundary_adapter.step(tool)
 
-        raise_if_cancelled()
-        if isinstance(tool, ToolSpec):
-            executed = execute_tool_spec_call_registry_toolspec_runtime(
-                tool=tool,
-                arguments=arguments,
-                context=context,
-            )
-        else:
-            executed = tool.execute(arguments=arguments, context=context)
-
-        raise_if_cancelled()
+        with track_tool_cancellation(context, raw_tool_name, call.id):
+            if isinstance(tool, ToolSpec):
+                executed = execute_tool_spec_call_registry_toolspec_runtime(
+                    tool=tool,
+                    arguments=arguments,
+                    context=context,
+                )
+            else:
+                executed = tool.execute(arguments=arguments, context=context)
         enriched_data = dict(executed.data or {})
         enriched_data.update(
             _runtime_resolution_data(
@@ -724,43 +694,29 @@ def execute_calls_with_dependencies(
 ) -> list[ToolExecutionResult]:
     if available_tools is None or binding_manager is None:
         available_tools, binding_manager = _registry_snapshot(registry)
-    graph = _dependency_graph_for_calls(calls)
-    pending = [
-        node_id for node_id in graph.node_order if node_id not in graph.result_by_node
-    ]
-    while pending:
-        ready = [
-            node_id
-            for node_id in pending
-            if all(
-                dep in graph.result_by_node
-                for dep in graph.deps_by_node.get(node_id, [])
-            )
-        ]
-        if not ready:
-            _record_dependency_cycle_results(graph, pending)
-            break
-
-        for node_id in ready:
-            _execute_ready_dependency_node(
-                registry,
-                graph=graph,
-                node_id=node_id,
-                context=context,
-                available_tool_names=available_tool_names,
-                runtime_binding_policies=runtime_binding_policies,
-                available_tools=available_tools,
-                binding_manager=binding_manager,
-            )
-            pending.remove(node_id)
+    by_index: dict[int, ToolExecutionResult] = {}
+    for index, error in iter_dependency_calls(
+        calls, succeeded=lambda i: by_index[i].ok
+    ):
+        if error is not None:
+            by_index[index] = error
+            continue
+        by_index[index] = execute_single_call(
+            registry,
+            call=calls[index],
+            context=context,
+            available_tool_names=available_tool_names,
+            runtime_binding_policies=runtime_binding_policies,
+            available_tools=available_tools,
+            binding_manager=binding_manager,
+        )
 
     results: list[ToolExecutionResult] = []
-    for node_id in graph.node_order:
-        result = graph.result_by_node[node_id]
+    for index, call in enumerate(calls):
+        result = by_index[index]
         if result.duration_ms is None:
-            call = graph.call_by_node[node_id]
             started_at = time.time()
-            _emit_tool_execution_started(context, call=call)
+            emit_tool_execution_started(context, call=call)
             result = _stamp_and_emit_tool_result(
                 context,
                 result=result,
@@ -780,7 +736,7 @@ def record_external_tool_results(
     for call in calls:
         result = results_by_call_id.get(str(call.id or ""))
         if result is not None:
-            _emit_tool_execution_started(context, call=call)
+            emit_tool_execution_started(context, call=call)
             _stamp_and_emit_tool_result(
                 context,
                 result=result,
@@ -788,143 +744,77 @@ def record_external_tool_results(
             )
 
 
-def _dependency_graph_for_calls(
-    calls: Sequence[ProviderToolCall],
-) -> _DependencyGraph:
-    graph = _DependencyGraph([], {}, {}, {}, {})
-    for idx, call in enumerate(calls):
-        _add_dependency_graph_node(graph, idx=idx, call=call)
-    for node_id in graph.node_order:
-        graph.deps_by_node[node_id] = _normalized_dependency_nodes(
-            graph,
-            node_id=node_id,
-        )
-    return graph
-
-
-def _add_dependency_graph_node(
-    graph: _DependencyGraph,
-    *,
-    idx: int,
-    call: ProviderToolCall,
-) -> None:
-    provided_id = str(getattr(call, "id", "") or "").strip()
-    node_id = provided_id or f"__call_{idx}"
-    if provided_id and provided_id in graph.ref_to_node:
-        node_id = f"__dup_call_{idx}"
-        graph.result_by_node[node_id] = dependency_error_result(
-            call=call,
-            error_code="invalid_dependency_graph",
-            reason_code="DUPLICATE_CALL_ID",
-            message=f"duplicate tool call id '{provided_id}'",
-            details={"duplicate_call_id": provided_id},
-        )
-    elif provided_id:
-        graph.ref_to_node[provided_id] = node_id
-    graph.node_order.append(node_id)
-    graph.call_by_node[node_id] = call
-
-
-def _normalized_dependency_nodes(
-    graph: _DependencyGraph,
-    *,
-    node_id: str,
-) -> list[str]:
-    call = graph.call_by_node[node_id]
-    normalized_deps: list[str] = []
-    seen: set[str] = set()
-    for dep in getattr(call, "depends_on", []) or []:
-        dep_ref = str(dep or "").strip()
-        if not dep_ref or dep_ref in seen:
+def iter_dependency_calls(
+    calls: Sequence[ProviderToolCall], *, succeeded: Callable[[int], bool]
+) -> Iterator[tuple[int, ToolExecutionResult | None]]:
+    """Yield input indexes in ready order. Finalize each result before advancing."""
+    errors = _duplicate_call_id_results(calls)
+    indexes = {
+        call.id.strip(): index
+        for index, call in enumerate(calls)
+        if call.id.strip() and index not in errors
+    }
+    pending: dict[int, list[int]] = {}
+    for index, call in enumerate(calls):
+        if index in errors:
+            yield index, errors[index]
             continue
-        seen.add(dep_ref)
-        dep_node = graph.ref_to_node.get(dep_ref)
-        if dep_node is None:
-            _record_unknown_dependency(graph, node_id=node_id, dep_ref=dep_ref)
-            continue
-        normalized_deps.append(dep_node)
-    return normalized_deps
+        deps = []
+        for ref in dict.fromkeys(dep.strip() for dep in call.depends_on):
+            if not ref:
+                continue
+            if ref not in indexes:
+                yield (
+                    index,
+                    dependency_error_result(
+                        call=call,
+                        error_code="invalid_dependency_graph",
+                        reason_code="UNKNOWN_DEPENDENCY",
+                        message=f"unknown dependency '{ref}'",
+                        details={"unknown_dependency": ref},
+                    ),
+                )
+                break
+            deps.append(indexes[ref])
+        else:
+            pending[index] = deps
 
+    while pending:
+        ready = [
+            index
+            for index, deps in pending.items()
+            if not any(dep in pending for dep in deps)
+        ]
+        if not ready:
+            for index, deps in pending.items():
+                yield (
+                    index,
+                    dependency_error_result(
+                        call=calls[index],
+                        error_code="dependency_cycle",
+                        reason_code="DEPENDENCY_CYCLE",
+                        message="tool dependency cycle detected",
+                        details={"depends_on": [calls[dep].id.strip() for dep in deps]},
+                    ),
+                )
+            return
 
-def _record_unknown_dependency(
-    graph: _DependencyGraph,
-    *,
-    node_id: str,
-    dep_ref: str,
-) -> None:
-    if node_id in graph.result_by_node:
-        return
-    graph.result_by_node[node_id] = dependency_error_result(
-        call=graph.call_by_node[node_id],
-        error_code="invalid_dependency_graph",
-        reason_code="UNKNOWN_DEPENDENCY",
-        message=f"unknown dependency '{dep_ref}'",
-        details={"unknown_dependency": dep_ref},
-    )
-
-
-def _record_dependency_cycle_results(
-    graph: _DependencyGraph,
-    pending: list[str],
-) -> None:
-    for node_id in list(pending):
-        if node_id in graph.result_by_node:
-            continue
-        graph.result_by_node[node_id] = dependency_error_result(
-            call=graph.call_by_node[node_id],
-            error_code="dependency_cycle",
-            reason_code="DEPENDENCY_CYCLE",
-            message="tool dependency cycle detected",
-            details={"depends_on": graph.deps_by_node.get(node_id, [])},
-        )
-
-
-def _execute_ready_dependency_node(
-    registry: "ToolRegistry",
-    *,
-    graph: _DependencyGraph,
-    node_id: str,
-    context: ToolExecutionContext,
-    available_tool_names: tuple[str, ...],
-    runtime_binding_policies: Any,
-    available_tools: Mapping[str, Any],
-    binding_manager: Any,
-) -> None:
-    call = graph.call_by_node[node_id]
-    failed_refs = _failed_dependency_refs(graph, graph.deps_by_node.get(node_id, []))
-    if failed_refs:
-        graph.result_by_node[node_id] = dependency_error_result(
-            call=call,
-            error_code="dependency_failed",
-            reason_code="DEPENDENCY_FAILED",
-            message="tool execution skipped due to failed dependency",
-            details={"failed_dependencies": failed_refs},
-        )
-        return
-    graph.result_by_node[node_id] = execute_single_call(
-        registry,
-        call=call,
-        context=context,
-        available_tool_names=available_tool_names,
-        runtime_binding_policies=runtime_binding_policies,
-        available_tools=available_tools,
-        binding_manager=binding_manager,
-    )
-
-
-def _failed_dependency_refs(
-    graph: _DependencyGraph,
-    deps: list[str],
-) -> list[str]:
-    failed_refs: list[str] = []
-    for dep_id in deps:
-        result = graph.result_by_node.get(dep_id)
-        if result is not None and result.ok:
-            continue
-        dep_call = graph.call_by_node.get(dep_id)
-        ref = str(getattr(dep_call, "id", "") or "").strip() or dep_id
-        failed_refs.append(ref)
-    return failed_refs
+        for index in ready:
+            failed = [
+                calls[dep].id.strip()
+                for dep in pending.pop(index)
+                if not succeeded(dep)
+            ]
+            error = None
+            if failed:
+                error = dependency_error_result(
+                    call=calls[index],
+                    error_code="dependency_failed",
+                    reason_code="DEPENDENCY_FAILED",
+                    message="tool execution skipped due to failed dependency",
+                    details={"failed_dependencies": failed},
+                )
+            yield index, error
 
 
 def _duplicate_call_id_results(
@@ -965,8 +855,8 @@ def execute_calls(
     runtime_binding_policies = None
     if isinstance(getattr(context, "metadata", None), Mapping):
         runtime_binding_policies = context.metadata.get("runtime_binding_policies")
-    duplicate_results = _duplicate_call_id_results(normalized_calls)
     if not any(call.depends_on for call in normalized_calls):
+        duplicate_results = _duplicate_call_id_results(normalized_calls)
         results = []
         for idx, call in enumerate(normalized_calls):
             duplicate_result = duplicate_results.get(idx)

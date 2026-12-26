@@ -194,6 +194,15 @@ def _validate_apply_state(
     if current_profile is None:
         raise RuntimeError("identity summary has no stored profile")
     source = str((current_profile.meta or {}).get("source", "")).strip().lower()
+    if source == "default":
+        current_source_sha256 = _file_sha256(target) if target.is_file() else "missing"
+        if expected_source_sha256 != current_source_sha256:
+            _raise_source_conflict(
+                expected_source_sha256,
+                current_source_sha256,
+                creating=True,
+            )
+        return current_version
     if source != "yaml" or not target.is_file():
         raise IdentityOperatorError(
             "only canonical direct YAML profiles can be edited",
@@ -333,14 +342,70 @@ def reload_runtime_identity(
 ) -> None:
     profile = ctl.get_profile(agent_id)
     recorded_path = str((profile.meta or {}).get("source_path", "") if profile else "")
-    profile_path = (
-        Path(recorded_path).expanduser()
-        if recorded_path.strip()
-        else identity_root / agent_id / "profile.yaml"
+    root = identity_root.expanduser().resolve()
+    _, canonical_path, source_path, canonical_source, _ = _identity_source_paths(
+        root,
+        agent_id,
+        recorded_path.strip(),
     )
+    profile_path = source_path if recorded_path.strip() else canonical_path
     if not profile_path.is_file():
         raise FileNotFoundError(f"identity profile source not found: {profile_path}")
-    ctl.load_profiles_from_path(profile_path, identity_root=identity_root)
+    ctl.load_profiles_from_path(
+        root if canonical_source else profile_path,
+        identity_root=root,
+    )
+
+
+def _profile_authoring_state(
+    *,
+    profile: AgentProfile,
+    source: str,
+    root: Path,
+    profile_root: Path,
+    canonical_path: Path,
+    source_path: Path,
+    canonical_source: bool,
+) -> tuple[str | None, str | None, bool, bool, str | None]:
+    default_adoption = (
+        source == "default"
+        and not profile.inherits
+        and not canonical_path.exists()
+        and not canonical_path.is_symlink()
+    )
+    authored_yaml: str | None
+    source_sha256: str | None
+    if canonical_source:
+        authored_yaml = source_path.read_text(encoding="utf-8")
+        source_sha256 = _file_sha256(source_path)
+    elif default_adoption:
+        payload = profile.model_dump(mode="python", exclude_none=True)
+        payload["meta"] = {**dict(profile.meta or {}), "source": "yaml"}
+        payload["meta"].pop("source_path", None)
+        authored_yaml = yaml.safe_dump(
+            payload, sort_keys=False, default_flow_style=False
+        )
+        source_sha256 = "missing"
+    else:
+        authored_yaml = None
+        source_sha256 = None
+
+    editable = (
+        source == "yaml" and canonical_source and not profile.inherits
+    ) or default_adoption
+    if editable:
+        read_only_reason = None
+    elif profile.inherits:
+        read_only_reason = (
+            "inherited profiles are inspectable but not directly editable"
+        )
+    elif source != "yaml":
+        read_only_reason = f"{source or 'unknown'}-managed profiles are read-only"
+    elif source_path != canonical_path or profile_root.parent != root:
+        read_only_reason = "source YAML is outside the canonical identity root"
+    else:
+        read_only_reason = "canonical profile.yaml was not found"
+    return authored_yaml, source_sha256, default_adoption, editable, read_only_reason
 
 
 def _inspect_profile(
@@ -367,23 +432,17 @@ def _inspect_profile(
     profile_root, canonical_path, source_path, canonical_source, external_source = (
         _identity_source_paths(root, agent_id, recorded_path)
     )
-    authored_yaml = (
-        source_path.read_text(encoding="utf-8") if canonical_source else None
-    )
-    source_sha256 = _file_sha256(source_path) if canonical_source else None
-    editable = source == "yaml" and canonical_source and not profile.inherits
-    if editable:
-        read_only_reason = None
-    elif profile.inherits:
-        read_only_reason = (
-            "inherited profiles are inspectable but not directly editable"
+    authored_yaml, source_sha256, default_adoption, editable, read_only_reason = (
+        _profile_authoring_state(
+            profile=profile,
+            source=source,
+            root=root,
+            profile_root=profile_root,
+            canonical_path=canonical_path,
+            source_path=source_path,
+            canonical_source=canonical_source,
         )
-    elif source != "yaml":
-        read_only_reason = f"{source or 'unknown'}-managed profiles are read-only"
-    elif source_path != canonical_path or profile_root.parent != root:
-        read_only_reason = "source YAML is outside the canonical identity root"
-    else:
-        read_only_reason = "canonical profile.yaml was not found"
+    )
 
     validation = ctl.validate_profile(profile)
     snippet = ctl.render(agent_id, purpose=purpose, max_tokens=max_tokens)
@@ -421,7 +480,13 @@ def _inspect_profile(
         "agent_id": agent_id,
         "display_name": profile.display_name,
         "source": source or "unknown",
-        "source_path": str(source_path) if recorded_path else None,
+        "source_path": (
+            str(canonical_path)
+            if default_adoption
+            else str(source_path)
+            if recorded_path
+            else None
+        ),
         "source_sha256": source_sha256,
         "editable": editable,
         "read_only_reason": read_only_reason,
@@ -718,6 +783,13 @@ def _generated_sidecar_status(
     profile_version: str,
 ) -> dict[str, Any]:
     lock_path = bundle_root / IDENTITY_LOCKFILE_NAME
+    if lock_path.is_symlink():
+        return {
+            "status": "invalid",
+            "lock_profile_version": None,
+            "files": [],
+            "error": "identity lockfile must not be a symlink",
+        }
     if not lock_path.is_file():
         return {"status": "missing", "lock_profile_version": None, "files": []}
     try:

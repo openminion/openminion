@@ -486,8 +486,9 @@ class ConfigCommandTests(unittest.TestCase):
                 "builtins.input",
                 side_effect=[
                     "5",
-                    "qwen2.5:14b",
                     "http://localhost:11434",
+                    "n",
+                    "qwen2.5:14b",
                     "y",
                     "n",
                 ],
@@ -575,7 +576,7 @@ class ConfigCommandTests(unittest.TestCase):
 
             with mock.patch(
                 "builtins.input",
-                side_effect=["9", "5", "", "", "y", "n"],
+                side_effect=["9", "5", "", "n", "", "y", "n"],
             ):
                 buf = io.StringIO()
                 with redirect_stdout(buf):
@@ -685,6 +686,54 @@ class ConfigCommandTests(unittest.TestCase):
 
         self.assertEqual(model, "MiniMax-M3.1-Flash")
         self.assertIn("Model [MiniMax-M3.1-Flash]", prompt.call_args.args[0])
+
+    def test_ollama_model_discovery_is_opt_in_and_uses_selected_endpoint(self) -> None:
+        with (
+            mock.patch("builtins.input", side_effect=["y", "2"]),
+            mock.patch(
+                "openminion.modules.llm.providers.ollama.adapter.OllamaProvider.discover_models",
+                return_value=["first:latest", "second:latest"],
+            ) as discover,
+            redirect_stdout(io.StringIO()),
+        ):
+            model = setup_command._prompt_model(
+                get_setup_preset("ollama"), base_url="http://127.0.0.1:11434"
+            )
+
+        self.assertEqual(model, "second:latest")
+        discover.assert_called_once_with("http://127.0.0.1:11434")
+
+    def test_ollama_model_discovery_reads_installed_names(self) -> None:
+        from openminion.modules.llm.providers.ollama.adapter import OllamaProvider
+
+        with mock.patch(
+            "openminion.modules.llm.providers.ollama.adapter._http_json_get",
+            return_value={
+                "models": [{"name": "first:latest"}, {"name": "second:latest"}]
+            },
+        ) as request:
+            names = OllamaProvider().discover_models("http://127.0.0.1:11434/")
+
+        self.assertEqual(names, ["first:latest", "second:latest"])
+        self.assertEqual(
+            request.call_args.kwargs["url"], "http://127.0.0.1:11434/api/tags"
+        )
+
+    def test_ollama_model_discovery_failure_keeps_manual_choice(self) -> None:
+        with (
+            mock.patch("builtins.input", side_effect=["y", "my-model:latest"]),
+            mock.patch(
+                "openminion.modules.llm.providers.ollama.adapter.OllamaProvider.discover_models",
+                side_effect=OSError("endpoint unavailable"),
+            ),
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            model = setup_command._prompt_model(
+                get_setup_preset("ollama"), base_url="http://127.0.0.1:1"
+            )
+
+        self.assertEqual(model, "my-model:latest")
+        self.assertIn("Could not list installed models", output.getvalue())
 
     def test_setup_wizard_secondary_provider_menu_has_back_and_cancel(self) -> None:
         with mock.patch("builtins.input", side_effect=["6", "b", "6", "c"]):
@@ -870,6 +919,7 @@ class ConfigCommandTests(unittest.TestCase):
                     {
                         "id": preset.preset_id,
                         "label": preset.display_label,
+                        "api_format": preset.api_format_id,
                         "credential_env": preset.credential_env or None,
                         "requires_credential": preset.requires_credential,
                         "base_url": preset.default_base_url or None,
@@ -1085,8 +1135,9 @@ class ConfigCommandTests(unittest.TestCase):
                     "builtins.input",
                     side_effect=[
                         "5",
-                        "qwen2.5:14b",
                         "http://localhost:11434",
+                        "n",
+                        "qwen2.5:14b",
                         "y",
                         "y",
                     ],

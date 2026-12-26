@@ -3,7 +3,9 @@ from openminion.cli.presentation.tokens import (
     format_interactive_token_history,
     format_interactive_token_summary,
 )
+from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 from openminion.modules.telemetry.usage import (
+    StatsService,
     TokenUsageEventRef,
     TokenUsageCoverage,
     TokenUsageRecord,
@@ -51,7 +53,7 @@ def _summary(
 def test_interactive_token_summary_has_actionable_empty_state() -> None:
     output = format_interactive_token_summary(TokenUsageSummary("session-1"))
 
-    assert "No model calls in this session yet." in output
+    assert "No recorded model events in this session yet." in output
     assert "send a prompt" in output
     assert "/tokens recent 10" in output
     assert "events=0" not in output
@@ -70,7 +72,7 @@ def test_interactive_token_summary_reports_unmetered_calls() -> None:
     )
 
     assert "Tokens: unavailable from the provider" in output
-    assert "Calls: 1 observed · 1 unmetered · 1 failed" in output
+    assert "Model events: 1 observed · 1 unmetered · 1 failed" in output
     assert "No model calls" not in output
 
 
@@ -141,7 +143,7 @@ def test_interactive_cost_summary_labels_provider_and_estimated_cost() -> None:
     output = format_interactive_cost_summary(summary)
 
     assert "Amount: $0.002 provider · $0.001 estimated" in output
-    assert "Usage: 15 tokens · 2 observed" in output
+    assert "Usage: 15 tokens · 2 observed model events" in output
 
 
 def test_interactive_token_history_uses_readable_rows_and_deltas() -> None:
@@ -161,9 +163,9 @@ def test_interactive_token_history_uses_readable_rows_and_deltas() -> None:
         requested=10,
     )
 
-    assert "Token history · 2 of 2 sessions with model calls" in output
+    assert "Token history · 2 of 2 sessions with model events" in output
     assert "2026-09-09 07:30" in output
-    assert "By day (UTC, metered model calls):" in output
+    assert "By day (UTC, metered model events):" in output
     assert "2026-09-09  6.5k model" in output
     assert "2026-09-08  6k model" in output
     assert "6.4k input" in output
@@ -189,8 +191,11 @@ def test_interactive_token_history_keeps_unmetered_sessions_visible() -> None:
 
     output = format_interactive_token_history((summary,), requested=10)
 
-    assert "1 of 1 sessions with model calls" in output
-    assert "tokens unavailable · 2 observed · 2 unmetered · 1 failed" in output
+    assert "1 of 1 sessions with model events" in output
+    assert (
+        "tokens unavailable · 2 observed model events · 2 unmetered · 1 failed"
+        in output
+    )
     assert "By day" not in output
 
 
@@ -292,5 +297,60 @@ def test_interactive_token_history_ignores_context_only_sessions() -> None:
 
     output = format_interactive_token_history((context_only,), requested=10)
 
-    assert "No model calls in the newest 1 sessions." in output
-    assert "sessions with model calls" not in output
+    assert "No recorded model events in the newest 1 sessions." in output
+    assert "sessions with model events" not in output
+
+
+def test_interactive_reports_count_terminal_events_not_unique_calls(tmp_path) -> None:
+    store = SQLiteSessionStore(tmp_path / "tokens.db")
+    try:
+        session_id = store.create_session(
+            initial_agent_id="agent.main", profile_version="v1"
+        )
+        store.append_event(
+            session_id,
+            event_type="llm.call.completed",
+            trace_id="trace-1",
+            payload={
+                "llm_call_id": "call-1",
+                "usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+                "cost_usd": 0.125,
+                "cost_source": "provider",
+            },
+        )
+        store.append_event(
+            session_id,
+            event_type="llm.call.failed",
+            trace_id="trace-1",
+            payload={
+                "llm_call_id": "call-1",
+                "error": "exhausted_retries_empty_response",
+            },
+        )
+        summary = StatsService(store).get_session_token_usage(session_id)
+    finally:
+        store.close()
+
+    assert summary.source_event_count == 2
+    assert summary.total_provider_tokens == 6
+    assert summary.total_provider_cost_usd == 0.125
+    output = format_interactive_token_summary(summary)
+    assert "Tokens: 6 total · 4 input · 2 output" in output
+    assert "Model events: 1 metered · 1 unmetered" in output
+    assert "Cost: $0.125 provider" in output
+    assert "History: /tokens recent 10" in output
+    assert (
+        "Usage: 6 tokens · 2 observed model events · 1 unmetered · 1 failed"
+        in format_interactive_cost_summary(summary)
+    )
+    assert (
+        "Model events: 2 observed · 1 unmetered · 1 failed"
+        in format_interactive_token_history((summary,), requested=10)
+    )
+
+
+def test_interactive_cost_empty_state_does_not_claim_no_calls() -> None:
+    output = format_interactive_cost_summary(TokenUsageSummary("session-1"))
+
+    assert "No recorded model events in this session yet." in output
+    assert "Next: send a prompt, then run /cost." in output

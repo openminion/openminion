@@ -3,7 +3,18 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from openminion.base.redaction import redact_sensitive_text
 from openminion.modules.storage.record_store import RecordStore
-from openminion.modules.task.plan import TaskPlan, TaskPlanStepStarted
+from openminion.modules.task.plan import (
+    TaskPlan,
+    TaskPlanRevision,
+    TaskPlanStepAssigned,
+    TaskPlanStepBlocked,
+    TaskPlanStepCompleted,
+    TaskPlanStepStarted,
+    TaskPlanTerminalSignal,
+    apply_task_plan_assignment,
+    apply_task_plan_signals,
+    validate_task_plan_progress,
+)
 
 from .events import EventStore, apply_task_plan_step_started
 from .json_utils import to_json
@@ -325,7 +336,7 @@ class SessionEventWriter:
             )
         return payload, event_id
 
-    def _task_plan_step_task_id(
+    def _validate_task_plan_event(
         self,
         *,
         session_id: str,
@@ -333,14 +344,70 @@ class SessionEventWriter:
         payload: dict[str, Any],
         current_task_id: str | None,
     ) -> str | None:
-        if event_name != "task_plan.step_started":
+        if event_name == "task_plan.declared":
+            declared = TaskPlan.model_validate(payload.get("plan", payload))
+            validate_task_plan_progress(declared)
             return current_task_id
-        started = TaskPlanStepStarted.model_validate(payload)
-        active_plan = self._event_store.get_active_task_plan(session_id)
-        if active_plan is None:
-            raise ValueError("task plan start requires an active plan")
-        apply_task_plan_step_started(TaskPlan.model_validate(active_plan), started)
-        return f"{started.plan_id}:{started.step_id}"
+        if event_name not in {
+            "task_plan.revised",
+            "task_plan.assigned",
+            "task_plan.step_started",
+            "task_plan.step_completed",
+            "task_plan.step_blocked",
+            "task_plan.abandoned",
+            "task_plan.completed",
+        }:
+            return current_task_id
+
+        active = self._event_store.get_active_task_plan(session_id)
+        if active is None:
+            raise ValueError("task plan progress requires an active plan")
+        plan = TaskPlan.model_validate(active)
+        if event_name == "task_plan.revised":
+            raw = payload.get("plan", payload)
+            revised = TaskPlan.model_validate(raw)
+            if revised.plan_id != plan.plan_id:
+                raise ValueError("task plan revision must match the active plan")
+            if "revision" in payload:
+                revision = TaskPlanRevision.model_validate(payload["revision"])
+                if (
+                    revision.plan_id != plan.plan_id
+                    or revision.revised_steps != revised.steps
+                ):
+                    raise ValueError("task plan revision does not match its snapshot")
+            validate_task_plan_progress(revised)
+            if revised.root_goal_id != plan.root_goal_id:
+                if "plan" in payload:
+                    payload["plan"] = {**raw, "root_goal_id": plan.root_goal_id}
+                else:
+                    payload["root_goal_id"] = plan.root_goal_id
+        elif event_name == "task_plan.assigned":
+            apply_task_plan_assignment(
+                plan, TaskPlanStepAssigned.model_validate(payload)
+            )
+        elif event_name == "task_plan.step_started":
+            started = TaskPlanStepStarted.model_validate(payload)
+            if started.plan_id != plan.plan_id:
+                raise ValueError("task plan start must match the active plan")
+            apply_task_plan_step_started(plan, started)
+            return f"{started.plan_id}:{started.step_id}"
+        elif event_name == "task_plan.step_completed":
+            apply_task_plan_signals(
+                plan, step_completed=TaskPlanStepCompleted.model_validate(payload)
+            )
+        elif event_name == "task_plan.step_blocked":
+            apply_task_plan_signals(
+                plan, step_blocked=TaskPlanStepBlocked.model_validate(payload)
+            )
+        elif event_name == "task_plan.abandoned":
+            apply_task_plan_signals(
+                plan, abandoned=TaskPlanTerminalSignal.model_validate(payload)
+            )
+        else:
+            apply_task_plan_signals(
+                plan, completed=TaskPlanTerminalSignal.model_validate(payload)
+            )
+        return current_task_id
 
     def append_event(
         self,
@@ -404,7 +471,7 @@ class SessionEventWriter:
         now = self._utc_now_iso()
         with self._record_store.transaction():
             existed = bool(event_id and self._event_store.get_event_by_id(event_id))
-            task_id_value = self._task_plan_step_task_id(
+            task_id_value = self._validate_task_plan_event(
                 session_id=session_id,
                 event_name=event_name,
                 payload=payload_obj,

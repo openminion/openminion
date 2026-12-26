@@ -17,6 +17,7 @@ from openminion.cli.commands.status.tokens import run_tokens_status
 from openminion.cli.parser.base import build_parser
 from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 from openminion.modules.telemetry.usage import (
+    StatsService,
     TokenUsageCoverage,
     TokenUsageEventRef,
     TokenUsageRecord,
@@ -305,7 +306,7 @@ def test_status_tokens_text_reports_empty_and_incomplete_states(
     )
     output = capsys.readouterr().out
     assert "complete=no" in output
-    assert "coverage: llm_calls=1" in output
+    assert "coverage: llm_events=1" in output
     assert "input=1/1" in output
     assert "incomplete: event_limit=1" in output
     assert "[event_window_limited]" in output
@@ -474,7 +475,7 @@ def test_status_tokens_text_shows_insights_and_navigation(
     assert "insights: top_model=openai/gpt-test 11" in output
     assert "by surface: context_pack=20, llm_total=11" in output
     assert "context buckets: recent_window=12, retrieval=8" in output
-    assert "coverage health: llm_calls=1" in output
+    assert "coverage health: llm_events=1" in output
     assert "breakdown:" in output
     assert "next: add `--run-id <run-id>`" in output
 
@@ -505,9 +506,78 @@ def test_status_tokens_shows_unmetered_failed_calls(
 
     output = capsys.readouterr().out
     assert code == 0
-    assert "llm_calls=1 metered=0 unmetered=1 failed=1" in output
+    assert "llm_events=1 metered=0 unmetered=1 failed=1" in output
     assert "[unmetered_llm_calls]" in output
-    assert "if no model call is shown below" in output
+    assert "if no recorded model event is shown below" in output
+
+
+@pytest.mark.parametrize("recent", [None, 1])
+@pytest.mark.parametrize("as_json", [False, True])
+def test_status_tokens_counts_terminal_events_without_changing_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    recent: int | None,
+    as_json: bool,
+) -> None:
+    store = SQLiteSessionStore(tmp_path / "tokens-events.db")
+    session_id = store.create_session(
+        initial_agent_id="agent.main", profile_version="v1"
+    )
+    store.append_event(
+        session_id,
+        event_type="llm.call.completed",
+        trace_id="trace-1",
+        payload={
+            "llm_call_id": "call-1",
+            "usage": {"input_tokens": 4, "output_tokens": 2, "total_tokens": 6},
+            "cost_usd": 0.125,
+            "cost_source": "provider",
+        },
+    )
+    store.append_event(
+        session_id,
+        event_type="llm.call.failed",
+        trace_id="trace-1",
+        payload={"llm_call_id": "call-1", "error": "exhausted_retries_empty_response"},
+    )
+    summary = StatsService(store).get_session_token_usage(session_id)
+    monkeypatch.setattr(
+        "openminion.cli.commands.status.tokens.build_status_session_store",
+        lambda _args, _config: store,
+    )
+
+    code = run_tokens_status(
+        _args(session_id="" if recent else session_id, recent=recent, as_json=as_json),
+        config=OpenMinionConfig(),
+    )
+
+    output = capsys.readouterr().out
+    assert code == 0
+    assert summary.source_event_count == 2
+    assert summary.total_provider_tokens == 6
+    assert summary.total_provider_cost_usd == 0.125
+    if as_json:
+        payload = json.loads(output)
+        raw = payload["summaries"][0] if recent else payload
+        assert raw == summary.as_payload()
+        assert payload["coverage"]["observed_llm_call_events"] == 2
+        assert payload["coverage"]["llm_call_events"] == 1
+        assert payload["coverage"]["unmetered_llm_call_events"] == 1
+        assert payload["coverage"]["failed_llm_call_events"] == 1
+        assert "llm_events" not in payload["coverage"]
+        if recent:
+            assert {
+                "code": "unmetered_llm_calls",
+                "message": "1 completed or failed LLM event(s) have no usage payload",
+            } in payload["advisories"]
+    else:
+        assert "llm_events=2" in output
+        expected = "metered=1/2" if recent else "metered=1 unmetered=1 failed=1"
+        assert expected in output
+        assert "[unmetered_llm_calls]" in output
+        assert "completed or failed LLM event" in output
+        assert "llm_calls=2" not in output
 
 
 def test_status_tokens_recent_rollup_shows_cross_session_insights(

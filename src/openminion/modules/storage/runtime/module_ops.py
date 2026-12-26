@@ -1,3 +1,5 @@
+"""Module storage operations and their result envelopes."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -50,8 +52,6 @@ class StorageModuleOps:
             target_user_version=target_user_version,
         )
 
-    # -- detect ---------------------------------------------------------------
-
     def detect(self) -> DbState:
         return self._runner.detect()
 
@@ -66,8 +66,6 @@ class StorageModuleOps:
             )
         except Exception as exc:
             return self._error_envelope("detect", exc)
-
-    # -- verify ---------------------------------------------------------------
 
     def verify(self, *, level: str = "quick") -> VerificationReport:
         return self._runner.verify(level=level)
@@ -84,8 +82,6 @@ class StorageModuleOps:
         except Exception as exc:
             return self._error_envelope("verify", exc)
 
-    # -- backup ---------------------------------------------------------------
-
     def backup(self, *, mode: str | None = None) -> BackupArtifact:
         return self._runner.backup(mode=mode)
 
@@ -101,22 +97,25 @@ class StorageModuleOps:
         except Exception as exc:
             return self._error_envelope("backup", exc)
 
-    # -- restore --------------------------------------------------------------
-
     def restore(
         self,
         *,
         snapshot_path: str | Path,
         target_db_path: str | Path | None = None,
     ) -> DbState:
-        self._runner.restore(
-            snapshot_path=snapshot_path,
-            target_db_path=target_db_path,
-        )
-        verification = self._runner.verify(level="quick")
+        runner = self._runner
+        if target_db_path:
+            runner = MigrationRunner(
+                module_id=self.module_id,
+                db_path=target_db_path,
+                module_application_id=self.module_application_id,
+                verifier_hook=self._runner.verifier_hook,
+            )
+        runner.restore(snapshot_path=snapshot_path)
+        verification = runner.verify(level="quick")
         if not verification.ok:
             raise RuntimeError("Post-restore verification failed")
-        return self._runner.detect()
+        return runner.detect()
 
     def restore_envelope(
         self,
@@ -138,8 +137,6 @@ class StorageModuleOps:
         except Exception as exc:
             return self._error_envelope("restore", exc)
 
-    # -- migrate --------------------------------------------------------------
-
     def migrate(self, *, target: str = "head") -> MigrationReport:
         return self._runner.migrate(target=target)
 
@@ -154,8 +151,6 @@ class StorageModuleOps:
             )
         except Exception as exc:
             return self._error_envelope("migrate", exc)
-
-    # -- export ---------------------------------------------------------------
 
     def export(self, *, export_dir: str | Path) -> StorageEnvelope:
         try:
@@ -175,8 +170,6 @@ class StorageModuleOps:
             )
         except Exception as exc:
             return self._error_envelope("export", exc)
-
-    # -- rehydrate (import) ---------------------------------------------------
 
     def rehydrate(
         self,
@@ -212,8 +205,6 @@ class StorageModuleOps:
             )
         except Exception as exc:
             return self._error_envelope("rehydrate", exc)
-
-    # -- helpers --------------------------------------------------------------
 
     def _error_envelope(self, operation: str, exc: Exception) -> StorageEnvelope:
         return StorageEnvelope(

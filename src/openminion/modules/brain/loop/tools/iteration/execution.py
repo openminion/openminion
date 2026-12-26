@@ -187,6 +187,50 @@ def _set_pending_confirmation(
     )
 
 
+def _record_iteration_results(
+    loop_ctx: AdaptiveToolLoopContext,
+    *,
+    loop_state: AdaptiveToolLoopState,
+    ordered_tool_results: list[tuple[ToolCall, CommandExecutionOutcome]],
+    has_dependencies: bool,
+    append_tool_result_payload: Any,
+    build_missing_action_result: Any,
+) -> list[tuple[ToolCall, CommandExecutionOutcome, ActionResult]]:
+    dispatched = []
+    turn_scope_id = str(getattr(loop_ctx.state, "trace_id", "") or "")
+    for tool_call, command_outcome in ordered_tool_results:
+        tool_name = tool_call.name.strip()
+        action_result = command_outcome.action_result or build_missing_action_result(
+            tool_name
+        )
+        if not has_dependencies:
+            persist_terminal_tool_result(
+                loop_ctx,
+                loop_state=loop_state,
+                turn_scope_id=turn_scope_id,
+                tool_call=tool_call,
+                action_result=action_result,
+            )
+            append_tool_result_payload(
+                loop_state,
+                call_id=tool_call.id,
+                tool_name=tool_name,
+                action_result=action_result,
+                turn_scope_id=turn_scope_id,
+                job_pending=command_outcome.job is not None,
+            )
+            _record_plan_family_call(
+                loop_state, tool_name=tool_name, action_result=action_result
+            )
+        loop_state.messages.append(
+            action_result_to_tool_message(tool_call.id, tool_name, action_result)
+        )
+        if has_dependencies and command_outcome.dispatch_skipped:
+            continue
+        dispatched.append((tool_call, command_outcome, action_result))
+    return dispatched
+
+
 def execute_iteration_results(
     loop_ctx: AdaptiveToolLoopContext,
     *,
@@ -222,43 +266,24 @@ def execute_iteration_results(
     dispatch_correction_plan: Any,
 ) -> LoopExecutionResult:
     batch_had_progress = initial_batch_had_progress
-    action_results = []
-    for tool_call, command_outcome in ordered_tool_results:
-        tool_name = tool_call.name.strip()
-        action_result = command_outcome.action_result or build_missing_action_result(
-            tool_name
-        )
-        persist_terminal_tool_result(
-            loop_ctx,
-            loop_state=loop_state,
-            turn_scope_id=str(getattr(loop_ctx.state, "trace_id", "") or ""),
-            tool_call=tool_call,
-            action_result=action_result,
-        )
-        append_tool_result_payload(
-            loop_state,
-            call_id=tool_call.id,
-            tool_name=tool_name,
-            action_result=action_result,
-            turn_scope_id=str(getattr(loop_ctx.state, "trace_id", "") or ""),
-            job_pending=command_outcome.job is not None,
-        )
-        _record_plan_family_call(
-            loop_state, tool_name=tool_name, action_result=action_result
-        )
-        loop_state.messages.append(
-            action_result_to_tool_message(
-                tool_call.id,
-                tool_name,
-                action_result,
-            )
-        )
-        action_results.append(action_result)
+    has_dependencies = any(call.depends_on for call, _ in ordered_tool_results)
+    dispatched = _record_iteration_results(
+        loop_ctx,
+        loop_state=loop_state,
+        ordered_tool_results=ordered_tool_results,
+        has_dependencies=has_dependencies,
+        append_tool_result_payload=append_tool_result_payload,
+        build_missing_action_result=build_missing_action_result,
+    )
 
-    for result_index, (tool_call, command_outcome) in enumerate(ordered_tool_results):
+    def account_tool_call(
+        tool_call: ToolCall,
+        command_outcome: CommandExecutionOutcome,
+        action_result: ActionResult,
+        *,
+        cache_hit: bool,
+    ) -> None:
         tool_name = tool_call.name.strip()
-        iter_tc_cache_hit = result_index in cached_indices
-        iter_tc_parallel = not iter_tc_cache_hit and iter_batch_parallel_count > 0
         set_turn_progress(
             loop_state,
             llm_call_count=loop_state.llm_calls,
@@ -274,26 +299,43 @@ def execute_iteration_results(
             mode_state="tool_call",
             extra={"tool_name": tool_name},
         )
-        loop_state.tool_calls_made.append(tool_name)
-        loop_state.total_tool_calls += 1
-        if iter_tc_cache_hit or not command_outcome.tool_budget_debited:
-            debit_tool_budget(loop_ctx)
-        action_result = action_results[result_index]
-
-        tc_args_for_cache = dict(tool_call.arguments)
-        loop_cache.invalidate_for_tool(tool_name, tc_args_for_cache, command_outcome)
-        loop_cache.put(tool_name, tc_args_for_cache, command_outcome)
+        if not has_dependencies:
+            loop_state.tool_calls_made.append(tool_name)
+            loop_state.total_tool_calls += 1
+            if cache_hit or not command_outcome.tool_budget_debited:
+                debit_tool_budget(loop_ctx)
+        cache_args = dict(tool_call.arguments)
+        if not has_dependencies or _error_code(action_result) != "POLICY_DENIED":
+            loop_cache.invalidate_for_tool(tool_name, cache_args, command_outcome)
+        if not has_dependencies:
+            loop_cache.put(tool_name, cache_args, command_outcome)
 
         iter_tool_records.append(
             IterationToolCallRecord(
                 tool_name=tool_name,
                 duration_ms=0,
                 status=action_result.status,
-                cache_hit=iter_tc_cache_hit,
-                parallel=iter_tc_parallel,
+                cache_hit=cache_hit,
+                parallel=not cache_hit and iter_batch_parallel_count > 0,
             )
         )
         loop_profiler.record_tool_call(tool_name, 0)
+
+    # A graph may finish independent work after a pending call in input order.
+    if has_dependencies:
+        for result in dispatched:
+            account_tool_call(*result, cache_hit=False)
+
+    for result_index, result in enumerate(dispatched):
+        tool_call, command_outcome, action_result = result
+        if not has_dependencies:
+            account_tool_call(
+                tool_call,
+                command_outcome,
+                action_result,
+                cache_hit=result_index in cached_indices,
+            )
+        tool_name = tool_call.name.strip()
 
         if command_outcome.job is not None and profile.stop_on_job_pending:
             loop_state.termination_reason = ADAPTIVE_TERM_JOB_PENDING
@@ -326,7 +368,9 @@ def execute_iteration_results(
                 _set_pending_confirmation(
                     loop_ctx,
                     command_outcome=command_outcome,
-                    later_outcomes=ordered_tool_results[result_index + 1 :],
+                    later_outcomes=[]
+                    if has_dependencies
+                    else ordered_tool_results[result_index + 1 :],
                 )
             loop_state.termination_reason = ADAPTIVE_TERM_NEEDS_USER
             emit_adaptive_status(

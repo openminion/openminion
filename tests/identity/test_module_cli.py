@@ -149,3 +149,55 @@ def test_identityctl_upsert_rejects_profile_collection_without_mutating_store(
     assert rejected.exit_code == 1
     store = SQLiteIdentityStore(sqlite_path=str(db_path))
     assert store.list_profiles() == []
+
+
+def test_identityctl_render_alias_uses_canonical_budget(tmp_path: Path) -> None:
+    identity_root = tmp_path / "identity"
+    profile_path = identity_root / "ops-agent" / "profile.yaml"
+    profile_path.parent.mkdir(parents=True)
+    profile_path.write_text(
+        yaml.safe_dump(_profile_payload("Canonical mission."), sort_keys=False),
+        encoding="utf-8",
+    )
+    db_path = identity_root / "identity.db"
+    config_path = tmp_path / "identityctl.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "storage": {"backend": "sqlite", "sqlite_path": str(db_path)},
+                "profiles": {"directory": str(identity_root)},
+                "rendering": {
+                    "default_budgets": {
+                        "act": {"max_tokens": 180},
+                        "judge": {"max_tokens": 333},
+                    }
+                },
+            },
+            sort_keys=False,
+        ),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    upserted = runner.invoke(
+        app,
+        ["upsert", "--file", str(profile_path), "--config", str(config_path)],
+    )
+    assert upserted.exit_code == 0, upserted.output
+
+    rendered = runner.invoke(
+        app,
+        [
+            "render",
+            "--agent-id",
+            "ops-agent",
+            "--purpose",
+            "verify",
+            "--config",
+            str(config_path),
+        ],
+    )
+
+    assert rendered.exit_code == 0, rendered.output
+    snippet = json.loads(rendered.output)["snippet"]
+    assert snippet["purpose"] == "judge"
+    assert snippet["budget"]["max_tokens"] == 333

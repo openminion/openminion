@@ -6,7 +6,18 @@ from .contracts import SandboxExecResult
 
 
 class PyodideSandboxAdapter:
+    """Explicitly untrusted local Python executor, not a sandbox.
+
+    Runs Deno with ``--allow-all`` and loads Pyodide from a CDN. User source can
+    reach the host filesystem, environment, network and Deno APIs. It is not an
+    isolation boundary, is absent from the sandbox registry and is only for
+    callers that explicitly accept the trust boundary.
+    """
+
     name = "pyodide"
+    trust = "untrusted"
+    isolation = "none"
+    remote = False
 
     def __init__(self, *, deno_path: Optional[str] = None) -> None:
         self.deno_path = deno_path or shutil.which("deno")
