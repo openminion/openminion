@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- SQLite runtime migrations recheck a pending version after acquiring the
+  database write transaction, avoiding duplicate schema or ledger writes by
+  competing connections. Each migration keeps its own commit and failure
+  boundary. Session migrations, WAL setup and module Alembic startup are
+  unchanged (Refs #1223, #1271, #1323).
+
 - `openminion storage verify` now reads the verification report's `ok`
   result: a SQLite file that opens but fails `PRAGMA quick_check` is reported
   as `failed` and exits 1 instead of `passed` and 0. Healthy files and files
