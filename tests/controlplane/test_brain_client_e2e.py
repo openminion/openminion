@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import json
 import threading
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from openminion.modules.controlplane.channels.slack.config import SlackChannelConfig
+from openminion.modules.controlplane.channels.slack.delivery import SlackDeliveryService
+from openminion.modules.controlplane.channels.slack.webhook import SlackHttpEventsRunner
 from openminion.modules.controlplane.runtime.audit import AuditLogger
 from openminion.modules.controlplane.runtime.auth import AuthEvaluator
 from openminion.modules.controlplane.runtime.parser import SlashCommandParser
@@ -29,14 +34,35 @@ class _StubMessage:
     metadata: dict[str, Any] | None = None
 
 
+_SENDER_CASES = pytest.mark.parametrize(
+    ("body", "reply_metadata", "expected"),
+    [
+        (
+            "Note: keep this literal",
+            {"body_form": "canonical", "reply_sender": "alpha"},
+            "alpha: Note: keep this literal",
+        ),
+        ("alpha: keep this literal", {}, "alpha: keep this literal"),
+    ],
+    ids=["marked", "legacy"],
+)
+
+
 def test_openminion_brain_client_requires_explicit_runtime_factory() -> None:
     with pytest.raises(OpenMinionIntegrationError, match="explicit runtime_factory"):
         OpenMinionBrainClient()
 
 
 class _StubGateway:
-    def __init__(self, reply_text: str, *, raise_500: bool = False) -> None:
+    def __init__(
+        self,
+        reply_text: str,
+        *,
+        raise_500: bool = False,
+        reply_metadata: dict[str, Any] | None = None,
+    ) -> None:
         self.reply_text = reply_text
+        self.reply_metadata = dict(reply_metadata or {})
         self.raise_500 = raise_500
         self.calls: list[dict[str, Any]] = []
 
@@ -70,7 +96,11 @@ class _StubGateway:
             body=self.reply_text,
             channel=channel,
             target=target,
-            metadata={"trace_id": request_id, "session_id": session_id},
+            metadata={
+                "trace_id": request_id,
+                "session_id": session_id,
+                **self.reply_metadata,
+            },
         )
 
 
@@ -272,6 +302,30 @@ def test_brain_client_resolves_profile_gateway_through_runtime_manager() -> None
     brain.close()
 
 
+@_SENDER_CASES
+def test_brain_client_text_names_the_reply_sender_once(
+    body: str, reply_metadata: dict[str, str], expected: str
+) -> None:
+    gateway = _StubGateway(reply_text=body, reply_metadata=reply_metadata)
+    brain = OpenMinionBrainClient(
+        config_path=None,
+        target="alpha",
+        runtime_factory=lambda _config_path: _StubRuntime(gateway),
+    )
+
+    result = brain.run(
+        session_id="sess-sender",
+        agent_id="alpha",
+        user_text="reply",
+        attachment_refs=[],
+        trace_id="trace-sender",
+    )
+
+    assert result["text"] == expected
+    assert len(gateway.calls) == 1
+    brain.close()
+
+
 def test_brain_client_renders_internal_turn_contract_failure_for_users() -> None:
     gateway = _StubGateway(
         reply_text=(
@@ -331,6 +385,51 @@ def test_brain_client_e2e_success(tmp_path: Path) -> None:
     assert store.list_audit(event_type="inbound.received")
     assert store.list_audit(event_type="outbound.sent")
 
+    brain.close()
+    store.close()
+
+
+@_SENDER_CASES
+def test_slack_reply_names_the_reply_sender_once(
+    tmp_path: Path, body: str, reply_metadata: dict[str, str], expected: str
+) -> None:
+    gateway = _StubGateway(reply_text=body, reply_metadata=reply_metadata)
+    dispatcher, store, _outbound, _audit, brain = _build_dispatcher(
+        tmp_path / "cp.db", gateway
+    )
+    posted: list[dict[str, Any]] = []
+
+    def post(payload: dict[str, Any]) -> dict[str, Any]:
+        posted.append(payload)
+        return {"ok": True, "ts": "1.0"}
+
+    runner = SlackHttpEventsRunner(
+        config=SlackChannelConfig(),
+        runtime=dispatcher,
+        delivery=SlackDeliveryService(api=SimpleNamespace(chat_post_message=post)),
+    )
+
+    response = runner.handle_http_event(
+        json.dumps(
+            {
+                "type": "event_callback",
+                "team_id": "T1",
+                "event_id": "Ev1",
+                "event": {
+                    "type": "app_mention",
+                    "channel": "C1",
+                    "channel_type": "channel",
+                    "user": "U1",
+                    "text": "<@B1> reply",
+                    "ts": "10.0",
+                },
+            }
+        )
+    )
+
+    assert response["status"] == 200
+    assert [item["text"] for item in posted] == [expected]
+    assert len(gateway.calls) == 1
     brain.close()
     store.close()
 

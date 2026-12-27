@@ -4,9 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from openminion.modules.runtime.contracts import TurnResponse
 from openminion.modules.storage.runtime.migrations import migrate_database
 from openminion.modules.storage.runtime.session_store import SessionStore
 from openminion.modules.storage.runtime.sqlite import connect_database
+from openminion.modules.task.cron_payloads import build_cron_turn_result
 from openminion.services.runtime.cron.delivery import CronDeliveryBridge
 
 
@@ -79,6 +81,57 @@ def test_cron_announce_delivery_writes_session_message_and_event(tmp_path) -> No
     assert events[-1].payload["cron_run_id"] == "run-1"
     assert events[-1].payload["conversation_id"] == "chat-1"
     assert events[-1].session_id == session.id
+
+
+@pytest.mark.parametrize(
+    ("final_text", "metadata", "expected"),
+    [
+        (
+            "Note: keep this literal",
+            {"body_form": "canonical", "reply_sender": "agent-default"},
+            "agent-default: Note: keep this literal",
+        ),
+        (
+            "agent-default: keep this literal",
+            {},
+            "agent-default: keep this literal",
+        ),
+    ],
+    ids=["marked", "legacy"],
+)
+def test_cron_announce_names_the_reply_sender_once(
+    tmp_path, final_text: str, metadata: dict[str, str], expected: str
+) -> None:
+    db_path = tmp_path / "state" / "openminion.db"
+    migrate_database(db_path)
+    sessions = SessionStore(connect_database(db_path))
+    session = sessions.resolve_session(
+        agent_id="agent-default",
+        channel="telegram",
+        target="controlplane",
+        session_id="cron-session",
+    )
+    result = build_cron_turn_result(
+        result=TurnResponse(final_text=final_text, metadata=metadata),
+        session_id="cron-turn",
+        consolidation=None,
+        completed_at="2026-12-27T00:00:00Z",
+    )
+
+    CronDeliveryBridge(runtime=SimpleNamespace(sessions=sessions)).deliver(
+        "announce",
+        "last",
+        {
+            "job_id": "cron-note",
+            "payload": {"_openminion_origin": {"session_id": session.id}},
+        },
+        {"run_id": "run-note"},
+        result,
+    )
+
+    assert [item.body for item in sessions.list_messages(session_id=session.id)] == [
+        expected
+    ]
 
 
 def test_cron_announce_without_route_surfaces_failure(tmp_path) -> None:

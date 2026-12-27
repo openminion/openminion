@@ -97,10 +97,11 @@ This file tracks package-facing release notes for `openminion`.
 - A reply written by the response owner now carries exactly the reply text as its
   body, with `body_form="canonical"` and the speaker in `reply_sender` metadata, so
   SDK `text`, streamed `final_text`, ACP updates and stored outbound bodies no longer
-  start with a `"<agent>: "` label. The console and interactive renderers take the
-  speaker from that metadata; unmarked bodies (stored earlier or built by a direct
-  channel caller) keep their existing handling, and empty idle-tick no-ops stay
-  unmarked (Refs #567).
+  start with a `"<agent>: "` label. The console, the interactive renderers, the
+  control-plane chat client (Telegram, Slack) and scheduled announcements take the
+  speaker from that metadata and show the same text as before; unmarked bodies
+  (stored earlier or built by a direct channel caller) keep their existing handling,
+  and empty idle-tick no-ops stay unmarked (Refs #567).
 
 ## Current package line - 2026-12-14
 
