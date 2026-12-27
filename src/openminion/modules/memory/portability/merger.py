@@ -6,6 +6,7 @@ import uuid
 from typing import Any
 
 from openminion.base.time import utc_now_iso as _now_iso
+from openminion.modules.artifact.errors import ArtifactCtlError
 from openminion.modules.memory.models import (
     MemoryCandidate,
     MemoryNamespace,
@@ -135,7 +136,14 @@ class MemoryMerger:
                 stage = "provenance"
                 self._publish_provenance()
                 stage = "audit"
-        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+        except (
+            ArtifactCtlError,
+            OSError,
+            RuntimeError,
+            TypeError,
+            ValueError,
+            sqlite3.Error,
+        ) as exc:
             if not committed:
                 raise
             raise StoreWriteError(

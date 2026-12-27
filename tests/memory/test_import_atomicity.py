@@ -577,3 +577,51 @@ def test_review_cli_reports_committed_database_and_incomplete_stage(
     assert "Do not repeat the import" in result.output
     assert "sensitive" not in result.output and "applied: True" not in result.output
     assert store.get("one") is not None
+
+
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_missing_artifact_reports_committed_database(tmp_path, reviewed):
+    from openminion.modules.memory.models import ArtifactRef
+    from tests.artifact.utils import artifact_ctl
+
+    with (
+        artifact_ctl(tmp_path) as ctl,
+        closing(SQLiteMemoryStore(tmp_path / "memory.db", artifactctl=ctl)) as store,
+    ):
+        service = MemoryService(store)
+        snapshot = MemoryBundleSnapshot(
+            manifest={},
+            records=[
+                _record(
+                    "one",
+                    evidence_refs=[
+                        ArtifactRef(
+                            ref="a" * 64,
+                            mime="text/plain",
+                            sha256="a" * 64,
+                            size_bytes=1,
+                        )
+                    ],
+                )
+            ],
+        )
+        options = MemoryBundleImportOptions()
+        if reviewed:
+            artifact = build_memory_review_artifact(snapshot)
+            plan = service.plan_review_import(artifact, options)
+            receipt = service.decide_review_import(
+                plan, reviewer="operator", decision="approve"
+            )
+        with pytest.raises(
+            MemoryReviewError if reviewed else StoreWriteError
+        ) as caught:
+            if reviewed:
+                service.apply_review_import(
+                    artifact, plan, receipt, options, generated_root=tmp_path
+                )
+            else:
+                service.import_bundle_snapshot(snapshot, options)
+        assert caught.value.details["database_committed"] is True
+        assert caught.value.details["incomplete_stage"] == "artifact_references"
+        assert "a" * 64 not in str(caught.value)
+        assert store.get("one") is not None
