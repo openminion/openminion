@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `openminion mcp import --from <path>` now returns structured JSON error responses
+  (`SOURCE_NOT_FOUND`, `SOURCE_READ_ERROR`, `INVALID_SOURCE`) when the source file is
+  missing, unreadable, or malformed JSON, preventing internal errors at the CLI boundary
+  (Refs #754).
+
 - SQLite CLI backups quote destination filenames so spaces, quotes and
   backslashes retain their literal meaning (Refs #1200, #1343).
 
