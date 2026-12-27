@@ -18,6 +18,7 @@ from openminion.services.agent.memory.gateway_adapter import (
 from openminion.modules.controlplane.channels.authenticity import (
     ChannelAuthenticityPolicy,
 )
+from openminion.modules.runtime.sync import turn_cancellation_scope
 from openminion.modules.task.run import append_run_state_event
 from openminion.services.context.session import SessionContextService
 from openminion.services.gateway.config import (
@@ -320,10 +321,8 @@ class GatewayService:
             )
             if event is None:
                 return
-            try:
+            with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(queue.put_nowait, event)
-            except Exception:
-                return
 
         def _approval_callback_bridge(
             callback: Callable[..., Any] | None,
@@ -356,7 +355,7 @@ class GatewayService:
 
             return _approval_callback
 
-        bridged_approval_callback = _approval_callback_bridge(approval_callback)
+        cancel = threading.Event()
         worker_ready, worker_stopped = threading.Event(), threading.Event()
         worker_state: dict[str, Any] = {}
 
@@ -374,22 +373,21 @@ class GatewayService:
             "typed_turn_intent": typed_turn_intent,
             "image_refs": image_refs,
             "progress_callback": _progress_callback,
-            "approval_callback": bridged_approval_callback,
+            "approval_callback": _approval_callback_bridge(approval_callback),
         }
-        task = asyncio.create_task(
-            asyncio.to_thread(
-                _run_gateway_stream_worker,
-                self.handle_message,
-                worker_kwargs,
-                ready=worker_ready,
-                stopped=worker_stopped,
-                state=worker_state,
+        with turn_cancellation_scope(cancel):
+            task = asyncio.create_task(
+                asyncio.to_thread(
+                    _run_gateway_stream_worker,
+                    self.handle_message,
+                    worker_kwargs,
+                    ready=worker_ready,
+                    stopped=worker_stopped,
+                    state=worker_state,
+                )
             )
-        )
         try:
-            while True:
-                if task.done() and queue.empty():
-                    break
+            while not task.done() or not queue.empty():
                 try:
                     event = await asyncio.wait_for(queue.get(), timeout=0.1)
                 except asyncio.TimeoutError:
@@ -399,6 +397,7 @@ class GatewayService:
             yield gateway_stream_event_from_message(message)
         finally:
             if not task.done():
+                cancel.set()
                 await _cancel_gateway_stream_worker(
                     task,
                     ready=worker_ready,

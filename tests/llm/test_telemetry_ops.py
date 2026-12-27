@@ -956,19 +956,81 @@ def test_brain_cancel_during_response_conversion(tmp_path, turn_stop, monkeypatc
         assert event["payload"]["usage"]["total_tokens"] == 16
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop_at", ["backoff", "second_attempt", "close_during_retry"])
+async def test_cancel_waiter_keeps_current_receipt(
+    tmp_path, clock, turn_stop, stop_at, monkeypatch
+):
+    loop = asyncio.get_running_loop()
+    waiting = asyncio.Event()
+    release = threading.Event()
+    finished = asyncio.Event()
+
+    def block():
+        loop.call_soon_threadsafe(waiting.set)
+        assert release.wait(5)
+
+    class Provider(_SequenceProvider):
+        def complete(self, request, config):
+            if self.calls == 1:
+                block()
+            return super().complete(request, config)
+
+    first = _make_response(ok=False, error_code="RATE_LIMITED")
+    first.cost_usd, first.cost_source = 0.25, "provider"
+    second = _make_response()
+    second.cost_usd, second.cost_source = 0.5, "provider"
+    provider = Provider([first, second])
+    if stop_at == "backoff":
+        clock.on_sleep = block
+    client = _make_runtime(telemetryctl=None, provider=provider, backoff_ms=100).client(
+        agent_name="default"
+    )
+    call = client._call_sync_impl
+
+    def observe(*args):
+        try:
+            return call(*args)
+        finally:
+            loop.call_soon_threadsafe(finished.set)
+
+    monkeypatch.setattr(client, "_call_sync_impl", observe)
+    database = tmp_path / "session.db"
+    try:
+        with closing(SQLiteSessionStore(database)) as store:
+            session_id = store.create_session()
+            with llm_usage_scope(store, session_id, "trace", "run"):
+                task = asyncio.create_task(
+                    client.call(_request_payload(session_id, "turn"))
+                )
+                await asyncio.wait_for(waiting.wait(), timeout=5)
+                turn_stop.set()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+                if stop_at == "second_attempt":
+                    release.set()
+                    await asyncio.wait_for(finished.wait(), 5)
+            (event,) = store.list_events(session_id, limit=None)
+            assert event["payload"]["cost_usd"] == (
+                0.5 if stop_at == "second_attempt" else 0.25
+            )
+    finally:
+        release.set()
+        await asyncio.wait_for(finished.wait(), 5)
+
+
 @pytest.mark.parametrize("prior_attempt", [False, True])
 def test_late_retry_receipt_cannot_double_count_cancelled_call(tmp_path, prior_attempt):
     with closing(SQLiteSessionStore(tmp_path / "session.db")) as store:
         session_id = store.create_session()
-        with (
-            llm_usage_scope(store, session_id, "trace", "run"),
-            pytest.raises(asyncio.CancelledError),
-            interrupted_usage(),
-        ):
-            returned = worker_receipt.get()
-            if prior_attempt:
-                returned(("entry", _make_response(ok=False), ""))
-            raise asyncio.CancelledError()
+        with llm_usage_scope(store, session_id, "trace", "run"):
+            with pytest.raises(asyncio.CancelledError), interrupted_usage():
+                returned = worker_receipt.get()
+                if prior_attempt:
+                    returned(("entry", _make_response(ok=False), ""))
+                raise asyncio.CancelledError()
+            returned(("entry", _make_response(), ""))
         returned(("entry", _make_response(), ""))
         (event,) = store.list_events(session_id, limit=None)
         assert event["type"] == "llm.call.failed"

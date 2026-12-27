@@ -40,6 +40,7 @@ class InboxWorker:
 
         inbox_id = str(row["inbox_id"])
         cancelled = False
+        acknowledged = False
         try:
             inbound = self._row_to_inbound(row)
             self._audit(
@@ -64,16 +65,17 @@ class InboxWorker:
             outbound, ctx = self.dispatcher.dispatch(inbound)
             payload = to_legacy_payload(outbound)
             cancelled = payload.get("status") == "cancelled"
+            if cancelled:
+                # Never replay a stopped turn to deliver a failed notice.
+                self.store.ack_inbox(inbox_id)
+                acknowledged = True
             self._enqueue_reply(row, inbound, inbox_id, payload, ctx)
             if not cancelled:
                 self.store.ack_inbox(inbox_id)
         except Exception as exc:
-            if not cancelled:
-                return self._mark_retry_or_dead(inbox_id, exc)
-            # A failed cancellation notice must never replay the original turn.
+            if not acknowledged:
+                return self._mark_retry_or_dead(inbox_id, exc, terminal=cancelled)
             self._audit("cp.error", outcome="cancel_reply_failed", inbox_id=inbox_id)
-        if cancelled:
-            self.store.ack_inbox(inbox_id)
         return {"status": "done", "inbox_id": inbox_id, "session_id": ctx.session_id}
 
     def _authorize_inbound(
@@ -222,12 +224,14 @@ class InboxWorker:
             inbox_id=inbox_id,
         )
 
-    def _mark_retry_or_dead(self, inbox_id: str, exc: Exception) -> dict[str, Any]:
+    def _mark_retry_or_dead(
+        self, inbox_id: str, exc: Exception, *, terminal: bool = False
+    ) -> dict[str, Any]:
         error = str(exc)[:2000]
         status = self.store.mark_inbox_retry(
             inbox_id,
             error=error,
-            max_attempts=self.max_attempts,
+            max_attempts=1 if terminal else self.max_attempts,
             max_backoff_s=self.max_backoff_s,
         )
         event_type = "cp.inbox.deadletter" if status == "dead" else "cp.inbox.retry"

@@ -1022,6 +1022,31 @@ def test_pair_revoke_reaches_shared_command_runtime(tmp_path: Path) -> None:
     )
 
 
+def test_interrupt_is_not_replayed_after_reply_failure(tmp_path, monkeypatch):
+    update = _private_message_update(1, "/cancel current")
+    api = _FakeAPI([[update], [update]])
+    runner, runtime = _runner(
+        api,
+        tmp_path / "state.db",
+        access=AccessConfig(dm_policy="allow"),
+        pairing=PairingConfig(enabled=False),
+    )
+    dispatch = Mock(
+        return_value={"type": "command_result", "ok": True, "text": "cancelled"}
+    )
+    monkeypatch.setattr(runtime, "handle_inbound", dispatch)
+    monkeypatch.setattr(
+        "openminion.modules.controlplane.channels.telegram.polling._runtime_enqueue_outbox",
+        Mock(side_effect=OSError("outbox busy")),
+    )
+    try:
+        runner.run_once()
+        runner.run_once()
+        dispatch.assert_called_once()
+    finally:
+        runner.stop()
+
+
 def test_polling_distinguishes_profile_stop_from_run_cancel(tmp_path: Path) -> None:
     api = _FakeAPI(
         [

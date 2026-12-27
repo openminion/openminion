@@ -290,7 +290,9 @@ def test_group_chat_dependent_reads(tmp_path, missing: bool) -> None:
     dependent_reads.assert_reads(tmp_path, missing=missing)
 
 
-def _build_cancel_runner(tmp_path, monkeypatch, mode, transport, run_once):
+def _build_cancel_runner(
+    tmp_path, monkeypatch, mode, transport, run_once, *, send_message=True
+):
     gateway = SimpleNamespace(run_once=run_once)
     runtime = SimpleNamespace(runtime_manager=SimpleNamespace(gateway=gateway))
     monkeypatch.setattr(
@@ -305,7 +307,7 @@ def _build_cancel_runner(tmp_path, monkeypatch, mode, transport, run_once):
             "enabled": True,
             "botToken": "test-token",
             "mode": mode,
-            "actions": {"reactions": False},
+            "actions": {"reactions": False, "sendMessage": send_message},
             "webhook": {"enabled": mode == "webhook", "secret": "test-secret"},
             "access": {
                 "groupPolicy": "allowlist",
@@ -324,11 +326,44 @@ def _build_cancel_runner(tmp_path, monkeypatch, mode, transport, run_once):
     return registry.get("telegram"), components
 
 
+def test_disabled_messages_stay_disabled_through_inbox(tmp_path, monkeypatch):
+    transport = DeterministicTelegramTransport()
+
+    async def run_once(**kwargs):
+        return SimpleNamespace(body="no delivery")
+
+    runner, components = _build_cancel_runner(
+        tmp_path, monkeypatch, "polling", transport, run_once, send_message=False
+    )
+    try:
+        components.identity_api.bind(
+            principal_id=components.store.upsert_principal(),
+            channel="telegram",
+            subject_id=str(ALLOWED_GROUP_ID),
+            scopes=DEFAULT_MINIMAL_SCOPES,
+        )
+        _inject_group_message(
+            transport,
+            chat_id=ALLOWED_GROUP_ID,
+            user_id=GROUP_USER_ID,
+            text="hello",
+            message_id=1,
+        )
+        assert runner.run_once() == 1
+        assert components.inbox_worker.run_once()["status"] == "done"
+        drain_outbox(components.outbox_worker)
+        assert transport.get_outbound_texts() == []
+    finally:
+        runner.stop()
+        components.close()
+
+
 @pytest.mark.parametrize(
-    "mode,fail_reply", [("polling", False), ("webhook", False), ("polling", True)]
+    "mode,failure",
+    [("polling", None), ("webhook", None), ("polling", "notice"), ("polling", "ack")],
 )
 def test_cancel_current_interrupts_only_the_active_sender_turn(
-    tmp_path, monkeypatch, mode, fail_reply
+    tmp_path, monkeypatch, mode, failure
 ) -> None:
     started: Future[str] = Future()
     calls = []
@@ -381,7 +416,7 @@ def test_cancel_current_interrupts_only_the_active_sender_turn(
         assert isinstance(components.brain_client, OpenMinionBrainClient)
         principal = components.store.upsert_principal()
         bind("run.cancel")
-        if fail_reply:
+        if failure == "notice":
             enqueue = components.store.enqueue_outbox
 
             def fail_notice(**kwargs):
@@ -420,8 +455,22 @@ def test_cancel_current_interrupts_only_the_active_sender_turn(
                 "No matching active turn."
             ) == 2 + (mode == "webhook")
             assert not turn.done()
+            if failure == "ack":
+                ack = components.store.ack_inbox
+
+                def fail_ack(inbox_id):
+                    raise OSError("ack failed")
+
+                monkeypatch.setattr(components.store, "ack_inbox", fail_ack)
             send(6, "/cancel current")
-            assert turn.result(timeout=3)["status"] == "done"
+            result = turn.result(timeout=3)
+            if failure == "ack":
+                monkeypatch.setattr(components.store, "ack_inbox", ack)
+                assert (
+                    components.store.get_inbox(result["inbox_id"])["status"] == "dead"
+                )
+            else:
+                assert result["status"] == "done"
             assert calls == ["first", "cancelled"]
             session = components.store.resolve_session(
                 f"telegram:{GROUP_USER_ID}", f"telegram:{ALLOWED_GROUP_ID}"
@@ -437,7 +486,7 @@ def test_cancel_current_interrupts_only_the_active_sender_turn(
         assert calls == ["first", "cancelled", "next"]
         replies = transport.get_outbound_texts()
         assert replies.count("No matching active turn.") == 3 + (mode == "webhook")
-        assert replies.count("Turn cancelled.") == (0 if fail_reply else 1)
+        assert replies.count("Turn cancelled.") == (0 if failure else 1)
         assert replies.count("Cancellation requested for the current turn.") == 1
         assert replies.count("next reply") == 1
     finally:

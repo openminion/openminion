@@ -4,9 +4,8 @@ import asyncio
 import json
 import math
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from threading import Lock
 from typing import Any
 from uuid import uuid4
 
@@ -77,13 +76,11 @@ def _normalized_total_source(source: dict[str, Any]) -> str:
     return normalized if normalized in {"provider", "derived"} else ""
 
 
-usage_recorder: ContextVar[Callable[[str, LLMResponse, str, bool], None] | None] = (
-    ContextVar("llm_usage_recorder", default=None)
+_Record = Callable[[str, LLMResponse, str, bool], None]
+usage_recorder: ContextVar[tuple[_Record, ExitStack] | None] = ContextVar(
+    "llm_usage_recorder", default=None
 )
 _Receipt = tuple[str, LLMResponse, str]
-attempt_receipt: ContextVar[_Receipt | None] = ContextVar(
-    "llm_attempt_receipt", default=None
-)
 worker_receipt: ContextVar[Callable[[_Receipt], None] | None] = ContextVar(
     "llm_worker_receipt", default=None
 )
@@ -91,35 +88,29 @@ worker_receipt: ContextVar[Callable[[_Receipt], None] | None] = ContextVar(
 
 @contextmanager
 def interrupted_usage() -> Iterator[None]:
-    record = usage_recorder.get()
-    if record is None or worker_receipt.get() is not None:
+    scope = usage_recorder.get()
+    if scope is None or worker_receipt.get() is not None:
         yield
         return
 
-    # Only the outer waiter knows whether the converted response reached Brain.
-    lock = Lock()
+    record, pending = scope
     receipt: _Receipt | None = None
-    pending_cancel = False
+
+    def update(value: _Receipt) -> None:
+        nonlocal receipt
+        receipt = value
 
     def report() -> None:
-        nonlocal pending_cancel
-        if pending_cancel and receipt is not None:
-            pending_cancel = False
+        if receipt is not None:
             record(*receipt, False)
 
-    def returned(value: _Receipt) -> None:
-        nonlocal receipt
-        with lock:
-            receipt = value
-            report()
-
-    token = worker_receipt.set(returned)
+    token = worker_receipt.set(update)
     try:
         yield
     except asyncio.CancelledError:
-        with lock:
-            pending_cancel = True
-            report()
+        # A retry may still be running. Only the session owner writes its last
+        # observed receipt, before closing the store.
+        pending.callback(report)
         raise
     finally:
         worker_receipt.reset(token)

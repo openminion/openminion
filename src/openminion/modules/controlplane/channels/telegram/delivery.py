@@ -69,7 +69,7 @@ class TelegramDeliveryService:
         reply_markup: dict[str, Any] | None = None,
     ) -> DeliveryResult:
         normalized = text.strip()
-        if not normalized:
+        if not self._actions.send_message or not normalized:
             return DeliveryResult(ok=True, sent_messages=[])
 
         markdown_aware = self._delivery.parse_mode == "MarkdownV2"

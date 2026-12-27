@@ -6,7 +6,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Unio
 
 from pydantic import ValidationError
 
-from ..client_call import attempt_receipt, interrupted_usage, worker_receipt
+from ..client_call import interrupted_usage
 from ..constants import (
     LLM_TOOL_CALL_STATUS_CHOICES,
     LLM_TOOL_CALL_STATUS_PARSED,
@@ -525,26 +525,13 @@ class LLMClient:
             return dict(raw_value)
         return raw_value
 
-    def _call_in_thread(
-        self, request: LLMRequest | dict[str, Any], overrides: dict[str, Any] | None
-    ) -> LLMResponse:
-        token = attempt_receipt.set(None)
-        try:
-            return self._call_sync_impl(request, overrides)
-        finally:
-            receipt = attempt_receipt.get()
-            attempt_receipt.reset(token)
-            returned = worker_receipt.get()
-            if returned is not None and receipt is not None:
-                returned(receipt)
-
     async def call(
         self,
         request: Union[LLMRequest, Dict[str, Any]],
         overrides: Optional[Dict[str, Any]] = None,
     ) -> LLMResponse:
         with interrupted_usage():
-            return await asyncio.to_thread(self._call_in_thread, request, overrides)
+            return await asyncio.to_thread(self._call_sync_impl, request, overrides)
 
     def call_sync(
         self,

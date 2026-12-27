@@ -610,6 +610,9 @@ class TelegramPollingRunner:
         payload: dict[str, Any],
         envelope: TelegramInboundEnvelope,
     ) -> None:
+        # An inline command has already taken effect even if its reply fails.
+        if payload.get("type") == "command_result":
+            self._recent_ids.add(envelope.update_id)
         _runtime_enqueue_outbox(self, payload=payload, envelope=envelope)
 
     def _enqueue_inbox(

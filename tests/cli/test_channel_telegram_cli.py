@@ -502,6 +502,21 @@ def test_telegram_foreground_supervises_existing_inbox_worker(
         foreground.stop()
 
 
+def test_telegram_lease_failure_precedes_worker_start():
+    def conflict():
+        raise RuntimeError("polling lease held")
+
+    foreground = channel._ForegroundChannelRuntime(
+        runner=SimpleNamespace(channel_id="telegram", initialize=conflict),
+        supervisor=SimpleNamespace(
+            start=lambda: pytest.fail("worker started without polling lease")
+        ),
+        registry=None,
+    )
+    with pytest.raises(RuntimeError, match="polling lease held"):
+        foreground.start()
+
+
 def test_run_starts_unified_profile_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

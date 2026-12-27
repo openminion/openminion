@@ -17,7 +17,7 @@ from openminion.modules.telemetry.trace.phase_timing import (
     record_active_chat_provider_attempt,
 )
 
-from ..client_call import attempt_receipt, worker_receipt
+from ..client_call import worker_receipt
 from ..constants import (
     LLM_TOOL_CALL_STATUS_BLOCKED,
     LLM_TOOL_CALL_STATUS_ERROR,
@@ -502,9 +502,9 @@ def _emit_provider_result(
         error_code=error_code,
     )
     # The image reader already records its own attempt receipts.
-    if worker_receipt.get() and client.on_attempt_response is None:
+    if client.on_attempt_response is None and (update := worker_receipt.get()):
         call_id = str((call_request.metadata or {}).get("llm_call_id") or "")
-        attempt_receipt.set((attempt_extra["semantic_purpose"], response, call_id))
+        update((attempt_extra["semantic_purpose"], response, call_id))
     raise_if_cancelled()
     client._emit_operation(
         request=call_request,

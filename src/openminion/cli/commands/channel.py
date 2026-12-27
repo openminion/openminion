@@ -109,6 +109,9 @@ class _ForegroundChannelRuntime:
 
     def start(self, stop_event: threading.Event | None = None) -> None:
         event = stop_event or threading.Event()
+        if self.runner.channel_id == "telegram":
+            # Acquire the polling lease before the supervisor can claim messages.
+            self.runner.initialize()
         self.supervisor.start()
         while not event.is_set():
             event.wait(0.2)
