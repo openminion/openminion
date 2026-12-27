@@ -531,7 +531,11 @@ def test_dedicated_memory_history_stays_in_place(
         memory.close()
     assert _migrate(database, tmp_path, capsys, "memory")["memory"]["status"] == "ok"
 
-    assert _ledger(database, "public") == ledger == (["0004_namespace"], "memory")
+    assert (
+        _ledger(database, "public")
+        == ledger
+        == (["0005_candidate_namespace"], "memory")
+    )
     assert _schemas(database) == ["public"]
     assert len(_scalars(database, "SELECT id FROM public.memory_records")) == 2
 
@@ -624,7 +628,7 @@ LAYOUTS = {
         ["runtime", "memory", "memory-store"],
         [
             "migrations is recorded by runtime storage v3 and memory alembic "
-            "0004_namespace"
+            "0005_candidate_namespace"
         ],
         ["secret", "registry"],
     ),
@@ -1003,7 +1007,10 @@ def test_an_empty_schema_a_dba_created_serves_a_role_without_create(
             memory.put(_memory_record("rec-1"))
         finally:
             memory.close()
-        assert _ledger(database, "public__memory") == (["0004_namespace"], "memory")
+        assert _ledger(database, "public__memory") == (
+            ["0005_candidate_namespace"],
+            "memory",
+        )
 
         no_grant = _migrate(role_url, tmp_path, capsys, "secret")["secret"]["error"]
         assert f'GRANT USAGE, CREATE ON SCHEMA "public__secret" TO "{role}"' in no_grant
@@ -1423,7 +1430,10 @@ def test_relocation_r1_and_its_inverse(database: str, tmp_path: Path) -> None:
     finally:
         memory.close()
     assert _start_runtime(database, tmp_path / "rt1") == 16
-    assert _ledger(database, "public__memory") == (["0004_namespace"], "memory")
+    assert _ledger(database, "public__memory") == (
+        ["0005_candidate_namespace"],
+        "memory",
+    )
     assert _schemas(database) == ["public", "public__memory"]
 
 
@@ -1628,7 +1638,7 @@ def test_concurrent_first_starts_refuse_cleanly_and_recover_on_next_start(
             mem_engine.dispose()
 
         assert dup_report.success is False and dup_report.rolled_back is True
-        assert dup_report.before.alembic_revision == "0004_namespace"
+        assert dup_report.before.alembic_revision == "0005_candidate_namespace"
         assert dup_report.after == dup_report.before
         assert (
             dup_report.error is not None and "Nothing was written" in dup_report.error

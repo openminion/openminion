@@ -235,11 +235,18 @@ def test_candidate_namespace_survives_write_update_and_export(store) -> None:
 
 def test_record_namespace_survives_storage(store) -> None:
     record = replace(
-        _record("scoped"),
+        _record("scoped", key="retained-namespace"),
         namespace=MemoryNamespace(session_id="s1", tenant_id="tenant-a"),
     )
     store.put(record)
     assert store.get(record.id).namespace == record.namespace
+    updated = store.upsert(
+        "session:s1", "fact", "retained-namespace", {"content": "updated"}
+    )
+    assert updated.namespace == record.namespace
+    assert updated.supersedes_id == record.id
+    assert store.get(record.id).namespace == record.namespace
+    assert store.get(record.id).superseded_by_id == updated.id
 
 
 @pytest.mark.parametrize("trust", ["direct", "candidate"])
