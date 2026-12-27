@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field, replace
+from threading import Event, Lock
 from typing import Any, Callable, Protocol
 
 from openminion.base.config.env import EnvironmentConfig, resolve_environment_config
+from openminion.modules.runtime.sync import turn_cancellation_scope
 
 from ...contracts.inbound import canonicalize_inbound_message, inbound_metadata
 from ...contracts.models import (
@@ -149,6 +152,8 @@ class ControlPlaneDispatcher:
             store=self.store, audit_logger=self.audit_logger
         )
         self._clarify.hydrate_from_store()
+        self._turn_lock = Lock()
+        self._active_turns: dict[Event, ResolvedContext] = {}
         self._wizard = WizardDispatcher(
             router=self.router, audit_logger=self.audit_logger
         )
@@ -227,10 +232,55 @@ class ControlPlaneDispatcher:
         command = self.parser.parse(inbound.text)
         if command is not None:
             payload = self._command.dispatch(command, ctx)
+        elif ctx.channel == "telegram" and ctx.auth and ctx.auth.principal_id:
+            payload = self._telegram_turn(inbound, ctx)
         else:
             payload = self._chat.dispatch(inbound, ctx)
 
         return self._to_outbound(payload, ctx), ctx
+
+    def _telegram_turn(self, inbound: InboundMessage, ctx: ResolvedContext) -> JsonDict:
+        stop = Event()
+        with self._turn_lock:
+            self._active_turns[stop] = ctx
+        try:
+            with turn_cancellation_scope(stop):
+                return self._chat.dispatch(inbound, ctx)
+        except asyncio.CancelledError:
+            if not stop.is_set():
+                raise
+            return {
+                "type": "chat",
+                "status": "cancelled",
+                "text": "Turn cancelled.",
+                "session_id": ctx.session_id,
+                "agent_id": ctx.agent_id,
+            }
+        finally:
+            with self._turn_lock:
+                del self._active_turns[stop]
+
+    def cancel_current(self, ctx: ResolvedContext) -> bool:
+        if not ctx.auth or "run.cancel" not in ctx.auth.scopes:
+            return False
+        with self._turn_lock:
+            matches = [
+                event
+                for event, active in self._active_turns.items()
+                if active.auth
+                and active.auth.principal_id == ctx.auth.principal_id
+                and active.user_key == ctx.user_key
+                and active.chat_key == ctx.chat_key
+                and active.session_id == ctx.session_id
+                and active.agent_id == ctx.agent_id
+            ]
+            if len(matches) != 1 or matches[0].is_set():
+                return False
+            started = self._active_turns[matches[0]].update_id
+            if started is None or ctx.update_id is None or ctx.update_id <= started:
+                return False
+            matches[0].set()
+            return True
 
     def _audit(self, event_type: str, **details: object) -> None:
         emit_audit_event(self.audit_logger, event_type, **details)

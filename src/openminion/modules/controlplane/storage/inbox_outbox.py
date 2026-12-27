@@ -74,7 +74,7 @@ class InboxOutboxStore:
         return (str(rows[0]["inbox_id"]) if rows else inbox_id, False)
 
     def claim_inbox(
-        self, *, lock_owner: str, reclaim_ttl_s: int = 120
+        self, *, lock_owner: str, reclaim_ttl_s: int = 120, channel: str | None = None
     ) -> dict[str, Any] | None:
         now = _iso_now()
         with self._rs.transaction():
@@ -83,18 +83,20 @@ class InboxOutboxStore:
                 UPDATE cp_inbox
                 SET status='new', lock_owner=NULL, locked_at=NULL
                 WHERE status='processing' AND locked_at IS NOT NULL AND locked_at < ?
+                  AND channel = COALESCE(?, channel)
                 """,
-                (_iso_ago(reclaim_ttl_s),),
+                (_iso_ago(reclaim_ttl_s), channel),
             )
             rows = self._rs.query_dicts(
                 """
                 SELECT * FROM cp_inbox
                 WHERE status IN ('new', 'failed')
                   AND next_attempt_at <= ?
+                  AND channel = COALESCE(?, channel)
                 ORDER BY received_at ASC
                 LIMIT 1
                 """,
-                (now,),
+                (now, channel),
             )
             if not rows:
                 return None

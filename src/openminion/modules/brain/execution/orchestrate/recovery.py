@@ -1,11 +1,13 @@
 """One bounded, model-authored recovery after an orchestration child fails."""
 
+import asyncio
 from collections.abc import Callable
 import json
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from openminion.modules.runtime.sync import is_turn_cancelled
 from openminion.modules.brain.constants import (
     BRAIN_INTERNAL_MODE_EXECUTION_TARGET_DELEGATED,
 )
@@ -135,7 +137,12 @@ def recover_child_failure(
     available_agent_ids = list_available_agent_ids(
         RegistryDiscoveryProvider().get_registry(ctx=ctx)
     )
-    decision = _failure_decision(ctx, failed, failed_subtask, available_agent_ids)
+    try:
+        decision = _failure_decision(ctx, failed, failed_subtask, available_agent_ids)
+    except asyncio.CancelledError:
+        if not is_turn_cancelled():
+            raise
+        return child_results, None
     if cancellation_policy.should_cancel(
         ctx=ctx, results=child_results, attempts=len(child_results)
     ):
@@ -144,18 +151,16 @@ def recover_child_failure(
         "disposition": decision.disposition,
         "failed_subtask_id": failed.subtask_id,
     }
-    if decision.target_agent_id:
-        fact["target_agent_id"] = decision.target_agent_id
+    target = decision.target_agent_id
+    if target:
+        fact["target_agent_id"] = target
     retry = decision.disposition in {"retry_once", "reassign_exact"}
     remaining = _retry_budget(failed, ctx.state.budgets_remaining) if retry else None
     if (
         decision.disposition == "stop"
         or not has_model_budget(ctx.state)
         or (retry and remaining is None)
-        or (
-            decision.target_agent_id
-            and decision.target_agent_id not in available_agent_ids
-        )
+        or (target and target not in available_agent_ids)
     ):
         fact["outcome"] = "stopped"
         emit_recovery(f"stop for {failed.subtask_id}")
@@ -170,7 +175,7 @@ def recover_child_failure(
                     "suggested_mode": BRAIN_INTERNAL_MODE_EXECUTION_TARGET_DELEGATED,
                     "inputs": {
                         **failed_subtask.inputs,
-                        "target_agent_id": decision.target_agent_id,
+                        "target_agent_id": target,
                     },
                 }
             )

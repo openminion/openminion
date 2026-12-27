@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import time
 from threading import Barrier, Event
+from unittest.mock import Mock
 
 import pytest
 
+from openminion.modules.brain.adapters.llm.runtime import LlmctlAdapter
+from openminion.modules.brain.adapters.session import LocalSessionStore
+from openminion.modules.brain.diagnostics.usage import llm_usage_scope
 from openminion.modules.brain.execution.orchestrate.handler import (
     OrchestrateMode,
 )
@@ -21,13 +25,21 @@ from openminion.modules.brain.schemas import (
     ActionError,
     ExecutionTargetPayload,
 )
-from .test_decompose_integration import _ctx, _mode_result
+from openminion.modules.llm.schemas import LLMResponse, UsageInfo
+from openminion.modules.runtime.sync import raise_if_cancelled
+from openminion.services.brain.post_execution.usage import (
+    collect_llm_call_events,
+    summarize_llm_usage,
+)
+
+from .test_decompose_integration import _ctx, _execute_until_runtime_stop, _mode_result
 
 
 def test_parallel_execution_strategy_runs_independent_subtasks_concurrently(
     monkeypatch,
+    tmp_path,
 ) -> None:
-    ctx, _runner, _services = _ctx(
+    ctx, runner, _services = _ctx(
         subtasks=[
             {"subtask_id": "a", "goal": "Alpha", "suggested_mode": "act"},
             {"subtask_id": "b", "goal": "Beta", "suggested_mode": "act"},
@@ -60,23 +72,28 @@ def test_parallel_execution_strategy_runs_independent_subtasks_concurrently(
     ctx._services.runner.llm_api.answer = "parallel summary"
     started_together = Barrier(3, timeout=5)
     completed: list[str] = []
+    runner.session_api = LocalSessionStore(tmp_path)
+    client = Mock()
+    client.call.return_value = LLMResponse(
+        ok=True,
+        provider="fixture",
+        model="local",
+        output_text='{"kind":"local"}',
+        usage=UsageInfo(input_tokens=4, output_tokens=2),
+        cost_usd=0,
+    )
 
-    def _fake_invoke(self, *, state, decision, user_input, logger, depth=0):
-        del self, state, decision, logger, depth
+    def _fake_invoke(runner, *, user_input, **kwargs):
         started_together.wait()
+        LlmctlAdapter(client).call_structured(
+            model="local", purpose="act", context={}, schema=ExecutionTargetPayload
+        )
         completed.append(user_input)
         return _mode_result(ctx.state, f"done:{user_input}")
 
     monkeypatch.setattr(
         "openminion.modules.brain.execution.orchestrate.handler.invoke_decision_direct",
-        lambda runner, *, state, decision, user_input, logger, depth=0: _fake_invoke(
-            None,
-            state=state,
-            decision=decision,
-            user_input=user_input,
-            logger=logger,
-            depth=depth,
-        ),
+        _fake_invoke,
     )
 
     mode = OrchestrateMode(
@@ -87,9 +104,16 @@ def test_parallel_execution_strategy_runs_independent_subtasks_concurrently(
         ),
         allocator=EvenSplitBudgetAllocator(),
     )
-    result = mode.execute(ctx)
+    with llm_usage_scope(runner.session_api, "s", "trace", "run"):
+        result = mode.execute(ctx)
 
     assert len(completed) == 3
+    events = collect_llm_call_events(
+        runner=runner, session_id="s", trace_id="trace", run_id="run"
+    )
+    assert len(events) == client.call.call_count == 3
+    assert summarize_llm_usage(events)["total_tokens_used"] == 18
+    assert all(event["payload"]["cost_usd"] == 0 for event in events)
     assert result.message == "parallel summary"
     assert [
         item["subtask_id"] for item in result.action_result.outputs["subtask_results"]
@@ -443,10 +467,8 @@ def test_stop_after_last_child_retains_results_without_synthesis(monkeypatch) ->
     assert not mode.validate(ctx).should_retry
 
 
-@pytest.mark.parametrize("parent_stop", [True, False])
-def test_parallel_stop_drains_running_child_without_starting_queue(
-    monkeypatch, parent_stop
-) -> None:
+@pytest.fixture
+def two_workers_with_queue():
     ctx, runner, _ = _ctx(
         subtasks=[
             {"subtask_id": label, "goal": label, "suggested_mode": "act"}
@@ -454,6 +476,18 @@ def test_parallel_stop_drains_running_child_without_starting_queue(
         ],
         failure_decisions=[{"disposition": "stop"}],
     )
+    strategy = ParallelExecutionStrategy(
+        concurrency_policy=DefaultConcurrencyPolicy(max_workers_config=2),
+        side_effect_policy=ConservativeSideEffectPolicy(parallel_writes_enabled=True),
+    )
+    return ctx, runner, strategy
+
+
+@pytest.mark.parametrize("parent_stop", [True, False])
+def test_parallel_stop_drains_running_child_without_starting_queue(
+    monkeypatch, parent_stop, two_workers_with_queue
+) -> None:
+    ctx, runner, strategy = two_workers_with_queue
     started = Barrier(2, timeout=5)
     stop_observed = Event()
     pending_input = Event()
@@ -494,12 +528,7 @@ def test_parallel_stop_drains_running_child_without_starting_queue(
         invoke,
     )
     mode = OrchestrateMode(
-        strategy=ParallelExecutionStrategy(
-            concurrency_policy=DefaultConcurrencyPolicy(max_workers_config=2),
-            side_effect_policy=ConservativeSideEffectPolicy(
-                parallel_writes_enabled=True
-            ),
-        ),
+        strategy=strategy,
         allocator=EvenSplitBudgetAllocator(),
         failure_policy=FailFast(),
     )
@@ -525,6 +554,36 @@ def test_parallel_stop_drains_running_child_without_starting_queue(
         assert not runner.llm_api.calls
     else:
         assert outputs["child_recovery"]["failed_subtask_id"] == "B"
+
+
+def test_runtime_stop_interrupts_both_workers_before_queued_child(
+    monkeypatch, two_workers_with_queue
+):
+    ctx, runner, strategy = two_workers_with_queue
+    stop = Event()
+    started = Barrier(2, action=stop.set, timeout=5)
+    calls = []
+    initial_tokens = ctx.state.budgets_remaining.tokens
+
+    def invoke(runner, *, state, **kwargs):
+        calls.append(state.goal)
+        state.budgets_remaining.tokens -= 7
+        started.wait()
+        raise_if_cancelled()
+        pytest.fail("worker did not inherit the parent stop")
+
+    monkeypatch.setattr(
+        "openminion.modules.brain.execution.orchestrate.handler.invoke_decision_direct",
+        invoke,
+    )
+    mode = OrchestrateMode(strategy=strategy, allocator=EvenSplitBudgetAllocator())
+    outcome = _execute_until_runtime_stop(mode, ctx, stop)
+    assert sorted(calls) == ["A", "B"]
+    assert initial_tokens - ctx.state.budgets_remaining.tokens == 14
+    assert [r["status"] for r in outcome.outputs["subtask_results"]] == [
+        "cancelled"
+    ] * 3
+    assert not runner.llm_api.calls
 
 
 def test_parallel_stop_during_workspace_setup_blocks_first_invocation(

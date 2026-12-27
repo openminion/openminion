@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 from http import HTTPStatus
 from threading import Event
@@ -7,7 +8,13 @@ from types import SimpleNamespace
 
 from openminion.api.routes.contracts import APIRouteContext
 from openminion.api.routes.turns import handle_request
-from openminion.services.runtime import AgentRuntimeManager, TurnRequest, TurnResponse
+from openminion.services.runtime import (
+    AgentRuntimeManager,
+    TurnError,
+    TurnRequest,
+    TurnResponse,
+)
+from openminion.services.runtime.daemon import _approval_callback_for_turn
 from openminion.services.runtime.turn_input import TurnInputQueue
 from openminion.services.runtime.turn_input.lifecycle import (
     project_terminal_runtime_event,
@@ -34,9 +41,16 @@ class _Sessions:
             target="api-user",
         )
 
-    def append_event(self, *, session_id: str, event_type: str, payload: dict):
+    def append_event(
+        self,
+        *,
+        session_id: str,
+        event_type: str,
+        payload: dict,
+        canonical_event_id: str | None = None,
+    ):
         event = _Event(
-            id=f"ev-{len(self.events) + 1}",
+            id=canonical_event_id or f"ev-{len(self.events) + 1}",
             session_id=session_id,
             event_type=event_type,
             payload=dict(payload),
@@ -420,6 +434,50 @@ def test_steer_current_rejects_turn_that_finishes_during_capability_check() -> N
     assert result.status == HTTPStatus.CONFLICT
     assert result.payload["error"]["code"] == "turn_not_active"
     assert runtime.turn_input_queue.list_entries(session_id="s1") == []
+
+
+def test_cancel_turn_interrupts_pending_approval() -> None:
+    def execute(request, _emit, cancel_event):
+        approve = _approval_callback_for_turn(
+            runtime=runtime,
+            request=request,
+            timeout_seconds=5,
+            cancel_event=cancel_event,
+        )
+        try:
+            asyncio.run(approve("file.write", {"path": "b.txt"}, "call-b", {}))
+        except asyncio.CancelledError as exc:
+            return TurnResponse(
+                final_text="", errors=[TurnError(code="cancelled", message=str(exc))]
+            )
+        return TurnResponse(final_text="continued after approval")
+
+    manager = AgentRuntimeManager(turn_executor=execute)
+    runtime = _ManagedRuntime(manager)
+    try:
+        handle = manager.submit_turn(TurnRequest("parent", "a1", "s1", "write"))
+        approvals = (c.data for c in handle.stream(timeout_s=2) if c.kind == "approval")
+        requested = next(approvals)
+        assert requested["phase"] == "requested"
+        result = handle_request(
+            _ctx(runtime),
+            method_name="POST",
+            path="/v1/turn/parent/cancel",
+            body=None,
+            query=None,
+        )
+        assert result is not None and result.status == HTTPStatus.OK
+        assert result.payload == {"ok": True, "trace_id": "parent", "cancelled": True}
+        assert handle.cancel_event.is_set()
+        assert handle.result(timeout_s=2).errors[0].code == "cancelled"
+        (resolved,) = approvals
+        assert resolved["approval_id"] == requested["approval_id"]
+        assert resolved["outcome"] == "cancelled"
+        assert not handle.resolve_approval(
+            approval_id=requested["approval_id"], decision="allow_once"
+        )
+    finally:
+        manager.shutdown()
 
 
 def test_cancel_and_run_next_dispatches_head_and_reports_conflict() -> None:

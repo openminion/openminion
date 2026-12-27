@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Unio
 
 from pydantic import ValidationError
 
+from ..client_call import interrupted_usage
 from ..constants import (
     LLM_TOOL_CALL_STATUS_CHOICES,
     LLM_TOOL_CALL_STATUS_PARSED,
@@ -529,14 +530,16 @@ class LLMClient:
         request: Union[LLMRequest, Dict[str, Any]],
         overrides: Optional[Dict[str, Any]] = None,
     ) -> LLMResponse:
-        return await asyncio.to_thread(self._call_sync_impl, request, overrides)
+        with interrupted_usage():
+            return await asyncio.to_thread(self._call_sync_impl, request, overrides)
 
     def call_sync(
         self,
         request: Union[LLMRequest, Dict[str, Any]],
         overrides: Optional[Dict[str, Any]] = None,
     ) -> LLMResponse:
-        return run_async_compat(self.call(request=request, overrides=overrides))
+        with interrupted_usage():
+            return run_async_compat(self.call(request=request, overrides=overrides))
 
     def _call_sync_impl(
         self,

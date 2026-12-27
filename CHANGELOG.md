@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-22
+Last updated: 2026-12-27
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -12,6 +12,71 @@ This file tracks package-facing release notes for `openminion`.
   missing, unreadable, or malformed JSON, preventing internal errors at the CLI boundary
   (Refs #754).
 
+- SQLite CLI backups quote destination filenames so spaces, quotes and
+  backslashes retain their literal meaning (Refs #1200, #1343).
+
+- Memory bundle exports with `scopes=[]` and `include_candidates=True` now
+  include candidates from all scopes, including scopes with no regular
+  records. Explicit scope selection and candidate status handling are
+  unchanged (Refs #1138, #1325).
+
+- Session retention holds can be re-added after release, and adding an
+  already-active hold is idempotent instead of raising a raw database
+  integrity error. Reactivation preserves the original creation time and
+  records the new activation in the event history; repeated release returns
+  false without another event. PostgreSQL hold writes use the existing hold
+  key, and nested record-store transactions retain the outer caller's commit
+  or rollback boundary and exclude other callers until it ends
+  (Refs #1301, #1320).
+- File-backed session todo plans now persist LRU order across reopen,
+  including read touches; a failed read-touch save is retried on the next
+  read of that session instead of leaving the persisted order stale
+  (Refs #1299).
+
+- SQLite runtime migrations recheck a pending version after acquiring the
+  database write transaction, avoiding duplicate schema or ledger writes by
+  competing connections. Each migration keeps its own commit and failure
+  boundary. Session migrations, WAL setup and module Alembic startup are
+  unchanged (Refs #1223, #1271, #1323).
+
+- `openminion storage verify` now reads the verification report's `ok`
+  result: a SQLite file that opens but fails `PRAGMA quick_check` is reported
+  as `failed` and exits 1 instead of `passed` and 0. Healthy files and files
+  SQLite cannot read keep their results (Refs #1097, #1321).
+
+- The exec-validation CI runner now invokes its selected tests and propagates
+  their exit status instead of returning success without running them (Refs #1334).
+- Exec session termination on Windows uses native process termination without
+  looking up unavailable POSIX signals, including during timeout and cleanup.
+  POSIX process-group signaling is unchanged (Refs #1334).
+- Windows exec inherits native executable lookup settings and reads only
+  available pipe output, so input, polling and timeout handling can proceed
+  while a child is running. Windows command errors no longer receive POSIX
+  toolchain-not-found classification; parser and host trust restrictions
+  are unchanged (Refs #1334).
+
+- Module storage restore verifies and reports the requested target database,
+  including when it differs from the module's configured database. Later module
+  operations retain their original database binding (Refs #1317).
+
+- SQLite restore validates snapshots and restores in place under SQLite exclusive
+  access, preserving committed data on interrupted copies and refusing contention
+  without automatic retries. Invalid target headers and orphan sidecars require
+  explicit offline recovery; automatic migration rollback reports that refusal
+  with the retained snapshot. Failed creation may leave an empty target file;
+  file existence does not mean restore succeeded (Refs #1318, #1200, #1059).
+
+- The runtime client now preserves explicit tool dependencies when passing
+  calls to the adaptive loop, so a failed prerequisite prevents dispatch.
+  The legacy direct `AgentService` rejects a dependent batch in full instead
+  of executing its calls independently.
+- Parallel child calls now report usage to the parent turn. Orchestration
+  checks the turn's cancellation signal before starting more work.
+- Paired Telegram senders with `run.cancel` can send `/cancel current` to
+  interrupt their own active turn in the same chat or topic. This is local
+  to the running process. It does not stop a profile or undo completed work.
+- Interrupted Brain calls retain the last returned provider receipt, including
+  reported tokens and cost, without counting retries as additional logical calls.
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent
   calls can still run. Cancellation stops new child work, not effects already

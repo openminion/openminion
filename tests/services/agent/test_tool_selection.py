@@ -26,8 +26,10 @@ from openminion.modules.tool.base import (
 )
 from openminion.modules.tool import build_default_tool_registry
 from openminion.modules.tool.registry import ToolRegistry
+from openminion.modules.tool.runtime.manager import ToolRegistryManager
 from openminion.modules.tool.selection.service import ToolSelectionService
 from openminion.tools.code.plugin import CodeGrepArgs
+from openminion.tools.exec.registrar import REGISTRAR as EXEC_REGISTRAR
 from tests._csc_fixtures import _csc_install_default_agent
 
 
@@ -987,12 +989,17 @@ def test_required_lane_recovers_once_from_policy_denied_tool_with_structured_hin
     config.runtime.tool_selection.allow_runtime_direct_fallback = False
 
     provider = _DeniedThenRecoveredExecProvider()
+    tools = ToolRegistry([_ExecPolicyRecoveryTool()])
+    manager = ToolRegistryManager()
+    manager.register_manifest(EXEC_REGISTRAR.get_manifest(None))
+    manager.compile()
+    tools.bind_registry_manager(manager)
     service = AgentService(
         config=config,
         plugins=PluginRegistry([]),
         provider=provider,
         logger=logging.getLogger("openminion.tests"),
-        tools=ToolRegistry([_ExecPolicyRecoveryTool()]),
+        tools=tools,
     )
 
     response = _run_async(
