@@ -1334,8 +1334,22 @@ def test_parent_stop_drains_active_child_and_releases_worktree(
     def _fake_invoke(runner, *, state, **kwargs):
         invoked.append(state.goal)
         state.budgets_remaining.ticks -= 1
+        runner.tool_api.execute(
+            command={"tool_name": "file.write", "args": {"value": 1}},
+            session_id=state.session_id,
+            trace_id=state.trace_id,
+        )
         ctx.options.decompose_cancel_requested = True
-        result = _mode_result(state, "partial", tokens_used=17)
+        result = _mode_result(
+            state,
+            "partial",
+            tokens_used=17,
+            outputs={
+                "coding.verifier_verdict": "verified_complete",
+                "coding.verifier_goal_id": "goal-1",
+                "coding.verifier_result_count": 1,
+            },
+        )
         result.status = "continue"
         return result
 
@@ -1356,6 +1370,18 @@ def test_parent_stop_drains_active_child_and_releases_worktree(
     assert record["cleaned_up"] is True
     assert not Path(record["workspace"]).exists()
     assert runner.tool_api.workspace_root == repo
+    assert record["validation"]["passed"] is True
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        with pytest.raises(ToolRuntimeError) as denied:
+            _h_task_delegate(
+                {
+                    "mode": "accept",
+                    "child_artifact": {"record_alias": record["record_alias"]},
+                },
+                SimpleNamespace(artifactctl=ctl, session_id=record["session_id"]),
+            )
+    assert denied.value.details["reason_code"] == "missing_review"
+    assert not _run_git(repo, "status", "--porcelain").stdout
 
 
 @pytest.mark.parametrize("on_retry", [False, True], ids=["initial", "retry"])
@@ -2037,6 +2063,22 @@ def test_orchestrate_code_children_use_isolated_worktrees_and_report_conflict(
         item["child_artifact"]["artifact"]["status"] == "stored"
         for item in public_results
     )
+    first, second = bucket["children"]
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        for child in (first, second):
+            _record_adapter_review(
+                child, verifier_refs=child["validation"]["verifier_refs"]
+            )
+        accepted = accept_child_worktree_artifact(
+            repo_root=repo, record=first, artifactctl=ctl
+        )
+        assert accepted["status"] == "accepted"
+        conflict = accept_child_worktree_artifact(
+            repo_root=repo, record=second, artifactctl=ctl
+        )
+        assert conflict["status"] == "dirty_affected_paths"
+    assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 1\n"
+    assert (repo / "seed.py").read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
 def test_child_worktree_artifact_accept_applies_complete_change_set_after_restart(

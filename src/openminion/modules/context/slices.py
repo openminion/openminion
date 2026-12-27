@@ -176,7 +176,7 @@ def map_tool_events(
         session_id=session_id, limit=max(limit * 4, 20), newest_first=True
     )
     collected: list[SessionToolEvent] = []
-    for event in reversed(events):
+    for event in events:
         payload = event.payload if isinstance(event.payload, dict) else {}
         tool_name = str(payload.get("tool_name") or payload.get("tool") or "").strip()
         if not tool_name and not str(event.event_type).startswith("tool."):
@@ -209,6 +209,7 @@ def map_tool_events(
         )
         if len(collected) >= limit:
             break
+    collected.reverse()
     return collected
 
 

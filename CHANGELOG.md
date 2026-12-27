@@ -23,6 +23,9 @@ This file tracks package-facing release notes for `openminion`.
   report the committed database and incomplete stage; do not repeat the import
   (Refs #1327, #1138, #1208).
 
+- Session context now keeps the newest matching tool results when the
+  event limit is reached and displays them in their original order.
+
 - SQLite CLI backups quote destination filenames so spaces, quotes and
   backslashes retain their literal meaning (Refs #1200, #1343).
 
