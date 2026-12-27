@@ -218,7 +218,7 @@ class SQLiteMemoryStore(MemoryStore):
             return record_id
 
     def backup_to(self, path: str | Path) -> Path:
-        """Write a consistent SQLite backup for reviewed import rollback."""
+        """Write a consistent SQLite backup for operator recovery."""
 
         destination = Path(path).expanduser().resolve(strict=False)
         destination.parent.mkdir(parents=True, exist_ok=True)

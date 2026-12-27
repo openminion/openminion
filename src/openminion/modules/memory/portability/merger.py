@@ -1,3 +1,5 @@
+"""Memory bundle import planning and publication."""
+
 from dataclasses import asdict, replace
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
@@ -434,6 +436,19 @@ class MemoryMerger:
                 skipped_records += 1
                 continue
 
+            if (
+                options.conflict_mode == "supersede"
+                and existing_exact is not None
+                and existing_exact.superseded_by_id is not None
+            ):
+                successor = self._store.get(existing_exact.superseded_by_id)
+                if successor is not None and _record_equal(
+                    successor, record, ignore_id=True
+                ):
+                    record_id_map[source_record.id] = successor.id
+                    skipped_records += 1
+                    continue
+
             existing_key = None
             if record.key and not record.is_deleted and not record.superseded_by_id:
                 existing_key = self._service.find_record_by_normalized_key(
@@ -441,6 +456,16 @@ class MemoryMerger:
                     record_type=record.type,
                     normalized_key=record.key,
                 )
+                if (
+                    options.conflict_mode == "supersede"
+                    and existing_exact is not None
+                    and not existing_exact.is_deleted
+                    and existing_key is not None
+                    and existing_exact.id != existing_key.id
+                ):
+                    raise InvalidArgumentError(
+                        "record ID and key identify different records"
+                    )
                 if existing_key is not None and _record_equal(
                     existing_key,
                     record,
@@ -478,7 +503,8 @@ class MemoryMerger:
                 record_id_map[source_record.id] = _new_id("mem")
             else:
                 record_id_map[source_record.id] = record.id
-            pending.append((source_record, existing_key.id if existing_key else None))
+            previous = existing_key or existing_exact
+            pending.append((source_record, previous.id if previous else None))
 
         return pending, skipped_records, conflicts
 

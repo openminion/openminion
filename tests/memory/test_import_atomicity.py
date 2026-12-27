@@ -625,3 +625,57 @@ def test_missing_artifact_reports_committed_database(tmp_path, reviewed):
         assert caught.value.details["incomplete_stage"] == "artifact_references"
         assert "a" * 64 not in str(caught.value)
         assert store.get("one") is not None
+
+
+@pytest.mark.parametrize("key", [None, "shared-key"])
+def test_exact_id_supersession_and_identical_reimport(target, key):
+    service, store, sink = target
+    store.put(_record("same", key=key, content="old"))
+    snapshot = MemoryBundleSnapshot(
+        manifest={}, records=[_record("same", key=key, content="new")]
+    )
+    options = MemoryBundleImportOptions(conflict_mode="supersede")
+    result = service.import_bundle_snapshot(snapshot, options)
+    previous = store.get("same")
+    assert result.imported_records == 1
+    assert previous.is_deleted and previous.superseded_by_id is not None
+    current = store.get(previous.superseded_by_id)
+    assert current.content == "new" and current.supersedes_id == "same"
+    assert not current.is_deleted
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert conn.execute("SELECT id FROM memory_fts").fetchall() == [(current.id,)]
+    sink.events.clear()
+    repeated = service.import_bundle_snapshot(snapshot, options)
+    assert repeated.imported_records == 0 and repeated.skipped_records == 1
+    assert store.get(current.id) == current
+    assert sink.events == []
+    changed = replace(snapshot, records=[_record("same", key=key, content="third")])
+    if key is None:
+        with pytest.raises(
+            InvalidArgumentError, match="supersession records are stale"
+        ):
+            service.import_bundle_snapshot(changed, options)
+        assert store.get(current.id) == current
+    else:
+        assert service.import_bundle_snapshot(changed, options).imported_records == 1
+        assert store.get(current.id).is_deleted
+        assert store.get(store.get(current.id).superseded_by_id).content == "third"
+
+
+def test_conflicting_exact_id_and_key_preserve_both_records(target):
+    service, store, sink = target
+    original = _record("same", key="original-key", content="original")
+    other = _record("other", key="other-key", content="other")
+    store.put(original)
+    store.put(other)
+    before = (store.get("same"), store.get("other"))
+    with pytest.raises(InvalidArgumentError, match="different records"):
+        service.import_bundle_snapshot(
+            MemoryBundleSnapshot(
+                manifest={},
+                records=[_record("same", key="other-key", content="replacement")],
+            ),
+            MemoryBundleImportOptions(conflict_mode="supersede"),
+        )
+    assert (store.get("same"), store.get("other")) == before
+    assert sink.events == []

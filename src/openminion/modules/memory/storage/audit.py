@@ -1,3 +1,5 @@
+"""Memory audit sinks and store event publication."""
+
 from contextlib import contextmanager
 from contextvars import ContextVar
 from collections.abc import Iterator
