@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- SQLite CLI backups quote destination filenames so spaces, quotes and
+  backslashes retain their literal meaning (Refs #1200, #1343).
+
 - Memory bundle exports with `scopes=[]` and `include_candidates=True` now
   include candidates from all scopes, including scopes with no regular
   records. Explicit scope selection and candidate status handling are
