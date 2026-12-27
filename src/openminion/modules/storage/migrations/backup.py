@@ -217,7 +217,8 @@ def backup_cli(
     destination_path = destination_path.expanduser().resolve(strict=False)
     destination_path.parent.mkdir(parents=True, exist_ok=True)
 
-    command = [sqlite3_bin, str(source_db_path), f".backup {destination_path}"]
+    escaped_target = str(destination_path).replace("\\", "\\\\").replace('"', '\\"')
+    command = [sqlite3_bin, str(source_db_path), f'.backup "{escaped_target}"']
     try:
         subprocess.run(command, check=True, capture_output=True, text=True)
     except FileNotFoundError as exc:
