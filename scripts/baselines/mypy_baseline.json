@@ -1,7 +1,7 @@
 {
   "command": ".venv/bin/python3.11 -m mypy src/openminion --config-file <editable-mirror-isolation> --explicit-package-bases --hide-error-context --no-error-summary --show-error-codes",
   "config_sha256": "aa81a3dccd60cf0c9026defb3d90a26275c79dc04ff5ffb4e300197f5f63625b",
-  "generated_at": "2026-12-27T11:51:49Z",
+  "generated_at": "2026-12-27T14:40:50Z",
   "historical_floor": {
     "package_errors": {
       "api": 125,
@@ -27,7 +27,7 @@
     "cli": 308,
     "modules": 3301,
     "root": 1,
-    "services": 351,
+    "services": 350,
     "tools": 219
   },
   "python_version": "3.11.15",
@@ -41,9 +41,9 @@
       "tools": 0
     },
     "review_artifact": "scripts/baselines/mypy_resets/july-2026-reset-recovery.json",
-    "total_errors": 237
+    "total_errors": 236
   },
-  "source_commit": "64d9589a890e8d1ef44fbfcd438f2a6a5c6f201f",
-  "source_snapshot_sha256": "15d584b86b1d5fb7e23fdd07d35f1ec478208bd60ab78e0701b376cb5e47025d",
-  "total_errors": 4256
+  "source_commit": "6fc508f5fd4a5dcb0190ba7d6302799a4eae9db6",
+  "source_snapshot_sha256": "844d56151ec34933a590214d03c5e96b9ef68b179d028f22bc44ba19d501a5be",
+  "total_errors": 4255
 }

@@ -13,6 +13,7 @@ from openminion.modules.task.plan import (
     TaskPlan,
     TaskPlanRevision,
     apply_task_plan_signals,
+    completed_step_ids,
     validate_task_plan_progress,
 )
 from openminion.modules.task.runtime.lifecycle import (
@@ -400,9 +401,12 @@ def plan_checkpoint_payload(
     checkpoint: ProjectCheckpoint,
     turn: ProjectTurnResult,
 ) -> dict[str, object]:
-    plan, revision, revision_count = updated_checkpoint_task_plan(checkpoint, turn)
+    plan, revision, revision_count, reopened = updated_checkpoint_task_plan(
+        checkpoint, turn
+    )
     return {
         "plan_revision_count": revision_count,
+        **({"reopened_step_ids": sorted(reopened)} if reopened else {}),
         **({"task_plan": plan.model_dump(mode="json")} if plan else {}),
         **(
             {"task_plan_revision": revision.model_dump(mode="json")} if revision else {}
@@ -414,10 +418,64 @@ def _step_dependencies(plan: TaskPlan) -> dict[str, set[str]]:
     return {step.step_id: set(step.depends_on) for step in plan.steps}
 
 
+def _validate_project_revision(
+    checkpoint: ProjectCheckpoint,
+    plan: TaskPlan,
+    revision: TaskPlanRevision | None,
+    incoming: TaskPlanRevision,
+) -> None:
+    if not incoming.revision_id:
+        raise ValueError("plan revision requires revision_id")
+    if not incoming.verifier_refs or any(
+        not reference.strip() for reference in incoming.verifier_refs
+    ):
+        raise ValueError("plan revision requires verifier_refs")
+    if checkpoint.payload.get("plan_revision_required") is True:
+        failed_verifier_refs = {
+            reference
+            for reference in checkpoint.project_run.verifier_refs
+            if reference.endswith(":failed")
+        }
+        if not set(incoming.verifier_refs).issubset(failed_verifier_refs):
+            raise ValueError(
+                "plan revision verifier_refs must match failed checkpoint verifiers"
+            )
+    if incoming.criterion_ids and incoming.criterion_ids != plan.criterion_ids:
+        raise ValueError("plan revision cannot change criterion_ids")
+    if revision is None and incoming.predecessor_revision_id:
+        raise ValueError("first plan revision cannot name a predecessor")
+    if revision is not None:
+        if incoming.revision_id == revision.revision_id:
+            raise ValueError("duplicate plan revision_id")
+        if incoming.predecessor_revision_id != revision.revision_id:
+            raise ValueError("plan revision predecessor is stale or missing")
+
+
+def _remaining_reopened_steps(
+    plan: TaskPlan, turn: ProjectTurnResult, reopened: set[str]
+) -> set[str]:
+    signals = turn.task_plan_steps_completed or (
+        (turn.task_plan_step_completed,) if turn.task_plan_step_completed else ()
+    )
+    last = {
+        signal.step_id: index
+        for index, signal in enumerate(signals)
+        if signal.plan_id == plan.plan_id
+    }
+    for step in plan.steps:
+        if step.step_id not in reopened or step.status != "completed":
+            continue
+        if step.step_id not in last or any(
+            last.get(key, -1) > last[step.step_id] for key in step.depends_on
+        ):
+            raise ValueError(f"{step.step_id} requires fresh completion after revision")
+    return reopened.difference(completed_step_ids(plan))
+
+
 def updated_checkpoint_task_plan(
     checkpoint: ProjectCheckpoint,
     turn: ProjectTurnResult,
-) -> tuple[TaskPlan | None, TaskPlanRevision | None, int]:
+) -> tuple[TaskPlan | None, TaskPlanRevision | None, int, set[str]]:
     raw_plan = checkpoint.payload.get("task_plan")
     plan = TaskPlan.model_validate(raw_plan) if isinstance(raw_plan, dict) else None
     raw_revision = checkpoint.payload.get("task_plan_revision")
@@ -431,6 +489,7 @@ def updated_checkpoint_task_plan(
     if revision_only and any(
         (
             turn.task_plan_step_completed,
+            turn.task_plan_steps_completed,
             turn.task_plan_step_blocked,
             turn.task_plan_abandoned,
             turn.task_plan_completed,
@@ -439,12 +498,16 @@ def updated_checkpoint_task_plan(
         raise ValueError("revision-only turn cannot advance or complete plan steps")
 
     incoming_plan = turn.task_plan
-    if incoming_plan is not None:
-        if plan is None or incoming_plan.plan_id != plan.plan_id:
-            plan = incoming_plan
-            revision = None
-        elif incoming_plan.criterion_ids != plan.criterion_ids:
-            raise ValueError("task plan criterion_ids are immutable")
+    replacing = incoming_plan is not None and (
+        plan is None or incoming_plan.plan_id != plan.plan_id
+    )
+    reopened = set(cast(list[str], checkpoint.payload.get("reopened_step_ids", [])))
+    if replacing:
+        plan = incoming_plan
+        reopened.clear()
+        revision = None
+    elif incoming_plan and plan and incoming_plan.criterion_ids != plan.criterion_ids:
+        raise ValueError("task plan criterion_ids are immutable")
 
     incoming_revisions = turn.task_plan_revisions or (
         (turn.task_plan_revision,) if turn.task_plan_revision is not None else ()
@@ -452,34 +515,11 @@ def updated_checkpoint_task_plan(
     for incoming in incoming_revisions:
         if plan is None or incoming.plan_id != plan.plan_id:
             raise ValueError("plan revision must match the checkpoint task plan")
-        if not incoming.revision_id:
-            raise ValueError("plan revision requires revision_id")
-        if not incoming.verifier_refs or any(
-            not reference.strip() for reference in incoming.verifier_refs
-        ):
-            raise ValueError("plan revision requires verifier_refs")
-        if revision_only:
-            failed_verifier_refs = {
-                reference
-                for reference in checkpoint.project_run.verifier_refs
-                if reference.endswith(":failed")
-            }
-            if not set(incoming.verifier_refs).issubset(failed_verifier_refs):
-                raise ValueError(
-                    "plan revision verifier_refs must match failed checkpoint verifiers"
-                )
-        if incoming.criterion_ids and incoming.criterion_ids != plan.criterion_ids:
-            raise ValueError("plan revision cannot change criterion_ids")
-        if revision is None and incoming.predecessor_revision_id:
-            raise ValueError("first plan revision cannot name a predecessor")
-        if revision is not None:
-            if incoming.revision_id == revision.revision_id:
-                raise ValueError("duplicate plan revision_id")
-            if incoming.predecessor_revision_id != revision.revision_id:
-                raise ValueError("plan revision predecessor is stale or missing")
+        _validate_project_revision(checkpoint, plan, revision, incoming)
         revision = incoming.model_copy(
             update={"criterion_ids": incoming.criterion_ids or plan.criterion_ids}
         )
+        previous = plan
         plan = revision.to_task_plan(
             fallback_objective=plan.objective,
             fallback_workflow_id=plan.workflow_id,
@@ -487,11 +527,13 @@ def updated_checkpoint_task_plan(
             fallback_criterion_ids=plan.criterion_ids,
             fallback_root_goal_id=plan.root_goal_id,
         )
-        validate_task_plan_progress(plan)
+        validate_task_plan_progress(plan, previous=previous)
+        if not replacing:
+            reopened.update(completed_step_ids(previous) - completed_step_ids(plan))
         revision_count += 1
 
     if incoming_plan is not None and plan is not None:
-        validate_task_plan_progress(incoming_plan)
+        validate_task_plan_progress(incoming_plan, previous=plan)
         if _step_dependencies(incoming_plan) != _step_dependencies(plan):
             raise ValueError("task plan snapshot must match current step dependencies")
         if not revision_only:
@@ -504,7 +546,9 @@ def updated_checkpoint_task_plan(
         abandoned=turn.task_plan_abandoned,
         completed=turn.task_plan_completed,
     )
-    return plan, revision, revision_count
+    if plan and reopened:
+        reopened = _remaining_reopened_steps(plan, turn, reopened)
+    return plan, revision, revision_count, reopened
 
 
 def repository_task_plan_required(checkpoint: ProjectCheckpoint) -> bool:

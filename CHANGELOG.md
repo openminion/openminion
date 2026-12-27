@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Project repairs preserve unaffected work but require fresh completion of
+  reopened steps in dependency order. Linked goals wait for verified results.
+- Stopped or superseded parent runs cannot apply child changes. Previously
+  issued artifacts without a current assignment require a new delegation.
+- Compacted sessions separate current work from historical summaries and
+  omit old confirmation prompts from newly built context.
+
 - Memory imports require explicit trusted destination restrictions after scope
   rewrites and refuse unauthorized record, candidate and reference owners before
   writing. Reviewed imports require new v2 plans and approvals; direct unscoped

@@ -147,6 +147,7 @@ def _attach_session_task_plan_metadata(
     if plan:
         metadata["task_plan"] = json.dumps(plan, sort_keys=True)
     revisions = []
+    completions: list[dict[str, Any]] = []
     step_metadata: dict[str, str] = {}
     for event in events:
         kind = event["type"]
@@ -159,6 +160,7 @@ def _attach_session_task_plan_metadata(
                 not plan or revision.get("plan_id") == plan["plan_id"]
             ):
                 revisions.append(revision)
+                completions.clear()
                 step_metadata.clear()
         elif plan and payload.get("plan_id") != plan["plan_id"]:
             continue
@@ -171,7 +173,11 @@ def _attach_session_task_plan_metadata(
                 for step in plan["steps"]
             ):
                 step_metadata[kind] = json.dumps(payload, sort_keys=True)
+                if kind == "task_plan.step_completed":
+                    completions.append(payload)
     metadata.update(step_metadata)
+    if len(completions) > 1:
+        metadata["task_plan.steps_completed"] = json.dumps(completions, sort_keys=True)
     if revisions:
         metadata["task_plan.revisions"] = json.dumps(revisions, sort_keys=True)
         metadata["task_plan.revision"] = json.dumps(revisions[-1], sort_keys=True)

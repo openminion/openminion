@@ -8,6 +8,9 @@ from typing import Any, cast
 
 from openminion.base.errors import error_info_from_exception
 from openminion.base.types import Message
+from openminion.base.config import resolve_config_path
+from openminion.cli.config import load_cli_manager
+from openminion.base.config.paths import resolve_config_storage_path
 from openminion.cli.commands.project_launch import build_terminal_project_request
 from openminion.cli.commands.autonomy_project import (
     apply_resume_overrides,
@@ -318,17 +321,6 @@ def _execute_project(
     *,
     workspace: Path,
 ) -> ProjectWorkerResult:
-    worker = ProjectWorker(
-        task_manager=manager,
-        autonomy_store=store,
-        turn=lambda request: _project_turn(args, run=run, request=request),
-        verify=lambda: run_project_verification_commands(
-            run.execution_selectors.verification_commands,
-            workspace=workspace,
-            timeout_seconds=run.execution_selectors.verification_timeout_seconds,
-        ),
-        claim_ttl_seconds=project_cycle_claim_ttl_seconds(run),
-    )
     checkpoint = load_latest_project_checkpoint(manager, task_id=str(run.task_id))
     task = manager.get_task(run.task_id or "")
     if checkpoint is None or task is None:
@@ -343,6 +335,31 @@ def _execute_project(
     )
     remaining = max(1, budget.remaining["iterations"])
     try:
+        storage_path = None
+        config_path = resolve_config_path(run.execution_selectors.config_ref)
+        if not args.replay_response and config_path.is_file():
+            config = load_cli_manager(
+                config_path, home_root=args.home_root, data_root=args.data_root
+            )
+            storage_path = Path(
+                resolve_config_storage_path(
+                    config.base_config.storage.path,
+                    data_root=config.data_root,
+                    label="storage.path",
+                )
+            )
+        worker = ProjectWorker(
+            storage_path=storage_path,
+            task_manager=manager,
+            autonomy_store=store,
+            turn=lambda request: _project_turn(args, run=run, request=request),
+            verify=lambda: run_project_verification_commands(
+                run.execution_selectors.verification_commands,
+                workspace=workspace,
+                timeout_seconds=run.execution_selectors.verification_timeout_seconds,
+            ),
+            claim_ttl_seconds=project_cycle_claim_ttl_seconds(run),
+        )
         result = worker.run(run.run_id, max_cycles=remaining)
     except ProjectCycleClaimUnavailable:
         return ProjectWorkerResult(

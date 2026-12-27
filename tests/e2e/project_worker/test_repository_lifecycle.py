@@ -20,14 +20,17 @@ from openminion.modules.brain.adapters.tool.project_git import git_push_action_s
 from openminion.modules.brain.execution.child_tasks import SubtaskSpec
 from openminion.modules.brain.execution.worktree_children import (
     allocate_child_worktree,
+    bind_joined_worktrees,
     finalize_child_worktree,
     load_child_worktree_record,
+    project_child_scope,
 )
 from openminion.modules.brain.loop.strategies.coding.contracts import (
     PROJECT_RELEASE_ADDITIONAL_TOOLS,
 )
 from openminion.modules.brain.schemas import BudgetCounters, WorkingState
 from openminion.modules.task import (
+    AutonomyRun,
     AutonomyRunStatus,
     AutonomyRunStore,
     ProjectCycleDecision,
@@ -135,11 +138,13 @@ def _child_artifact(
     subtask_id: str,
     value: int,
     verifier_ref: str,
-    session_id: str = "orel-session",
+    run: AutonomyRun,
+    manager: TaskManager,
 ) -> dict[str, Any]:
     state = WorkingState(
-        session_id=session_id,
-        agent_id="project-agent",
+        session_id=run.session_id,
+        agent_id=run.execution_selectors.agent_id,
+        resume_task_id_hint=run.task_id,
         goal="Deliver the repository change",
         budgets_remaining=BudgetCounters(
             ticks=4,
@@ -156,7 +161,9 @@ def _child_artifact(
         suggested_mode="act",
         inputs={"code_bearing": True, "workspace_root": str(repository)},
     )
-    lease = allocate_child_worktree(subtask=subtask, child_state=state)
+    lease = allocate_child_worktree(
+        subtask=subtask, child_state=state, task_manager=manager
+    )
     assert lease is not None
     (lease.worktree / "feature.py").write_text(f"VALUE = {value}\n", encoding="utf-8")
     context = SimpleNamespace(
@@ -170,6 +177,7 @@ def _child_artifact(
         validation={"passed": True, "verifier_refs": [verifier_ref]},
     )
     assert record is not None
+    bind_joined_worktrees(context, [record])
     return record
 
 
@@ -344,8 +352,13 @@ def test_repository_lifecycle_survives_review_push_ci_and_reopen(
     assert planned.payload["task_plan"]["status"] != "completed"
 
     artifact_root = tmp_path / ".openminion"
+    claim = manager.lifecycle_repository.acquire_project_cycle_claim(
+        task_id=run.task_id,
+        owner_id="worker-review",
+        expected_checkpoint_id=planned.checkpoint_id,
+    )
     corrected_alias = ""
-    with artifact_ctl(artifact_root) as ctl:
+    with artifact_ctl(artifact_root) as ctl, project_child_scope(claim):
         records: dict[str, dict[str, Any]] = {}
 
         def delegated_call(*, command, session_id, trace_id):
@@ -356,6 +369,8 @@ def test_repository_lifecycle_survives_review_push_ci_and_reopen(
                     repository,
                     ctl,
                     subtask_id="initial-child",
+                    run=run,
+                    manager=manager,
                     value=1,
                     verifier_ref="verify:initial-child",
                 )
@@ -375,6 +390,8 @@ def test_repository_lifecycle_survives_review_push_ci_and_reopen(
                     repository,
                     ctl,
                     subtask_id="corrected-child",
+                    run=run,
+                    manager=manager,
                     value=2,
                     verifier_ref="verify:corrected-child",
                 )
@@ -419,6 +436,9 @@ def test_repository_lifecycle_survives_review_push_ci_and_reopen(
         )
         delegate_context = SimpleNamespace(
             a2a_delegate_api=seam,
+            agent_id=run.execution_selectors.agent_id,
+            task_manager=manager,
+            project_task_id=run.task_id,
             artifactctl=ctl,
             policy=SimpleNamespace(raw={}),
             workspace=repository,
@@ -494,19 +514,26 @@ def test_repository_lifecycle_survives_review_push_ci_and_reopen(
 
     manager.close()
     manager = TaskManager.for_lifecycle_db(db_path=task_db)
-    with artifact_ctl(artifact_root) as ctl:
+    with artifact_ctl(artifact_root) as ctl, project_child_scope(claim):
         accepted = _h_task_delegate(
             {
                 "mode": "accept",
                 "child_artifact": {"record_alias": corrected_alias},
             },
-            SimpleNamespace(artifactctl=ctl, session_id=run.session_id),
+            SimpleNamespace(
+                artifactctl=ctl,
+                session_id=run.session_id,
+                agent_id=run.execution_selectors.agent_id,
+                task_manager=manager,
+                project_task_id=run.task_id,
+            ),
         )
         assert accepted["status"] == "accepted"
         assert (
             load_child_worktree_record(ctl, corrected_alias)["integration_status"]
             == "accepted"
         )
+    manager.lifecycle_repository.release_project_cycle_claim(claim)
     assert (repository / "feature.py").read_text(encoding="utf-8") == "VALUE = 2\n"
 
     adapter = _git_adapter(repository, manager)

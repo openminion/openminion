@@ -3,16 +3,74 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Mapping
 
+from openminion.base.config.action_policy import (
+    ACTION_POLICY_SESSION_OVERRIDE_KEY,
+    normalize_action_policy_mode_override,
+)
+from openminion.base.constants import STATE_KEY_ACTIVE
+from openminion.modules.session import (
+    RESPOND_KIND_POLICY_CONFIRMATION_PROMPT,
+    SESSION_EVENT_POLICY_CONFIRMATION_PROMPT,
+)
 from openminion.modules.context.schemas import (
     SessionSlice,
     SessionToolEvent,
     SessionTurn,
 )
-from openminion.modules.storage.runtime.session_store import SessionStore
-from openminion.base.constants import STATE_KEY_ACTIVE
+from openminion.modules.storage.runtime.session_store import (
+    MessageRecord,
+    SessionContextRecord,
+    SessionStore,
+)
 
 RUNTIME_SESSION_SLICE_BRIDGE_VERSION = "runtime-bridge:v1"
 SUMMARY_SHORT_SOURCE = "session_context.summary_short"
+
+
+def message_visible_to_context(item: MessageRecord) -> bool:
+    if (
+        str(item.metadata.get("respond_kind", "")).strip()
+        == RESPOND_KIND_POLICY_CONFIRMATION_PROMPT
+    ):
+        return False
+    return not (
+        item.role.strip() == "event"
+        and str(item.metadata.get("event_type", "")).strip()
+        == SESSION_EVENT_POLICY_CONFIRMATION_PROMPT
+    )
+
+
+def recent_context_messages(
+    store: SessionStore, *, limit: int, **filters: Any
+) -> list[MessageRecord]:
+    rows = store.list_recent_messages(limit=limit * 2, **filters)
+    return [row for row in rows if message_visible_to_context(row)][-limit:]
+
+
+def compacted_prefix_matches(
+    store: SessionStore, context: SessionContextRecord, conversation_id: str
+) -> bool:
+    count = context.compacted_message_count
+    if not count:
+        return False
+    compacted = store.list_messages_after_rowid(
+        session_id=context.session_id, limit=count
+    )
+    return (
+        len(compacted) == count
+        and compacted[-1].rowid <= context.compacted_until_rowid
+        and all(item.conversation_id == conversation_id for item in compacted)
+    )
+
+
+def session_guidance(metadata: dict[str, Any]) -> str:
+    mode = normalize_action_policy_mode_override(
+        str(metadata.get(ACTION_POLICY_SESSION_OVERRIDE_KEY, ""))
+    )
+    history = "Session summary is historical, not current authorization."
+    return (
+        f"Session action policy: {mode} (not a grant)\n{history}" if mode else history
+    )
 
 
 class RuntimeMappedSessionClient:
@@ -80,37 +138,49 @@ def build_session_slice_from_runtime_store(
         return SessionSlice(
             session_id=session_id,
             slice_version=slice_version,
-            last_event_id=None,
             summary_short="",
-            summary_long=None,
-            conversation_summary="",
-            active_task_plan=None,
-            total_turn_count=0,
-            recent_turns=[],
-            open_tasks=[],
             active_state={},
-            recent_tool_events=[],
-            prompt_context_id=None,
-            checkpoint_id=None,
-            seed_bundle_id=None,
-            archive_refs=[],
         )
 
     recent_turn_limit = max(1, int(limits.get("recent_turn_limit", 8)))
     tool_events_limit = max(0, int(limits.get("tool_events_limit", 3)))
-    recent = store.list_recent_messages(session_id=session_id, limit=recent_turn_limit)
+    context = store.get_session_context(session_id=session_id)
+    last_event = store.list_events(session_id=session_id, limit=1, newest_first=True)
+    last_event_id = str(last_event[0].id) if last_event else None
+    total_turn_count = store.count_messages(session_id=session_id)
+    focus_id = f"focus-{session_id}"
+    conversation_id = None
+    mixed_prefix = False
+    if (
+        session.target == "focus"
+        and context is not None
+        and context.compacted_message_count > 0
+        and store.latest_conversation_id(session_id=session_id) is not None
+        and store.count_messages(session_id=session_id, conversation_id=focus_id)
+        != total_turn_count
+    ):
+        conversation_id = focus_id
+        mixed_prefix = not compacted_prefix_matches(store, context, focus_id)
+    recent = recent_context_messages(
+        store,
+        session_id=session_id,
+        limit=recent_turn_limit,
+        conversation_id=conversation_id,
+        after_rowid=context.compacted_until_rowid if context else 0,
+    )
     turns = [
         _map_message_to_turn(item.id, item.role, item.body, item.created_at)
         for item in recent
     ]
-    total_turn_count = len(
-        store.list_recent_messages(session_id=session_id, limit=10_000)
-    )
+    if mixed_prefix:
+        return SessionSlice(
+            session_id=session_id,
+            slice_version=slice_version,
+            last_event_id=last_event_id,
+            summary_short="",
+            recent_turns=turns,
+        )
 
-    last_event = store.list_events(session_id=session_id, limit=1, newest_first=True)
-    last_event_id = str(last_event[0].id) if last_event else None
-
-    context = store.get_session_context(session_id=session_id)
     summary_long = (
         context.rolling_summary.strip() if context and context.rolling_summary else None
     )
@@ -118,18 +188,18 @@ def build_session_slice_from_runtime_store(
         context.summary_short.strip() if context and context.summary_short else ""
     )
     archive_refs = map_archive_refs(store=store, session_id=session_id)
-    tool_events = map_tool_events(
-        store=store, session_id=session_id, limit=tool_events_limit
-    )
+    tool_events = []
     open_tasks = []
-    active_state = {}
-    if isinstance(session.metadata, dict):
+    active_state = None
+    if conversation_id is None:
+        tool_events = map_tool_events(
+            store=store, session_id=session_id, limit=tool_events_limit
+        )
         maybe_tasks = session.metadata.get("open_tasks")
         if isinstance(maybe_tasks, list):
             open_tasks = [str(item) for item in maybe_tasks if str(item).strip()]
         maybe_state = session.metadata.get(STATE_KEY_ACTIVE)
-        if isinstance(maybe_state, dict):
-            active_state = dict(maybe_state)
+        active_state = dict(maybe_state) if isinstance(maybe_state, dict) else {}
 
     return SessionSlice(
         session_id=session_id,
@@ -137,16 +207,16 @@ def build_session_slice_from_runtime_store(
         last_event_id=last_event_id,
         summary_short=summary_short,
         summary_long=summary_long,
-        conversation_summary="",
-        active_task_plan=None,
-        total_turn_count=total_turn_count,
+        session_guidance=session_guidance(session.metadata)
+        if context and context.compacted_message_count
+        else "",
+        total_turn_count=min(total_turn_count, 10_000)
+        if conversation_id is None
+        else 0,
         recent_turns=turns,
         open_tasks=open_tasks,
         active_state=active_state,
         recent_tool_events=tool_events,
-        prompt_context_id=None,
-        checkpoint_id=None,
-        seed_bundle_id=None,
         archive_refs=archive_refs,
     )
 

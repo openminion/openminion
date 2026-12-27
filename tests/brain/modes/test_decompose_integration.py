@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
@@ -14,6 +15,7 @@ import pytest
 
 from openminion.modules.brain.adapters.llm.runtime import LlmctlAdapter
 from openminion.modules.brain.adapters.session import LocalSessionStore
+from openminion.modules.brain.adapters.tool import ToolAdapter
 from openminion.modules.brain.diagnostics.usage import llm_usage_scope
 from openminion.modules.llm.schemas import LLMResponse, UsageInfo
 from openminion.services.brain.post_execution.usage import (
@@ -55,6 +57,7 @@ from openminion.modules.brain.execution.targets.delegated.strategies import (
 from openminion.modules.brain.execution.worktree_children import (
     accept_child_worktree_artifact,
     allocate_child_worktree,
+    bind_joined_worktrees,
     finalize_child_worktree,
     load_child_worktree_record,
 )
@@ -74,11 +77,18 @@ from openminion.modules.brain.schemas import (
     JobHandle,
     ModeProfileConfig,
     RespondDecision,
+    ToolCommand,
     WorkingState,
     build_intent_execution_states,
     build_sub_intent_id,
 )
 from openminion.modules.brain.schemas.decisions import DecisionAdapter
+from openminion.modules.brain.tools.executor.dispatch import _command_lineage_payload
+from openminion.modules.brain.tools.executor.tool import (
+    _prepared_tool_dispatch,
+    _tool_dispatch_payload,
+    execute_prepared_tool_dispatch,
+)
 from openminion.modules.task import TaskManager
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.services.runtime.a2a_delegate import A2aRuntimeDelegateAdapter
@@ -112,15 +122,20 @@ def _git_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _record_adapter_review(
+def _child_tool(
+    ctl,
     record: dict[str, Any],
+    mode: str,
     *,
+    agent_id: str = "router-agent",
+    trace_id: str = "trace-decompose",
+    runtime_session_id: str | None = None,
     reviewer_agent_id: str = "readonly-reviewer",
-    verifier_refs: list[str] | None = None,
-) -> None:
-    refs = list(verifier_refs or ["pytest:child-artifact"])
+    **artifact,
+) -> dict[str, Any]:
 
-    def _review_call(**_kwargs):
+    def _review_call(*, command, **_kwargs):
+        assert command["params"]["permission_mode"] == "readonly"
         return {
             "status": "success",
             "outputs": {
@@ -128,27 +143,58 @@ def _record_adapter_review(
                 "findings": [],
                 "passed": True,
                 "target_digest": record["target_digest"],
-                "verifier_refs": refs,
+                "verifier_refs": record["validation"]["verifier_refs"],
             },
         }
 
-    result = A2aRuntimeDelegateAdapter(
-        a2a_call=_review_call,
-        parent_agent_id="parent",
-    ).review_readonly(
-        reviewer_agent_id=reviewer_agent_id,
-        objective="review child artifact",
-        criteria=["no blocking findings"],
-        readable_base_repository=record["repository"],
-        bundle_ref=record["artifact"]["bundle_ref"],
-        target_digest=record["target_digest"],
-        diff=record["diff"],
-        verifier_refs=refs,
-        repository_instructions="AGENTS.md",
-        timeout_seconds=30,
+    adapter = ToolAdapter(
+        workspace_root=Path(record["repository"]),
+        agent_id=agent_id,
+        artifactctl=ctl,
+        agent_query=lambda: [{"agent_id": reviewer_agent_id}],
+        a2a_delegate_api=A2aRuntimeDelegateAdapter(
+            a2a_call=_review_call, parent_agent_id=agent_id
+        ),
     )
-    assert result.ok is True
-    record["review_receipt"] = result.outputs["review_receipt"]
+    args = {
+        "mode": mode,
+        "child_artifact": {"record_alias": record["record_alias"], **artifact},
+    }
+    if mode == "review":
+        args.update(
+            agent_id=reviewer_agent_id,
+            instruction="review child artifact",
+            review_criteria=["no blocking findings"],
+            repository_instructions="AGENTS.md",
+        )
+    state = _state()
+    state.agent_id = agent_id
+    state.trace_id = trace_id
+    state.runtime_session_id = runtime_session_id
+    command = ToolCommand(
+        kind="tool",
+        command_id=mode,
+        idempotency_key=mode,
+        title=mode,
+        tool_name="task.delegate",
+        args=args,
+    )
+    lineage = _command_lineage_payload(state=state, command=command)
+    prepared = _prepared_tool_dispatch(
+        command=command,
+        original_command=command,
+        state=state,
+        tool_name=command.tool_name,
+        lineage=lineage,
+        permission_mode="bypass",
+        payload=_tool_dispatch_payload(
+            command=command, state=state, lineage=lineage, permission_mode="bypass"
+        ),
+    )
+    assert prepared.session_id == state.session_id
+    return execute_prepared_tool_dispatch(
+        SimpleNamespace(tool_api=adapter), prepared
+    ).raw_output
 
 
 def _patch_orchestrate_child_invoke(monkeypatch, fake_invoke) -> None:
@@ -1313,8 +1359,9 @@ def test_parent_stop_after_decision_cancels_promoted_task(monkeypatch) -> None:
     assert result.action_result.outputs["subtask_results"][0]["status"] == "cancelled"
 
 
+@pytest.mark.parametrize("child_status", ["continue", "done"])
 def test_parent_stop_drains_active_child_and_releases_worktree(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, child_status
 ) -> None:
     repo = _git_repo(tmp_path)
     ctx, runner, _services = _ctx(
@@ -1350,7 +1397,7 @@ def test_parent_stop_drains_active_child_and_releases_worktree(
                 "coding.verifier_result_count": 1,
             },
         )
-        result.status = "continue"
+        result.status = child_status
         return result
 
     _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
@@ -1361,26 +1408,31 @@ def test_parent_stop_drains_active_child_and_releases_worktree(
     assert invoked == ["Patch X"]
     assert runner.llm_api.calls == []
     assert result.status == "failed"
-    assert result.action_result.outputs["subtask_results"][0]["status"] == "cancelled"
+    assert result.action_result.outputs["subtask_results"][0]["status"] == (
+        "cancelled" if child_status == "continue" else "completed"
+    )
     assert ctx.state.budgets_remaining.ticks == before.ticks - 1
     assert ctx.state.budgets_remaining.tokens == before.tokens - 17
     assert result.action_result.metrics.tokens_used == 17
     (record,) = ctx.state.module_state["worktree_children"]["children"]
-    assert record["status"] == "stopped"
+    assert record["status"] == ("stopped" if child_status == "continue" else "done")
     assert record["cleaned_up"] is True
     assert not Path(record["workspace"]).exists()
     assert runner.tool_api.workspace_root == repo
     assert record["validation"]["passed"] is True
     with artifact_ctl(tmp_path / ".openminion") as ctl:
-        with pytest.raises(ToolRuntimeError) as denied:
-            _h_task_delegate(
-                {
-                    "mode": "accept",
-                    "child_artifact": {"record_alias": record["record_alias"]},
-                },
-                SimpleNamespace(artifactctl=ctl, session_id=record["session_id"]),
-            )
-    assert denied.value.details["reason_code"] == "missing_review"
+        denied = _child_tool(ctl, record, "accept")
+        assert denied["error"]["details"]["reason_code"] == "missing_review"
+        assert _child_tool(ctl, record, "review")["outputs"]["status"] == "passed"
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        denied = _child_tool(ctl, record, "accept")
+        assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 0\n"
+        assert denied["error"]["code"] == "POLICY_DENIED"
+        assert denied["error"]["details"]["reason_code"] == "child_not_assigned"
+        stored = load_child_worktree_record(ctl, record["record_alias"])
+        assert stored["integration_status"] == "pending_parent_review"
+        assert stored["review_receipt"]["passed"] is True
+        assert ctl.read_bytes(stored["artifact"]["bundle_ref"])
     assert not _run_git(repo, "status", "--porcelain").stdout
 
 
@@ -1952,9 +2004,11 @@ def test_orchestrate_unknown_delegate_assignment_fails_structurally() -> None:
     assert validation.passed is False
 
 
+@pytest.mark.parametrize("join", ["normal", "swapped", "stopped", "distinct_sessions"])
 def test_orchestrate_code_children_use_isolated_worktrees_and_report_conflict(
     tmp_path,
     monkeypatch,
+    join,
 ) -> None:
     repo = _git_repo(tmp_path)
     decisions = [
@@ -1992,6 +2046,8 @@ def test_orchestrate_code_children_use_isolated_worktrees_and_report_conflict(
     )
     tool_api = _WorkspaceWritingToolAPI(repo)
     runner.tool_api = tool_api
+    if join == "distinct_sessions":
+        ctx.state.runtime_session_id = "focus-session"
     child_profiles: list[tuple[str, str]] = []
 
     def _fake_invoke(runner, *, state, decision, user_input, logger, depth=0):
@@ -2017,10 +2073,41 @@ def test_orchestrate_code_children_use_isolated_worktrees_and_report_conflict(
 
     _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
 
+    def swapped(results):
+        left, right = (item.result for item in results)
+        left.child_artifact, right.child_artifact = (
+            right.child_artifact,
+            left.child_artifact,
+        )
+        return [left, right]
+
+    def stop_at_synthesis(**kwargs):
+        ctx.options.decompose_cancel_requested = True
+        return {"answer": "Both children completed."}
+
+    if join == "stopped":
+        monkeypatch.setattr(runner.llm_api, "call_structured", stop_at_synthesis)
     with artifact_ctl(tmp_path / ".openminion") as ctl:
         runner.artifactctl = ctl
-        result = OrchestrateMode().execute(ctx)
+        collector = SimpleNamespace(collect=swapped) if join == "swapped" else None
+        result = OrchestrateMode(collector=collector).execute(ctx)
 
+    if join in {"swapped", "stopped"}:
+        assert result.status == "failed"
+        assert result.action_result.error.code == (
+            "invalid_subtask_result" if join == "swapped" else "orchestrate_cancelled"
+        )
+        children = ctx.state.module_state["worktree_children"]["children"]
+        assert [child["status"] for child in children] == ["done", "done"]
+        with artifact_ctl(tmp_path / ".openminion") as ctl:
+            for child in children:
+                review = _child_tool(ctl, child, "review")
+                assert review["outputs"]["status"] == "passed"
+                denied = _child_tool(ctl, child, "accept")
+                assert denied["error"]["details"]["reason_code"] == "child_not_assigned"
+        assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 0\n"
+        assert not _run_git(repo, "status", "--porcelain").stdout
+        return
     assert result.status == "done"
     seen_worktrees = [call["workspace_root"] for call in tool_api.calls]
     assert len(set(seen_worktrees)) == 2
@@ -2065,18 +2152,46 @@ def test_orchestrate_code_children_use_isolated_worktrees_and_report_conflict(
     )
     first, second = bucket["children"]
     with artifact_ctl(tmp_path / ".openminion") as ctl:
+        if join == "distinct_sessions":
+            assert ctx.state.session_id != ctx.state.runtime_session_id
+            for mode in ("review", "accept"):
+                output = _child_tool(
+                    ctl, first, mode, runtime_session_id=ctx.state.runtime_session_id
+                )
+                assert output["status"] == "success", output
+            assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 1\n"
+            return
+        for mode in ("review", "reject"):
+            for caller in ({"agent_id": "other-parent"}, {"trace_id": "other-trace"}):
+                denied = _child_tool(ctl, first, mode, **caller)
+                assert denied["status"] != "success", (mode, caller)
+                assert denied["error"]["code"] == "POLICY_DENIED"
+                assert "review_receipt" not in load_child_worktree_record(
+                    ctl, first["record_alias"]
+                )
+                assert load_child_worktree_record(ctl, first["record_alias"]) == first
         for child in (first, second):
-            _record_adapter_review(
-                child, verifier_refs=child["validation"]["verifier_refs"]
-            )
-        accepted = accept_child_worktree_artifact(
-            repo_root=repo, record=first, artifactctl=ctl
+            assert _child_tool(ctl, child, "review")["outputs"]["status"] == "passed"
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        for override, reason in (
+            ({"record_alias": "a2a-child:missing"}, "child_artifact_record_not_found"),
+            ({"agent_id": "other-parent"}, "child_parent_mismatch"),
+            ({"trace_id": "other-execution"}, "child_parent_mismatch"),
+            ({"target_digest": second["target_digest"]}, "target_digest_mismatch"),
+        ):
+            denied = _child_tool(ctl, first, "accept", **override)
+            assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 0\n", override
+            assert denied["error"]["details"]["reason_code"] == reason
+            assert not _run_git(repo, "status", "--porcelain").stdout
+        accepted = _child_tool(ctl, first, "accept")
+        assert accepted["outputs"]["status"] == "accepted"
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        duplicate = _child_tool(ctl, first, "accept")
+        assert (
+            duplicate["error"]["details"]["reason_code"] == "artifact_already_disposed"
         )
-        assert accepted["status"] == "accepted"
-        conflict = accept_child_worktree_artifact(
-            repo_root=repo, record=second, artifactctl=ctl
-        )
-        assert conflict["status"] == "dirty_affected_paths"
+        conflict = _child_tool(ctl, second, "accept")
+        assert conflict["error"]["details"]["reason_code"] == "dirty_affected_paths"
     assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 1\n"
     assert (repo / "seed.py").read_text(encoding="utf-8") == "VALUE = 1\n"
 
@@ -2117,6 +2232,7 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
 
         record = ctx.state.module_state["worktree_children"]["children"][0]
         assert record["session_id"] == "focus-session"
+        bind_joined_worktrees(ctx, [record])
         artifact = record["artifact"]
         assert artifact["status"] == "stored"
         assert artifact["bundle_ref"].startswith("artifact://sha256/")
@@ -2177,6 +2293,7 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
                 corrected_record = ctx.state.module_state["worktree_children"][
                     "children"
                 ][-1]
+                bind_joined_worktrees(ctx, [corrected_record])
                 return {
                     "status": "success",
                     "summary": "correction complete",
@@ -2224,9 +2341,11 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
         review_ctx = SimpleNamespace(
             a2a_delegate_api=seam,
             artifactctl=ctl,
+            agent_id=ctx.state.agent_id,
+            trace_id=ctx.state.trace_id,
             policy=SimpleNamespace(raw={}),
             workspace=repo,
-            session_id=ctx.state.runtime_session_id,
+            session_id=ctx.state.session_id,
             telemetry_session_id=ctx.state.runtime_session_id,
             telemetry_turn_id="turn-review",
             telemetryctl=telemetry,
@@ -2331,7 +2450,10 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
             },
             SimpleNamespace(
                 artifactctl=ctl,
-                session_id=ctx.state.runtime_session_id,
+                session_id=ctx.state.session_id,
+                agent_id=ctx.state.agent_id,
+                trace_id=ctx.state.trace_id,
+                workspace=repo,
                 telemetry_session_id=ctx.state.runtime_session_id,
                 telemetry_turn_id="turn-accept",
                 telemetryctl=telemetry,
@@ -2366,7 +2488,10 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
                 },
                 SimpleNamespace(
                     artifactctl=ctl,
-                    session_id=ctx.state.runtime_session_id,
+                    session_id=ctx.state.session_id,
+                    agent_id=ctx.state.agent_id,
+                    trace_id=ctx.state.trace_id,
+                    workspace=repo,
                     telemetry_session_id=ctx.state.runtime_session_id,
                     telemetry_turn_id="turn-duplicate-accept",
                     telemetryctl=telemetry,
@@ -2396,7 +2521,7 @@ def test_child_worktree_artifact_failure_preserves_recoverable_worktree(
     marker.write_text("recover me\n", encoding="utf-8")
     monkeypatch.setattr(
         "openminion.modules.brain.execution.worktree_children._artifactctl_from_context",
-        lambda ctx: (None, False),
+        lambda ctx: nullcontext(None),
     )
     try:
         record = finalize_child_worktree(ctx, lease=lease, status="done")
@@ -2447,6 +2572,9 @@ def test_child_worktree_artifact_reject_leaves_parent_unchanged(tmp_path) -> Non
             SimpleNamespace(
                 artifactctl=ctl,
                 session_id=ctx.state.session_id,
+                agent_id=ctx.state.agent_id,
+                trace_id=ctx.state.trace_id,
+                workspace=repo,
                 telemetryctl=telemetry,
                 telemetry_session_id=ctx.state.session_id,
                 telemetry_turn_id="turn-reject",
@@ -2483,12 +2611,27 @@ def test_child_worktree_artifact_reject_leaves_parent_unchanged(tmp_path) -> Non
                 SimpleNamespace(
                     artifactctl=ctl,
                     session_id=ctx.state.session_id,
+                    agent_id=ctx.state.agent_id,
+                    trace_id=ctx.state.trace_id,
+                    workspace=repo,
                     telemetry_session_id=ctx.state.session_id,
                     telemetry_turn_id="turn-duplicate-reject",
                     telemetryctl=telemetry,
                 ),
             )
         assert duplicate.value.details["reason_code"] == "artifact_already_disposed"
+
+
+def test_project_child_worktree_requires_bound_cycle(tmp_path) -> None:
+    child_state = _state()
+    child_state.resume_task_id_hint = "project-1"
+    subtask = SubtaskSpec(
+        goal="Patch seed",
+        inputs={"code_bearing": True, "workspace_root": str(_git_repo(tmp_path))},
+    )
+    with pytest.raises(ToolRuntimeError) as denied:
+        allocate_child_worktree(subtask=subtask, child_state=child_state)
+    assert denied.value.details["reason_code"] == "child_parent_mismatch"
 
 
 def test_child_worktree_accept_blocks_stale_base_and_dirty_paths(tmp_path) -> None:
@@ -2520,8 +2663,15 @@ def test_child_worktree_accept_blocks_stale_base_and_dirty_paths(tmp_path) -> No
             },
         )
         record = ctx.state.module_state["worktree_children"]["children"][0]
-        _record_adapter_review(record)
+        bind_joined_worktrees(ctx, [record])
+        record["review_receipt"] = _child_tool(ctl, record, "review")["outputs"][
+            "review_receipt"
+        ]
 
+        foreign = accept_child_worktree_artifact(
+            repo_root=tmp_path, record=record, artifactctl=ctl
+        )
+        assert foreign["status"] == "child_parent_mismatch"
         (repo / "seed.py").write_text("dirty\n", encoding="utf-8")
         dirty = accept_child_worktree_artifact(
             repo_root=repo, record=record, artifactctl=ctl
@@ -2570,7 +2720,10 @@ def test_child_worktree_accept_requires_current_review_and_passing_verifier(
             },
         )
         record = ctx.state.module_state["worktree_children"]["children"][0]
-        _record_adapter_review(record, reviewer_agent_id="reviewer-1")
+        bind_joined_worktrees(ctx, [record])
+        record["review_receipt"] = _child_tool(
+            ctl, record, "review", reviewer_agent_id="reviewer-1"
+        )["outputs"]["review_receipt"]
 
         record["review_receipt"]["passed"] = False
         requested_correction = accept_child_worktree_artifact(
@@ -2585,7 +2738,9 @@ def test_child_worktree_accept_requires_current_review_and_passing_verifier(
         )
         assert stale["status"] == "stale_review"
 
-        _record_adapter_review(record, reviewer_agent_id="reviewer-2")
+        record["review_receipt"] = _child_tool(
+            ctl, record, "review", reviewer_agent_id="reviewer-2"
+        )["outputs"]["review_receipt"]
         record["validation"]["passed"] = False
         failed = accept_child_worktree_artifact(
             repo_root=repo, record=record, artifactctl=ctl
