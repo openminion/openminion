@@ -1,11 +1,16 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-26
+Last updated: 2026-12-27
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- Memory bundle exports with `scopes=[]` and `include_candidates=True` now
+  include candidates from all scopes, including scopes with no regular
+  records. Explicit scope selection and candidate status handling are
+  unchanged (Refs #1138, #1325).
 
 - Session retention holds can be re-added after release, and adding an
   already-active hold is idempotent instead of raising a raw database

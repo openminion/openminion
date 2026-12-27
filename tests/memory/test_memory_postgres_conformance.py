@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import datetime
 import os
 from pathlib import Path
@@ -46,6 +47,7 @@ from openminion.modules.memory.storage.sqlite import search as sqlite_search
 from openminion.modules.memory.storage.sqlite import store as sqlite_store
 from openminion.modules.memory.storage.sqlite.store import SQLiteMemoryStore
 from openminion.modules.memory.service import MemoryService
+from openminion.modules.memory.portability.models import MemoryBundleExportOptions
 from openminion.modules.memory.errors import InvalidArgumentError, PromotionDeniedError
 from openminion.modules.memory.storage.audit import (
     AuditedMemoryStore,
@@ -123,6 +125,31 @@ def store(request: pytest.FixtureRequest, tmp_path: Path):
         with admin_engine.begin() as conn:
             conn.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
         admin_engine.dispose()
+
+
+def test_export_candidates_without_record_scopes(store) -> None:
+    service = MemoryService(store=store)
+    store.put(_record("r1"))
+    store.candidate_put(_candidate("c1", observed_at="2026-05-11T00:00:00+00:00"))
+    store.candidate_put(
+        replace(
+            _candidate(
+                "c2", status="rejected", observed_at="2026-05-11T00:00:00+00:00"
+            ),
+            proposed_scope="session:s2",
+        )
+    )
+    before = store.candidate_list(CandidateListOptions())
+
+    snapshot = service.export_bundle_snapshot(
+        MemoryBundleExportOptions(scopes=[], include_candidates=True)
+    )
+
+    assert snapshot.candidates == before
+    assert [item.candidate_id for item in snapshot.candidates] == ["c1", "c2"]
+    assert snapshot.manifest["counts"]["candidates"] == 2
+    assert [item.id for item in snapshot.records] == ["r1"]
+    assert store.candidate_list(CandidateListOptions()) == before
 
 
 def test_non_search_conformance_round_trip(store) -> None:
