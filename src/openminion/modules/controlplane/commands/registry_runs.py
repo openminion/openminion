@@ -63,6 +63,16 @@ class CommandRegistryRuntimeMixin:
         if not command.args:
             return CommandResult(ok=False, text="Usage: /cancel <run_id>")
         run_id = command.args[0]
+        if (
+            ctx.channel == "telegram"
+            and command.args == ["current"]
+            and self.cancel_current
+        ):
+            if not self.cancel_current(ctx):
+                return CommandResult(ok=False, text="No matching active turn.")
+            return CommandResult(
+                ok=True, text="Cancellation requested for the current turn."
+            )
         if self.runtime_client is None:
             return CommandResult(
                 ok=False,

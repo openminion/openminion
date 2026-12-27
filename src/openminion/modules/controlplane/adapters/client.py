@@ -3,6 +3,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from openminion.modules.controlplane.interfaces import CONTROLPLANE_INTERFACE_VERSION
+from openminion.modules.runtime.sync import await_with_cancel
 from openminion.modules.controlplane.contracts.models import BrainClient
 from openminion.modules.controlplane.constants import (
     CALLER_HANDLES_DELIVERY_METADATA_KEY,
@@ -104,7 +105,7 @@ class OpenMinionBrainClient(BrainClient):
 
         try:
             result = asyncio.run(
-                asyncio.wait_for(
+                await_with_cancel(
                     gateway.run_once(
                         channel=self.channel,
                         target=target,
@@ -115,7 +116,7 @@ class OpenMinionBrainClient(BrainClient):
                         inbound_metadata=inbound_metadata,
                         deliver=self.deliver,
                     ),
-                    timeout=self.timeout_seconds,
+                    timeout_s=self.timeout_seconds,
                 )
             )
         except asyncio.TimeoutError:

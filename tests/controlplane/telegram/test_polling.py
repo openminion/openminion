@@ -4,6 +4,7 @@ from pathlib import Path
 import threading
 import uuid
 from typing import Any
+from unittest.mock import Mock
 
 from openminion.modules.controlplane.channels.telegram.config import (
     AccessConfig,
@@ -26,6 +27,13 @@ from openminion.modules.controlplane.channels.telegram.polling import (
 from openminion.modules.controlplane.channels.telegram.state import (
     TelegramPollStateStore,
 )
+from openminion.modules.controlplane.commands.registry import CommandRegistry
+from openminion.modules.controlplane.constants import DEFAULT_MINIMAL_SCOPES
+from openminion.modules.controlplane.runtime import ControlPlaneDispatcher, EchoBrain
+from openminion.modules.controlplane.runtime.client import SyncRuntimeClient
+from openminion.modules.controlplane.runtime.parser import SlashCommandParser
+from openminion.modules.controlplane.runtime.router import Router
+from openminion.modules.controlplane.runtime.store import InMemoryControlPlaneStore
 
 
 class _FakeRuntime:
@@ -1012,6 +1020,80 @@ def test_pair_revoke_reaches_shared_command_runtime(tmp_path: Path) -> None:
     assert not any(
         payload["text"].startswith("Paired ✅") for payload in api.sent_payloads
     )
+
+
+def test_interrupt_is_not_replayed_after_reply_failure(tmp_path, monkeypatch):
+    update = _private_message_update(1, "/cancel current")
+    api = _FakeAPI([[update], [update]])
+    runner, runtime = _runner(
+        api,
+        tmp_path / "state.db",
+        access=AccessConfig(dm_policy="allow"),
+        pairing=PairingConfig(enabled=False),
+    )
+    dispatch = Mock(
+        return_value={"type": "command_result", "ok": True, "text": "cancelled"}
+    )
+    monkeypatch.setattr(runtime, "handle_inbound", dispatch)
+    monkeypatch.setattr(
+        "openminion.modules.controlplane.channels.telegram.polling._runtime_enqueue_outbox",
+        Mock(side_effect=OSError("outbox busy")),
+    )
+    try:
+        runner.run_once()
+        runner.run_once()
+        dispatch.assert_called_once()
+    finally:
+        runner.stop()
+
+
+def test_polling_distinguishes_profile_stop_from_run_cancel(tmp_path: Path) -> None:
+    api = _FakeAPI(
+        [
+            [_private_message_update(1, "/cancel parent")],
+            [_private_message_update(2, "/stop")],
+            [_private_message_update(3, "/cancel@mybot parent")],
+        ]
+    )
+    store = InMemoryControlPlaneStore()
+    store.upsert_pairing(
+        channel="telegram",
+        chat_id="111",
+        user_id="111",
+        session_id="s1",
+        scopes=(*DEFAULT_MINIMAL_SCOPES, "run.cancel"),
+    )
+    registry = CommandRegistry(store=store)
+    runtime = ControlPlaneDispatcher(
+        store=store,
+        router=Router(store),
+        parser=SlashCommandParser(),
+        command_registry=registry,
+        brain_client=EchoBrain(),
+    )
+    runner = _runner_with_runtime(
+        api,
+        tmp_path / "state.db",
+        runtime,
+        access=AccessConfig(dm_policy="allow"),
+        pairing=PairingConfig(enabled=False),
+    )
+    try:
+        assert runner.run_once() == 1
+        assert "Runtime not connected" in api.sent_payloads[-1]["text"]
+
+        client = Mock(spec=SyncRuntimeClient)
+        client.cancel_run.return_value = True
+        registry.runtime_client = client
+        assert runner.run_once() == 1
+        assert "stopped for session" in api.sent_payloads[-1]["text"]
+        client.cancel_run.assert_not_called()
+        assert runner.run_once() == 1
+        client.cancel_run.assert_called_once_with("parent")
+        assert "Cancel requested for run parent." in api.sent_payloads[-1]["text"]
+        assert len(api.sent_payloads) == 3
+    finally:
+        runner.stop()
 
 
 def test_diag_command_routes_through_shared_runtime(tmp_path: Path) -> None:

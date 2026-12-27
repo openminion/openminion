@@ -5,6 +5,7 @@ from typing import Any, Awaitable, Callable, cast
 
 from openminion.modules.llm.client_call import (
     extract_structured_response_fields as _extract_structured_response_fields,
+    interrupted_usage,
     latest_prompt_and_history as _latest_prompt_and_history,
     llm_response_kwargs as _llm_response_kwargs,
     normalized_messages as _normalized_request_messages,
@@ -70,11 +71,6 @@ class OpenMinionLLMClient:
         self._trace_step += 1
         return self._trace_step
 
-    async def _invoke(self, provider_request: ProviderRequest) -> Any:
-        if self._invoke_provider_request is not None:
-            return await self._invoke_provider_request(provider_request)
-        return await self.provider.generate(provider_request)
-
     @staticmethod
     def _is_function_tool_choice(value: Any) -> bool:
         if not isinstance(value, dict) or (
@@ -87,10 +83,14 @@ class OpenMinionLLMClient:
         )
 
     def generate(self, provider_request: ProviderRequest) -> Any:
-        return run_async_compat(self._invoke(provider_request))
+        with interrupted_usage():
+            return run_async_compat(self.agenerate(provider_request))
 
     async def agenerate(self, provider_request: ProviderRequest) -> Any:
-        return await self._invoke(provider_request)
+        with interrupted_usage():
+            if self._invoke_provider_request is not None:
+                return await self._invoke_provider_request(provider_request)
+            return await self.provider.generate(provider_request)
 
     def _seed_trace_metadata(
         self,
@@ -164,7 +164,7 @@ class OpenMinionLLMClient:
         inference_step: int,
     ) -> Any:
         try:
-            return run_async_compat(self._invoke(provider_req))
+            return self.generate(provider_req)
         except Exception as exc:
             publication = trace_provider_response(
                 provider_response=cast(

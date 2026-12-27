@@ -530,7 +530,7 @@ class TelegramPollingRunner:
             self._answer_callback_if_needed(envelope)
             return dispatch_error
         assert payload is not None
-        if self._config.clarify.enabled:
+        if self._config.clarify.enabled and payload.get("type") != "command_result":
             clarify_request = extract_clarify_request(payload)
             if clarify_request is not None:
                 payload_data = payload.get("data")
@@ -610,6 +610,9 @@ class TelegramPollingRunner:
         payload: dict[str, Any],
         envelope: TelegramInboundEnvelope,
     ) -> None:
+        # An inline command has already taken effect even if its reply fails.
+        if payload.get("type") == "command_result":
+            self._recent_ids.add(envelope.update_id)
         _runtime_enqueue_outbox(self, payload=payload, envelope=envelope)
 
     def _enqueue_inbox(

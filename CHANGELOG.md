@@ -63,6 +63,15 @@ This file tracks package-facing release notes for `openminion`.
 
 - The runtime client now preserves explicit tool dependencies when passing
   calls to the adaptive loop, so a failed prerequisite prevents dispatch.
+  The legacy direct `AgentService` rejects a dependent batch in full instead
+  of executing its calls independently.
+- Parallel child calls now report usage to the parent turn. Orchestration
+  checks the turn's cancellation signal before starting more work.
+- Paired Telegram senders with `run.cancel` can send `/cancel current` to
+  interrupt their own active turn in the same chat or topic. This is local
+  to the running process. It does not stop a profile or undo completed work.
+- Interrupted Brain calls retain the last returned provider receipt, including
+  reported tokens and cost, without counting retries as additional logical calls.
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent
   calls can still run. Cancellation stops new child work, not effects already

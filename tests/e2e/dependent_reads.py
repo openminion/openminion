@@ -63,7 +63,7 @@ def observe_reads(root: Path):
             stream.write(json.dumps(event) + "\n")
 
     answer = ""
-    invoke_provider = OpenMinionLLMClient._invoke
+    invoke_provider = OpenMinionLLMClient.agenerate
 
     async def reply(self, request: ProviderRequest) -> ProviderResponse:
         nonlocal answer
@@ -152,7 +152,7 @@ def observe_reads(root: Path):
         return result
 
     with (
-        patch.object(OpenMinionLLMClient, "_invoke", reply),
+        patch.object(OpenMinionLLMClient, "agenerate", reply),
         patch.object(engine, "persist_requested_tool_calls", requested),
         patch.object(ToolAdapter, "execute", invoke),
     ):
