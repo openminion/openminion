@@ -10,8 +10,11 @@ from unittest import mock
 
 from openminion.base.config import OpenMinionConfig
 from openminion.base.types import Message
+from openminion.modules.brain.diagnostics.usage import llm_usage_scope
 from openminion.modules.brain.streaming import turn_progress_from_llm_stream_event
-from openminion.modules.llm.schemas import LLMStreamEvent
+from openminion.modules.llm.client_call import interrupted_usage, worker_receipt
+from openminion.modules.llm.schemas import LLMResponse, LLMStreamEvent
+from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 from openminion.modules.runtime.sync import raise_if_cancelled
 from openminion.services.brain.service import BrainBridgeService
 from openminion.services.gateway.streaming import (
@@ -292,15 +295,19 @@ class GatewayServiceStreamingTests(GatewayServiceTestCase):
         release = threading.Event()
         finished = threading.Event()
         steps = []
+        store = SQLiteSessionStore(self.database_path.with_name("usage.db"))
+        sid = store.create_session()
 
         def execute(**_kwargs) -> None:
-            steps.append("first")
-            started.set()
-            if not release.wait(5):
-                return
             try:
-                raise_if_cancelled()
-                steps.append("next")
+                with llm_usage_scope(store, sid, "trace", "run"), interrupted_usage():
+                    response = LLMResponse(ok=False, provider="fixture", model="local")
+                    worker_receipt.get()(("plan", response, "call"))
+                    steps.append("first")
+                    started.set()
+                    assert release.wait(5)
+                    raise_if_cancelled()
+                    steps.append("next")
             except asyncio.CancelledError:
                 steps.append("cancelled")
             finally:
@@ -316,7 +323,10 @@ class GatewayServiceStreamingTests(GatewayServiceTestCase):
                 pending.cancel()
                 with self.assertRaises(asyncio.CancelledError):
                     await pending
+                (event,) = store.list_events(sid, limit=None)
+                assert event["type"] == "llm.call.failed"
             finally:
+                store.close()
                 release.set()
             assert await asyncio.to_thread(finished.wait, 2)
 

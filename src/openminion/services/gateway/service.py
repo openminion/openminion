@@ -1,5 +1,4 @@
 import asyncio
-import concurrent.futures
 import contextlib
 import inspect
 import logging
@@ -18,7 +17,7 @@ from openminion.services.agent.memory.gateway_adapter import (
 from openminion.modules.controlplane.channels.authenticity import (
     ChannelAuthenticityPolicy,
 )
-from openminion.modules.runtime.sync import turn_cancellation_scope
+from openminion.modules.runtime.sync import run_async_compat, turn_cancellation_scope
 from openminion.modules.task.run import append_run_state_event
 from openminion.services.context.session import SessionContextService
 from openminion.services.gateway.config import (
@@ -59,23 +58,21 @@ def _run_gateway_stream_worker(
     handler: Callable[..., Any],
     kwargs: dict[str, Any],
     *,
+    cancel: threading.Event,
     ready: threading.Event,
     stopped: threading.Event,
     state: dict[str, Any],
 ) -> Message:
-    worker_loop = asyncio.new_event_loop()
-    worker_task = worker_loop.create_task(handler(**kwargs))
-    state.update(loop=worker_loop, task=worker_task)
-    ready.set()
-    try:
-        return worker_loop.run_until_complete(worker_task)
-    finally:
-        stopped.set()
-        with contextlib.suppress(Exception):
-            worker_loop.run_until_complete(worker_loop.shutdown_asyncgens())
-        with contextlib.suppress(Exception):
-            worker_loop.run_until_complete(worker_loop.shutdown_default_executor())
-        worker_loop.close()
+    async def run() -> Message:
+        state.update(loop=asyncio.get_running_loop(), task=asyncio.current_task())
+        ready.set()
+        try:
+            with turn_cancellation_scope(cancel):
+                return await handler(**kwargs)
+        finally:
+            stopped.set()
+
+    return run_async_compat(run())
 
 
 async def _cancel_gateway_stream_worker(
@@ -331,27 +328,13 @@ class GatewayService:
                 return None
 
             async def _approval_callback(*args: Any, **kwargs: Any) -> Any:
-                future: concurrent.futures.Future[Any] = concurrent.futures.Future()
+                async def invoke() -> Any:
+                    result = callback(*args, **kwargs)
+                    return await result if inspect.isawaitable(result) else result
 
-                def _invoke_on_stream_loop() -> None:
-                    try:
-                        result = callback(*args, **kwargs)
-                        if inspect.isawaitable(result):
-
-                            async def _await_result() -> None:
-                                try:
-                                    future.set_result(await result)
-                                except Exception as exc:  # pragma: no cover - bridge
-                                    future.set_exception(exc)
-
-                            asyncio.create_task(_await_result())
-                        else:
-                            future.set_result(result)
-                    except Exception as exc:  # pragma: no cover - bridge
-                        future.set_exception(exc)
-
-                loop.call_soon_threadsafe(_invoke_on_stream_loop)
-                return await asyncio.to_thread(future.result)
+                return await asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(invoke(), loop)
+                )
 
             return _approval_callback
 
@@ -375,17 +358,17 @@ class GatewayService:
             "progress_callback": _progress_callback,
             "approval_callback": _approval_callback_bridge(approval_callback),
         }
-        with turn_cancellation_scope(cancel):
-            task = asyncio.create_task(
-                asyncio.to_thread(
-                    _run_gateway_stream_worker,
-                    self.handle_message,
-                    worker_kwargs,
-                    ready=worker_ready,
-                    stopped=worker_stopped,
-                    state=worker_state,
-                )
+        task = asyncio.create_task(
+            asyncio.to_thread(
+                _run_gateway_stream_worker,
+                self.handle_message,
+                worker_kwargs,
+                cancel=cancel,
+                ready=worker_ready,
+                stopped=worker_stopped,
+                state=worker_state,
             )
+        )
         try:
             while not task.done() or not queue.empty():
                 try:

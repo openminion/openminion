@@ -507,7 +507,7 @@ async def test_focus_interrupt_stops_gateway_waiting_for_approval(monkeypatch) -
     transcript = TerminalTranscript(Console(file=io.StringIO(), force_terminal=False))
     waiting = asyncio.Event()
     release = asyncio.Event()
-    answered = asyncio.Event()
+    dismissed = asyncio.Event()
     stopped = threading.Event()
     steps = []
 
@@ -523,8 +523,11 @@ async def test_focus_interrupt_stops_gateway_waiting_for_approval(monkeypatch) -
     async def approve(_tool_name, _args, call_id):
         steps.append(call_id)
         waiting.set()
-        await release.wait()
-        answered.set()
+        try:
+            await release.wait()
+        except asyncio.CancelledError:
+            dismissed.set()
+            raise
         return True
 
     def watcher(turn_task):
@@ -555,10 +558,10 @@ async def test_focus_interrupt_stops_gateway_waiting_for_approval(monkeypatch) -
                 approval_callback=approve,
             )
         assert stopped.is_set()
+        await asyncio.wait_for(dismissed.wait(), timeout=2)
         assert transcript._messages[-1].body == "Interrupted current turn."
     finally:
         release.set()
-    await asyncio.wait_for(answered.wait(), timeout=2)
     assert steps == ["started", "call-b"]
 
 

@@ -4,7 +4,7 @@ import asyncio
 import json
 import math
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 from uuid import uuid4
@@ -77,43 +77,59 @@ def _normalized_total_source(source: dict[str, Any]) -> str:
 
 
 _Record = Callable[[str, LLMResponse, str, bool], None]
-usage_recorder: ContextVar[tuple[_Record, ExitStack] | None] = ContextVar(
+_Receipt = tuple[str, LLMResponse, str]
+usage_recorder: ContextVar[_Record | None] = ContextVar(
     "llm_usage_recorder", default=None
 )
-_Receipt = tuple[str, LLMResponse, str]
 worker_receipt: ContextVar[Callable[[_Receipt], None] | None] = ContextVar(
     "llm_worker_receipt", default=None
+)
+_pending: ContextVar[dict[object, tuple[_Record, _Receipt]] | None] = ContextVar(
+    "llm_pending_receipts", default=None
 )
 
 
 @contextmanager
-def interrupted_usage() -> Iterator[None]:
-    scope = usage_recorder.get()
-    if scope is None or worker_receipt.get() is not None:
+def turn_receipts() -> Iterator[None]:
+    """Flush undelivered responses before a cancelled turn can close its session."""
+    if _pending.get() is not None:
         yield
         return
 
-    record, pending = scope
-    receipt: _Receipt | None = None
-
-    def update(value: _Receipt) -> None:
-        nonlocal receipt
-        receipt = value
-
-    def report() -> None:
-        if receipt is not None:
+    receipts: dict[object, tuple[_Record, _Receipt]] = {}
+    token = _pending.set(receipts)
+    try:
+        yield
+    finally:
+        _pending.reset(token)
+        for record, receipt in tuple(receipts.values()):
             record(*receipt, False)
 
+
+@contextmanager
+def interrupted_usage() -> Iterator[None]:
+    record = usage_recorder.get()
+    pending = _pending.get()
+    if record is None or pending is None or worker_receipt.get() is not None:
+        yield
+        return
+
+    key = object()
+
+    def update(value: _Receipt) -> None:
+        pending[key] = (record, value)
+
     token = worker_receipt.set(update)
+    interrupted = False
     try:
         yield
     except asyncio.CancelledError:
-        # A retry may still be running. Only the session owner writes its last
-        # observed receipt, before closing the store.
-        pending.callback(report)
+        interrupted = True
         raise
     finally:
         worker_receipt.reset(token)
+        if not interrupted:
+            pending.pop(key, None)
 
 
 def usage_payload_from_response_usage(raw_usage: Any) -> dict[str, Any]:

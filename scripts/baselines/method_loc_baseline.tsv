@@ -95,7 +95,7 @@ src/openminion/modules/tool/executor.py	execute_single_call	196	current over-thr
 src/openminion/modules/tool/runtime/manager.py	ToolRegistryManager.compile	128	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/modules/tool/schema_service.py	ToolSchemaService.collect_execution_tool_schemas	110	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/services/bootstrap/provider_setup.py	build_provider_setup	125	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
-src/openminion/services/gateway/service.py	GatewayService.handle_message_streaming	116	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
+src/openminion/services/gateway/service.py	GatewayService.handle_message_streaming	102	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
 src/openminion/services/gateway/turn/__init__.py	GatewayTurnRunner.run	198	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
 src/openminion/services/health/observability.py	_build_brain_llm_mode_observability_check	167	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/services/health/service.py	collect_health_snapshot	199	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes

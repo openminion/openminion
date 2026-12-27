@@ -1,13 +1,14 @@
 """Bind LLM response facts to the active runner step's durable event stream."""
 
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from uuid import uuid4
 
 from openminion.modules.brain.interfaces import SessionAPI
 from openminion.modules.llm.schemas import LLMResponse
 from openminion.modules.llm.client_call import (
     response_cost_payload,
+    turn_receipts,
     usage_recorder,
     usage_payload_from_response_usage,
 )
@@ -33,8 +34,8 @@ def llm_usage_scope(
             trace_id=trace_id,
         )
 
-    with ExitStack() as pending:
-        token = usage_recorder.set((record, pending))
+    with turn_receipts():
+        token = usage_recorder.set(record)
         try:
             yield
         finally:
@@ -42,8 +43,7 @@ def llm_usage_scope(
 
 
 def record_llm_response(*, purpose: str, response: LLMResponse) -> None:
-    scope = usage_recorder.get()
+    record = usage_recorder.get()
     # Entry owns its completion event, including manifest and routing metrics.
-    if scope is not None and purpose != "entry":
-        record, _ = scope
+    if record is not None and purpose != "entry":
         record(purpose, response, "", response.ok)
