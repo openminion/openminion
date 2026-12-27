@@ -191,6 +191,13 @@ SophiaGraph namespace ID options. Existing scope-only invocations remain part
 of the compatibility surface. Request details are documented in
 `docs/memory-namespace-queries.md`.
 
+Memory imports require caller-supplied destination restrictions; omitted
+`namespace_allowlist` no longer means unrestricted access. CLI operators use
+`--allow-scope`, and reviewed imports require a new `memory_review_plan.v2`
+plan and approval. Direct provenance import is refused pending a separate
+authority contract. See `docs/memory-review-workflow.md` for migration,
+namespace persistence and rollback guidance. The bundle format stays v1.
+
 The local HTTP API also exposes `POST /memory/records/list` and
 `POST /memory/records/search`. These are operator query surfaces, not a
 multi-tenant authentication or RBAC promise.

@@ -54,8 +54,9 @@ def candidate_put(store: Any, candidate: MemoryCandidate) -> str:
             INSERT OR REPLACE INTO memory_candidates (
                 candidate_id, session_id, proposed_scope, type, key, title,
                 content_json, tags_json, entities_json, source, confidence,
-                evidence_json, meta_json, status, review_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                evidence_json, meta_json, status, review_json, created_at, updated_at,
+                namespace_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 candidate.candidate_id,
@@ -75,6 +76,9 @@ def candidate_put(store: Any, candidate: MemoryCandidate) -> str:
                 json.dumps(vars(candidate.review)) if candidate.review else None,
                 candidate.created_at or now,
                 candidate.updated_at or now,
+                json.dumps(candidate.namespace.as_dict())
+                if candidate.namespace
+                else None,
             ),
         )
         if owns_transaction:

@@ -309,6 +309,7 @@ class TestBuiltinKnowledgeBackend:
         result = target_backend.import_snapshot(
             snapshot,
             MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="target")],
                 scope_rewrites={"agent:source": "agent:target"},
                 trust_mode="direct",
                 conflict_mode="error",
@@ -366,7 +367,10 @@ class TestBuiltinKnowledgeBackend:
         )
         result = target_backend.import_snapshot(
             snapshot,
-            MemoryBundleImportOptions(conflict_mode="error"),
+            MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="source")],
+                conflict_mode="error",
+            ),
         )
 
         assert result.applied is False

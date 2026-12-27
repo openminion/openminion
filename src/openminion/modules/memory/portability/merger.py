@@ -25,6 +25,7 @@ from .models import (
 from ..errors import InvalidArgumentError, StoreWriteError
 from ..storage.audit import AuditedMemoryStore
 from ..storage.sqlite.store import SQLiteMemoryStore
+from ..runtime.scope import resolve_namespace_filter
 
 
 def _new_id(prefix: str) -> str:
@@ -34,6 +35,27 @@ def _new_id(prefix: str) -> str:
 def _rewrite_scope(scope: str, rewrites: dict[str, str]) -> str:
     current = str(scope or "").strip()
     return str(rewrites.get(current, current))
+
+
+def _rewrite_namespace(
+    scope: str, namespace: MemoryNamespace | None, destination_scope: str
+) -> MemoryNamespace | None:
+    if namespace is None:
+        return None
+    values = resolve_namespace_filter(scope=scope, namespace=namespace).as_dict()
+    for field in MemoryNamespace.from_scope(scope).as_dict():
+        values.pop(field)
+    return resolve_namespace_filter(scope=destination_scope, namespace=values or None)
+
+
+def _require_destination(
+    scope: str,
+    namespace: MemoryNamespace | None,
+    allowlist: list[MemoryNamespace],
+) -> None:
+    destination = resolve_namespace_filter(scope=scope, namespace=namespace)
+    if not any(destination.matches(allowed) for allowed in allowlist):
+        raise InvalidArgumentError("memory import destination is not authorized")
 
 
 def _comparison_payload(value: MemoryRecord | MemoryCandidate) -> dict[str, Any]:
@@ -98,7 +120,6 @@ class MemoryMerger:
             else self._store
         )
         self._active_transaction = False
-        self._provenance: list[Any] = []
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
@@ -135,8 +156,6 @@ class MemoryMerger:
                         self._backend._remove_artifact_refs(
                             owner_id=owner_id, ref_values=refs
                         )
-                stage = "provenance"
-                self._publish_provenance()
                 stage = "audit"
         except (
             ArtifactCtlError,
@@ -153,17 +172,6 @@ class MemoryMerger:
                 "Do not repeat the import.",
                 details={"database_committed": True, "incomplete_stage": stage},
             ) from exc
-        finally:
-            self._provenance.clear()
-
-    def _publish_provenance(self) -> None:
-        if not self._provenance:
-            return
-        from ..runtime.provenance import default_provenance_recorder
-
-        recorder = default_provenance_recorder()
-        for trace in self._provenance:
-            recorder.record_turn_trace(trace)
 
     def import_snapshot(
         self,
@@ -173,12 +181,7 @@ class MemoryMerger:
         if isinstance(self._backend, SQLiteMemoryStore):
             with self.transaction():
                 return self._merge_snapshot(snapshot, options)
-        try:
-            result = self._merge_snapshot(snapshot, options)
-            self._publish_provenance()
-            return result
-        finally:
-            self._provenance.clear()
+        return self._merge_snapshot(snapshot, options)
 
     def _merge_snapshot(
         self,
@@ -217,6 +220,7 @@ class MemoryMerger:
             )
             for record in snapshot.records
         ]
+        self._validate_authority(snapshot, rewritten_records, options)
 
         if options.trust_mode == "candidate":
             return self._import_candidate_mode(
@@ -257,9 +261,7 @@ class MemoryMerger:
         )
         new_id = id_map.get(record.id, record.id)
         rewritten_scope = _rewrite_scope(record.scope, options.scope_rewrites)
-        namespace = record.namespace
-        if namespace == MemoryNamespace.from_scope(record.scope):
-            namespace = MemoryNamespace.from_scope(rewritten_scope)
+        namespace = _rewrite_namespace(record.scope, record.namespace, rewritten_scope)
         return replace(
             record,
             id=new_id,
@@ -299,15 +301,116 @@ class MemoryMerger:
                 "import_source_instance": source_instance,
             }
         )
+        scope = _rewrite_scope(candidate.proposed_scope, options.scope_rewrites)
         return replace(
             candidate,
             candidate_id=candidate_id,
-            proposed_scope=_rewrite_scope(
-                candidate.proposed_scope,
-                options.scope_rewrites,
-            ),  # type: ignore[arg-type]
+            proposed_scope=scope,  # type: ignore[arg-type]
+            namespace=_rewrite_namespace(
+                candidate.proposed_scope, candidate.namespace, scope
+            ),
             meta=rewritten_meta,
         )
+
+    def _validate_authority(
+        self,
+        snapshot: MemoryBundleSnapshot,
+        records: list[MemoryRecord],
+        options: MemoryBundleImportOptions,
+    ) -> None:
+        allowlist = options.namespace_allowlist
+        if allowlist is None:
+            raise InvalidArgumentError(
+                "memory import requires trusted destination authority"
+            )
+        for record in records:
+            _require_destination(record.scope, record.namespace, allowlist)
+        if options.trust_mode == "candidate":
+            return
+        if snapshot.provenance_traces:
+            raise InvalidArgumentError(
+                "unscoped provenance requires separate destination authority"
+            )
+        for record in records:
+            held = self._store.get(record.id)
+            if held is not None:
+                _require_destination(held.scope, held.namespace, allowlist)
+            if record.key:
+                held = self._service.find_record_by_normalized_key(
+                    scope=record.scope,
+                    record_type=record.type,
+                    normalized_key=record.key,
+                )
+                if held is not None:
+                    _require_destination(held.scope, held.namespace, allowlist)
+        for candidate in snapshot.candidates:
+            scope = _rewrite_scope(candidate.proposed_scope, options.scope_rewrites)
+            namespace = _rewrite_namespace(
+                candidate.proposed_scope, candidate.namespace, scope
+            )
+            _require_destination(scope, namespace, allowlist)
+            if options.id_mode == "preserve":
+                held_candidate = self._store.candidate_get(candidate.candidate_id)
+                if held_candidate is not None:
+                    _require_destination(
+                        held_candidate.proposed_scope,
+                        held_candidate.namespace,
+                        allowlist,
+                    )
+        incoming = {
+            source.id: record for source, record in zip(snapshot.records, records)
+        }
+        self._validate_reference_authority(snapshot, incoming, options, allowlist)
+
+    def _validate_reference_authority(
+        self,
+        snapshot: MemoryBundleSnapshot,
+        incoming: dict[str, MemoryRecord],
+        options: MemoryBundleImportOptions,
+        allowlist: list[MemoryNamespace],
+    ) -> None:
+        incoming_endpoints = [
+            endpoint
+            for record in snapshot.records
+            for endpoint in (record.supersedes_id, record.superseded_by_id)
+            if endpoint is not None
+        ]
+        incoming_endpoints.extend(
+            endpoint
+            for relation in snapshot.relations
+            for endpoint in (relation.source_record_id, relation.target_record_id)
+        )
+        incoming_endpoints.extend(item.record_id for item in snapshot.tier_transitions)
+        for transition in snapshot.tier_transitions:
+            scope = _rewrite_scope(transition.scope, options.scope_rewrites)
+            _require_destination(scope, None, allowlist)
+        held_endpoints: list[str] = []
+        if options.id_mode == "preserve":
+            relation_ids = {row.relation_id for row in snapshot.relations}
+            if relation_ids:
+                # Relation IDs are global; incoming endpoint lookups miss displaced owners.
+                for record in self._store.list_all():
+                    for relation in self._store.list_relations(record.id, limit=None):
+                        if relation.relation_id in relation_ids:
+                            held_endpoints.extend(
+                                (relation.source_record_id, relation.target_record_id)
+                            )
+            transition_ids = {row.transition_id for row in snapshot.tier_transitions}
+            if transition_ids:
+                for transition in self._store.list_tier_transitions(limit=None):
+                    if transition.transition_id in transition_ids:
+                        _require_destination(transition.scope, None, allowlist)
+                        held_endpoints.append(transition.record_id)
+        for endpoint in incoming_endpoints:
+            record = incoming.get(endpoint) or self._store.get(endpoint)
+            if record is None:
+                raise InvalidArgumentError("bundle reference endpoint is missing")
+            _require_destination(record.scope, record.namespace, allowlist)
+        for endpoint in held_endpoints:
+            record = self._store.get(endpoint)
+            if record is None:
+                raise InvalidArgumentError("bundle reference endpoint is missing")
+            _require_destination(record.scope, record.namespace, allowlist)
 
     def _rewrite_relation(
         self,
@@ -378,6 +481,7 @@ class MemoryMerger:
                 candidate_id=_new_id("cand"),
                 session_id=f"import:{bundle_id or 'bundle'}",
                 proposed_scope=record.scope,  # type: ignore[arg-type]
+                namespace=record.namespace,
                 type=record.type,
                 content=record.content,
                 tags=list(record.tags or []),
@@ -633,9 +737,6 @@ class MemoryMerger:
                 self._service.put_tier_transition(rewritten_transition)
             imported_tier_transitions += 1
 
-        if not options.dry_run:
-            self._provenance.extend(snapshot.provenance_traces)
-
         return MemoryBundleImportResult(
             applied=not options.dry_run,
             trust_mode=options.trust_mode,
@@ -645,7 +746,6 @@ class MemoryMerger:
             imported_candidates=imported_candidates,
             imported_relations=imported_relations,
             imported_tier_transitions=imported_tier_transitions,
-            imported_provenance_traces=len(snapshot.provenance_traces),
             skipped_records=skipped_records,
             conflicts=conflicts,
             rewrites=dict(options.scope_rewrites),

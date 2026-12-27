@@ -1,7 +1,9 @@
+"""Build PostgreSQL memory record payloads."""
+
 import datetime
 from typing import Any, Literal
 
-from ...models import ArtifactRef
+from openminion.modules.memory.models import ArtifactRef, MemoryNamespace
 from ..base import register_feedback_command
 from .sql import _clamp01, _json_loads
 
@@ -11,6 +13,7 @@ def _upsert_payload(
 ) -> dict[str, Any]:
     if row is None:
         return {
+            "namespace": record_patch.get("namespace"),
             "title": record_patch.get("title"),
             "content": record_patch.get("content", {}),
             "tags": list(record_patch.get("tags", [])),
@@ -29,6 +32,12 @@ def _upsert_payload(
     else:
         content = patch_content
     return {
+        "namespace": record_patch.get(
+            "namespace",
+            MemoryNamespace.from_dict(_json_loads(row["namespace_json"], None))
+            if row["namespace_json"] is not None
+            else None,
+        ),
         "title": record_patch.get("title", row.get("title")),
         "content": content,
         "tags": list(record_patch.get("tags", _json_loads(row.get("tags_json"), []))),

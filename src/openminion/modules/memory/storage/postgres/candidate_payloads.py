@@ -1,3 +1,5 @@
+"""PostgreSQL candidate write payloads."""
+
 import datetime
 from dataclasses import replace
 from typing import Any
@@ -11,6 +13,9 @@ def _candidate_insert_params(candidate: MemoryCandidate, now: str) -> dict[str, 
         "candidate_id": candidate.candidate_id,
         "session_id": candidate.session_id,
         "proposed_scope": candidate.proposed_scope,
+        "namespace_json": _json_dumps(candidate.namespace.as_dict())
+        if candidate.namespace
+        else None,
         "record_type": candidate.type,
         "key": candidate.key,
         "title": candidate.title,

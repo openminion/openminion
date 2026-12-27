@@ -1,3 +1,5 @@
+"""Declare memory schema migrations."""
+
 from pathlib import Path
 
 from openminion.modules.storage.migrations.alembic import (
@@ -14,6 +16,7 @@ MIGRATIONS = (
     "0002_audit",
     "0003_validity",
     "0004_namespace",
+    "0005_candidate_namespace",
 )
 
 

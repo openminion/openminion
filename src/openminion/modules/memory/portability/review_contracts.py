@@ -19,7 +19,7 @@ from openminion.modules.memory.portability.codec import (
 from openminion.modules.memory.portability.models import MemoryBundleSnapshot
 
 MEMORY_REVIEW_ARTIFACT_VERSION = "memory_review.v1"
-MEMORY_REVIEW_PLAN_VERSION = "memory_review_plan.v1"
+MEMORY_REVIEW_PLAN_VERSION = "memory_review_plan.v2"
 MEMORY_REVIEW_RECEIPT_VERSION = "memory_review_receipt.v1"
 
 UNSUPPORTED_SECTION = "unsupported_section"

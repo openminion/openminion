@@ -13,9 +13,9 @@ JSON and Markdown files are evidence artifacts, not retrieval sources or a
 second memory backend. Markdown is display-only and is never accepted by
 `review plan` or `review apply`.
 
-The existing low-level `memory export` and `memory import` commands remain
-available and keep their `memory_bundle.v1` behavior. Use the review workflow
-when a human approval boundary is required.
+The low-level `memory export` and `memory import` commands retain the
+`memory_bundle.v1` format. Imports now require explicit destination authority;
+bundle contents, digests and reviewer names do not grant permission.
 
 ## Workflow
 
@@ -42,6 +42,7 @@ memctl review plan \
   --artifact ./memory-review.json \
   --out ./memory-plan.json \
   --scope-rewrite agent:source=agent:target \
+  --allow-scope agent:target \
   --conflict error \
   --db ./target-memory.db
 ```
@@ -69,7 +70,7 @@ memctl review apply \
 
 ## Safety And Recovery
 
-Reviewed apply v1 supports only OpenMinion's built-in SQLite backend. Planning
+Reviewed apply supports only OpenMinion's built-in SQLite backend. Planning
 remains available for other backends, but apply fails before mutation.
 
 Before SQLite apply, OpenMinion writes both a portable target bundle and a
@@ -84,7 +85,7 @@ SQLite database changes share one transaction. A database-phase failure reports
 restore the entire backup over unrelated changes. A failed rollback reports
 `rollback_failed`; the backup remains available for operator recovery.
 
-Artifact references, provenance and audit publication happen after database
+Artifact references and audit publication happen after database
 commit. If that work fails, reviewed apply reports `external_import_incomplete`
 with `database_committed: true` and the incomplete stage. The low-level importer
 raises `StoreWriteError` with the same details. Neither route reports complete
@@ -99,6 +100,43 @@ mutation. The target fingerprint is checked again inside the SQLite write
 transaction. Supersession and link references use final record IDs; missing
 endpoints or repeated source record IDs are refused. These import changes do
 not grant new destination-scope permissions or add atomicity to other backends.
+
+## Destination Authority And Upgrade
+
+An authorized local operator supplies repeatable `--allow-scope` arguments to
+`memctl import` or `memctl review plan`. They describe allowed destinations
+after scope rewrites. For example, a low-level import uses:
+
+```bash
+memctl import --bundle ./memory.tar.gz --allow-scope agent:target \
+  --scope-rewrite agent:source=agent:target --db ./target-memory.db
+```
+
+Programmatic callers supply `MemoryBundleImportOptions.namespace_allowlist`
+from trusted caller permissions. `None` refuses import because no authority was
+supplied; `[]` permits no destination. Nonempty restrictions use conjunctive
+namespace matching. Rewriting an agent or session scope retains other namespace
+dimensions, such as tenant identity. A bundle cannot supply its own authority.
+
+Checks cover incoming records and candidates, held IDs and keyed records,
+supersession and relation endpoints, and both the declared scope and record
+owner of a tier transition. A denied destination aborts the import before writes;
+it is not a conflict to skip. Candidate mode checks the records it stages and
+reports the other sections as skipped. Direct import refuses provenance traces
+because they do not carry destination authority; export and offline inspection
+of those traces remain available.
+
+Plans use `memory_review_plan.v2` and preserve omitted, empty and nonempty
+restrictions. Regenerate and approve older plans before applying them. An
+approval never widens the supplied restriction.
+
+SQLite and PostgreSQL store typed candidate namespaces in a nullable column.
+Existing rows retain `None`; migration does not infer tenant or other authority
+from session names. PostgreSQL record reads and writes also retain the existing
+namespace column. Back up before upgrading. Do not resume older writers against
+the upgraded database: they do not preserve candidate namespaces. Downgrading
+the new schema refuses while any candidate namespace is present; use the
+pre-upgrade backup for rollback.
 
 ## Audit Evidence
 

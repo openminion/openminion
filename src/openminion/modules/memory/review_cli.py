@@ -10,6 +10,7 @@ import typer
 
 from openminion.modules.memory.portability.review_contracts import (
     MemoryReviewError,
+    REVIEW_REQUIRED,
     read_review_artifact,
     read_review_plan,
     read_review_receipt,
@@ -21,6 +22,7 @@ from openminion.modules.memory.portability.models import (
     MemoryBundleExportOptions,
     MemoryBundleImportOptions,
 )
+from openminion.modules.memory.models import MemoryNamespace
 from openminion.modules.memory.runtime.utility_planner import (
     build_utility_plan_from_canary,
     stage_utility_plan,
@@ -46,23 +48,35 @@ def _options(
     trust: str,
     conflict: str,
     id_mode: str,
+    allow_scope: list[str] | None,
 ) -> MemoryBundleImportOptions:
     return MemoryBundleImportOptions(
         scope_rewrites=_rewrites(scope_rewrite),
         trust_mode=cast(Any, trust),
         conflict_mode=cast(Any, conflict),
         id_mode=cast(Any, id_mode),
+        namespace_allowlist=None
+        if allow_scope is None
+        else [MemoryNamespace.from_scope(scope) for scope in allow_scope],
     )
 
 
 def _options_from_plan(plan) -> MemoryBundleImportOptions:
     payload = plan.options
+    if "namespace_allowlist" not in payload:
+        raise MemoryReviewError(
+            REVIEW_REQUIRED, "destination authority requires a new plan and approval"
+        )
+    allowlist = payload["namespace_allowlist"]
     return MemoryBundleImportOptions(
         scope_rewrites=dict(payload.get("scope_rewrites", {})),
         trust_mode=cast(Any, str(payload.get("trust_mode", "direct"))),
         conflict_mode=cast(Any, str(payload.get("conflict_mode", "skip"))),
         id_mode=cast(Any, str(payload.get("id_mode", "preserve"))),
         dry_run=bool(payload.get("dry_run", False)),
+        namespace_allowlist=None
+        if allowlist is None
+        else [MemoryNamespace.from_dict(item) for item in allowlist],
     )
 
 
@@ -139,6 +153,7 @@ def _register_plan(review: typer.Typer, service_factory: ServiceFactory) -> None
         trust: str = typer.Option("direct", "--trust"),
         conflict: str = typer.Option("skip", "--conflict"),
         id_mode: str = typer.Option("preserve", "--id-mode"),
+        allow_scope: list[str] | None = typer.Option(None, "--allow-scope"),
         db: str | None = typer.Option(None, "--db"),
     ) -> None:
         """Create a no-write import plan for the current target."""
@@ -152,6 +167,7 @@ def _register_plan(review: typer.Typer, service_factory: ServiceFactory) -> None
                     trust=trust,
                     conflict=conflict,
                     id_mode=id_mode,
+                    allow_scope=allow_scope,
                 ),
             )
             write_review_document(plan, out)

@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Memory imports require explicit trusted destination restrictions after scope
+  rewrites and refuse unauthorized record, candidate and reference owners before
+  writing. Reviewed imports require new v2 plans and approvals; direct unscoped
+  provenance import is refused. Additive SQLite and PostgreSQL migrations retain
+  candidate namespaces, and PostgreSQL record writes preserve namespaces already
+  supported by its schema. Existing rows acquire no inferred authority
+  (Refs #1326, #1138, #1208; related proposal #878).
+
 - SQLite memory imports commit database changes atomically, preserve superseded
   record links through ID remapping, supersede exact-ID conflicts, and refuse
   conflicting record identities, missing endpoints or repeated
