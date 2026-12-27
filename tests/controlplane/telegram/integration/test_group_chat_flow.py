@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from openminion.base.config import OpenMinionConfig
 from openminion.modules.controlplane.adapters.client import OpenMinionBrainClient
+from openminion.modules.controlplane.channels.telegram import bot_api
+from openminion.modules.controlplane.constants import DEFAULT_MINIMAL_SCOPES
 from openminion.modules.controlplane.contracts.models import BrainClient
 from openminion.modules.controlplane.runtime.dispatcher import ControlPlaneDispatcher
 from openminion.modules.controlplane.runtime.router import Router
@@ -26,6 +33,9 @@ from openminion.modules.controlplane.channels.telegram.delivery import (
 from openminion.modules.controlplane.channels.telegram.polling import (
     TelegramPollingRunner,
 )
+from openminion.modules.runtime.sync import is_turn_cancelled
+from openminion.services.runtime.composition import OpenMinionRuntime
+from openminion.services.runtime.lifecycle import build_channel_registry
 
 from tests.controlplane.telegram.integration.fixtures import (
     CapturingOutboundSender,
@@ -79,6 +89,7 @@ def _inject_group_message(
     user_id: int,
     text: str,
     message_id: int,
+    topic: int | None = None,
 ) -> int:
     update = {
         "update_id": 0,
@@ -90,6 +101,8 @@ def _inject_group_message(
             "text": text,
         },
     }
+    if topic is not None:
+        update["message"]["message_thread_id"] = topic
     return transport.api.enqueue_update(update)
 
 
@@ -275,3 +288,158 @@ def test_group_chat_dependent_reads(tmp_path, missing: bool) -> None:
     expected = dependent_reads.FAILURE if missing else dependent_reads.SUCCESS
     assert replies == [f"agent:default: {expected}"]
     dependent_reads.assert_reads(tmp_path, missing=missing)
+
+
+def _build_cancel_runner(tmp_path, monkeypatch, mode, transport, run_once):
+    gateway = SimpleNamespace(run_once=run_once)
+    runtime = SimpleNamespace(runtime_manager=SimpleNamespace(gateway=gateway))
+    monkeypatch.setattr(
+        OpenMinionRuntime, "from_config_path", lambda path, **kwargs: runtime
+    )
+    monkeypatch.setattr(bot_api, "TelegramBotAPI", lambda token: transport.api)
+    config = OpenMinionConfig()
+    config.enabled_channels = ["telegram"]
+    config.channels = {
+        "controlplane": {"openminion_enabled": True, "openminion_deliver": False},
+        "telegram": {
+            "enabled": True,
+            "botToken": "test-token",
+            "mode": mode,
+            "actions": {"reactions": False},
+            "webhook": {"enabled": mode == "webhook", "secret": "test-secret"},
+            "access": {
+                "groupPolicy": "allowlist",
+                "allowGroupChatIds": [ALLOWED_GROUP_ID],
+                "mentionOnlyInGroups": False,
+            },
+        },
+    }
+    registry, components = build_channel_registry(
+        config=config,
+        home_root=tmp_path,
+        data_root=tmp_path / "data",
+        logger=logging.getLogger(__name__),
+    )
+    assert components is not None
+    return registry.get("telegram"), components
+
+
+@pytest.mark.parametrize(
+    "mode,fail_reply", [("polling", False), ("webhook", False), ("polling", True)]
+)
+def test_cancel_current_interrupts_only_the_active_sender_turn(
+    tmp_path, monkeypatch, mode, fail_reply
+) -> None:
+    started: Future[str] = Future()
+    calls = []
+
+    async def run_once(*, message, request_id, deliver, **kwargs):
+        assert not deliver
+        calls.append(message)
+        if message == "first":
+            started.set_result(request_id)
+            async with asyncio.timeout(10):
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    assert is_turn_cancelled()
+                    calls.append("cancelled")
+                    raise
+        return SimpleNamespace(body="next reply")
+
+    transport = DeterministicTelegramTransport()
+    runner, components = _build_cancel_runner(
+        tmp_path, monkeypatch, mode, transport, run_once
+    )
+    inbox = components.inbox_worker
+
+    def bind(*extra_scopes):
+        components.identity_api.bind(
+            principal_id=principal,
+            channel="telegram",
+            subject_id=str(ALLOWED_GROUP_ID),
+            scopes=(*DEFAULT_MINIMAL_SCOPES, *extra_scopes),
+        )
+
+    def send(message_id, text, sender=GROUP_USER_ID, topic=None):
+        update_id = _inject_group_message(
+            transport,
+            chat_id=ALLOWED_GROUP_ID,
+            user_id=sender,
+            text=text,
+            message_id=message_id,
+            topic=topic,
+        )
+        if mode == "polling":
+            assert runner.run_once() == 1
+        else:
+            (update,) = transport.api.get_updates(offset=update_id)
+            result = runner.handle_webhook_update(update, secret_token="test-secret")
+            assert result["success"], result
+
+    try:
+        assert isinstance(components.brain_client, OpenMinionBrainClient)
+        principal = components.store.upsert_principal()
+        bind("run.cancel")
+        if fail_reply:
+            enqueue = components.store.enqueue_outbox
+
+            def fail_notice(**kwargs):
+                if kwargs["payload"].get("status") == "cancelled":
+                    raise OSError("notice not delivered")
+                return enqueue(**kwargs)
+
+            monkeypatch.setattr(components.store, "enqueue_outbox", fail_notice)
+        if mode == "webhook":
+            _inject_group_message(
+                transport,
+                chat_id=ALLOWED_GROUP_ID,
+                user_id=GROUP_USER_ID,
+                text="/cancel current",
+                message_id=0,
+            )
+            (stale,) = transport.api.get_updates()
+        send(1, "first")
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            turn = worker.submit(inbox.run_once)
+            request_id = started.result(timeout=3)
+            assert request_id
+            send(2, f"/cancel {request_id}")
+            send(3, "/cancel current", GROUP_USER_ID + 1)
+            send(4, "/cancel current", topic=42)
+            if mode == "webhook":
+                assert runner.handle_webhook_update(stale, secret_token="test-secret")[
+                    "success"
+                ]
+            bind()
+            send(5, "/cancel current")
+            assert "run.cancel" in transport.get_outbound_texts()[-1]
+            bind("run.cancel")
+            drain_outbox(components.outbox_worker)
+            assert transport.get_outbound_texts().count(
+                "No matching active turn."
+            ) == 2 + (mode == "webhook")
+            assert not turn.done()
+            send(6, "/cancel current")
+            assert turn.result(timeout=3)["status"] == "done"
+            assert calls == ["first", "cancelled"]
+            session = components.store.resolve_session(
+                f"telegram:{GROUP_USER_ID}", f"telegram:{ALLOWED_GROUP_ID}"
+            )
+            components.store.set_pending_clarify(session, {"clarify_id": "pending"})
+            send(7, "/cancel current")
+            assert (
+                components.store.get_pending_clarify(session)["clarify_id"] == "pending"
+            )
+            send(8, "next")
+            worker.submit(drain_inbox, inbox).result(timeout=3)
+        drain_outbox(components.outbox_worker)
+        assert calls == ["first", "cancelled", "next"]
+        replies = transport.get_outbound_texts()
+        assert replies.count("No matching active turn.") == 3 + (mode == "webhook")
+        assert replies.count("Turn cancelled.") == (0 if fail_reply else 1)
+        assert replies.count("Cancellation requested for the current turn.") == 1
+        assert replies.count("next reply") == 1
+    finally:
+        runner.stop()
+        components.close()

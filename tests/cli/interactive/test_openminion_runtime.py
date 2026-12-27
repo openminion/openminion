@@ -18,10 +18,12 @@ from openminion.cli.interactive.project_context import ProjectContextInfo
 from openminion.cli.interactive.runtime import OpenMinionRuntime
 from openminion.cli.interactive.runtime.messages import room_result_chat_messages
 from openminion.cli.interactive.runtime.token_usage import RuntimeTokenUsageMixin
+from openminion.cli.interactive.terminal import shell as terminal_shell
 from openminion.cli.interactive.terminal.transcript import TerminalTranscript
 from openminion.cli.presentation.models import MessageKind
 from openminion.base.config.core import OpenMinionConfig
 from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
+from openminion.services.gateway.service import GatewayService
 
 
 @dataclass
@@ -496,6 +498,68 @@ async def test_openminion_runtime_chat_contract_and_send_message() -> None:
     assert chunks == ["ping"]  # sender prefix stripped by _strip_sender_prefix
     assert rt.resolve_gateway("alpha").calls[-1]["session_id"] == tui_rt.session_id
     assert tui_rt.transport == "gateway"
+
+
+@pytest.mark.asyncio
+async def test_focus_interrupt_stops_gateway_waiting_for_approval(monkeypatch) -> None:
+    rt = _FakeRuntime()
+    gateway = rt.resolve_gateway("alpha")
+    transcript = TerminalTranscript(Console(file=io.StringIO(), force_terminal=False))
+    waiting = asyncio.Event()
+    release = asyncio.Event()
+    answered = asyncio.Event()
+    stopped = threading.Event()
+    steps = []
+
+    async def handle_message(*, approval_callback, **_kwargs):
+        steps.append("started")
+        try:
+            if await approval_callback("file.write", {"path": "b.txt"}, "call-b"):
+                steps.append("dispatched")
+        except asyncio.CancelledError:
+            stopped.set()
+            raise
+
+    async def approve(_tool_name, _args, call_id):
+        steps.append(call_id)
+        waiting.set()
+        await release.wait()
+        answered.set()
+        return True
+
+    def watcher(turn_task):
+        async def interrupt():
+            await waiting.wait()
+            turn_task.cancel()
+
+        task = asyncio.create_task(interrupt())
+        return terminal_shell._EscapeInterruptWatcher(
+            stop=task.cancel, interrupted=waiting.is_set
+        )
+
+    monkeypatch.setattr(terminal_shell, "_start_escape_interrupt_watcher", watcher)
+    monkeypatch.setattr(
+        _FakeGateway,
+        "handle_message_streaming",
+        GatewayService.handle_message_streaming,
+        raising=False,
+    )
+    monkeypatch.setattr(gateway, "handle_message", handle_message)
+    try:
+        async with asyncio.timeout(5):
+            await terminal_shell._run_interruptible_agent_turn(
+                text="write",
+                runtime=OpenMinionRuntime(rt, target="focus"),
+                transcript=transcript,
+                status_line=None,
+                approval_callback=approve,
+            )
+        assert stopped.is_set()
+        assert transcript._messages[-1].body == "Interrupted current turn."
+    finally:
+        release.set()
+    await asyncio.wait_for(answered.wait(), timeout=2)
+    assert steps == ["started", "call-b"]
 
 
 @pytest.mark.asyncio

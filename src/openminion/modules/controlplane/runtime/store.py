@@ -322,13 +322,14 @@ class InMemoryControlPlaneStore:
             return inbox_id, True
 
     def claim_inbox(
-        self, *, lock_owner: str, reclaim_ttl_s: int = 120
+        self, *, lock_owner: str, reclaim_ttl_s: int = 120, channel: str | None = None
     ) -> dict[str, Any] | None:
         with self._lock:
             claimable = [
                 row
                 for row in self._inbox.values()
                 if row["status"] in {"new", "failed"}
+                and (channel is None or row["channel"] == channel)
                 and str(row["next_attempt_at"]) <= _iso_now()
             ]
             if not claimable:

@@ -1,14 +1,26 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import subprocess
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
+from openminion.modules.brain.adapters.llm.runtime import LlmctlAdapter
+from openminion.modules.brain.adapters.session import LocalSessionStore
+from openminion.modules.brain.diagnostics.usage import llm_usage_scope
+from openminion.modules.llm.schemas import LLMResponse, UsageInfo
+from openminion.services.brain.post_execution.usage import (
+    collect_llm_call_events,
+    summarize_llm_usage,
+)
+from openminion.modules.runtime.sync import await_with_cancel, raise_if_cancelled
 from openminion.modules.brain.bootstrap.route_catalog import (
     available_routes,
     get_route_descriptor,
@@ -1176,6 +1188,97 @@ def test_parent_stop_prevents_dispatch_recovery_and_synthesis(
     assert not validation.should_retry
 
 
+def _execute_until_runtime_stop(mode, ctx, stop):
+    outcomes = []
+
+    async def run():
+        outcomes.append(mode.execute(ctx).action_result)
+
+    with pytest.raises(RuntimeError, match="Turn cancelled"):
+        asyncio.run(await_with_cancel(run(), timeout_s=5, cancel_event=stop))
+    (outcome,) = outcomes
+    assert outcome.error.code == "orchestrate_cancelled"
+    return outcome
+
+
+@pytest.mark.parametrize("stage", ["decision", "invoke", "completed"])
+def test_runtime_stop_in_child_prevents_next_dispatch(
+    monkeypatch, orchestration_mode, stage
+):
+    ctx, runner, _ = _ctx(
+        subtasks=[
+            {"subtask_id": "x", "goal": "Read X"},
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+        ]
+    )
+    stop = Event()
+    invoked = []
+    initial_tokens = ctx.state.budgets_remaining.tokens
+
+    def interrupt(*, state, **kwargs):
+        state.budgets_remaining.tokens -= 7
+        stop.set()
+        if stage != "completed":
+            raise_if_cancelled()
+
+    def invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        interrupt(state=state)
+        return _mode_result(state, state.goal)
+
+    if stage == "decision":
+        monkeypatch.setattr(runner, "_decide", interrupt)
+    _patch_orchestrate_child_invoke(monkeypatch, invoke)
+
+    outcome = _execute_until_runtime_stop(orchestration_mode, ctx, stop)
+    assert invoked == ([] if stage == "decision" else ["Read X"])
+    assert runner.llm_api.calls == []
+    assert outcome.outputs["subtask_results"][0]["status"] == (
+        "completed" if stage == "completed" else "cancelled"
+    )
+    assert initial_tokens - ctx.state.budgets_remaining.tokens == 7
+
+
+@pytest.mark.parametrize("failed", [True, False], ids=["recovery", "synthesis"])
+def test_runtime_stop_in_parent_call_retains_child(
+    monkeypatch, orchestration_mode, failed
+):
+    ctx, runner, _ = _ctx(
+        subtasks=[
+            {"subtask_id": "x", "goal": "Read X"},
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+        ]
+    )
+    stop = Event()
+
+    def invoke(runner, *, state, **kwargs):
+        return _mode_result(state, state.goal, failed=failed, tokens_used=7)
+
+    def interrupt(**kwargs):
+        runner.llm_api.calls.append(kwargs["purpose"])
+        stop.set()
+        raise_if_cancelled()
+
+    _patch_orchestrate_child_invoke(monkeypatch, invoke)
+    monkeypatch.setattr(runner.llm_api, "call_structured", interrupt)
+    outcome = _execute_until_runtime_stop(orchestration_mode, ctx, stop)
+    assert runner.llm_api.calls == ["act" if failed else "summarize"]
+    children = outcome.outputs["subtask_results"]
+    assert children[0]["status"] == ("failed" if failed else "completed")
+    assert outcome.metrics.tokens_used == (7 if failed else 14)
+
+
+def test_unrelated_child_cancellation_propagates(monkeypatch, orchestration_mode):
+    ctx, _, _ = _ctx(subtasks=[{"goal": "Read X"}, {"goal": "Read Y"}])
+
+    def interrupt(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    _patch_orchestrate_child_invoke(monkeypatch, interrupt)
+    with pytest.raises(asyncio.CancelledError):
+        orchestration_mode.execute(ctx)
+
+
 def test_parent_stop_after_decision_cancels_promoted_task(monkeypatch) -> None:
     ctx, runner, _services = _ctx(
         subtasks=[
@@ -1257,7 +1360,7 @@ def test_parent_stop_drains_active_child_and_releases_worktree(
 
 @pytest.mark.parametrize("on_retry", [False, True], ids=["initial", "retry"])
 def test_delegated_stop_never_unlocks_dependent(
-    monkeypatch, orchestration_mode, on_retry: bool
+    monkeypatch, orchestration_mode, on_retry: bool, tmp_path
 ) -> None:
     ctx, runner, _services = _ctx(
         subtasks=[
@@ -1269,8 +1372,27 @@ def test_delegated_stop_never_unlocks_dependent(
             },
             {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
         ],
-        failure_decisions=[{"disposition": "retry_once"}],
     )
+
+    def receipt(tokens, text):
+        return LLMResponse(
+            ok=True,
+            provider="fixture",
+            model="local",
+            output_text=text,
+            usage=UsageInfo(input_tokens=tokens),
+        )
+
+    client = Mock()
+    responses = [
+        receipt(3, '{"disposition":"retry_once"}'),
+        receipt(11, '{"kind":"delegated"}'),
+        receipt(5, '{"answer":"Job ended."}'),
+    ]
+    client.call.side_effect = responses if on_retry else responses[1:]
+    runner.session_api = LocalSessionStore(tmp_path)
+    runner.llm_api = LlmctlAdapter(client)
+    initial_tokens = ctx.state.budgets_remaining.tokens
     invoked: list[str] = []
 
     def _fake_invoke(runner, *, state, decision, **kwargs):
@@ -1279,6 +1401,11 @@ def test_delegated_stop_never_unlocks_dependent(
             return invoke_decision_direct(
                 runner, state=state, decision=decision, **kwargs
             )
+        state.llm_calls_used += 1
+        runner.llm_api.call_structured(
+            model="local", purpose="act", context={}, schema=ExecutionTargetPayload
+        )
+        state.budgets_remaining.tokens -= 11
         return DirectStatusMapper().map_job_status(
             ctx=SimpleNamespace(state=state),
             payload=DelegatePayload(
@@ -1292,7 +1419,8 @@ def test_delegated_stop_never_unlocks_dependent(
 
     _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
 
-    result = orchestration_mode.execute(ctx)
+    with llm_usage_scope(runner.session_api, "s", "trace", "run"):
+        result = orchestration_mode.execute(ctx)
 
     assert invoked == (["Read X", "Read X"] if on_retry else ["Read X"])
     assert result.status == "failed"
@@ -1303,6 +1431,15 @@ def test_delegated_stop_never_unlocks_dependent(
         "cancelled",
         "Job ended.",
     )
+    assert child["tokens_used"] == result.action_result.metrics.tokens_used == 11
+    assert initial_tokens - ctx.state.budgets_remaining.tokens == 11
+    events = collect_llm_call_events(
+        runner=runner, session_id="s", trace_id="trace", run_id="run"
+    )
+    assert len(events) == client.call.call_count == ctx.state.llm_calls_used
+    assert len(events) == (3 if on_retry else 2)
+    assert summarize_llm_usage(events)["total_tokens_used"] == (19 if on_retry else 16)
+    assert all("cost_usd" not in e["payload"] for e in events)
     if on_retry:
         assert outputs["child_recovery"]["outcome"] == "cancelled"
     else:

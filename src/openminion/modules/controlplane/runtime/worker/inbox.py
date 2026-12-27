@@ -5,11 +5,13 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ...contracts.inbound import canonicalize_inbound_message
-from ...contracts.models import AuthContext, InboundMessage
+from ...contracts.models import AuthContext, InboundMessage, ResolvedContext
 from ...contracts.outbound import to_legacy_payload
+from ...storage.base import ControlplaneStore
 from ..audit import emit_audit_event
 from ..dispatcher import ControlPlaneDispatcher
 from ..security import ScopeAuthorizer, is_pair_command
+from ..store import InMemoryControlPlaneStore
 
 from openminion.base.time import utc_now_iso as _iso_now
 from openminion.modules.controlplane.constants import PAIRING_REQUIRED_HINT
@@ -17,7 +19,7 @@ from openminion.modules.controlplane.constants import PAIRING_REQUIRED_HINT
 
 @dataclass
 class InboxWorker:
-    store: object
+    store: ControlplaneStore | InMemoryControlPlaneStore
     dispatcher: ControlPlaneDispatcher
     authorizer: ScopeAuthorizer | None = None
     rate_limiter: object | None = None
@@ -25,17 +27,19 @@ class InboxWorker:
     lock_owner: str = ""
     max_attempts: int = 8
     max_backoff_s: int = 300
+    channel: str | None = None
 
     def __post_init__(self) -> None:
         if not self.lock_owner:
             self.lock_owner = f"inbox-worker:{uuid.uuid4().hex[:12]}"
 
     def run_once(self) -> dict[str, Any] | None:
-        row = self.store.claim_inbox(lock_owner=self.lock_owner)
+        row = self.store.claim_inbox(lock_owner=self.lock_owner, channel=self.channel)
         if row is None:
             return None
 
         inbox_id = str(row["inbox_id"])
+        cancelled = False
         try:
             inbound = self._row_to_inbound(row)
             self._audit(
@@ -57,9 +61,20 @@ class InboxWorker:
             result = self._handle_rate_limit(row, inbound, inbox_id)
             if result is not None:
                 return result
-            return self._dispatch_to_outbox(row, inbound, inbox_id)
+            outbound, ctx = self.dispatcher.dispatch(inbound)
+            payload = to_legacy_payload(outbound)
+            cancelled = payload.get("status") == "cancelled"
+            self._enqueue_reply(row, inbound, inbox_id, payload, ctx)
+            if not cancelled:
+                self.store.ack_inbox(inbox_id)
         except Exception as exc:
-            return self._mark_retry_or_dead(inbox_id, exc)
+            if not cancelled:
+                return self._mark_retry_or_dead(inbox_id, exc)
+            # A failed cancellation notice must never replay the original turn.
+            self._audit("cp.error", outcome="cancel_reply_failed", inbox_id=inbox_id)
+        if cancelled:
+            self.store.ack_inbox(inbox_id)
+        return {"status": "done", "inbox_id": inbox_id, "session_id": ctx.session_id}
 
     def _authorize_inbound(
         self, inbound: InboundMessage
@@ -143,11 +158,14 @@ class InboxWorker:
         self.store.ack_inbox(inbox_id)
         return {"status": "rate_limited", "inbox_id": inbox_id, "reason": reason}
 
-    def _dispatch_to_outbox(
-        self, row: dict[str, Any], inbound: InboundMessage, inbox_id: str
-    ) -> dict[str, Any]:
-        outbound_payload, ctx = self.dispatcher.dispatch(inbound)
-        payload = to_legacy_payload(outbound_payload)
+    def _enqueue_reply(
+        self,
+        row: dict[str, Any],
+        inbound: InboundMessage,
+        inbox_id: str,
+        payload: dict[str, Any],
+        ctx: ResolvedContext,
+    ) -> None:
         outbox_id = self.store.enqueue_outbox(
             channel=str(row["channel"]),
             chat_id=str(row["chat_id"]),
@@ -158,8 +176,6 @@ class InboxWorker:
         self._audit_outbox_enqueued(row, inbound, inbox_id, outbox_id)
         self._touch_bindings(row)
         self._audit_dispatch_done(payload, ctx, inbox_id)
-        self.store.ack_inbox(inbox_id)
-        return {"status": "done", "inbox_id": inbox_id, "session_id": ctx.session_id}
 
     def _audit_outbox_enqueued(
         self,

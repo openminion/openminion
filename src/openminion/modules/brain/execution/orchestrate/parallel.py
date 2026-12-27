@@ -1,6 +1,7 @@
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 
@@ -382,6 +383,7 @@ class ParallelExecutionStrategy(ExecutionStrategy):
                         break
                     subtask = queued.popleft()
                     future = executor.submit(
+                        copy_context().run,
                         run_subtask,
                         subtask,
                         budget_by_id[subtask.subtask_id],

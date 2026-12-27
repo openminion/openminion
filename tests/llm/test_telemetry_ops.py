@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from contextlib import closing
 from contextvars import copy_context
 from datetime import datetime, timezone
 from pathlib import Path
@@ -9,9 +10,12 @@ from typing import Any, Callable, Dict
 
 import pytest
 
+from openminion.modules.brain.diagnostics.usage import llm_usage_scope
 from openminion.modules.llm import LLMCTL
+from openminion.modules.llm.client_call import interrupted_usage, worker_receipt
 from openminion.modules.llm.errors import LLMCtlError
 from openminion.modules.llm.runtime import flow
+from openminion.modules.runtime import sync
 from openminion.modules.runtime.sync import await_with_cancel
 from openminion.modules.llm.schemas import (
     LLMRequest,
@@ -23,6 +27,7 @@ from openminion.modules.llm.diagnostics.events import (
     emit_llm_operation,
     emit_tool_envelope_recovery_event,
 )
+from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 from openminion.modules.telemetry.trace.phase_timing import (
     ChatPhaseTimer,
     use_chat_phase_timer,
@@ -32,6 +37,7 @@ from openminion.modules.telemetry.events.catalog import (
     TOOL_ENVELOPE_REPAIR_RETRY,
 )
 from openminion.modules.telemetry.service import TelemetryCtl, TelemetryService
+from openminion.modules.telemetry.usage import StatsService
 
 
 def _run(coro: Any) -> Any:
@@ -756,6 +762,233 @@ def test_zero_retries_make_one_attempt_and_reentry_respects_hint(
     assert admitted.ok is True
     assert provider.calls == 2
     assert sum(clock.sleeps) == pytest.approx(30.0)
+
+
+@pytest.fixture
+def turn_stop():
+    stop = threading.Event()
+    with sync.turn_cancellation_scope(stop):
+        yield stop
+
+
+@pytest.mark.parametrize(
+    "purpose,ok,cost,prior_retry",
+    [
+        ("entry", True, 0.125, False),
+        ("plan", False, 0.25, False),
+        ("entry", False, 0.0, True),
+        ("plan", True, None, False),
+    ],
+)
+def test_cancel_after_response_counts_attempt_without_retry(
+    tmp_path, turn_stop, purpose, ok, cost, prior_retry
+):
+    class StoppingProvider(_SequenceProvider):
+        def complete(self, request, config):
+            response = super().complete(request, config)
+            turn_stop.set()
+            return response
+
+    response = _make_response(
+        ok=ok,
+        output_text="private reply",
+        error_code="RATE_LIMITED",
+        error_message="private error",
+    )
+    response.provider_raw = {"body": "private raw"}
+    response.cost_usd = cost
+    if cost is not None:
+        response.cost_source = "provider"
+    results = [_rate_limited(), response] if prior_retry else [response]
+    provider = StoppingProvider(results)
+    runtime = _make_runtime(telemetryctl=None, provider=provider, max_retries=2)
+    timer = ChatPhaseTimer()
+    database = tmp_path / "session.db"
+    with closing(SQLiteSessionStore(database)) as store:
+        session_id = store.create_session()
+        request = _request_payload(session_id, "turn")
+        request["metadata"]["purpose"] = purpose
+        with (
+            llm_usage_scope(store, session_id, "trace-1", "run"),
+            use_chat_phase_timer(timer),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            _run(runtime.client(agent_name="default").call(request))
+
+    outcomes = ["error"] if prior_retry else []
+    outcomes.append("ok" if ok else "error")
+    assert provider.calls == len(outcomes)
+    assert [a["outcome"] for a in timer.build_payload().provider_attempts] == outcomes
+    with closing(SQLiteSessionStore(database)) as reopened:
+        (event,) = reopened.list_events(session_id, limit=None)
+        assert "private" not in str(event) and "hello telemetry" not in str(event)
+        assert event["type"] == "llm.call.failed"
+        assert event["session_id"] == session_id
+        assert event["trace_id"] == "trace-1"
+        payload = event["payload"]
+        assert payload["llm_call_id"] == "call-entry-1"
+        assert payload["run_id"] == "run"
+        assert payload["purpose"] == purpose
+        assert (payload["provider"], payload["model"]) == (
+            provider.name,
+            response.model,
+        )
+        assert payload["usage"] == {
+            "prompt_tokens": 11,
+            "completion_tokens": 5,
+            "total_tokens": 16,
+            "total_source": "provider",
+        }
+        if cost is None:
+            assert "cost_usd" not in payload and "cost_source" not in payload
+        else:
+            assert (payload["cost_usd"], payload["cost_source"]) == (cost, "provider")
+        stats = StatsService(reopened)
+        turn = stats.get_run_turn_cost("run", session_id=session_id)
+        assert turn is not None
+        assert turn.provider_calls_total == 1
+        assert (turn.input_tokens, turn.output_tokens) == (11, 5)
+        summary = stats.get_session_token_usage(session_id)
+        assert summary.total_provider_tokens == 16
+        assert summary.as_payload()["costs"] == {
+            "provider_cost_usd": cost,
+            "estimated_cost_usd": None,
+        }
+
+
+@pytest.mark.parametrize("stop_at", ["backoff", "finalize", "reader"])
+def test_complete_cancelled_after_attempt(
+    tmp_path, turn_stop, clock, monkeypatch, stop_at
+):
+    retry = stop_at == "backoff"
+    provider = _SequenceProvider(
+        [_make_response(ok=not retry, error_code="RATE_LIMITED")]
+    )
+    client = _make_runtime(telemetryctl=None, provider=provider, backoff_ms=100).client(
+        agent_name="default"
+    )
+    if retry:
+        clock.on_sleep = turn_stop.set
+    else:
+        finalize = client._finalize_response
+
+        def stop_on_return(response):
+            result = finalize(response)
+            turn_stop.set()
+            return result
+
+        monkeypatch.setattr(client, "_finalize_response", stop_on_return)
+    receipts = []
+    if stop_at == "reader":
+        client.on_attempt_response = receipts.append
+    database = tmp_path / "session.db"
+    with closing(SQLiteSessionStore(database)) as store:
+        session_id = store.create_session()
+        request = _request_payload(session_id, "turn")
+        if stop_at == "reader":
+            request["metadata"]["purpose"] = "image_reader"
+        with (
+            llm_usage_scope(store, session_id, "trace", "run"),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            client.complete(**request)
+    assert provider.calls == 1
+    with closing(SQLiteSessionStore(database)) as store:
+        events = store.list_events(session_id, limit=None)
+        if stop_at == "reader":
+            assert len(receipts) == 1
+            assert events == []
+        else:
+            (event,) = events
+            assert event["type"] == "llm.call.failed"
+            assert event["payload"]["usage"]["total_tokens"] == 16
+
+
+def test_brain_cancel_during_response_conversion(tmp_path, turn_stop, monkeypatch):
+    import logging
+    from types import SimpleNamespace
+
+    from openminion.base.config import OpenMinionConfig
+    from openminion.services.agent.service import AgentService
+    from openminion.services.brain.client import OpenMinionLLMClient
+
+    provider = _SequenceProvider([_make_response()])
+    client = _make_runtime(telemetryctl=None, provider=provider).client(
+        agent_name="default"
+    )
+    service = AgentService(
+        OpenMinionConfig(),
+        None,
+        provider,
+        logging.getLogger(__name__),
+        llm_runtime=SimpleNamespace(
+            client=client,
+            name=provider.name,
+            model="telemetry-model",
+            retry_override_policy=None,
+        ),
+        home_root=tmp_path,
+    )
+    convert = service._llm_response_to_provider_response
+
+    def stop_on_convert(*args, **kwargs):
+        response = convert(*args, **kwargs)
+        turn_stop.set()
+        return response
+
+    monkeypatch.setattr(service, "_llm_response_to_provider_response", stop_on_convert)
+    brain = OpenMinionLLMClient(
+        provider,
+        invoke_provider_request=service._invoke_provider_request,
+        home_root=tmp_path,
+    )
+    with closing(SQLiteSessionStore(tmp_path / "session.db")) as store:
+        session_id = store.create_session()
+        request = LLMRequest.model_validate(_request_payload(session_id, "turn"))
+        with (
+            llm_usage_scope(store, session_id, "trace", "run"),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            brain.call(request)
+        assert provider.calls == 1
+        (event,) = store.list_events(session_id, limit=None)
+        assert event["type"] == "llm.call.failed"
+        assert event["payload"]["usage"]["total_tokens"] == 16
+
+
+@pytest.mark.parametrize("prior_attempt", [False, True])
+def test_late_retry_receipt_cannot_double_count_cancelled_call(tmp_path, prior_attempt):
+    with closing(SQLiteSessionStore(tmp_path / "session.db")) as store:
+        session_id = store.create_session()
+        with (
+            llm_usage_scope(store, session_id, "trace", "run"),
+            pytest.raises(asyncio.CancelledError),
+            interrupted_usage(),
+        ):
+            returned = worker_receipt.get()
+            if prior_attempt:
+                returned(("entry", _make_response(ok=False), ""))
+            raise asyncio.CancelledError()
+        returned(("entry", _make_response(), ""))
+        (event,) = store.list_events(session_id, limit=None)
+        assert event["type"] == "llm.call.failed"
+        assert event["payload"]["llm_call_id"]
+
+
+def test_only_interrupted_responses_record_cancelled_usage(tmp_path, turn_stop):
+    provider = _SequenceProvider([_make_response()])
+    runtime = _make_runtime(telemetryctl=None, provider=provider)
+    client = runtime.client(agent_name="default")
+    with closing(SQLiteSessionStore(tmp_path / "session.db")) as store:
+        session_id = store.create_session()
+        request = _request_payload(session_id, "turn")
+        with llm_usage_scope(store, session_id, "trace-1", "run"):
+            assert _run(client.call(request)).ok
+            turn_stop.set()
+            with pytest.raises(asyncio.CancelledError):
+                _run(client.call(request))
+        assert provider.calls == 1
+        assert store.list_events(session_id) == []
 
 
 def test_hinted_wait_stops_within_one_slice_when_turn_is_cancelled(

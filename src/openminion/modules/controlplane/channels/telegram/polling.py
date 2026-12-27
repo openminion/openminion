@@ -530,7 +530,7 @@ class TelegramPollingRunner:
             self._answer_callback_if_needed(envelope)
             return dispatch_error
         assert payload is not None
-        if self._config.clarify.enabled:
+        if self._config.clarify.enabled and payload.get("type") != "command_result":
             clarify_request = extract_clarify_request(payload)
             if clarify_request is not None:
                 payload_data = payload.get("data")

@@ -819,12 +819,14 @@ def _build_unified_telegram_runtime_from_base(
     )
     if components is None:
         raise RuntimeError("telegram channel requires controlplane runtime components")
+    components.inbox_worker.channel = "telegram"
     return _ForegroundChannelRuntime(
         runner=registry.get("telegram"),
         registry=registry,
         outbox_worker=components.outbox_worker,
         supervisor=ChannelRuntimeSupervisor(
             channels=registry,
+            inbox_worker=components.inbox_worker,
             outbox_worker=components.outbox_worker,
             close_runtime=components.close,
             logger=logging.getLogger(f"{logger_name}.supervisor"),

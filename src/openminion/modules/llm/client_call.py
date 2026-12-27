@@ -1,7 +1,12 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 from typing import Any
 from uuid import uuid4
 
@@ -16,6 +21,7 @@ from openminion.modules.llm.providers.base import (
 from openminion.modules.llm.providers.normalization import normalize_provider_response
 from openminion.modules.artifact.models import ImageInputContext
 from openminion.modules.llm.schemas import (
+    LLMResponse,
     Message,
     MessageContentPart,
     ToolCall,
@@ -69,6 +75,54 @@ def _normalized_total_source(source: dict[str, Any]) -> str:
         source.get("total_source") or source.get("total_tokens_source") or ""
     ).strip()
     return normalized if normalized in {"provider", "derived"} else ""
+
+
+usage_recorder: ContextVar[Callable[[str, LLMResponse, str, bool], None] | None] = (
+    ContextVar("llm_usage_recorder", default=None)
+)
+_Receipt = tuple[str, LLMResponse, str]
+attempt_receipt: ContextVar[_Receipt | None] = ContextVar(
+    "llm_attempt_receipt", default=None
+)
+worker_receipt: ContextVar[Callable[[_Receipt], None] | None] = ContextVar(
+    "llm_worker_receipt", default=None
+)
+
+
+@contextmanager
+def interrupted_usage() -> Iterator[None]:
+    record = usage_recorder.get()
+    if record is None or worker_receipt.get() is not None:
+        yield
+        return
+
+    # Only the outer waiter knows whether the converted response reached Brain.
+    lock = Lock()
+    receipt: _Receipt | None = None
+    pending_cancel = False
+
+    def report() -> None:
+        nonlocal pending_cancel
+        if pending_cancel and receipt is not None:
+            pending_cancel = False
+            record(*receipt, False)
+
+    def returned(value: _Receipt) -> None:
+        nonlocal receipt
+        with lock:
+            receipt = value
+            report()
+
+    token = worker_receipt.set(returned)
+    try:
+        yield
+    except asyncio.CancelledError:
+        with lock:
+            pending_cancel = True
+            report()
+        raise
+    finally:
+        worker_receipt.reset(token)
 
 
 def usage_payload_from_response_usage(raw_usage: Any) -> dict[str, Any]:
