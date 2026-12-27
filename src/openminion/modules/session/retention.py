@@ -108,17 +108,21 @@ class SessionRetentionService:
                     {"released_at": None},
                 )
             else:
-                record_store.insert(
-                    "session_retention_holds",
-                    {
-                        "hold_id": hold_id,
-                        "session_id": session_id,
-                        "reason": reason,
-                        "actor_id": actor_id,
-                        "created_at": now,
-                        "released_at": None,
-                        "schema_version": SESSION_RETENTION_HOLD_VERSION,
-                    },
+                record_store.execute_count(
+                    """
+                    INSERT INTO session_retention_holds (
+                        hold_id, session_id, reason, actor_id, created_at,
+                        released_at, schema_version
+                    ) VALUES (?, ?, ?, ?, ?, NULL, ?)
+                    """,
+                    (
+                        hold_id,
+                        session_id,
+                        reason,
+                        actor_id,
+                        now,
+                        SESSION_RETENTION_HOLD_VERSION,
+                    ),
                 )
             self.store.append_event(
                 session_id,
