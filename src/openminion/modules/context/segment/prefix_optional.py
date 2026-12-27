@@ -109,21 +109,27 @@ def append_active_plan(
     items = 0
     active_plan = session_slice.active_task_plan
     if (
-        request.purpose == CONTEXT_PURPOSE_DECIDE
+        request.purpose in {CONTEXT_PURPOSE_DECIDE, "act"}
         and active_plan is not None
         and active_plan.status == "active"
         and runtime.budgets.active_plan_tokens > 0
     ):
+        cap = runtime.budgets.active_plan_tokens
+        if request.purpose == "act":
+            # The trim ladder cannot reclaim pinned tokens. Leave room for turn input.
+            prefix_tokens = sum(segment.token_estimate for segment in runtime.segments)
+            remaining = runtime.budgets.total_max_tokens - prefix_tokens
+            cap = min(cap, remaining - bucket_caps_for(runtime.budgets)["turn_input"])
         block = runtime.fit_section(
             "active_plan",
-            _render_active_plan(active_plan),
-            runtime.budgets.active_plan_tokens,
+            "[ACTIVE PLAN]\n" + _render_active_plan(active_plan),
+            cap,
         )
         items = _append_optional_block(
             runtime,
             bucket="active_plan",
             segment_id="active_plan",
-            content="[ACTIVE PLAN]\n" + block if block.strip() else "",
+            content=block,
         )
     runtime.bucket_stats["active_plan"] = {"total_available": items, "dropped": 0}
 

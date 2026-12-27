@@ -322,6 +322,17 @@ def test_task_plan_append_checks_current_dependencies_across_stores(tmp_path) ->
         assert store.get_events(session_id, types=["task_plan.step_completed"]) == []
         store.append_event(session_id, "task_plan.step_completed", build)
         store.append_event(session_id, "task_plan.step_completed", ship)
+        stale = other.get_active_task_plan(session_id)
+        stale["steps"][0]["output_summary"] = "replacement build"
+        with pytest.raises(ValueError, match="ship requires fresh completion"):
+            other.append_event(
+                session_id,
+                "task_plan.step_completed",
+                {**build, "output_summary": "replacement build"},
+            )
+        with pytest.raises(ValueError, match="ship requires fresh completion"):
+            other.append_event(session_id, "task_plan.revised", {"plan": stale})
+        assert not store.get_active_task_plan(session_id)["steps"][0]["output_summary"]
 
     readback = subprocess.check_output(
         [

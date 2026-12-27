@@ -37,9 +37,12 @@ from openminion.modules.brain.execution.delegation_policy import (
 )
 from openminion.modules.brain.execution.worktree_children import (
     allocate_child_worktree,
+    bind_joined_worktrees,
     bind_runner_tool_workspace,
     child_verifier_evidence,
     finalize_child_worktree,
+    joined_worktrees,
+    worktree_records,
 )
 from openminion.modules.brain.execution.dispatch import invoke_decision_direct
 from openminion.modules.brain.execution.preflight import (
@@ -456,7 +459,9 @@ class OrchestrateMode:
         )
         if should_cancel():
             return result, None
-        lease = allocate_child_worktree(subtask=subtask, child_state=child_state)
+        lease = allocate_child_worktree(
+            subtask=subtask, child_state=child_state, task_manager=runner.task_manager
+        )
         result_status = "error"
         try:
             with bind_runner_tool_workspace(runner, lease=lease):
@@ -638,6 +643,7 @@ class OrchestrateMode:
         *,
         should_cancel: Callable[[], bool],
         results: list[SubtaskResult],
+        issued: list[dict[str, Any]],
         total: int,
         recovery: dict[str, Any] | None = None,
     ) -> ExecutionResult:
@@ -660,14 +666,14 @@ class OrchestrateMode:
                     raise
                 cancelled = True
         completed = sum(1 for item in results if item.status == "completed")
+        tokens_used = sum(item.tokens_used for item in results)
         error = None
-        if synthesized is None:
-            if cancelled:
-                message = "Orchestration cancelled."
-                error = ActionError(code="orchestrate_cancelled", message=message)
-            else:
-                message = "Orchestration model budget exhausted."
-                error = ActionError(code="BUDGET_EXCEEDED", message=message)
+        if cancelled or (issued and should_cancel()):
+            message = "Orchestration cancelled."
+            error = ActionError(code="orchestrate_cancelled", message=message)
+        elif synthesized is None:
+            message = "Orchestration model budget exhausted."
+            error = ActionError(code="BUDGET_EXCEEDED", message=message)
         else:
             message = str(synthesized.message or "").strip()
             if completed != total:
@@ -675,6 +681,8 @@ class OrchestrateMode:
                     code="orchestrate_partial_failure",
                     message="One or more required subtasks did not complete.",
                 )
+            elif issued:
+                bind_joined_worktrees(ctx, issued)
         failed = error is not None
         action_result = ActionResult(
             command_id=new_uuid(),
@@ -692,9 +700,7 @@ class OrchestrateMode:
                 **({"child_recovery": recovery} if recovery else {}),
             },
             error=error,
-            metrics=ActionMetrics(
-                tokens_used=sum(item.tokens_used for item in results)
-            ),
+            metrics=ActionMetrics(tokens_used=tokens_used),
         )
         ctx.state.last_result = action_result
         ctx.state.active_mode_name = ORCHESTRATE_MODE
@@ -877,6 +883,7 @@ class OrchestrateMode:
                 cancellation_policy=cancellation,
             )
 
+        first_child = len(worktree_records(ctx))
         child_results = self._strategy.execute(
             ctx=ctx,
             subtasks=subtasks,
@@ -886,9 +893,8 @@ class OrchestrateMode:
             progress_monitor=self._monitor,
             cancellation_policy=cancellation,
         )
-        returned_ids = {item.subtask_id for item in child_results}
         if (
-            ctx.state.child_tasks.keys() - returned_ids
+            ctx.state.child_tasks.keys() - {item.subtask_id for item in child_results}
             or any(item.subtask_id != item.result.subtask_id for item in child_results)
             or not _valid_join(subtasks, [item.result for item in child_results])
         ):
@@ -907,7 +913,9 @@ class OrchestrateMode:
             ),
         )
         results = self._collector.collect(child_results)
-        if len(results) != len(child_results) or not _valid_join(subtasks, results):
+        issued = joined_worktrees(ctx, first_child, results)
+        valid = len(results) == len(child_results) and _valid_join(subtasks, results)
+        if issued is None or not valid:
             raise InvalidChildResult("Invalid orchestration result collection.")
         record_result_aggregation(
             ctx,
@@ -922,6 +930,7 @@ class OrchestrateMode:
                 ctx=ctx, results=child_results, attempts=len(child_results)
             ),
             results=results,
+            issued=issued,
             total=len(subtasks),
             recovery=recovery,
         )

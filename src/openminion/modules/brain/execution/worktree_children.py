@@ -7,12 +7,15 @@ import json
 import subprocess
 import tempfile
 from contextlib import contextmanager
+from contextvars import ContextVar
 import copy
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator, cast
+from typing import TYPE_CHECKING, Any, Iterator, cast
 
-from openminion.modules.brain.execution.child_tasks import SubtaskSpec
+from openminion.base.time import utc_now
+from openminion.modules.brain.execution.child_tasks import SubtaskResult, SubtaskSpec
 from openminion.modules.brain.execution.loop_contracts import ExecutionContext
 from openminion.modules.brain.loop.services import runner_from_context
 from openminion.modules.brain.loop.rollouts import WorktreeIsolator
@@ -20,9 +23,20 @@ from openminion.modules.brain.loop.strategies.coding.verification import (
     CODING_VERIFIER_VERDICT_COMPLETE,
 )
 from openminion.modules.brain.schemas import WorkingState
+from openminion.modules.runtime.sync import is_turn_cancelled
+from openminion.modules.task.project.policy import code_bearing_project_inputs
+from openminion.modules.tool.errors import ToolRuntimeError
+
+if TYPE_CHECKING:
+    from openminion.modules.task import TaskManager
+    from openminion.modules.task.runtime.lifecycle import ProjectCycleClaim
+    from openminion.modules.tool.runtime import RuntimeContext
 
 _MODULE_STATE_KEY = "worktree_children"
 _CHILD_STATE_KEY = "worktree_child"
+_cycle_claim: ContextVar[ProjectCycleClaim | None] = ContextVar(
+    "worktree_project_claim", default=None
+)
 
 
 @dataclass(slots=True)
@@ -31,6 +45,7 @@ class ChildWorktreeLease:
     worktree: Path
     subtask_id: str
     base_revision: str
+    cycle_fence: int | None = None
 
 
 _MISSING = object()
@@ -182,7 +197,8 @@ def load_child_worktree_record(
     return cast(dict[str, Any], payload)
 
 
-def _artifactctl_from_context(ctx: ExecutionContext) -> tuple[Any | None, bool]:
+@contextmanager
+def _artifactctl_from_context(ctx: ExecutionContext) -> Iterator[Any | None]:
     runner = runner_from_context(ctx)
     candidates = [
         getattr(runner, "artifactctl", None),
@@ -191,13 +207,19 @@ def _artifactctl_from_context(ctx: ExecutionContext) -> tuple[Any | None, bool]:
     ]
     for candidate in candidates:
         if candidate is not None:
-            return candidate, False
+            yield candidate
+            return
     try:
         from openminion.modules.artifact.refs import create_default_artifactctl
 
-        return create_default_artifactctl(), True
+        artifactctl = create_default_artifactctl()
     except (ImportError, OSError, RuntimeError, ValueError):
-        return None, False
+        yield None
+        return
+    try:
+        yield artifactctl
+    finally:
+        artifactctl.close()
 
 
 def _stage_child_commit(lease: ChildWorktreeLease) -> str | None:
@@ -326,10 +348,56 @@ def _record_conflicts(bucket: dict[str, Any]) -> None:
     ]
 
 
+@contextmanager
+def project_child_scope(claim: ProjectCycleClaim) -> Iterator[None]:
+    token = _cycle_claim.set(claim)
+    try:
+        yield
+    finally:
+        _cycle_claim.reset(token)
+
+
+def project_cycle_fence(
+    manager: TaskManager | None, project_id: str, agent_id: str | None
+) -> int | None:
+    claim = _cycle_claim.get()
+    if manager is None or claim is None or claim.task_id != project_id or not agent_id:
+        return None
+    task = manager.get_task(project_id)
+    if task is None or task.state != "active" or task.agent_id != agent_id:
+        return None
+    fence: int = claim.fence_token
+    current: ProjectCycleClaim | None = (
+        manager.lifecycle_repository.get_project_cycle_claim(claim.task_id)
+    )
+    if (
+        current is None
+        or current.owner_id != claim.owner_id
+        or current.fence_token != fence
+        or datetime.fromisoformat(current.expires_at) <= utc_now()
+    ):
+        return None
+    return fence
+
+
+def require_project_cycle_fence(
+    manager: TaskManager | None, project_id: str, agent_id: str | None
+) -> int:
+    fence = project_cycle_fence(manager, project_id, agent_id)
+    if fence is None:
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Code-bearing delegation requires the invoking project's active cycle.",
+            {"reason_code": "child_parent_mismatch"},
+        )
+    return fence
+
+
 def allocate_child_worktree(
     *,
     subtask: SubtaskSpec,
     child_state: WorkingState,
+    task_manager: TaskManager | None = None,
 ) -> ChildWorktreeLease | None:
     inputs = subtask.inputs
     if not bool(inputs.get("code_bearing") or inputs.get("worktree_required")):
@@ -340,11 +408,18 @@ def allocate_child_worktree(
             "code-bearing orchestrate subtask requires inputs.workspace_root"
         )
     revision = str(inputs.get("base_revision") or "HEAD").strip() or "HEAD"
+    project_id = child_state.resume_task_id_hint
+    fence = (
+        require_project_cycle_fence(task_manager, project_id, child_state.agent_id)
+        if project_id
+        else None
+    )
     lease = allocate_delegated_worktree(
         workspace_root=workspace_root,
         subtask_id=subtask.subtask_id,
         revision=revision,
     )
+    lease.cycle_fence = fence
     _module_bucket(child_state)[_CHILD_STATE_KEY] = {
         "workspace": str(lease.worktree),
         "base_revision": lease.base_revision,
@@ -443,8 +518,7 @@ def finalize_child_worktree(
 ) -> dict[str, Any] | None:
     if lease is None:
         return None
-    artifactctl, should_close = _artifactctl_from_context(ctx)
-    try:
+    with _artifactctl_from_context(ctx) as artifactctl:
         child_record = finalize_delegated_worktree(
             lease=lease,
             artifactctl=artifactctl,
@@ -454,15 +528,46 @@ def finalize_child_worktree(
             status=status,
             validation=validation,
         )
-    finally:
-        if should_close and artifactctl is not None:
-            close = getattr(artifactctl, "close", None)
-            if callable(close):
-                close()
+        if child_record["integration_status"] == "pending_parent_review":
+            child_record.update(
+                brain_session_id=ctx.state.session_id,
+                parent_agent_id=ctx.state.agent_id,
+                project_task_id=ctx.state.resume_task_id_hint or "",
+                cycle_fence=lease.cycle_fence,
+            )
+            save_child_worktree_record(artifactctl, child_record)
     bucket = _module_bucket(ctx.state)
     bucket["children"].append(child_record)
     _record_conflicts(bucket)
     return child_record
+
+
+def worktree_records(ctx: ExecutionContext) -> list[dict[str, Any]]:
+    bucket = ctx.state.module_state.get(_MODULE_STATE_KEY, {})
+    records: list[dict[str, Any]] = bucket.get("children", [])
+    return records
+
+
+def joined_worktrees(
+    ctx: ExecutionContext, start: int, results: list[SubtaskResult]
+) -> list[dict[str, Any]] | None:
+    issued = {child["subtask_id"]: child for child in worktree_records(ctx)[start:]}
+    returned = {
+        item.subtask_id: item.child_artifact
+        for item in results
+        if item.child_artifact is not None
+    }
+    if issued != returned:
+        return None
+    return list(issued.values())
+
+
+def bind_joined_worktrees(ctx: ExecutionContext, records: list[dict[str, Any]]) -> None:
+    with _artifactctl_from_context(ctx) as artifactctl:
+        for record in records:
+            if record["integration_status"] == "pending_parent_review":
+                record["parent_joined"] = True
+                save_child_worktree_record(artifactctl, record)
 
 
 def finalize_delegated_worktree(
@@ -515,9 +620,64 @@ def finalize_delegated_worktree(
     if not touched_paths or artifact_record.get("status") == "stored":
         lease.isolator.release()
     child_record["cleaned_up"] = not lease.worktree.exists()
-    if artifact_record.get("status") == "stored" and artifactctl is not None:
-        save_child_worktree_record(artifactctl, child_record)
     return child_record
+
+
+def require_child_parent(ctx: RuntimeContext, record: dict[str, Any]) -> None:
+    session_id = getattr(ctx, "session_id", None)
+    brain_session = record.get("brain_session_id", record["session_id"])
+    if not session_id or session_id != brain_session:
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Child artifact belongs to a different session.",
+            {"reason_code": "child_artifact_session_mismatch"},
+        )
+    if (
+        is_turn_cancelled()
+        or not record.get("parent_agent_id")
+        or record["parent_agent_id"] != getattr(ctx, "agent_id", None)
+        or record.get("project_task_id") != getattr(ctx, "project_task_id", "")
+        or not _matches_parent_execution(ctx, record)
+    ):
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Child artifact requires its assigned parent execution.",
+            {"reason_code": "child_parent_mismatch"},
+        )
+
+
+def _matches_parent_execution(ctx: RuntimeContext, record: dict[str, Any]) -> bool:
+    repository = Path(record["repository"]).resolve()
+    project_id = record["project_task_id"]
+    if not project_id:
+        trace_id: str = getattr(ctx, "trace_id", "")
+        return (
+            bool(trace_id)
+            and trace_id == record["trace_id"]
+            and repository == ctx.workspace.resolve()
+        )
+    if not _project_parent_active(ctx.task_manager, record):
+        return False
+    approved: Path
+    approved, _, _ = code_bearing_project_inputs(ctx.task_manager, project_id)
+    return repository == approved.resolve()
+
+
+def _project_parent_active(manager: TaskManager | None, record: dict[str, Any]) -> bool:
+    fence: int | None = record.get("cycle_fence")
+    if fence is None:
+        return False
+    project_id = record["project_task_id"]
+    return project_cycle_fence(manager, project_id, record["parent_agent_id"]) == fence
+
+
+def _within_write_scope(
+    repo: Path, base: str, target: str, allowed_paths: tuple[str, ...]
+) -> bool:
+    changed = _git(repo, "diff", "--name-only", "--no-renames", "-z", base, target)
+    return changed.returncode == 0 and set(
+        changed.stdout.rstrip("\0").split("\0")
+    ).issubset(allowed_paths)
 
 
 def accept_child_worktree_artifact(
@@ -526,9 +686,9 @@ def accept_child_worktree_artifact(
     record: dict[str, Any],
     artifactctl: Any,
     allowed_paths: tuple[str, ...] | None = None,
+    task_manager: TaskManager | None = None,
 ) -> dict[str, Any]:
     """Apply a stored child bundle to the parent checkout after safety checks."""
-    repo = Path(repo_root).expanduser().resolve(strict=True)
     artifact = record.get("artifact")
     if not isinstance(artifact, dict) or artifact.get("status") != "stored":
         return {"ok": False, "status": "missing_artifact"}
@@ -562,6 +722,14 @@ def accept_child_worktree_artifact(
         return {"ok": False, "status": "verification_failed"}
     if review.get("verifier_refs") != verifier_refs:
         return {"ok": False, "status": "stale_review"}
+    if record.get("parent_joined") is not True or record.get("status") not in {
+        "done",
+        "completed",
+    }:
+        return {"ok": False, "status": "child_not_assigned"}
+    repo = Path(record["repository"]).resolve(strict=True)
+    if repo != Path(repo_root).expanduser().resolve():
+        return {"ok": False, "status": "child_parent_mismatch"}
     base_revision = str(record.get("base_revision") or "").strip()
     head = _git(repo, "rev-parse", "HEAD").stdout.strip()
     if not base_revision or head != base_revision:
@@ -579,32 +747,26 @@ def accept_child_worktree_artifact(
         fetch = _git(repo, "fetch", str(bundle_path), f"HEAD:{temp_ref}")
         if fetch.returncode != 0:
             return {"ok": False, "status": "bundle_fetch_failed"}
-        diff = _git(repo, "diff", "--binary", base_revision, temp_ref)
-        if diff.returncode != 0:
-            _git(repo, "update-ref", "-d", temp_ref)
-            return {"ok": False, "status": "diff_failed"}
-        if _sha256_text(diff.stdout) != target_digest:
-            _git(repo, "update-ref", "-d", temp_ref)
-            return {"ok": False, "status": "target_digest_mismatch"}
-        if allowed_paths is not None:
-            changed = _git(
-                repo,
-                "diff",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                base_revision,
-                temp_ref,
-            )
-            if changed.returncode != 0 or not set(
-                changed.stdout.rstrip("\0").split("\0")
-            ).issubset(allowed_paths):
-                _git(repo, "update-ref", "-d", temp_ref)
+        try:
+            diff = _git(repo, "diff", "--binary", base_revision, temp_ref)
+            if diff.returncode != 0:
+                return {"ok": False, "status": "diff_failed"}
+            if _sha256_text(diff.stdout) != target_digest:
+                return {"ok": False, "status": "target_digest_mismatch"}
+            if allowed_paths is not None and not _within_write_scope(
+                repo, base_revision, temp_ref, allowed_paths
+            ):
                 return {"ok": False, "status": "write_scope_mismatch"}
-        apply = _git_input(
-            repo, "apply", "--index", "--binary", "-", input_text=diff.stdout
-        )
-        _git(repo, "update-ref", "-d", temp_ref)
+            if is_turn_cancelled() or (
+                record.get("project_task_id")
+                and not _project_parent_active(task_manager, record)
+            ):
+                return {"ok": False, "status": "child_parent_mismatch"}
+            apply = _git_input(
+                repo, "apply", "--index", "--binary", "-", input_text=diff.stdout
+            )
+        finally:
+            _git(repo, "update-ref", "-d", temp_ref)
         if apply.returncode != 0:
             return {"ok": False, "status": "apply_failed"}
     record["integration_status"] = "accepted"

@@ -245,9 +245,17 @@ class ContextCtlGatewayAdapter:
                 include_identity=False,
             )
         )
+        # Brain consumes only a bounded prefix of gateway system history.
+        messages = list(pack.messages)
+        for index, message in enumerate(messages):
+            if message.role == "system" and "session_guidance" in message.meta.get(
+                "segment_ids", ()
+            ):
+                messages.insert(0, messages.pop(index))
+                break
         return [
             ContextCtlMessage(role=message.role, content=message.content)
-            for message in pack.messages
+            for message in messages
             if message.content.strip()
         ]
 

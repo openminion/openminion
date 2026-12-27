@@ -256,7 +256,7 @@ def _revised_task_plan(
         fallback_criterion_ids=active_plan.get("criterion_ids"),
         fallback_root_goal_id=active_plan.get("root_goal_id"),
     )
-    validate_task_plan_progress(plan)
+    validate_task_plan_progress(plan, previous=TaskPlan.model_validate(active_plan))
     return plan
 
 
@@ -456,12 +456,29 @@ def _resolve_task_ctl(loop_ctx: Any) -> Any | None:
 def _sync_goal_plan(loop_ctx: Any, *, plan: TaskPlan, terminal_status: str) -> None:
     runner = runner_from_context(loop_ctx) or getattr(loop_ctx, "_runner", None)
     goal_runtime = getattr(runner, "goal_runtime", None)
-    sync = getattr(goal_runtime, "apply_task_plan_signal", None)
-    if not callable(sync):
+    if goal_runtime is None:
         return
-    sync(
+    manager = getattr(runner, "task_manager", None)
+    session_id = _session_id(loop_ctx)
+    task_id = getattr(loop_ctx.state, "resume_task_id_hint", None)
+    if task_id:
+        task = manager.get_task(task_id) if manager else None
+        if task is None:
+            return
+        if task.metadata.get("project_run_id"):
+            if (
+                terminal_status == "completed"
+                or task.metadata["goal_id"] != plan.root_goal_id
+                or task.metadata["parent_session_id"] != session_id
+                or not goal_runtime.goal_store.is_bound_to_session(
+                    plan.root_goal_id, session_id
+                )
+            ):
+                return
+    goal_runtime.apply_task_plan_signal(
         plan_id=plan.plan_id,
         root_goal_id=plan.root_goal_id,
+        tasks=manager.lifecycle_repository if manager is not None else None,
         terminal_status=terminal_status,
         reason=(
             "task_plan_declared"
