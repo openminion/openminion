@@ -1,3 +1,8 @@
+"""Memory audit sinks and store event publication."""
+
+from contextlib import contextmanager
+from contextvars import ContextVar
+from collections.abc import Iterator
 import hashlib
 import json
 from pathlib import Path
@@ -148,11 +153,30 @@ class AuditedMemoryStore:
         self._owns_store = owns_store
         self._owns_sink = owns_sink
         self._audited_capture_ids: set[str] = set()
+        self._import_events: ContextVar[list[MemoryAuditEvent] | None] = ContextVar(
+            "memory_import_events", default=None
+        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 
+    @contextmanager
+    def import_events(self) -> Iterator[None]:
+        events: list[MemoryAuditEvent] = []
+        token = self._import_events.set(events)
+        try:
+            yield
+        finally:
+            self._import_events.reset(token)
+        if self._sink is not None:
+            for event in events:
+                self._sink.append_event(event)
+
     def _append(self, event: MemoryAuditEvent) -> None:
+        events = self._import_events.get()
+        if events is not None:
+            events.append(event)
+            return
         if self._sink is None:
             return
         try:
@@ -191,6 +215,33 @@ class AuditedMemoryStore:
     def supports_capture_bundles(self) -> bool:
         """Whether the wrapped store can commit an atomic capture bundle."""
         return bool(capture_bundles_supported(self._store))
+
+    def put_import_record(self, record: Any, previous_id: str) -> str:
+        record_id: str = self._store.put_import_record(record, previous_id)
+        imported = self._store.get(record_id)
+        self._append(
+            MemoryAuditEvent(
+                event_type="memory.record.put",
+                target_kind="record",
+                target_id=record_id,
+                scope=record.scope,
+                record_type=record.type,
+                record_key=record.key,
+                details={"title": str(record.title or "")},
+            )
+        )
+        self._append(
+            MemoryAuditEvent(
+                event_type="memory.record.supersede",
+                target_kind="record",
+                target_id=record_id,
+                scope=imported.scope,
+                record_type=imported.type,
+                record_key=imported.key,
+                details={"old_record_id": previous_id, "reason": "bundle_import"},
+            )
+        )
+        return record_id
 
     def apply_capture_bundle(self, bundle: Any) -> Any:
         receipt = self._store.apply_capture_bundle(bundle)

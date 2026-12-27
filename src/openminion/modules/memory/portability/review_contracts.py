@@ -34,6 +34,7 @@ ROLLBACK_SUCCEEDED = "rollback_succeeded"
 ROLLBACK_FAILED = "rollback_failed"
 UNSUPPORTED_APPLY_BACKEND = "unsupported_apply_backend"
 APPLY_INCOMPLETE = "apply_incomplete"
+EXTERNAL_IMPORT_INCOMPLETE = "external_import_incomplete"
 INVALID_REVIEW_DOCUMENT = "invalid_review_document"
 
 SUPPORTED_SECTIONS = (
@@ -493,6 +494,7 @@ def write_review_markdown(artifact: MemoryReviewArtifact, path: str | Path) -> P
 
 __all__ = [
     "APPLY_INCOMPLETE",
+    "EXTERNAL_IMPORT_INCOMPLETE",
     "ARTIFACT_DIGEST_MISMATCH",
     "IMPORT_OPTIONS_CHANGED",
     "INVALID_REVIEW_DOCUMENT",

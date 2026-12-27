@@ -318,3 +318,23 @@ def test_candidate_mode_import_stages_records_and_skips_durable_sections() -> No
     assert len(candidates) == 2
     records = service.list(ListQueryOptions(scopes=["agent:source"], limit=None))
     assert records == []
+
+
+@pytest.mark.parametrize("key", [None, "shared-key"])
+def test_exact_id_import_supersedes_and_reimport_is_unchanged(key) -> None:
+    service = _service()
+    record = replace(_sample_snapshot().records[0], key=key, valid_to=None)
+    service._store.put(record)
+    snapshot = MemoryBundleSnapshot(
+        manifest={}, records=[replace(record, content="replacement")]
+    )
+    options = MemoryBundleImportOptions(conflict_mode="supersede")
+    assert service.import_bundle_snapshot(snapshot, options).imported_records == 1
+    previous = service._store.get(record.id)
+    assert previous.is_deleted and previous.superseded_by_id is not None
+    current = service._store.get(previous.superseded_by_id)
+    assert current.supersedes_id == record.id and current.content == "replacement"
+    assert not current.is_deleted
+    result = service.import_bundle_snapshot(snapshot, options)
+    assert result.imported_records == 0 and result.skipped_records == 1
+    assert service._store.get(current.id) == current
