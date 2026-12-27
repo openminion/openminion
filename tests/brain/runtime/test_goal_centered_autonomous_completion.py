@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -241,6 +242,37 @@ def test_continuation_driver_runs_live_path_with_verifier_and_ledger(
     assert [step.evaluator_outcome for step in steps] == ["continue", "satisfied"]
     assert steps[0].tool_evidence_refs == ("pytest:fail",)
     assert final.proof_packet_ref == "awrk-proof:" + final.run_id
+
+
+def test_continuation_records_verification_without_resetting_reason_cap(
+    tmp_path: Path,
+) -> None:
+    controller, goal_store, db_path = _controller(tmp_path)
+    ledger = SQLiteGoalRunStepLedger(db_path)
+    driver = GoalContinuationDriver(
+        controller=controller, goal_store=goal_store, ledger=ledger
+    )
+    passed = _passed_verification()
+    incomplete = replace(passed, status="incomplete", unmet_criteria=("criterion-1",))
+    outcomes = iter((incomplete, passed))
+    turn = GoalTurnResult(
+        proposed_outcome="continue",
+        reason="checking tests",
+        evidence_refs=("pytest:focused",),
+        next_instruction="check again",
+    )
+    final = driver.run_until_stop(
+        session_id="sess-goal",
+        goal_id="goal-run",
+        turn_runner=lambda _prompt: turn,
+        verifier=lambda _goal, _state, _turn: next(outcomes),
+    )
+
+    first, second = ledger.list_for_run(final.run_id)
+    assert "status=incomplete" in first.verification_summary
+    assert "status=passed" in second.verification_summary
+    assert final.status == MissionStatus.PAUSED
+    assert final.repeated_no_progress_count == 2
 
 
 def test_driver_stops_on_caps_without_recursing_forever(tmp_path: Path) -> None:
