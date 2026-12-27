@@ -1894,7 +1894,10 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     tmp_path,
 ) -> None:
     store, manager, run = _project(
-        tmp_path, source_request="Search before inspecting project files."
+        tmp_path,
+        source_request="Search before inspecting project files.",
+        task_plan_required=True,
+        max_iterations=4,
     )
     prompts: list[str] = []
     requests: list[ProjectTurnRequest] = []
@@ -1903,11 +1906,26 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
         objective="Ship the fixture",
         criterion_ids=["criterion-tests"],
         steps=[
+            {"step_id": "source", "description": "Read", "status": "completed"},
             {
                 "step_id": "build",
                 "description": "Build it",
+                "depends_on": ["source"],
                 "status": "completed",
-            }
+            },
+            {
+                "step_id": "docs",
+                "description": "Document",
+                "depends_on": ["source"],
+                "status": "completed",
+                "output_summary": "docs-v1",
+            },
+            {
+                "step_id": "ship",
+                "description": "Ship",
+                "depends_on": ["build", "docs"],
+                "status": "completed",
+            },
         ],
         status="completed",
     )
@@ -1931,12 +1949,18 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     failed_verifier_ref = first.project_run.verifier_refs[-1]
     assert failed_verifier_ref.endswith(":failed")
 
+    source, build, docs, ship = plan.steps
     revision = TaskPlanRevision(
         plan_id="plan-1",
         revision_id="revision-1",
         criterion_ids=["criterion-tests"],
         verifier_refs=(failed_verifier_ref,),
-        revised_steps=[{"step_id": "build", "description": "Repair it"}],
+        revised_steps=[
+            source,
+            build.model_copy(update={"description": "Repair it", "status": "pending"}),
+            docs,
+            ship.model_copy(update={"status": "pending"}),
+        ],
     )
     verification_calls = 0
 
@@ -1963,19 +1987,26 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     assert revision_result.decision == ProjectCycleDecision.CONTINUE
     assert verification_calls == 0
 
-    repaired_plan = TaskPlan(
-        plan_id="plan-1",
-        objective="Ship the fixture",
-        criterion_ids=["criterion-tests"],
-        steps=[
-            {
-                "step_id": "build",
-                "description": "Repair it",
-                "status": "completed",
-            }
-        ],
-        status="completed",
+    manager = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    saved = load_latest_project_checkpoint(manager, task_id="task-1")
+    assert saved is not None
+    assert (
+        TaskPlan.model_validate(saved.payload["task_plan"]).steps
+        == revision.revised_steps
     )
+    built = ProjectWorker(
+        task_manager=manager,
+        autonomy_store=store,
+        turn=lambda _request: ProjectTurnResult(
+            summary="rebuilt",
+            task_plan_step_completed=TaskPlanStepCompleted(
+                plan_id=plan.plan_id, step_id="build", output_summary="build-v2"
+            ),
+        ),
+        verify=verify_revision,
+    ).run_cycle(run.run_id)
+    assert built.decision == ProjectCycleDecision.CONTINUE
+    assert verification_calls == 1
     result = ProjectWorker(
         task_manager=manager,
         autonomy_store=store,
@@ -1985,7 +2016,9 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
             or ProjectTurnResult(
                 summary="repair executed",
                 evidence_refs=("artifact:repair",),
-                task_plan=repaired_plan,
+                task_plan_step_completed=TaskPlanStepCompleted(
+                    plan_id=plan.plan_id, step_id="ship", output_summary="ship-v2"
+                ),
                 task_plan_completed=TaskPlanTerminalSignal(plan_id="plan-1"),
             )
         ),
@@ -1995,11 +2028,14 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     checkpoint = load_latest_project_checkpoint(manager, task_id="task-1")
 
     assert result.decision == ProjectCycleDecision.STOP
-    assert verification_calls == 1
+    assert verification_calls == 2
     assert checkpoint is not None
     assert checkpoint.payload["replan_count"] == 0
     assert checkpoint.payload["plan_revision_count"] == 1
     assert checkpoint.payload["task_plan"]["criterion_ids"] == ["criterion-tests"]
+    assert [
+        step["output_summary"] for step in checkpoint.payload["task_plan"]["steps"]
+    ] == ["", "build-v2", "docs-v1", "ship-v2"]
     assert checkpoint.payload["task_plan_revision"]["revision_id"] == "revision-1"
     assert checkpoint.payload["plan_revision_required"] is False
     assert [item["summary"] for item in checkpoint.payload["verification"]] == [
@@ -2007,6 +2043,7 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     ]
     assert [item["summary"] for item in checkpoint.payload["verification_history"]] == [
         "verification failed",
+        "verification passed",
         "verification passed",
     ]
     assert "first action must use the existing plan loop-control tool" in prompts[0]
