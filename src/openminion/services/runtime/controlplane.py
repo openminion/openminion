@@ -115,6 +115,8 @@ def build_controlplane_runtime_components(
         audit_logger=audit_logger,
         identity_api=identity_api,
     )
+    if cp_cfg.openminion_enabled:
+        command_registry.cancel_current = dispatcher.cancel_current
     rate_limiter = _rate_limiter(store=store, config=cp_cfg)
     delivery_registry = ChannelRegistry()
     authorizer = ScopeAuthorizer(

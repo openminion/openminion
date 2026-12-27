@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,22 @@ def test_builtin_commands_use_command_specific_scopes() -> None:
 )
 def test_pair_command_boundary_is_exact(text: str, expected: bool) -> None:
     assert is_pair_command(text) is expected
+
+
+def test_run_status_current_never_requests_cancellation() -> None:
+    store = SQLiteControlPlaneStore(":memory:")
+    try:
+        registry = CommandRegistry(
+            store=store,
+            cancel_current=lambda _: pytest.fail("status must be read-only"),
+        )
+        result = registry.execute(
+            SlashCommandParser().parse("/run status current"),
+            replace(_context(), channel="telegram"),
+        )
+        assert not result.ok
+    finally:
+        store.close()
 
 
 def test_unavailable_commands_fail_and_stay_out_of_help() -> None:

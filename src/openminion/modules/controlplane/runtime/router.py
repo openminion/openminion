@@ -111,6 +111,7 @@ class Router:
         agent_id = self._resolve_agent(inbound.text, session_id)
         trace_id = self._extract_trace_id(inbound) or uuid.uuid4().hex
         span_id = uuid.uuid4().hex[:16]
+        telegram = inbound_metadata(inbound).get("telegram")
         return ResolvedContext(
             user_key=inbound.user_key,
             chat_key=inbound.chat_key,
@@ -119,6 +120,9 @@ class Router:
             role="user",
             trace_id=trace_id,
             span_id=span_id,
+            channel=inbound.channel,
+            auth=inbound.auth,
+            update_id=telegram.get("update_id") if isinstance(telegram, dict) else None,
         )
 
     def _extract_trace_id(self, inbound: InboundMessage) -> str | None:

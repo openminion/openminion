@@ -2,7 +2,8 @@
 
 import asyncio
 import concurrent.futures
-from collections.abc import Awaitable, Coroutine
+from collections.abc import Awaitable, Coroutine, Iterator
+from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from threading import Event
 from time import monotonic
@@ -16,6 +17,15 @@ _turn_cancellations: ContextVar[tuple[Event, ...]] = ContextVar(
 )
 
 _turn_deadline: ContextVar[float | None] = ContextVar("turn_deadline", default=None)
+
+
+@contextmanager
+def turn_cancellation_scope(*events: Event) -> Iterator[None]:
+    token = _turn_cancellations.set((*_turn_cancellations.get(), *events))
+    try:
+        yield
+    finally:
+        _turn_cancellations.reset(token)
 
 
 def remaining_turn_timeout(timeout_s: float) -> float:
@@ -35,12 +45,16 @@ def is_turn_deadline_elapsed() -> bool:
     return deadline is not None and monotonic() >= deadline
 
 
-def raise_if_cancelled() -> None:
-    """Stop work inherited from a cancelled turn, including nested SDK calls."""
-    if (
+def is_turn_cancelled() -> bool:
+    return (
         any(event.is_set() for event in _turn_cancellations.get())
         or is_turn_deadline_elapsed()
-    ):
+    )
+
+
+def raise_if_cancelled() -> None:
+    """Stop work inherited from a cancelled turn, including nested SDK calls."""
+    if is_turn_cancelled():
         raise asyncio.CancelledError("Turn cancelled.")
 
 
@@ -73,17 +87,16 @@ async def await_with_cancel(
         min(deadline, parent_deadline) if parent_deadline is not None else deadline
     )
     events = (stopped,) if cancel_event is None else (stopped, cancel_event)
-    token = _turn_cancellations.set((*_turn_cancellations.get(), *events))
     try:
-        async with asyncio.timeout(timeout_s):
-            return await _await_cancellable(awaitable, cancel_event)
+        with turn_cancellation_scope(*events):
+            async with asyncio.timeout(timeout_s):
+                return await _await_cancellable(awaitable, cancel_event)
     except asyncio.CancelledError:
         if monotonic() >= deadline:
             raise TimeoutError("Turn deadline elapsed.") from None
         raise
     finally:
         stopped.set()
-        _turn_cancellations.reset(token)
         _turn_deadline.reset(deadline_token)
 
 
@@ -110,8 +123,10 @@ def run_async_compat(coro: Coroutine[Any, Any, _T]) -> _T:
 
 __all__ = [
     "await_with_cancel",
+    "is_turn_cancelled",
     "is_turn_deadline_elapsed",
     "raise_if_cancelled",
     "remaining_turn_timeout",
     "run_async_compat",
+    "turn_cancellation_scope",
 ]

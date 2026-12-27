@@ -77,13 +77,16 @@ class ExecutorRuntime:
             "inference_step": inference_steps,
             "logger": self._service_port.logger,
         }
-        return await generate_with_provider_trace_telemetry(
+        response = await generate_with_provider_trace_telemetry(
             service_port=self._service_port,
             request=request,
             session_id=session_id,
             turn_id=turn_id,
             trace_args=trace_args,
         )
+        if any(call.depends_on for call in response.tool_calls):
+            raise ValueError("Direct AgentService does not support tool dependencies")
+        return response
 
     def _build_tool_execution_context(self) -> ToolExecutionContext:
         return self._resources.build_context()

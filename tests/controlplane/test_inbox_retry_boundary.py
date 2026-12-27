@@ -105,6 +105,25 @@ def _make_due(store: SQLiteControlPlaneStore, inbox_id: str) -> None:
         )
 
 
+def test_ordinary_ack_failure_still_uses_retry_budget(tmp_path, monkeypatch):
+    store = SQLiteControlPlaneStore(tmp_path / "cp.db")
+    try:
+        _pair(store)
+        _enqueue(store)
+        worker = _make_worker(store, _AuditCollector())
+        monkeypatch.setattr(_FailingBrain, "run", lambda self, **kwargs: {"text": "ok"})
+
+        def fail_ack(inbox_id):
+            raise OSError("ack failed")
+
+        monkeypatch.setattr(store, "ack_inbox", fail_ack)
+        result = worker.run_once()
+        assert result["status"] == "retry"
+        assert result["error"] == "ack failed"
+    finally:
+        store.close()
+
+
 def test_inbox_worker_retries_then_dead_letters(tmp_path: Path) -> None:
     store = SQLiteControlPlaneStore(tmp_path / "cp.db")
     audit = _AuditCollector()

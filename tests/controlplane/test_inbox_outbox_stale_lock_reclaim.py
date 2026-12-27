@@ -35,6 +35,10 @@ def test_inbox_stale_lock_reclaims_oldest_once(tmp_path) -> None:
             (_STALE_LOCKED_AT, stale_id),
         )
 
+        assert (
+            store.claim_inbox(lock_owner="other", channel="discord", reclaim_ttl_s=1)
+            is None
+        )
         reclaimed = store.claim_inbox(lock_owner="new-worker", reclaim_ttl_s=1)
 
         assert reclaimed is not None

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import math
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 from uuid import uuid4
 
@@ -16,6 +20,7 @@ from openminion.modules.llm.providers.base import (
 from openminion.modules.llm.providers.normalization import normalize_provider_response
 from openminion.modules.artifact.models import ImageInputContext
 from openminion.modules.llm.schemas import (
+    LLMResponse,
     Message,
     MessageContentPart,
     ToolCall,
@@ -69,6 +74,62 @@ def _normalized_total_source(source: dict[str, Any]) -> str:
         source.get("total_source") or source.get("total_tokens_source") or ""
     ).strip()
     return normalized if normalized in {"provider", "derived"} else ""
+
+
+_Record = Callable[[str, LLMResponse, str, bool], None]
+_Receipt = tuple[str, LLMResponse, str]
+usage_recorder: ContextVar[_Record | None] = ContextVar(
+    "llm_usage_recorder", default=None
+)
+worker_receipt: ContextVar[Callable[[_Receipt], None] | None] = ContextVar(
+    "llm_worker_receipt", default=None
+)
+_pending: ContextVar[dict[object, tuple[_Record, _Receipt]] | None] = ContextVar(
+    "llm_pending_receipts", default=None
+)
+
+
+@contextmanager
+def turn_receipts() -> Iterator[None]:
+    """Flush undelivered responses before a cancelled turn can close its session."""
+    if _pending.get() is not None:
+        yield
+        return
+
+    receipts: dict[object, tuple[_Record, _Receipt]] = {}
+    token = _pending.set(receipts)
+    try:
+        yield
+    finally:
+        _pending.reset(token)
+        for record, receipt in tuple(receipts.values()):
+            record(*receipt, False)
+
+
+@contextmanager
+def interrupted_usage() -> Iterator[None]:
+    record = usage_recorder.get()
+    pending = _pending.get()
+    if record is None or pending is None or worker_receipt.get() is not None:
+        yield
+        return
+
+    key = object()
+
+    def update(value: _Receipt) -> None:
+        pending[key] = (record, value)
+
+    token = worker_receipt.set(update)
+    interrupted = False
+    try:
+        yield
+    except asyncio.CancelledError:
+        interrupted = True
+        raise
+    finally:
+        worker_receipt.reset(token)
+        if not interrupted:
+            pending.pop(key, None)
 
 
 def usage_payload_from_response_usage(raw_usage: Any) -> dict[str, Any]:

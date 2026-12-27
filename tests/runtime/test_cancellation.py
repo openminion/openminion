@@ -98,31 +98,48 @@ def test_timeout_returns_while_existing_sync_work_finishes():
     assert finished.wait(1)
 
 
-def test_nested_turn_inherits_parent_cancellation():
-    entered, stopped = Event(), Event()
+@pytest.mark.parametrize("explicit", [False, True], ids=["timeout", "explicit"])
+def test_nested_turn_inherits_parent_cancellation(explicit):
+    cancel = Event() if explicit else None
+    entered, stopped, child_done = Event(), Event(), Event()
+    effects = []
 
     async def provider():
+        effects.append("admitted")
         entered.set()
+        if cancel is not None:
+            asyncio.get_running_loop().call_soon(cancel.set)
         try:
             await asyncio.sleep(10)
         finally:
             stopped.set()
 
     def child():
-        return _run_coro_sync(
-            lambda: await_with_cancel(
-                asyncio.to_thread(run_async_compat, provider()), timeout_s=5
-            ),
-            timeout=5,
-        )
+        try:
+            _run_coro_sync(
+                lambda: await_with_cancel(
+                    asyncio.to_thread(run_async_compat, provider()), timeout_s=5
+                ),
+                timeout=5,
+            )
+            effects.append("continued")
+        finally:
+            child_done.set()
 
-    with pytest.raises(TimeoutError):
+    timeout = 5 if explicit else 0.15
+    with pytest.raises(RuntimeError if explicit else TimeoutError) as exc:
         _run_coro_sync(
-            lambda: await_with_cancel(asyncio.to_thread(child), timeout_s=0.15),
-            timeout=0.15,
+            lambda: await_with_cancel(
+                asyncio.to_thread(child), timeout_s=timeout, cancel_event=cancel
+            ),
+            timeout=timeout,
         )
+    if explicit:
+        assert "cancelled" in str(exc.value)
     assert entered.is_set()
     assert stopped.wait(1)
+    assert child_done.wait(1)
+    assert effects == ["admitted"]
 
 
 def test_concurrent_turns_do_not_share_cancellation():
