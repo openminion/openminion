@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Session retention holds can be re-added after release, and adding an
+  already-active hold is idempotent instead of raising a raw database
+  integrity error. Reactivation preserves the original creation time and
+  records the new activation in the event history; repeated release returns
+  false without another event. PostgreSQL hold writes use the existing hold
+  key, and nested record-store transactions retain the outer caller's commit
+  or rollback boundary and exclude other callers until it ends
+  (Refs #1301, #1320).
 - File-backed session todo plans now persist LRU order across reopen,
   including read touches; a failed read-touch save is retried on the next
   read of that session instead of leaving the persisted order stale
