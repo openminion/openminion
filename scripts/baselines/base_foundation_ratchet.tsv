@@ -47,7 +47,7 @@ config/tool_selection/__init__.py	25	0	0	0
 config/tool_selection/models.py	179	3	63	5
 config/tool_selection/normalization.py	42	4	14	1
 config/tool_selection/parser.py	158	6	62	3
-constants.py	99	0	0	0
+constants.py	96	0	0	0
 debug.py	146	12	20	6
 errors/__init__.py	41	0	0	0
 errors/adapt.py	149	9	29	7
