@@ -5,6 +5,7 @@ from __future__ import annotations
 from builtins import list as list_type
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import replace
 import datetime
 import json
@@ -33,6 +34,7 @@ from openminion.modules.storage.migrations.metadata import (
 from ...errors import (
     InvalidArgumentError,
     NotFoundError,
+    StoreWriteError,
 )
 from ...models import (
     MemoryRelation,
@@ -108,6 +110,12 @@ class SQLiteMemoryStore(MemoryStore):
         self._artifactctl = artifactctl
         self._owns_artifactctl = artifactctl is _ARTIFACTCTL_UNSET
         self._write_lock = threading.RLock()
+        self._import_connection: ContextVar[sqlite3.Connection | None] = ContextVar(
+            "memory_import_connection", default=None
+        )
+        self._import_refs: ContextVar[list[tuple[str, str, Any]] | None] = ContextVar(
+            "memory_import_refs", default=None
+        )
 
         with self._connect() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
@@ -123,6 +131,10 @@ class SQLiteMemoryStore(MemoryStore):
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
+        active = self._import_connection.get()
+        if active is not None:
+            yield active
+            return
         conn = connect_database(self.db_path)
         try:
             conn.execute(f"PRAGMA busy_timeout={max(0, int(self.busy_timeout))}")
@@ -131,8 +143,82 @@ class SQLiteMemoryStore(MemoryStore):
         finally:
             conn.close()
 
+    @contextmanager
+    def import_transaction(self) -> Iterator[list[tuple[str, str, Any]]]:
+        with self._write_lock, self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("PRAGMA defer_foreign_keys = ON")
+            changes: list[tuple[str, str, Any]] = []
+            connection_token = self._import_connection.set(conn)
+            refs_token = self._import_refs.set(changes)
+            try:
+                yield changes
+                conn.commit()
+            finally:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                except sqlite3.Error as exc:
+                    raise StoreWriteError(
+                        "Memory import rollback did not complete",
+                        details={"rollback_failed": True},
+                    ) from exc
+                finally:
+                    self._import_refs.reset(refs_token)
+                    self._import_connection.reset(connection_token)
+
+    def put_import_record(self, record: MemoryRecord, previous_id: str) -> str:
+        if self._import_connection.get() is None:
+            raise InvalidArgumentError(
+                "import supersession requires an import transaction"
+            )
+        now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        with self._connect() as conn:
+            previous = self._create_record_from_row(
+                self._get_required_record(conn, previous_id)
+            )
+            if (
+                previous.is_deleted
+                or record.is_deleted
+                or previous.superseded_by_id is not None
+                or record.superseded_by_id is not None
+                or previous.is_invalidated_at()
+                or record.is_invalidated_at()
+            ):
+                raise InvalidArgumentError(
+                    "supersession records are stale: already superseded, "
+                    "deleted, or invalidated"
+                )
+            # Free the active key before insertion; both writes share the transaction.
+            conn.execute(
+                "UPDATE memory_records SET is_deleted = 1 WHERE id = ?",
+                (previous_id,),
+            )
+            record_id = self.put(record)
+            self._apply_supersession(
+                conn,
+                old_record_id=previous_id,
+                new_record_id=record_id,
+                now_iso=now,
+                valid_to_iso=record.created_at or now,
+                reason="bundle_import",
+            )
+            if previous.key and previous.key != record.key:
+                conn.execute(
+                    "UPDATE memory_records SET key = ? WHERE id = ?",
+                    (previous.key, record_id),
+                )
+                conn.execute(
+                    "UPDATE memory_fts SET key = ? WHERE id = ?",
+                    (previous.key, record_id),
+                )
+            self._remove_artifact_refs(
+                owner_id=previous_id, ref_values=previous.evidence_refs
+            )
+            return record_id
+
     def backup_to(self, path: str | Path) -> Path:
-        """Write a consistent SQLite backup for reviewed import rollback."""
+        """Write a consistent SQLite backup for operator recovery."""
 
         destination = Path(path).expanduser().resolve(strict=False)
         destination.parent.mkdir(parents=True, exist_ok=True)
@@ -172,6 +258,10 @@ class SQLiteMemoryStore(MemoryStore):
         return _apply_capture_bundle_impl(self, bundle)
 
     def _add_artifact_refs(self, *, owner_id: str, ref_values: Any) -> None:
+        changes = self._import_refs.get()
+        if changes is not None:
+            changes.append(("add", owner_id, ref_values))
+            return
         targets = normalize_artifact_ref_targets(ref_values)
         if not targets:
             return
@@ -183,6 +273,10 @@ class SQLiteMemoryStore(MemoryStore):
         )
 
     def _remove_artifact_refs(self, *, owner_id: str, ref_values: Any) -> None:
+        changes = self._import_refs.get()
+        if changes is not None:
+            changes.append(("remove", owner_id, ref_values))
+            return
         targets = normalize_artifact_ref_targets(ref_values)
         if not targets:
             return

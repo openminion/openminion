@@ -79,15 +79,26 @@ consistent SQLite backup under:
 <generated-root>/memory-review/<plan-id>/
 ```
 
-If an operation fails, OpenMinion restores the SQLite backup. A successful
-restore reports `rollback_succeeded`; a failed restore reports
-`rollback_failed` and keeps the backup path for operator recovery. The command
-never reports a partial import as successfully applied.
+SQLite database changes share one transaction. A database-phase failure reports
+`rollback_succeeded` after rolling back only this import's writes; it does not
+restore the entire backup over unrelated changes. A failed rollback reports
+`rollback_failed`; the backup remains available for operator recovery.
+
+Artifact references, provenance and audit publication happen after database
+commit. If that work fails, reviewed apply reports `external_import_incomplete`
+with `database_committed: true` and the incomplete stage. The low-level importer
+raises `StoreWriteError` with the same details. Neither route reports complete
+success or claims database rollback. Inspect the committed database and repair
+the reported external work before proceeding; do not repeat the whole import.
+No automatic retry is performed.
 
 Approval binds the artifact digest, plan digest, normalized import options, and
 target fingerprint. Editing the JSON, changing options, changing target memory,
 omitting the receipt, or using a rejected receipt fails before the first
-mutation.
+mutation. The target fingerprint is checked again inside the SQLite write
+transaction. Supersession and link references use final record IDs; missing
+endpoints or repeated source record IDs are refused. These import changes do
+not grant new destination-scope permissions or add atomicity to other backends.
 
 ## Audit Evidence
 

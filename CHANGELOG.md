@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- SQLite memory imports commit database changes atomically, preserve superseded
+  record links through ID remapping, supersede exact-ID conflicts, and refuse
+  conflicting record identities, missing endpoints or repeated
+  source record IDs. Reviewed imports roll back their transaction without
+  restoring over unrelated writes. External publication failures after commit
+  report the committed database and incomplete stage; do not repeat the import
+  (Refs #1327, #1138, #1208).
+
 - Session context now keeps the newest matching tool results when the
   event limit is reached and displays them in their original order.
 

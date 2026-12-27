@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import sqlite3
 from typing import Any
 import uuid
 
@@ -11,6 +12,7 @@ from sophiagraph.audit.events import MemoryAuditEvent
 from sophiagraph.contracts.provenance import TurnProvenanceTrace
 from openminion.modules.memory.portability.review_contracts import (
     APPLY_INCOMPLETE,
+    EXTERNAL_IMPORT_INCOMPLETE,
     ARTIFACT_DIGEST_MISMATCH,
     IMPORT_OPTIONS_CHANGED,
     MEMORY_REVIEW_PLAN_VERSION,
@@ -52,6 +54,7 @@ from openminion.modules.memory.storage.base import (
     ListQueryOptions,
 )
 from openminion.modules.memory.storage.sqlite.store import SQLiteMemoryStore
+from openminion.modules.memory.errors import StoreWriteError
 
 
 def _normalized_options(options: MemoryBundleImportOptions) -> dict[str, Any]:
@@ -371,12 +374,6 @@ def apply_review_plan(
     generated_root: str | Path | None = None,
 ) -> MemoryBundleImportResult:
     store = _validate_apply(service, artifact, plan, receipt, options)
-    from openminion.modules.memory.runtime.provenance import (
-        default_provenance_recorder,
-    )
-
-    provenance_recorder = default_provenance_recorder()
-    provenance_before = list(provenance_recorder.iter_all_traces())
     root = (
         Path(generated_root) if generated_root is not None else resolve_generated_root()
     )
@@ -392,62 +389,60 @@ def apply_review_plan(
         )
     )
     write_bundle_snapshot(backup_snapshot, backup_dir / "target-before.tar.gz")
-    sqlite_backup = store.backup_to(backup_dir / "target-before.sqlite3")
+    store.backup_to(backup_dir / "target-before.sqlite3")
+    merger = MemoryMerger(service)
+    started = False
     try:
-        result = MemoryMerger(service).import_snapshot(
-            snapshot_from_review_artifact(artifact), options
-        )
-        if not result.applied:
-            raise MemoryReviewError(
-                APPLY_INCOMPLETE,
-                "reviewed import did not complete",
-                details={"conflicts": len(result.conflicts)},
+        with merger.transaction():
+            _validate_apply(service, artifact, plan, receipt, options)
+            started = True
+            result = merger.import_snapshot(
+                snapshot_from_review_artifact(artifact), options
             )
-    except (MemoryReviewError, OSError, RuntimeError, TypeError, ValueError) as exc:
-        try:
-            store.restore_from(sqlite_backup)
-            provenance_recorder.clear()
-            for trace in provenance_before:
-                provenance_recorder.record_turn_trace(trace)
-        except (OSError, RuntimeError, TypeError, ValueError) as rollback_exc:
+            if not result.applied:
+                raise MemoryReviewError(
+                    APPLY_INCOMPLETE,
+                    "reviewed import did not complete",
+                    details={"conflicts": len(result.conflicts)},
+                )
             emit_review_event(
                 service,
-                "memory.review.failed",
+                "memory.review.applied",
                 plan_id=plan.plan_id,
                 artifact_sha256=artifact.artifact_sha256,
-                reason_code=ROLLBACK_FAILED,
+                reviewer=receipt.reviewer,
+                counts={
+                    "records": result.imported_records,
+                    "candidates": result.imported_candidates + result.staged_candidates,
+                    "relations": result.imported_relations,
+                    "tier_transitions": result.imported_tier_transitions,
+                },
                 backup_path=str(backup_dir),
             )
+    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+        if isinstance(exc, StoreWriteError) and exc.details.get("database_committed"):
             raise MemoryReviewError(
-                ROLLBACK_FAILED,
-                "reviewed apply failed and rollback did not complete",
-            ) from rollback_exc
+                EXTERNAL_IMPORT_INCOMPLETE, str(exc), details=exc.details
+            ) from exc
+        if not started:
+            raise
+        failed = isinstance(exc, StoreWriteError) and exc.details.get("rollback_failed")
+        reason = ROLLBACK_FAILED if failed else ROLLBACK_SUCCEEDED
         emit_review_event(
             service,
-            "memory.review.rolled_back",
+            "memory.review.failed" if failed else "memory.review.rolled_back",
             plan_id=plan.plan_id,
             artifact_sha256=artifact.artifact_sha256,
-            reason_code=ROLLBACK_SUCCEEDED,
+            reason_code=reason,
             backup_path=str(backup_dir),
         )
         raise MemoryReviewError(
-            ROLLBACK_SUCCEEDED,
-            "reviewed apply failed and the target was restored",
+            reason,
+            "reviewed apply failed and rollback did not complete"
+            if failed
+            else "reviewed apply failed and its database changes were rolled back",
         ) from exc
-    emit_review_event(
-        service,
-        "memory.review.applied",
-        plan_id=plan.plan_id,
-        artifact_sha256=artifact.artifact_sha256,
-        reviewer=receipt.reviewer,
-        counts={
-            "records": result.imported_records,
-            "candidates": result.imported_candidates + result.staged_candidates,
-            "relations": result.imported_relations,
-            "tier_transitions": result.imported_tier_transitions,
-        },
-        backup_path=str(backup_dir),
-    )
+
     return result
 
 
