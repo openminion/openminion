@@ -521,3 +521,59 @@ def test_sqlite_write_lock_prevents_conflict_changes_during_import(target):
         assert store.get("one") is not None and store.get("other") is not None
     finally:
         other.close()
+
+
+def test_review_cli_reports_committed_database_and_incomplete_stage(
+    target, tmp_path, monkeypatch
+):
+    from typer.testing import CliRunner
+
+    from openminion.modules.memory import cli
+    from openminion.modules.memory.portability.review_contracts import (
+        write_review_document,
+    )
+
+    service, store, sink = target
+    artifact = build_memory_review_artifact(
+        MemoryBundleSnapshot(manifest={}, records=[_record("one")])
+    )
+    plan = service.plan_review_import(artifact, MemoryBundleImportOptions())
+    receipt = service.decide_review_import(
+        plan, reviewer="operator", decision="approve"
+    )
+    for name, document in (
+        ("artifact", artifact),
+        ("plan", plan),
+        ("receipt", receipt),
+    ):
+        write_review_document(document, tmp_path / f"{name}.json")
+
+    def fail(event):
+        raise OSError("sensitive audit failure")
+
+    monkeypatch.setattr(sink, "append_event", fail)
+    monkeypatch.setattr(cli, "_get_service", lambda db, ctx: service)
+    monkeypatch.setenv("OPENMINION_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv(
+        "OPENMINION_GENERATED_ROOT", str(tmp_path / "data" / "runtime" / "generated")
+    )
+    result = CliRunner().invoke(
+        cli._build_app(),
+        [
+            "review",
+            "apply",
+            "--artifact",
+            str(tmp_path / "artifact.json"),
+            "--plan",
+            str(tmp_path / "plan.json"),
+            "--receipt",
+            str(tmp_path / "receipt.json"),
+        ],
+    )
+    assert result.exit_code == 1
+    assert "Error [external_import_incomplete]" in result.output
+    assert "database committed" in result.output
+    assert "incomplete: audit" in result.output
+    assert "Do not repeat the import" in result.output
+    assert "sensitive" not in result.output and "applied: True" not in result.output
+    assert store.get("one") is not None

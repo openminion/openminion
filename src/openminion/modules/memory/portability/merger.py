@@ -139,7 +139,7 @@ class MemoryMerger:
             if not committed:
                 raise
             raise StoreWriteError(
-                "Memory database committed; external import work is incomplete. "
+                f"Memory database committed; external import work is incomplete: {stage}. "
                 "Do not repeat the import.",
                 details={"database_committed": True, "incomplete_stage": stage},
             ) from exc
