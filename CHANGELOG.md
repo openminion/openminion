@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Recheck pending SQLite session migrations after acquiring the existing write
+  transaction, so another store's committed migration is not applied twice.
+  Preserve per-migration rollback and current-database behavior; broader concurrent
+  startup remains separate. Credit to @aimanmalib. Refs #1323, #1223, #1271.
+
 - Memory imports require explicit trusted destination restrictions after scope
   rewrites and refuse unauthorized record, candidate and reference owners before
   writing. Reviewed imports require new v2 plans and approvals; direct unscoped
