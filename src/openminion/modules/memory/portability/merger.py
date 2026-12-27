@@ -1,4 +1,7 @@
 from dataclasses import asdict, replace
+from collections.abc import Iterator
+from contextlib import contextmanager, nullcontext
+import sqlite3
 import uuid
 from typing import Any
 
@@ -16,7 +19,9 @@ from .models import (
     MemoryBundleImportOptions,
     MemoryBundleImportResult,
 )
-from ..errors import InvalidArgumentError
+from ..errors import InvalidArgumentError, StoreWriteError
+from ..storage.audit import AuditedMemoryStore
+from ..storage.sqlite.store import SQLiteMemoryStore
 
 
 def _new_id(prefix: str) -> str:
@@ -28,12 +33,26 @@ def _rewrite_scope(scope: str, rewrites: dict[str, str]) -> str:
     return str(rewrites.get(current, current))
 
 
+def _comparison_payload(value: MemoryRecord | MemoryCandidate) -> dict[str, Any]:
+    payload = asdict(value)
+    payload["meta"] = {
+        key: item
+        for key, item in payload["meta"].items()
+        if key not in {"import_bundle_id", "imported_at", "import_source_instance"}
+    }
+    return payload
+
+
 def _record_equal(left: MemoryRecord, right: MemoryRecord, *, ignore_id: bool) -> bool:
-    left_dict = asdict(left)
-    right_dict = asdict(right)
+    left_dict = _comparison_payload(left)
+    right_dict = _comparison_payload(right)
     if ignore_id:
         left_dict.pop("id", None)
         right_dict.pop("id", None)
+    for payload in (left_dict, right_dict):
+        payload["event_time"] = payload["event_time"] or payload["created_at"]
+        if payload["key"] is not None:
+            payload["key"] = payload["key"].strip()
     for key in (
         "created_at",
         "updated_at",
@@ -53,8 +72,8 @@ def _candidate_equal(
     *,
     ignore_id: bool,
 ) -> bool:
-    left_dict = asdict(left)
-    right_dict = asdict(right)
+    left_dict = _comparison_payload(left)
+    right_dict = _comparison_payload(right)
     if ignore_id:
         left_dict.pop("candidate_id", None)
         right_dict.pop("candidate_id", None)
@@ -69,8 +88,89 @@ class MemoryMerger:
 
     def __init__(self, service: Any) -> None:
         self._service = service
+        self._store = service._store
+        self._backend = (
+            self._store._store
+            if isinstance(self._store, AuditedMemoryStore)
+            else self._store
+        )
+        self._active_transaction = False
+        self._provenance: list[Any] = []
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        if self._active_transaction:
+            yield
+            return
+        if not isinstance(self._backend, SQLiteMemoryStore):
+            raise InvalidArgumentError(
+                "atomic import requires the built-in SQLite backend"
+            )
+        committed = False
+        stage = "database"
+        audit = (
+            self._store.import_events()
+            if isinstance(self._store, AuditedMemoryStore)
+            else nullcontext()
+        )
+        try:
+            with audit:
+                with self._backend.import_transaction() as changes:
+                    self._active_transaction = True
+                    try:
+                        yield
+                    finally:
+                        self._active_transaction = False
+                committed = True
+                stage = "artifact_references"
+                for action, owner_id, refs in changes:
+                    if action == "add":
+                        self._backend._add_artifact_refs(
+                            owner_id=owner_id, ref_values=refs
+                        )
+                    else:
+                        self._backend._remove_artifact_refs(
+                            owner_id=owner_id, ref_values=refs
+                        )
+                stage = "provenance"
+                self._publish_provenance()
+                stage = "audit"
+        except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error) as exc:
+            if not committed:
+                raise
+            raise StoreWriteError(
+                "Memory database committed; external import work is incomplete. "
+                "Do not repeat the import.",
+                details={"database_committed": True, "incomplete_stage": stage},
+            ) from exc
+        finally:
+            self._provenance.clear()
+
+    def _publish_provenance(self) -> None:
+        if not self._provenance:
+            return
+        from ..runtime.provenance import default_provenance_recorder
+
+        recorder = default_provenance_recorder()
+        for trace in self._provenance:
+            recorder.record_turn_trace(trace)
 
     def import_snapshot(
+        self,
+        snapshot: MemoryBundleSnapshot,
+        options: MemoryBundleImportOptions,
+    ) -> MemoryBundleImportResult:
+        if isinstance(self._backend, SQLiteMemoryStore):
+            with self.transaction():
+                return self._merge_snapshot(snapshot, options)
+        try:
+            result = self._merge_snapshot(snapshot, options)
+            self._publish_provenance()
+            return result
+        finally:
+            self._provenance.clear()
+
+    def _merge_snapshot(
         self,
         snapshot: MemoryBundleSnapshot,
         options: MemoryBundleImportOptions,
@@ -88,10 +188,13 @@ class MemoryMerger:
         source_instance = manifest.get("source_instance", {})
         imported_at = _now_iso()
 
+        source_ids = [record.id for record in snapshot.records]
+        if len(set(source_ids)) != len(source_ids):
+            raise InvalidArgumentError("bundle contains repeated record IDs")
         record_id_map = (
-            {}
-            if options.trust_mode == "candidate"
-            else self._prepare_record_id_map(snapshot.records, options)
+            {record.id: _new_id("mem") for record in snapshot.records}
+            if options.trust_mode != "candidate" and options.id_mode == "regenerate"
+            else {}
         )
         rewritten_records = [
             self._rewrite_record(
@@ -123,28 +226,6 @@ class MemoryMerger:
             imported_at=imported_at,
             options=options,
         )
-
-    def _prepare_record_id_map(
-        self,
-        records: list[MemoryRecord],
-        options: MemoryBundleImportOptions,
-    ) -> dict[str, str]:
-        id_map: dict[str, str] = {}
-        if options.id_mode == "regenerate":
-            for record in records:
-                id_map[record.id] = _new_id("mem")
-            return id_map
-
-        if options.conflict_mode != "supersede":
-            return id_map
-
-        for record in records:
-            existing = self._service._store.get(record.id)  # noqa: SLF001
-            if existing is not None and not _record_equal(
-                existing, record, ignore_id=False
-            ):
-                id_map[record.id] = _new_id("mem")
-        return id_map
 
     def _rewrite_record(
         self,
@@ -323,20 +404,16 @@ class MemoryMerger:
             rewrites=dict(options.scope_rewrites),
         )
 
-    def _import_direct_mode(
+    def _plan_records(
         self,
-        *,
         snapshot: MemoryBundleSnapshot,
         rewritten_records: list[MemoryRecord],
         record_id_map: dict[str, str],
-        bundle_id: str,
-        source_instance: Any,
-        imported_at: str,
         options: MemoryBundleImportOptions,
-    ) -> MemoryBundleImportResult:
+    ) -> tuple[list[tuple[MemoryRecord, str | None]], int, list[dict[str, Any]]]:
         conflicts: list[dict[str, Any]] = []
-        imported_records = 0
         skipped_records = 0
+        pending: list[tuple[MemoryRecord, str | None]] = []
 
         for source_record, record in zip(snapshot.records, rewritten_records):
             existing_exact = self._service._store.get(record.id)  # noqa: SLF001
@@ -350,7 +427,7 @@ class MemoryMerger:
                 continue
 
             existing_key = None
-            if record.key:
+            if record.key and not record.is_deleted and not record.superseded_by_id:
                 existing_key = self._service.find_record_by_normalized_key(
                     scope=record.scope,
                     record_type=record.type,
@@ -389,32 +466,94 @@ class MemoryMerger:
                 skipped_records += 1
                 continue
 
-            if not options.dry_run:
-                self._service._store.put(record)  # noqa: SLF001
-                if conflict_reason == "normalized_key_conflict" and conflict_target:
-                    updated = self._service.supersede_by_contradiction(
-                        conflict_target,
-                        record.id,
-                        reason="bundle_import",
-                    )
-                    record_id_map[source_record.id] = updated.id
-                else:
-                    record_id_map[source_record.id] = record.id
+            if existing_exact is not None and options.conflict_mode == "supersede":
+                record_id_map[source_record.id] = _new_id("mem")
             else:
                 record_id_map[source_record.id] = record.id
-            imported_records += 1
+            pending.append((source_record, existing_key.id if existing_key else None))
 
+        return pending, skipped_records, conflicts
+
+    def _validate_endpoints(
+        self,
+        snapshot: MemoryBundleSnapshot,
+        records: list[tuple[MemoryRecord, str | None]],
+        record_id_map: dict[str, str],
+    ) -> None:
+        final_ids = {record.id for record, _ in records}
+        endpoints = [
+            record_id_map.get(endpoint, endpoint)
+            for record in snapshot.records
+            for endpoint in (record.supersedes_id, record.superseded_by_id)
+            if endpoint is not None
+        ]
+        endpoints.extend(
+            record_id_map.get(endpoint, endpoint)
+            for relation in snapshot.relations
+            for endpoint in (relation.source_record_id, relation.target_record_id)
+        )
+        endpoints.extend(
+            record_id_map.get(item.record_id, item.record_id)
+            for item in snapshot.tier_transitions
+        )
+        for endpoint in endpoints:
+            if not endpoint or (
+                endpoint not in final_ids and self._store.get(endpoint) is None
+            ):
+                raise InvalidArgumentError("bundle reference endpoint is missing")
+
+    def _import_direct_mode(
+        self,
+        *,
+        snapshot: MemoryBundleSnapshot,
+        rewritten_records: list[MemoryRecord],
+        record_id_map: dict[str, str],
+        bundle_id: str,
+        source_instance: Any,
+        imported_at: str,
+        options: MemoryBundleImportOptions,
+    ) -> MemoryBundleImportResult:
+        pending, skipped_records, conflicts = self._plan_records(
+            snapshot, rewritten_records, record_id_map, options
+        )
+        imported_records = 0
         if conflicts:
             return MemoryBundleImportResult(
                 applied=False,
                 trust_mode=options.trust_mode,
                 conflict_mode=options.conflict_mode,
                 id_mode=options.id_mode,
-                imported_records=imported_records,
                 skipped_records=skipped_records,
                 conflicts=conflicts,
                 rewrites=dict(options.scope_rewrites),
             )
+
+        records = [
+            (
+                self._rewrite_record(
+                    source,
+                    options=options,
+                    id_map=record_id_map,
+                    bundle_id=bundle_id,
+                    source_instance=source_instance,
+                    imported_at=imported_at,
+                ),
+                previous_id,
+            )
+            for source, previous_id in pending
+        ]
+        self._validate_endpoints(snapshot, records, record_id_map)
+        for record, previous_id in records:
+            if not options.dry_run:
+                if previous_id and isinstance(self._backend, SQLiteMemoryStore):
+                    self._store.put_import_record(record, previous_id)
+                else:
+                    self._store.put(record)
+                    if previous_id:
+                        self._service.supersede_by_contradiction(
+                            previous_id, record.id, reason="bundle_import"
+                        )
+            imported_records += 1
 
         imported_candidates = 0
         for candidate in snapshot.candidates:
@@ -460,17 +599,8 @@ class MemoryMerger:
                 self._service.put_tier_transition(rewritten_transition)
             imported_tier_transitions += 1
 
-        imported_provenance_traces = 0
-        if snapshot.provenance_traces:
-            from openminion.modules.memory.runtime.provenance import (
-                default_provenance_recorder,
-            )
-
-            recorder = default_provenance_recorder()
-            for trace in snapshot.provenance_traces:
-                if not options.dry_run:
-                    recorder.record_turn_trace(trace)
-                imported_provenance_traces += 1
+        if not options.dry_run:
+            self._provenance.extend(snapshot.provenance_traces)
 
         return MemoryBundleImportResult(
             applied=not options.dry_run,
@@ -481,7 +611,7 @@ class MemoryMerger:
             imported_candidates=imported_candidates,
             imported_relations=imported_relations,
             imported_tier_transitions=imported_tier_transitions,
-            imported_provenance_traces=imported_provenance_traces,
+            imported_provenance_traces=len(snapshot.provenance_traces),
             skipped_records=skipped_records,
             conflicts=conflicts,
             rewrites=dict(options.scope_rewrites),
