@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
 from typing import Any
 
@@ -155,39 +157,102 @@ def test_backend_transaction_context_manager(record_store_case: BackendCase) -> 
     assert store.query_rows("items", where={"id": 12}) == []
 
 
-def test_sqlite_transaction_serializes_concurrent_owners(tmp_path) -> None:
-    store = RecordStoreSQLite(tmp_path / "serialized-transactions.db")
+def test_backend_nested_transaction_commits(record_store_case: BackendCase) -> None:
+    store = record_store_case.store
+    _bootstrap_items_table(store)
+    with store.transaction():
+        store.insert("items", {"id": 1, "name": "outer", "value": 1})
+        with store.transaction():
+            store.insert("items", {"id": 2, "name": "inner", "value": 2})
+        assert store.in_transaction
+    assert not store.in_transaction
+    assert [row["id"] for row in store.query_rows("items", order="id")] == [1, 2]
+
+
+@pytest.mark.parametrize("failure_at", ["inner", "outer"])
+@pytest.mark.parametrize("error_type", [RuntimeError, KeyboardInterrupt])
+def test_backend_nested_transaction_rolls_back(
+    record_store_case: BackendCase, failure_at: str, error_type: type[BaseException]
+) -> None:
+    store = record_store_case.store
+    _bootstrap_items_table(store)
+    with pytest.raises(error_type, match="abort transaction"):
+        with store.transaction():
+            store.insert("items", {"id": 1, "name": "outer", "value": 1})
+            with store.transaction():
+                store.insert("items", {"id": 2, "name": "inner", "value": 2})
+                if failure_at == "inner":
+                    raise error_type("abort transaction")
+            raise error_type("abort transaction")
+    assert not store.in_transaction
+    assert store.query_rows("items") == []
+    with store.transaction():
+        store.insert("items", {"id": 3, "name": "recovered", "value": 3})
+    assert store.query_rows("items") == [{"id": 3, "name": "recovered", "value": 3}]
+
+
+def test_backend_context_preserves_explicit_transaction(
+    record_store_case: BackendCase,
+) -> None:
+    store = record_store_case.store
+    _bootstrap_items_table(store)
+    store.begin()
+    with store.transaction():
+        store.insert("items", {"id": 1, "name": "explicit", "value": 1})
+    assert store.in_transaction
+    store.rollback()
+    assert store.query_rows("items") == []
+
+
+@pytest.mark.parametrize("rollback_first", [False, True])
+def test_backend_transaction_serializes_concurrent_owners(
+    record_store_case: BackendCase,
+    rollback_first: bool,
+) -> None:
+    store = record_store_case.store
     _bootstrap_items_table(store)
     first_entered = threading.Event()
     release_first = threading.Event()
+    second_attempting = threading.Event()
     second_entered = threading.Event()
 
     def write_first() -> None:
-        with store.transaction():
-            store.insert("items", {"id": 13, "name": "first", "value": 1})
-            first_entered.set()
-            assert release_first.wait(timeout=2)
+        expected = (
+            pytest.raises(RuntimeError, match="first rollback")
+            if rollback_first
+            else nullcontext()
+        )
+        with expected:
+            with store.transaction():
+                store.insert("items", {"id": 13, "name": "first", "value": 1})
+                first_entered.set()
+                assert release_first.wait(timeout=5)
+                if rollback_first:
+                    raise RuntimeError("first rollback")
 
     def write_second() -> None:
-        assert first_entered.wait(timeout=2)
+        assert first_entered.wait(timeout=5)
+        second_attempting.set()
         with store.transaction():
             second_entered.set()
             store.insert("items", {"id": 14, "name": "second", "value": 2})
 
-    first = threading.Thread(target=write_first)
-    second = threading.Thread(target=write_second)
-    first.start()
-    second.start()
-    assert first_entered.wait(timeout=2)
-    assert not second_entered.wait(timeout=0.05)
-    release_first.set()
-    first.join(timeout=2)
-    second.join(timeout=2)
-
-    assert not first.is_alive()
-    assert not second.is_alive()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(write_first)
+        second = pool.submit(write_second)
+        try:
+            assert first_entered.wait(timeout=5)
+            assert second_attempting.wait(timeout=5)
+            assert not second_entered.wait(timeout=0.05)
+        finally:
+            release_first.set()
+        first.result(timeout=5)
+        second.result(timeout=5)
     assert second_entered.is_set()
-    assert [row["id"] for row in store.query_rows("items", order="id")] == [13, 14]
+    expected_rows = [{"id": 14, "name": "second", "value": 2}]
+    if not rollback_first:
+        expected_rows.insert(0, {"id": 13, "name": "first", "value": 1})
+    assert store.query_rows("items", order="id") == expected_rows
 
 
 def test_backend_neutral_crud_methods(record_store_case: BackendCase) -> None:

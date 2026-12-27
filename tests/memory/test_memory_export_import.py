@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import tarfile
 
@@ -28,6 +29,7 @@ from openminion.modules.memory.storage.base import (
     ListQueryOptions,
 )
 from openminion.modules.memory.storage.memory import InMemoryMemoryStore
+from openminion.modules.memory.storage.sqlite.store import SQLiteMemoryStore
 
 
 def _service() -> MemoryService:
@@ -166,6 +168,67 @@ def test_service_export_bundle_snapshot_includes_requested_sections() -> None:
     assert snapshot.manifest["counts"]["candidates"] == 1
     assert snapshot.manifest["counts"]["relations"] == 1
     assert snapshot.manifest["counts"]["tier_transitions"] == 1
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize(
+    ("scopes", "include_candidates", "expected_ids"),
+    [
+        ([], True, ["cand-1", "cand-2", "cand-3"]),
+        (["agent:source"], True, ["cand-1", "cand-3"]),
+        (["agent:other"], True, ["cand-2"]),
+        (["agent:source", "agent:other"], True, ["cand-1", "cand-3", "cand-2"]),
+        ([], False, []),
+    ],
+)
+def test_service_export_candidate_scopes(
+    tmp_path: Path,
+    backend: str,
+    scopes: list[str],
+    include_candidates: bool,
+    expected_ids: list[str],
+) -> None:
+    store = (
+        InMemoryMemoryStore()
+        if backend == "memory"
+        else SQLiteMemoryStore(tmp_path / "memory.db", artifactctl=None)
+    )
+    service = MemoryService(store, PromotionPolicy())
+    sample = _sample_snapshot()
+    store.put(sample.records[0])
+    candidate = replace(sample.candidates[0], created_at="2026-05-11T00:00:00+00:00")
+    for item in (
+        candidate,
+        replace(candidate, candidate_id="cand-2", proposed_scope="agent:other"),
+        replace(candidate, candidate_id="cand-3", status="rejected"),
+    ):
+        service.candidate_put(item)
+    before = service.candidate_list(CandidateListOptions())
+    records = service.list(ListQueryOptions(scopes=[]))
+
+    snapshot = service.export_bundle_snapshot(
+        MemoryBundleExportOptions(scopes=scopes, include_candidates=include_candidates)
+    )
+    loaded = read_bundle_snapshot(
+        write_bundle_snapshot(snapshot, tmp_path / "memory.tar.gz")
+    )
+
+    assert [item.candidate_id for item in snapshot.candidates] == expected_ids
+    assert loaded.candidates == snapshot.candidates
+    assert loaded.manifest["counts"]["candidates"] == len(expected_ids)
+    assert [item.id for item in loaded.records] == (
+        [] if scopes == ["agent:other"] else ["mem-1"]
+    )
+    assert service.candidate_list(CandidateListOptions()) == before
+    assert service.list(ListQueryOptions(scopes=[])) == records
+
+
+def test_service_export_empty_candidates() -> None:
+    snapshot = _service().export_bundle_snapshot(
+        MemoryBundleExportOptions(scopes=[], include_candidates=True)
+    )
+    assert snapshot.candidates == []
+    assert snapshot.manifest["counts"]["candidates"] == 0
 
 
 def test_direct_import_supersedes_existing_normalized_key_conflict() -> None:
