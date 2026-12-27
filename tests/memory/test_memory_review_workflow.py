@@ -9,7 +9,7 @@ from openminion.modules.memory.storage.sqlite import store as sqlite_store
 
 import pytest
 
-from openminion.modules.memory.models import MemoryRecord
+from openminion.modules.memory.models import MemoryNamespace, MemoryRecord
 from openminion.modules.memory.portability.models import (
     MemoryBundleExportOptions,
     MemoryBundleImportOptions,
@@ -52,6 +52,7 @@ def _artifact() -> object:
 
 def _options() -> MemoryBundleImportOptions:
     return MemoryBundleImportOptions(
+        namespace_allowlist=[MemoryNamespace(agent_id="target")],
         scope_rewrites={"agent:source": "agent:target"},
         trust_mode="direct",
         conflict_mode="error",
@@ -110,6 +111,7 @@ def test_apply_rejects_target_and_option_drift_before_mutation(tmp_path) -> None
     )
 
     changed_options = MemoryBundleImportOptions(
+        namespace_allowlist=[MemoryNamespace(agent_id="target")],
         scope_rewrites=options.scope_rewrites,
         trust_mode="direct",
         conflict_mode="skip",

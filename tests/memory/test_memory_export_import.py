@@ -8,6 +8,7 @@ import pytest
 
 from openminion.modules.memory.models import (
     MemoryCandidate,
+    MemoryNamespace,
     MemoryRecord,
     MemoryRelation,
     MemoryTierTransition,
@@ -273,6 +274,7 @@ def test_direct_import_supersedes_existing_normalized_key_conflict() -> None:
     result = target.import_bundle_snapshot(
         incoming,
         MemoryBundleImportOptions(
+            namespace_allowlist=[MemoryNamespace(agent_id="target")],
             scope_rewrites={"agent:source": "agent:target"},
             trust_mode="direct",
             conflict_mode="supersede",
@@ -300,6 +302,7 @@ def test_candidate_mode_import_stages_records_and_skips_durable_sections() -> No
     result = service.import_bundle_snapshot(
         snapshot,
         MemoryBundleImportOptions(
+            namespace_allowlist=[MemoryNamespace(agent_id="source")],
             trust_mode="candidate",
             conflict_mode="skip",
             id_mode="preserve",
@@ -328,7 +331,10 @@ def test_exact_id_import_supersedes_and_reimport_is_unchanged(key) -> None:
     snapshot = MemoryBundleSnapshot(
         manifest={}, records=[replace(record, content="replacement")]
     )
-    options = MemoryBundleImportOptions(conflict_mode="supersede")
+    options = MemoryBundleImportOptions(
+        namespace_allowlist=[MemoryNamespace(agent_id="source")],
+        conflict_mode="supersede",
+    )
     assert service.import_bundle_snapshot(snapshot, options).imported_records == 1
     previous = service._store.get(record.id)
     assert previous.is_deleted and previous.superseded_by_id is not None

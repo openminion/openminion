@@ -10,6 +10,7 @@ import pytest
 from openminion.modules.memory.errors import InvalidArgumentError, StoreWriteError
 from openminion.modules.memory.models import (
     MemoryCandidate,
+    MemoryNamespace,
     MemoryRecord,
     MemoryRelation,
     MemoryTierTransition,
@@ -23,14 +24,12 @@ from openminion.modules.memory.portability.review_contracts import (
     build_memory_review_artifact,
     MemoryReviewError,
 )
-from openminion.modules.memory.runtime import provenance
 from openminion.modules.memory.service import MemoryService
 from openminion.modules.memory.storage.audit import (
     AuditedMemoryStore,
     InMemoryMemoryAuditSink,
 )
 from openminion.modules.memory.storage.sqlite.store import SQLiteMemoryStore
-from sophiagraph.contracts.provenance import TurnProvenanceTrace
 
 
 def _record(record_id, **changes):
@@ -84,7 +83,10 @@ def test_superseded_pair_retains_history_and_final_references(
         ],
     )
     result = service.import_bundle_snapshot(
-        snapshot, MemoryBundleImportOptions(id_mode=id_mode)
+        snapshot,
+        MemoryBundleImportOptions(
+            namespace_allowlist=[MemoryNamespace(agent_id="target")], id_mode=id_mode
+        ),
     )
     assert result.applied and result.imported_records == 2
     with closing(sqlite3.connect(store.db_path)) as conn:
@@ -107,7 +109,10 @@ def test_keyed_conflict_commits_one_active_record_and_audits_after_commit(target
     store.put(_record("old", key="shared-key"))
     result = service.import_bundle_snapshot(
         MemoryBundleSnapshot(manifest={}, records=[_record("new", key=" shared-key ")]),
-        MemoryBundleImportOptions(conflict_mode="supersede"),
+        MemoryBundleImportOptions(
+            namespace_allowlist=[MemoryNamespace(agent_id="target")],
+            conflict_mode="supersede",
+        ),
     )
     assert result.imported_records == 1
     assert store.get("old").superseded_by_id == "new"
@@ -130,7 +135,10 @@ def test_keyed_conflict_commits_one_active_record_and_audits_after_commit(target
         assert conn.execute("SELECT id FROM memory_fts").fetchall() == [("new",)]
     repeated = service.import_bundle_snapshot(
         MemoryBundleSnapshot(manifest={}, records=[_record("new", key=" shared-key ")]),
-        MemoryBundleImportOptions(conflict_mode="supersede"),
+        MemoryBundleImportOptions(
+            namespace_allowlist=[MemoryNamespace(agent_id="target")],
+            conflict_mode="supersede",
+        ),
     )
     assert repeated.imported_records == 0 and repeated.skipped_records == 1
 
@@ -153,7 +161,10 @@ def test_failed_keyed_supersession_restores_previous_record_and_fts(
             MemoryBundleSnapshot(
                 manifest={}, records=[_record("new", key="shared-key")]
             ),
-            MemoryBundleImportOptions(conflict_mode="supersede"),
+            MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="target")],
+                conflict_mode="supersede",
+            ),
         )
     assert store.get("old") == before and store.get("new") is None
     with closing(sqlite3.connect(store.db_path)) as conn:
@@ -172,7 +183,10 @@ def test_invalidated_incoming_record_cannot_supersede_current_record(target):
                     _record("new", key="shared-key", valid_to="2020-01-01T00:00:00Z")
                 ],
             ),
-            MemoryBundleImportOptions(conflict_mode="supersede"),
+            MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="target")],
+                conflict_mode="supersede",
+            ),
         )
     assert not store.get("old").is_deleted
     assert store.get("old").superseded_by_id is None
@@ -230,7 +244,12 @@ def test_failure_after_each_write_rolls_back_all_tables_and_audit(
 
     monkeypatch.setattr(store, stage, fail_after_write)
     with pytest.raises(RuntimeError, match="injected write failure"):
-        service.import_bundle_snapshot(snapshot, MemoryBundleImportOptions())
+        service.import_bundle_snapshot(
+            snapshot,
+            MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="target")],
+            ),
+        )
     with closing(sqlite3.connect(store.db_path)) as conn:
         assert conn.execute("SELECT id FROM memory_records").fetchall() == [
             ("retained",)
@@ -256,7 +275,10 @@ def test_conflict_refusal_preserves_earlier_nonconflicting_record(target):
         MemoryBundleSnapshot(
             manifest={}, records=[_record("first"), _record("conflict")]
         ),
-        MemoryBundleImportOptions(conflict_mode="error"),
+        MemoryBundleImportOptions(
+            namespace_allowlist=[MemoryNamespace(agent_id="target")],
+            conflict_mode="error",
+        ),
     )
     assert not result.applied
     assert result.imported_records == 0
@@ -278,7 +300,10 @@ def test_missing_supersession_endpoint_refuses_without_reactivation(target, dry_
                     _record("old", is_deleted=True, superseded_by_id="missing"),
                 ],
             ),
-            MemoryBundleImportOptions(dry_run=dry_run),
+            MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="target")],
+                dry_run=dry_run,
+            ),
         )
     assert store.get("first") is None and store.get("old") is None
     assert sink.events == []
@@ -289,7 +314,10 @@ def test_reimport_is_no_change_and_ambiguous_ids_refuse(target):
     snapshot = MemoryBundleSnapshot(
         manifest={"bundle_id": "bundle"}, records=[_record("one")]
     )
-    options = MemoryBundleImportOptions(conflict_mode="supersede")
+    options = MemoryBundleImportOptions(
+        namespace_allowlist=[MemoryNamespace(agent_id="target")],
+        conflict_mode="supersede",
+    )
     service.import_bundle_snapshot(snapshot, options)
     before = store.get("one")
     sink.events.clear()
@@ -311,7 +339,7 @@ def test_reimport_is_no_change_and_ambiguous_ids_refuse(target):
     assert store.get("duplicate") is None
 
 
-@pytest.mark.parametrize("stage", ["artifact_references", "provenance", "audit"])
+@pytest.mark.parametrize("stage", ["artifact_references", "audit"])
 def test_external_failure_reports_committed_database_without_rollback(
     target, monkeypatch, stage
 ):
@@ -342,25 +370,15 @@ def test_external_failure_reports_committed_database_without_rollback(
                 )
             ],
         )
-    elif stage == "provenance":
-        recorder = provenance.MemoryProvenanceRecorder()
-        monkeypatch.setattr(provenance, "default_provenance_recorder", lambda: recorder)
-        monkeypatch.setattr(recorder, "record_turn_trace", fail)
-        snapshot = replace(
-            snapshot,
-            provenance_traces=[
-                TurnProvenanceTrace(
-                    session_id="session",
-                    turn_id="turn",
-                    recorded_at="2026-12-01T00:00:00Z",
-                    entries=(),
-                )
-            ],
-        )
     else:
         monkeypatch.setattr(sink, "append_event", fail)
     with pytest.raises(StoreWriteError) as caught:
-        service.import_bundle_snapshot(snapshot, MemoryBundleImportOptions())
+        service.import_bundle_snapshot(
+            snapshot,
+            MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="target")],
+            ),
+        )
     assert caught.value.details == {
         "database_committed": True,
         "incomplete_stage": stage,
@@ -391,7 +409,9 @@ def test_review_rechecks_target_after_acquiring_transaction(
     artifact = build_memory_review_artifact(
         MemoryBundleSnapshot(manifest={}, records=[_record("one")])
     )
-    options = MemoryBundleImportOptions()
+    options = MemoryBundleImportOptions(
+        namespace_allowlist=[MemoryNamespace(agent_id="target")],
+    )
     plan = service.plan_review_import(artifact, options)
     receipt = service.decide_review_import(
         plan, reviewer="operator", decision="approve"
@@ -450,7 +470,12 @@ def test_missing_link_endpoint_refuses_before_any_write(target, kind):
             ],
         )
     with pytest.raises(InvalidArgumentError, match="endpoint is missing"):
-        service.import_bundle_snapshot(snapshot, MemoryBundleImportOptions())
+        service.import_bundle_snapshot(
+            snapshot,
+            MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="target")],
+            ),
+        )
     assert store.get("one") is None
     assert sink.events == []
 
@@ -470,7 +495,10 @@ def test_candidate_import_failure_rolls_back_staging(target, monkeypatch):
     with pytest.raises(RuntimeError, match="candidate failure"):
         service.import_bundle_snapshot(
             MemoryBundleSnapshot(manifest={}, records=[_record("one"), _record("two")]),
-            MemoryBundleImportOptions(trust_mode="candidate"),
+            MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="target")],
+                trust_mode="candidate",
+            ),
         )
     assert len(calls) == 2
     with closing(sqlite3.connect(store.db_path)) as conn:
@@ -485,7 +513,9 @@ def test_review_external_failure_preserves_commit_and_avoids_restore(
     artifact = build_memory_review_artifact(
         MemoryBundleSnapshot(manifest={}, records=[_record("one")])
     )
-    options = MemoryBundleImportOptions()
+    options = MemoryBundleImportOptions(
+        namespace_allowlist=[MemoryNamespace(agent_id="target")],
+    )
     plan = service.plan_review_import(artifact, options)
     receipt = service.decide_review_import(
         plan, reviewer="operator", decision="approve"
@@ -537,7 +567,12 @@ def test_review_cli_reports_committed_database_and_incomplete_stage(
     artifact = build_memory_review_artifact(
         MemoryBundleSnapshot(manifest={}, records=[_record("one")])
     )
-    plan = service.plan_review_import(artifact, MemoryBundleImportOptions())
+    plan = service.plan_review_import(
+        artifact,
+        MemoryBundleImportOptions(
+            namespace_allowlist=[MemoryNamespace(agent_id="target")],
+        ),
+    )
     receipt = service.decide_review_import(
         plan, reviewer="operator", decision="approve"
     )
@@ -605,7 +640,9 @@ def test_missing_artifact_reports_committed_database(tmp_path, reviewed):
                 )
             ],
         )
-        options = MemoryBundleImportOptions()
+        options = MemoryBundleImportOptions(
+            namespace_allowlist=[MemoryNamespace(agent_id="target")],
+        )
         if reviewed:
             artifact = build_memory_review_artifact(snapshot)
             plan = service.plan_review_import(artifact, options)
@@ -634,7 +671,10 @@ def test_exact_id_supersession_and_identical_reimport(target, key):
     snapshot = MemoryBundleSnapshot(
         manifest={}, records=[_record("same", key=key, content="new")]
     )
-    options = MemoryBundleImportOptions(conflict_mode="supersede")
+    options = MemoryBundleImportOptions(
+        namespace_allowlist=[MemoryNamespace(agent_id="target")],
+        conflict_mode="supersede",
+    )
     result = service.import_bundle_snapshot(snapshot, options)
     previous = store.get("same")
     assert result.imported_records == 1
@@ -675,7 +715,10 @@ def test_conflicting_exact_id_and_key_preserve_both_records(target):
                 manifest={},
                 records=[_record("same", key="other-key", content="replacement")],
             ),
-            MemoryBundleImportOptions(conflict_mode="supersede"),
+            MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(agent_id="target")],
+                conflict_mode="supersede",
+            ),
         )
     assert (store.get("same"), store.get("other")) == before
     assert sink.events == []

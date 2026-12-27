@@ -64,9 +64,9 @@ def _normalized_options(options: MemoryBundleImportOptions) -> dict[str, Any]:
         "conflict_mode": options.conflict_mode,
         "id_mode": options.id_mode,
         "dry_run": bool(options.dry_run),
-        "namespace_allowlist": [
-            item.as_dict() for item in options.namespace_allowlist or []
-        ],
+        "namespace_allowlist": None
+        if options.namespace_allowlist is None
+        else [item.as_dict() for item in options.namespace_allowlist],
     }
 
 
@@ -322,6 +322,10 @@ def _validate_apply(
     receipt: MemoryReviewDecisionReceipt | None,
     options: MemoryBundleImportOptions,
 ) -> SQLiteMemoryStore:
+    if plan.version != MEMORY_REVIEW_PLAN_VERSION:
+        raise MemoryReviewError(
+            REVIEW_REQUIRED, "destination authority requires a new plan and approval"
+        )
     if receipt is None:
         raise MemoryReviewError(
             REVIEW_REQUIRED, "an approved review receipt is required"
