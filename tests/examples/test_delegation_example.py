@@ -212,7 +212,9 @@ class _HandoffProvider(_Provider):
         forced = isinstance(choice, dict) and (
             (choice.get("function") or {}).get("name") == "submit_output"
         )
-        if not forced and HANDOFF_TOOL in names and not self.handed_off:
+        if forced:
+            return super().respond(body)
+        if HANDOFF_TOOL in names and not self.handed_off:
             self.handed_off = True
             return _call(HANDOFF_TOOL, {"message": "Research this launch plan."})
         return _completion({"role": "assistant", "content": REPLY}, "stop")
