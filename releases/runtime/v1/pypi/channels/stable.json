@@ -2,8 +2,13 @@
   "channel": "stable",
   "distribution": "pypi",
   "product": "openminion",
-  "published_at": "2026-12-15T09:23:25Z",
+  "published_at": "2026-12-28T09:23:07Z",
   "releases": [
+    {
+      "manifest_sha256": "d7636b98e1aa53d1ab281e3fa4873f54ed6c28f7ceb700533efecc56fec3d418",
+      "manifest_url": "https://raw.githubusercontent.com/openminion/openminion/ff60bfeaa1dda996bca0367fc994309a79396221/releases/runtime/v1/pypi/releases/0.1.28/source.52251186801.4.json",
+      "runtime_version": "0.1.28"
+    },
     {
       "manifest_sha256": "1c488f522e74c1b8202e5549d7e2dec35e7196557059c0d47576c80dfd341d34",
       "manifest_url": "https://raw.githubusercontent.com/openminion/openminion/d09bcc749442db171844d83195f7d235117806a9/releases/runtime/v1/pypi/releases/0.1.27/source.49500039451.1.json",
