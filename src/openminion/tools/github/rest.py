@@ -360,12 +360,14 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
                 "body": str(args.get("body") or ""),
                 "head": head,
                 "base": base,
+                **({"draft": True} if args.get("draft") else {}),
             },
         )
         if not isinstance(row, Mapping):
             raise _protocol_error("github.open_pr expected an object response")
         return open_pr_result(
             row,
+            draft=bool(args.get("draft")),
             owner=owner,
             repo=repo,
             head=head,
@@ -437,6 +439,7 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
             ):
                 return open_pr_result(
                     row,
+                    draft=bool(args.get("draft")),
                     owner=owner,
                     repo=repo,
                     head=head,

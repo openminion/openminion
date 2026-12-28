@@ -9,6 +9,32 @@ from openminion.modules.telemetry.schemas import TelemetryEvent
 from openminion.modules.telemetry.service import TelemetryService
 
 
+def test_review_snapshot_keeps_latest_status_when_timestamps_tie(tmp_path):
+    service = TelemetryService(str(tmp_path / ".openminion" / "telemetry.db"))
+    try:
+        for event, status in [("started", "running"), ("failed", "cancelled")]:
+            service.record_event_sync(
+                TelemetryEvent(
+                    session_id="session",
+                    turn_id="review",
+                    invocation_id="invocation",
+                    execution_id="review-execution",
+                    agent_id="reviewer",
+                    timestamp=1.0,
+                    event_type=f"tool.execution.{event}",
+                    data={
+                        "status": status,
+                        "tool_name": "security.review_report",
+                        "tool_call_id": "review",
+                    },
+                )
+            )
+        snapshot, _ = build_invocation_snapshot(service, "invocation")
+        assert snapshot["segments"][0]["status"] == "cancelled"
+    finally:
+        service.close_sync()
+
+
 def test_review_usage_separates_executions_and_preserves_unknowns(tmp_path):
     service = TelemetryService(
         str(tmp_path / ".openminion" / "telemetry.db"), include_local_content=True

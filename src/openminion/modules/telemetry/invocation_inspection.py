@@ -16,7 +16,7 @@ from openminion.modules.telemetry.usage.coverage import (
 )
 from openminion.modules.telemetry.schemas import TelemetryEvent
 from openminion.modules.telemetry.service import TelemetryService
-from openminion.modules.telemetry.trace.metadata import source_report_fields
+from openminion.modules.telemetry.trace.metadata import structural_artifact_fields
 from openminion.modules.telemetry.storage.base import (
     TelemetryEventPageRow,
     TelemetryStore,
@@ -34,7 +34,6 @@ _STRUCTURAL_RESULT_FIELDS = (
     "redaction_count",
     "duration_ms",
     "artifact_count",
-    "artifact_refs",
 )
 _TERMINAL_OUTCOMES = {
     "agent.invocation.completed": (1, "completed"),
@@ -57,7 +56,7 @@ def _safe_structural_tool_result(item: dict[str, Any]) -> dict[str, Any] | None:
                 for field in _STRUCTURAL_RESULT_FIELDS
                 if field in data
             },
-            **source_report_fields(data),
+            **structural_artifact_fields(data),
         },
         "error_code": str(item.get("error_code") or ""),
         "call_id": str(item.get("call_id") or ""),
@@ -112,7 +111,7 @@ def safe_event_row(event: TelemetryEvent) -> dict[str, Any]:
     row: dict[str, Any] = {
         "timestamp": event.timestamp,
         "event_type": event.event_type,
-        **source_report_fields(data),
+        **structural_artifact_fields(data),
     }
     for field in (
         "status",
@@ -133,7 +132,6 @@ def safe_event_row(event: TelemetryEvent) -> dict[str, Any]:
         "rejected_count",
         "redaction_count",
         "artifact_count",
-        "artifact_refs",
     ):
         value = data.get(field)
         if value is not None and value != "":
@@ -281,7 +279,7 @@ def _aggregate_snapshot_events(events: list[Any]) -> dict[str, Any]:
             if segment["ended_at"] is None
             else max(segment["ended_at"], event.timestamp)
         )
-        if data.get("status"):
+        if not segment["status"] and data.get("status"):
             segment["status"] = str(data["status"])
     return totals
 
