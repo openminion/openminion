@@ -4,6 +4,11 @@ import json
 from sqlite3 import Error as SQLiteError
 from typing import Any, Mapping
 
+from openminion.base.constants import (
+    REPLY_BODY_FORM_CANONICAL,
+    REPLY_BODY_FORM_KEY,
+    REPLY_SENDER_KEY,
+)
 from openminion.modules.task.scheduling.interfaces import CronError
 
 from openminion.tools.task.constants import (
@@ -74,9 +79,11 @@ def build_cron_turn_result(
     raise_for_cron_turn_errors(result)
     metadata = getattr(result, "metadata", {}) or {}
     metadata_dict = dict(metadata) if isinstance(metadata, dict) else {}
+    summary = str(getattr(result, "final_text", "") or "").strip()
+    if metadata_dict.get(REPLY_BODY_FORM_KEY) == REPLY_BODY_FORM_CANONICAL:
+        summary = f"{metadata_dict.get(REPLY_SENDER_KEY) or 'assistant'}: {summary}"
     response: dict[str, Any] = {
-        "summary": str(getattr(result, "final_text", "") or "").strip()
-        or "Agent turn completed.",
+        "summary": summary or "Agent turn completed.",
         "isolated_session_id": session_id,
         "metadata": metadata_dict,
     }

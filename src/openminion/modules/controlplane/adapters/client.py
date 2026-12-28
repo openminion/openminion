@@ -2,6 +2,11 @@ import asyncio
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from openminion.base.constants import (
+    REPLY_BODY_FORM_CANONICAL,
+    REPLY_BODY_FORM_KEY,
+    REPLY_SENDER_KEY,
+)
 from openminion.modules.controlplane.interfaces import CONTROLPLANE_INTERFACE_VERSION
 from openminion.modules.runtime.sync import await_with_cancel
 from openminion.modules.controlplane.contracts.models import BrainClient
@@ -149,6 +154,8 @@ class OpenMinionBrainClient(BrainClient):
             metadata["lifecycle_timestamp"] = last_event.get("timestamp")
 
         raw_text = str(getattr(result, "body", "") or "")
+        if metadata.get(REPLY_BODY_FORM_KEY) == REPLY_BODY_FORM_CANONICAL:
+            raw_text = f"{metadata.get(REPLY_SENDER_KEY) or 'assistant'}: {raw_text}"
         text = _user_facing_turn_failure(raw_text, metadata) or raw_text
 
         return {
