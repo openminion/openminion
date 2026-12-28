@@ -71,6 +71,7 @@ from openminion.modules.task.project import (
 )
 from openminion.modules.task.project import checkpoints as project_checkpoints
 from openminion.modules.task.project.budget import evaluate_continuation_budget
+from openminion.modules.task.project.operator import inspect_project_checkpoint
 from openminion.modules.task.project.reports import (
     build_project_report_from_task,
     render_project_report,
@@ -736,13 +737,15 @@ def _project_operator_inbox(
     if checkpoint is None:
         return None
     record = manager.get_task(task_id)
-    current_step_ref = None
-    if record is not None:
-        current_step_ref = str(record.metadata.get("current_step_ref") or "") or None
+    if record is None:
+        raise KeyError(f"task not found: {task_id}")
+    completed, uncertain = inspect_project_checkpoint(checkpoint, record)
     return build_project_operator_inbox_item(
         checkpoint.project_run,
         task_record=record,
-        current_step_ref=current_step_ref,
+        current_step_ref=str(record.metadata.get("current_step_ref") or "") or None,
+        completed_effect_refs=completed,
+        uncertain_effect_refs=uncertain,
         claim=manager.lifecycle_repository.get_project_cycle_claim(task_id),
     )
 

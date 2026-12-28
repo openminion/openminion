@@ -779,13 +779,23 @@ def project_cycle_summaries(
     task_manager: TaskManager,
     *,
     task_id: str,
+    project_run: ProjectRun | None = None,
 ) -> tuple[str, ...]:
     summaries: list[str] = []
     for checkpoint_id in task_manager.list_checkpoints(task_id):
         state = task_manager.get_checkpoint(task_id, checkpoint_id)
         if not state or state.get("kind") != "project_run":
             continue
-        summary = ProjectCheckpoint.model_validate(state).payload.get("summary")
+        checkpoint = ProjectCheckpoint.model_validate(state)
+        run = checkpoint.project_run
+        if project_run is not None and (
+            run.task_id != task_id
+            or run.session_id != project_run.session_id
+            or run.project_run_id != project_run.project_run_id
+            or run.autonomy_run_id != project_run.autonomy_run_id
+        ):
+            continue
+        summary = checkpoint.payload.get("summary")
         if isinstance(summary, str) and summary.strip():
             summaries.append(summary.strip())
     return tuple(summaries)

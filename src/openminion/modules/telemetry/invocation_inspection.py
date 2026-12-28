@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
+from itertools import islice
 from typing import Any
 
 from openminion.modules.telemetry.debug_usage import (
@@ -161,6 +162,26 @@ def safe_event_row(event: TelemetryEvent) -> dict[str, Any]:
         if structural_results:
             row["tool_results"] = structural_results
     return row
+
+
+def read_session_events(
+    service: TelemetryService,
+    session_id: str,
+    *,
+    event_types: tuple[str, ...],
+    limit: int,
+) -> list[TelemetryEvent]:
+    if not session_id:
+        raise ValueError("session_id is required")
+    store = service._store
+    rows = iter_event_rows(
+        store,
+        high_water=store.event_high_water(),
+        session_id=session_id,
+        event_types=event_types,
+    )
+    recent = [row.event for row in islice(rows, limit) if row.timestamp_valid]
+    return recent[::-1]
 
 
 def read_invocation_events(
@@ -426,6 +447,7 @@ __all__ = [
     "build_invocation_snapshot",
     "iter_event_rows",
     "read_invocation_events",
+    "read_session_events",
     "read_safe_invocation_event_rows",
     "safe_event_row",
     "select_invocation_snapshots",

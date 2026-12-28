@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -794,8 +795,8 @@ def test_focus_direct_project_preserves_goal_and_success_criteria(tmp_path) -> N
         )
 
 
-@pytest.mark.parametrize("boundary", ["session", "agent"])
-def test_project_controls_reject_foreign_owner(tmp_path, monkeypatch, boundary) -> None:
+@pytest.fixture
+def launched_project(tmp_path, monkeypatch):
     runtime, _, _ = _project_runtime(tmp_path)
     cron = _CronStore()
     monkeypatch.setattr(
@@ -806,12 +807,101 @@ def test_project_controls_reject_foreign_owner(tmp_path, monkeypatch, boundary) 
         f"/project start --goal fixture --verify-command '{sys.executable} -c pass'"
     )
     assert runtime.launch_prepared_project(request)[0] == "system"
+    store = AutonomyRunStore(root=resolve_autonomy_state_root(runtime._rt.home_root))
+    return runtime, cron, store, store.require(request.run.run_id)
+
+
+@pytest.mark.parametrize("boundary", ["session", "agent"])
+def test_project_controls_reject_foreign_owner(launched_project, boundary) -> None:
+    runtime, cron, _, run = launched_project
     if boundary == "session":
         runtime._session_id = "another-session"
     else:
         runtime._agent_id = "another-agent"
     with pytest.raises(ValueError, match="another session or agent"):
-        runtime.execute_project_control(f"/project cancel {request.run.run_id}")
+        runtime.execute_project_control(f"/project cancel {run.run_id}")
+    with pytest.raises(ValueError, match="another session or agent"):
+        runtime.execute_project_control(f"/project show {run.run_id}")
+    assert len(cron.jobs) == 1
+
+
+def test_project_status_unknown_effect(launched_project) -> None:
+    runtime, cron, store, run = launched_project
+    with closing(_manager(runtime)) as manager:
+        checkpoint_id, state = manager.get_latest_checkpoint(run.task_id)
+        state["project_run"]["effect_refs"] = ["effect:git.push:missing"]
+        manager.save_checkpoint(run.task_id, checkpoint_id, state)
+        output = runtime.execute_project_control("/project status")[1]
+        assert "next_action: continue" not in output
+        assert "uncertain_effect_refs: effect:git.push:missing" in output
+        assert "do not repeat" in output
+        query = {
+            "runtime": SimpleNamespace(task_manager=manager),
+            "task_id": run.task_id,
+            "agent_id": runtime.agent_id,
+        }
+        assert show_task(**query, session_id="other") is None
+        task = show_task(**query, session_id=runtime.session_id)
+        assert "do not repeat" in task["project_report"]["next_action"]
+        assert task["resume_action"] == "inspect-blocker"
+        assert manager.get_latest_checkpoint(run.task_id) == (checkpoint_id, state)
+    assert store.require(run.run_id) == run
+    assert len(cron.jobs) == 1
+
+
+@pytest.mark.parametrize("field", ["project_run_id", "autonomy_run_id"])
+@pytest.mark.parametrize("latest", [True, False], ids=["latest", "history"])
+def test_project_status_excludes_stale_run(launched_project, field, latest) -> None:
+    runtime, _, _, run = launched_project
+    with closing(_manager(runtime)) as manager:
+        checkpoint_id, state = manager.get_latest_checkpoint(run.task_id)
+        original = state["project_run"][field]
+        state["project_run"][field] = "stale-run"
+        state["payload"]["summary"] = "stale work"
+        manager.save_checkpoint(run.task_id, checkpoint_id, state)
+        if latest:
+            with pytest.raises(ValueError, match="run"):
+                show_task(
+                    runtime=SimpleNamespace(task_manager=manager),
+                    task_id=run.task_id,
+                    agent_id=runtime.agent_id,
+                    session_id=runtime.session_id,
+                )
+            return
+        state["project_run"][field] = original
+        state["checkpoint_id"] = "recent"
+        state["payload"]["summary"] = "current work"
+        manager.save_checkpoint(run.task_id, "recent", state)
+        output = runtime.execute_project_control("/project status")[1]
+        assert "current work" in output and "stale work" not in output
+
+
+@pytest.mark.parametrize("case", ["foreign", "history", "stale-binding"])
+def test_project_status_reads_only_bound_checkpoint_evidence(
+    launched_project, case
+) -> None:
+    runtime, cron, store, run = launched_project
+    with closing(_manager(runtime)) as manager:
+        checkpoint_id, state = manager.get_latest_checkpoint(run.task_id)
+        if case == "stale-binding":
+            runtime._session_id = "another-session"
+            run = run.model_copy(update={"session_id": runtime.session_id})
+            store.save(run)
+        else:
+            state["project_run"]["session_id"] = "foreign-session"
+            state["payload"]["summary"] = "foreign work"
+            manager.save_checkpoint(run.task_id, checkpoint_id, state)
+        if case == "history":
+            state["project_run"]["session_id"] = run.session_id
+            state["payload"]["summary"] = "local work"
+            state["checkpoint_id"] = "recent"
+            manager.save_checkpoint(run.task_id, "recent", state)
+            output = runtime.execute_project_control("/project status")[1]
+            assert "local work" in output and "foreign work" not in output
+        else:
+            with pytest.raises(ValueError, match="session"):
+                runtime.execute_project_control("/project status")
+    assert store.require(run.run_id) == run
     assert len(cron.jobs) == 1
 
 
@@ -862,6 +952,7 @@ def test_project_controls_select_exact_run_cancel_and_report_current_state(
         f"/project cancel {requests[0].run.run_id}"
     )[1]
     assert "cancelled" in cancelled
+    assert "next_action: stop" in cancelled
     store = AutonomyRunStore(root=resolve_autonomy_state_root(runtime._rt.home_root))
     assert store.require(requests[0].run.run_id).status == AutonomyRunStatus.CANCELLED
     assert store.require(requests[1].run.run_id).status == AutonomyRunStatus.RUNNING

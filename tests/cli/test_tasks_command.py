@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from argparse import ArgumentParser, Namespace
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import openminion.cli.commands.tasks as tasks_command
@@ -8,8 +9,22 @@ import pytest
 
 from openminion.base.config import ToolSelectionConfig
 from openminion.cli.commands.tasks import run_tasks
+from openminion.cli.presentation.visible_parity import render_tasks_report
+from openminion.cli.status.overview import _render_work, _work_overview
 from openminion.modules.session.storage.repository import create_sqlite_cron_repository
-from openminion.modules.task import InMemoryTaskCtl, TaskCreateInput, TaskManager
+from openminion.modules.task import (
+    AutonomyRunStatus,
+    InMemoryTaskCtl,
+    ResumePointer,
+    TaskCreateInput,
+    TaskManager,
+    build_autonomy_run,
+    build_project_run_projection,
+    save_project_run_checkpoint,
+)
+from openminion.modules.task.plan import TaskPlan
+from openminion.modules.task.project.checkpoints import plan_checkpoint_payload
+from openminion.modules.task.project.turn import ProjectTurnResult
 from openminion.modules.tool.registry import ToolRegistry
 from openminion.tools.task.plugin import register as register_task_tools
 
@@ -31,6 +46,211 @@ def test_tasks_cli_lists_task_as_json(capsys) -> None:
     assert exit_code == 0
     assert '"id": "t1"' in out
     assert '"title": "CLI task"' in out
+
+
+@pytest.fixture
+def project_task(tmp_path):
+    manager = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    task = manager.create_task(
+        session_id="s1", mode_name="project", goal="Ship", agent_id="agent"
+    )
+    run = build_autonomy_run(
+        goal_text="Ship",
+        goal_id="g1",
+        agent_id="agent",
+        session_id="s1",
+        workspace_ref="local:/repo",
+        max_iterations=3,
+    ).model_copy(update={"task_id": task.task_id, "status": AutonomyRunStatus.RUNNING})
+    project = build_project_run_projection(
+        run,
+        objective_ledger_ref="objective",
+        evidence_ledger_ref="evidence",
+        resume_packet_ref="resume",
+        operator_decision_log_ref="decisions",
+        capability_plan_ref="capabilities",
+        metrics_summary_ref="metrics",
+    )
+    initial = save_project_run_checkpoint(manager, project, checkpoint_id="initial")
+    plan = TaskPlan(
+        plan_id="plan-1",
+        objective="Ship",
+        steps=[
+            {"step_id": "src", "description": "Source", "status": "completed"},
+            {"step_id": "docs", "description": "Docs", "depends_on": ["src"]},
+            {"step_id": "build", "description": "Build", "status": "in_progress"},
+            {"step_id": "check", "description": "Check", "status": "blocked"},
+            {
+                "step_id": "ship",
+                "description": "Ship",
+                "depends_on": ["src", "build", "check"],
+            },
+        ],
+    )
+    turn = ProjectTurnResult(summary="progress", task_plan=plan)
+    save_project_run_checkpoint(
+        manager,
+        project,
+        checkpoint_id="cp-1",
+        payload=plan_checkpoint_payload(initial, turn),
+    )
+    yield manager, task.task_id
+    manager.close()
+
+
+def test_task_views_show_checkpoint_dependencies_without_mutation(project_task, capsys):
+    manager, task_id = project_task
+    before = manager.get_task(task_id), manager.get_latest_checkpoint(task_id)
+    runtime = SimpleNamespace(task_manager=manager, agent_id="agent", session_id="s1")
+    args = Namespace(
+        tasks_command="list", agent_id="agent", session="s1", task_id=task_id
+    )
+    assert run_tasks(args, runtime) == 0
+    listing = capsys.readouterr().out
+    args.tasks_command = "show"
+    assert run_tasks(args, runtime) == 0
+    detail = capsys.readouterr().out
+    work = _work_overview(runtime, runtime=runtime, now=datetime.now(timezone.utc))
+    for text in (
+        listing,
+        detail,
+        render_tasks_report(runtime),
+        render_tasks_report(runtime, task_id),
+        _render_work(work),
+    ):
+        assert "src: completed" in text
+        assert "docs: ready" in text
+        assert "build: running" in text
+        assert "check: waiting blocked_by=unknown" in text
+        assert "ship: waiting blocked_by=build,check" in text
+    assert before == (manager.get_task(task_id), manager.get_latest_checkpoint(task_id))
+
+
+def test_task_views_skip_unscoped_and_json_checkpoint_reads(
+    project_task, monkeypatch, capsys
+):
+    manager, task_id = project_task
+    runtime = SimpleNamespace(
+        task_manager=manager, agent_id="agent", session_id="other"
+    )
+    monkeypatch.setattr(manager, "get_latest_checkpoint", lambda _: pytest.fail("read"))
+    for action in ("list", "show"):
+        args = Namespace(tasks_command=action, agent_id="agent", task_id=task_id)
+        for session in ("", "other"):
+            args.session = session
+            assert run_tasks(args, runtime) == 0
+            assert "blocked_by=unknown" in capsys.readouterr().out
+        args.session = "s1"
+        args.json = True
+        assert run_tasks(args, runtime) == 0
+        assert "blocked_by" not in capsys.readouterr().out
+    assert "blocked_by=unknown" in render_tasks_report(runtime)
+    work = _work_overview(runtime, runtime=runtime, now=datetime.now(timezone.utc))
+    assert "blocked_by=unknown" in _render_work(work)
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "agent_id",
+        "session_id",
+        "project_run_id",
+        "autonomy_run_id",
+        "task_id",
+        "goal_id",
+    ],
+)
+def test_task_views_hide_mismatched_checkpoint(project_task, field, capsys):
+    manager, task_id = project_task
+    checkpoint_id, state = manager.get_latest_checkpoint(task_id)
+    run = state["project_run"]
+    if field == "agent_id":
+        run = run["execution_selectors"]
+    run[field] = "other"
+    manager.save_checkpoint(task_id, checkpoint_id, state)
+    runtime = SimpleNamespace(task_manager=manager, agent_id="agent", session_id="s1")
+    args = Namespace(tasks_command="list", agent_id="agent", session="s1")
+    assert run_tasks(args, runtime) == 0
+    for text in (capsys.readouterr().out, render_tasks_report(runtime, task_id)):
+        assert "blocked_by=unknown" in text
+        assert "step " not in text
+
+
+@pytest.mark.parametrize(
+    "restriction",
+    [{"detail_code": "waiting_for_checks"}, {"plan_revision_required": True}],
+)
+def test_task_views_do_not_advertise_restricted_work(project_task, restriction):
+    manager, task_id = project_task
+    checkpoint_id, state = manager.get_latest_checkpoint(task_id)
+    state["payload"].update(restriction)
+    manager.save_checkpoint(task_id, checkpoint_id, state)
+    runtime = SimpleNamespace(task_manager=manager, agent_id="agent", session_id="s1")
+    text = render_tasks_report(runtime, task_id)
+    assert "src: completed" in text
+    assert "docs: ready" not in text
+    assert "build: running" not in text
+
+
+def test_task_views_quote_ambiguous_step_ids(project_task):
+    manager, task_id = project_task
+    checkpoint_id, state = manager.get_latest_checkpoint(task_id)
+    steps = state["payload"]["task_plan"]["steps"]
+    steps[2]["step_id"] = "a,b\nstep c"
+    steps[3]["step_id"] = "unknown"
+    steps[-1]["depends_on"][1] = steps[2]["step_id"]
+    steps[-1]["depends_on"][2] = steps[3]["step_id"]
+    manager.save_checkpoint(task_id, checkpoint_id, state)
+    runtime = SimpleNamespace(task_manager=manager, agent_id="agent", session_id="s1")
+    text = render_tasks_report(runtime, task_id)
+    assert r'step "a,b\nstep c": running' in text
+    assert r'blocked_by="a,b\nstep c","unknown"' in text
+
+
+def test_task_views_report_pending_approval_without_predecessor(capsys):
+    ctl = InMemoryTaskCtl()
+    task = ctl.create_task(TaskCreateInput(task_id="t1", title="Draft"))
+    ctl.record_pending_action(
+        policy_request_id="decision",
+        cursor=ResumePointer(
+            task_id=task.task_id, plan_id="p", step_id="s", trace_id="t"
+        ),
+    )
+    args = Namespace(tasks_command="list", agent_id="agent", session="s1")
+    assert run_tasks(args, SimpleNamespace(task_ctl=ctl)) == 0
+    assert "blocked_by=unknown" in capsys.readouterr().out
+
+
+def test_failed_task_does_not_report_old_plan_as_running(project_task, capsys):
+    manager, task_id = project_task
+    manager.transition_task(task_id=task_id, to_state="failed")
+    args = Namespace(
+        tasks_command="show", agent_id="agent", session="s1", task_id=task_id
+    )
+    assert run_tasks(args, SimpleNamespace(task_manager=manager)) == 0
+    text = capsys.readouterr().out
+    assert "state=failed" in text
+    assert "src: completed" in text
+    assert "ship: waiting blocked_by=build,check" in text
+    assert "build: unknown" in text
+    assert "docs: unknown" in text
+
+
+@pytest.mark.parametrize("state, label", [("paused", "waiting"), ("failed", "failed")])
+def test_task_views_do_not_guess_predecessor(tmp_path, capsys, state, label):
+    manager = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    task = manager.create_task(
+        session_id="s1", mode_name="research", goal="After build", agent_id="agent"
+    )
+    manager.transition_task(task_id=task.task_id, to_state=state)
+    runtime = SimpleNamespace(task_manager=manager, agent_id="agent", session_id="s1")
+    for action in ("list", "show"):
+        args = Namespace(tasks_command=action, agent_id="agent", task_id=task.task_id)
+        assert run_tasks(args, runtime) == 0
+        output = capsys.readouterr().out
+        assert f"state={label}" in output
+        assert "blocked_by=unknown" in output
+    manager.close()
 
 
 def test_tasks_cli_shows_missing_task_as_failure(capsys) -> None:

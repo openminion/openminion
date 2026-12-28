@@ -319,7 +319,7 @@ def record_project_cycle_interruption(
                 "status": AutonomyRunStatus.BLOCKED,
                 "phase": AutonomyRunPhase.RECOVER,
                 "operator_summary": failure.message,
-                "next_action_hint": "Resume the project to retry the interrupted cycle.",
+                "next_action_hint": "Inspect the interrupted cycle and its effects before resuming.",
                 "last_error": failure,
                 "updated_at_ms": timestamp,
             }
@@ -345,13 +345,19 @@ def record_project_cycle_interruption_if_current(
         task_manager,
         task_id=checkpoint.project_run.task_id,
     )
-    if latest is None or latest.checkpoint_id != checkpoint.checkpoint_id:
+    if (
+        latest is None
+        or latest.checkpoint_id != checkpoint.checkpoint_id
+        or latest.project_run.autonomy_run_id != run.run_id
+        or latest.project_run.session_id != run.session_id
+    ):
         return
+    # A tool can persist a receipt without advancing the checkpoint ID.
     record_project_cycle_interruption(
         task_manager=task_manager,
         autonomy_store=autonomy_store,
         run=run,
-        checkpoint=checkpoint,
+        checkpoint=latest,
         claim=claim,
         error=error,
         triggering_cron_job_id=triggering_cron_job_id,

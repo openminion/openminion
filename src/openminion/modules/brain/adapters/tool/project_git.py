@@ -8,6 +8,7 @@ from typing import Any, cast
 from openminion.modules.brain.constants import BRAIN_ACTION_STATUS_SUCCESS
 from openminion.modules.task.project.checkpoints import load_latest_project_checkpoint
 from openminion.modules.task.project.effects import (
+    GitRemoteProjectAction,
     ProjectEffectRecord,
     ProjectEffectReplayDecision,
     ProjectEffectStatus,
@@ -41,40 +42,6 @@ from openminion.tools.git.runtime import (
 
 
 @dataclass(frozen=True)
-class GitRemoteProjectAction:
-    tool_name: str
-    repository: str
-    remote: str
-    source_ref: str
-    ref: str
-    expected_oid: str
-    previous_oid: str | None
-    expected_target_oid: str | None = None
-
-    @property
-    def scope(self) -> str:
-        fields = (
-            f"repository={self.repository};remote={self.remote};"
-            f"source_ref={self.source_ref};ref={self.ref};"
-            f"expected_oid={self.expected_oid}"
-        )
-        if self.expected_target_oid:
-            fields += f";expected_target_oid={self.expected_target_oid}"
-        return fields
-
-    @property
-    def precondition_refs(self) -> tuple[str, ...]:
-        refs = (
-            f"git:repository:{self.repository}",
-            f"git:local:{self.source_ref}@{self.expected_oid}",
-            f"git:remote:{self.remote}:{self.ref}@{self.previous_oid or 'absent'}",
-        )
-        if self.expected_target_oid:
-            return (*refs, f"git:target:{self.ref}@{self.expected_target_oid}")
-        return refs
-
-
-@dataclass(frozen=True)
 class GitRemoteProjectEffect:
     task_id: str
     project_run_id: str
@@ -101,11 +68,11 @@ def is_git_remote_project_action(tool_name: str, args: Mapping[str, Any]) -> boo
 
 
 def git_push_action_scope(args: Mapping[str, Any], ctx: Any) -> str:
-    return _git_push_action(args, ctx).scope
+    return cast(str, _git_push_action(args, ctx).scope)
 
 
 def git_tag_push_action_scope(args: Mapping[str, Any], ctx: Any) -> str:
-    return _git_tag_push_action(args, ctx).scope
+    return cast(str, _git_tag_push_action(args, ctx).scope)
 
 
 def _git_push_action(args: Mapping[str, Any], ctx: Any) -> GitRemoteProjectAction:
@@ -439,10 +406,7 @@ def _complete_git_project_effect(
     terminal = started.effect.model_copy(
         update={
             "status": ProjectEffectStatus.SUCCEEDED,
-            "result_ref": (
-                f"git:remote:{started.action.remote}:{started.action.ref}"
-                f"@{started.action.expected_oid}"
-            ),
+            "result_ref": started.action.result_ref,
             "non_reversible_reason": (
                 "OpenMinion does not automatically reverse published Git refs."
             ),
@@ -529,10 +493,7 @@ def _reuse_or_reconcile_git_effect(
             if action.expected_target_oid
             else None
         )
-        if observed_oid != action.expected_oid or (
-            action.expected_target_oid
-            and observed_target_oid != action.expected_target_oid
-        ):
+        if not action.matches_readback(observed_oid, observed_target_oid):
             raise ToolRuntimeError(
                 GIT_REMOTE_OUTCOME_UNCERTAIN,
                 "The prior Git remote update is still uncertain; it was not repeated.",
@@ -552,9 +513,7 @@ def _reuse_or_reconcile_git_effect(
         existing = existing.model_copy(
             update={
                 "status": ProjectEffectStatus.SUCCEEDED,
-                "result_ref": (
-                    f"git:remote:{action.remote}:{action.ref}@{action.expected_oid}"
-                ),
+                "result_ref": action.result_ref,
                 "verification_refs": (f"{action.tool_name}:readback",),
                 "non_reversible_reason": (
                     "OpenMinion does not automatically reverse published Git refs."

@@ -36,6 +36,7 @@ from openminion.modules.task.project.policy import (
     issue_project_permission_grant,
     load_project_policy_state,
 )
+from openminion.modules.task.project.reports import build_project_report_from_task
 from openminion.modules.tool.registry import ToolRegistry
 from openminion.tools.git import register
 
@@ -299,6 +300,23 @@ def test_project_push_denial_then_approved_receipt_and_telemetry(
         and effect.effect_id in checkpoint.project_run.effect_refs
     )
     assert telemetry.operations[-1]["extra"]["project_effect_id"] == effect.effect_id
+    receipts = checkpoint.payload["project_effect_receipts"]
+    receipt = receipts[effect_id]
+    for change in (
+        {"ref": "refs/heads/other"},
+        {"remote_oid": "0" * 40},
+        {"expected_oid": "0" * 40, "remote_oid": "0" * 40},
+        {"previous_remote_oid": "1" * 40},
+        {"source_ref": "refs/heads/other"},
+    ):
+        receipts[effect_id] = {**receipt, **change}
+        manager.save_checkpoint(
+            "task-1", checkpoint.checkpoint_id, checkpoint.model_dump(mode="json")
+        )
+        report = build_project_report_from_task(manager, task_id="task-1")
+        assert report.uncertain_effect_refs == (effect_id,), change
+        assert not report.completed_effect_refs
+        assert "do not repeat" in report.next_action
 
 
 @pytest.mark.skipif(_GIT is None, reason="git binary not on PATH")
@@ -446,6 +464,20 @@ def test_uncertain_project_push_reconciles_after_restart_without_repeat(
             assert before.status == ProjectEffectStatus.STARTED
             assert receipt is None
 
+        task = restarted.get_task("task-1")
+        policy = load_project_policy_state(restarted, task_id="task-1")
+        report = build_project_report_from_task(restarted, task_id="task-1")
+        assert restarted.get_task("task-1") == task
+        assert load_project_policy_state(restarted, task_id="task-1") == policy
+        assert load_latest_project_checkpoint(restarted, task_id="task-1") == checkpoint
+        if case == "receipt":
+            assert report.completed_effect_refs == (before.effect_id,)
+            assert not report.uncertain_effect_refs
+        else:
+            assert report.uncertain_effect_refs == (before.effect_id,)
+            assert not report.completed_effect_refs
+            assert "do not repeat" in report.next_action
+
         resumed_command = _command("git.push", args)
         resumed_command["idempotency_key"] = "git.push-after-restart"
         second = _adapter(workspace, restarted).execute(
@@ -520,6 +552,15 @@ def test_project_tag_publication_uses_its_own_grant_and_effect(
         effect_id=effect_id,
     )
     assert effect is not None and effect.capability_ref == "git.tag"
+    report = build_project_report_from_task(manager, task_id="task-1")
+    assert report.completed_effect_refs == (effect_id,)
+    checkpoint_id, state = manager.get_latest_checkpoint("task-1")
+    receipt = state["payload"]["project_effect_receipts"][effect_id]
+    receipt["remote_target_oid"] = "0" * 40
+    manager.save_checkpoint("task-1", checkpoint_id, state)
+    report = build_project_report_from_task(manager, task_id="task-1")
+    assert report.uncertain_effect_refs == (effect_id,)
+    assert not report.completed_effect_refs
 
 
 @pytest.mark.skipif(_GIT is None, reason="git binary not on PATH")
