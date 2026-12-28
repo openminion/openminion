@@ -264,6 +264,7 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
         assert answer.strip() == "CSMA_STORED"
         assert "UserMessageCandidateReport" in provider.kinds
         _observed_requests(teach_evidence, provider.bodies, targets)
+        teach = read_state(config_path, data_root, probe.session_id, targets)
         provider.phase, provider.tool_sent = "recall", False
         provider.bodies.clear()
         recall_probe = probe.for_session("csma-offline-recall")
@@ -292,7 +293,6 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
         assert len({row["canonical"]["llm_call_id"] for row in native}) == len(native)
         assert all("forbidden" not in row["target_matches"] for row in requests)
 
-        teach = read_state(config_path, data_root, probe.session_id, targets)
         (receipt,) = teach["capture"]
         assert receipt["disposition"] == "succeeded"
         (candidate,) = [c for c in teach["candidates"] if "old" in c["matches"]]
@@ -317,6 +317,7 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
             answer,
             requests,
             recall,
+            producer_states=[teach],
         )
 
         config.runtime.memory_enabled = False
