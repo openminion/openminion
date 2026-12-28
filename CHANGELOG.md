@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Replaying a completed project pull request, workflow dispatch or release
+  now checks the saved receipt without re-entering the write handler. An
+  uncertain pull-request creation stays pending until a unique match is found.
 - Reject blank manual evidence and reviewer guidance. Keep the latest execution
   status in inspection and exclude private artifact paths from debug exports.
 - Support separately approved draft pull requests with revision and content

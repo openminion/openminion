@@ -88,6 +88,21 @@ for real elapsed time.
 The interim certification check is support evidence only. It does not replace
 the real elapsed 8-hour research and 24-hour code-bearing certification pilots.
 
+## Repeating a GitHub action
+
+For project PR creation, update and merge, workflow dispatch and release
+creation, repeat the original action with the same inputs and key. OpenMinion
+checks current policy and the saved receipt. A completed replay returns the
+recorded result, not a fresh claim about GitHub. It does not spend another
+grant or send the write again.
+
+If a write may have reached GitHub, a repeat can reconcile an exact match.
+An empty, ambiguous or incomplete lookup is not proof that the write failed.
+Keep the checkpoint and inspect the repository and run history before taking
+further action. Do the same for missing or conflicting receipts. Do not clear
+history or change the open-PR key to bypass the check: a new key names a
+different action. A known refusal still requires current authorization to retry.
+
 ## Claim Boundary
 
 The project-worker path is suitable for alpha testing and contributor

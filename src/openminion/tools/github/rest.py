@@ -19,7 +19,7 @@ from .constants import (
     GITHUB_CHECK_RUNS_PER_PAGE,
 )
 from .policy import (
-    ensure_base_branch_allowed,
+    allowed_open_pr,
     ensure_branch_allowed,
     ensure_force_push_allowed,
     ensure_merge_allowed,
@@ -336,7 +336,8 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
         }
 
     def open_pr(self, *, args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
-        owner, repo, head, base = self._open_pr_target(args, ctx)
+        owner, repo, head, base = allowed_open_pr(args, ctx)
+        draft = bool(args.get("draft"))
 
         reconciled = getattr(ctx, "github_open_pr_reconciled_result", None)
         if isinstance(reconciled, Mapping):
@@ -351,24 +352,34 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
                 "body": str(args.get("body") or ""),
                 "head": head,
                 "base": base,
-                **({"draft": True} if args.get("draft") else {}),
+                **({"draft": True} if draft else {}),
             },
         )
         if not isinstance(row, Mapping):
             raise _protocol_error("github.open_pr expected an object response")
-        return open_pr_result(
+        head_sha = str(getattr(ctx, "github_open_pr_head_sha", "") or "")
+        if (head_sha or draft) and not _matches_open_pr(
+            row, head, base, head_sha or None
+        ):
+            if draft:
+                raise _protocol_error("Unexpected draft pull request.")
+            raise _protocol_error("github.open_pr returned different branches or SHA")
+        result = open_pr_result(
             row,
-            draft=bool(args.get("draft")),
+            draft=draft,
             owner=owner,
             repo=repo,
             head=head,
             base=base,
-            head_sha=str(getattr(ctx, "github_open_pr_head_sha", "") or ""),
+            head_sha=head_sha,
             provider_id=self.provider_id,
         )
+        if result is None:
+            raise _protocol_error("github.open_pr expected a positive PR number")
+        return result
 
     def resolve_open_pr_head_sha(self, *, args: Mapping[str, Any], ctx: Any) -> str:
-        owner, repo, head, _ = self._open_pr_target(args, ctx)
+        owner, repo, head, _ = allowed_open_pr(args, ctx)
         return self._resolve_branch_head_sha(
             ctx=ctx,
             owner=owner,
@@ -383,7 +394,8 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
         ctx: Any,
         head_sha: str,
     ) -> dict[str, Any] | None:
-        owner, repo, head, base = self._open_pr_target(args, ctx)
+        owner, repo, head, base = allowed_open_pr(args, ctx)
+        per_page = 100
         rows = self._request_json(
             ctx=ctx,
             path=f"/repos/{owner}/{repo}/pulls",
@@ -391,36 +403,35 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
                 "state": "all",
                 "head": f"{owner}:{head}",
                 "base": base,
-                "per_page": "100",
+                "per_page": str(per_page),
             },
         )
         if not isinstance(rows, list):
             raise _protocol_error("github.open_pr readback expected a list response")
+        if len(rows) >= per_page:
+            return None
+        match = None
         for row in rows:
             if not isinstance(row, Mapping):
                 raise _protocol_error(
                     "github.open_pr readback expected object responses"
                 )
-            row_head = row.get("head")
-            row_base = row.get("base")
-            if not isinstance(row_head, Mapping) or not isinstance(row_base, Mapping):
-                raise _protocol_error("github.open_pr readback omitted branch facts")
-            if (
-                str(row_head.get("ref") or "") == head
-                and str(row_head.get("sha") or "") == head_sha
-                and str(row_base.get("ref") or "") == base
-            ):
-                return open_pr_result(
-                    row,
-                    draft=bool(args.get("draft")),
-                    owner=owner,
-                    repo=repo,
-                    head=head,
-                    base=base,
-                    head_sha=head_sha,
-                    provider_id=self.provider_id,
-                )
-        return None
+            if _matches_open_pr(row, head, base, head_sha):
+                if match is not None:
+                    return None
+                match = row
+        if match is None:
+            return None
+        return open_pr_result(
+            match,
+            draft=bool(args.get("draft")),
+            owner=owner,
+            repo=repo,
+            head=head,
+            base=base,
+            head_sha=head_sha,
+            provider_id=self.provider_id,
+        )
 
     def read_update_pr(self, *, args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
         owner, repo = _owner_repo(args)
@@ -568,10 +579,6 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
                     "provider_message": str(row.get("message") or "")[:200],
                 },
             )
-        if not str(row.get("sha") or ""):
-            raise _protocol_error(
-                "github.merge_pr response omitted the merge commit SHA"
-            )
         return merge_pr_result(
             row,
             owner=owner,
@@ -581,17 +588,6 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
             merge_method=merge_method,
             provider_id=self.provider_id,
         )
-
-    @staticmethod
-    def _open_pr_target(args: Mapping[str, Any], ctx: Any) -> tuple[str, str, str, str]:
-        owner, repo = _owner_repo(args)
-        head = str(args.get("head") or "").strip()
-        base = str(args.get("base") or "").strip()
-        policy = profile_config_from_context(ctx)
-        ensure_repository_allowed(owner=owner, repo=repo, config=policy)
-        ensure_branch_allowed(branch=head, base_branch=base, config=policy)
-        ensure_base_branch_allowed(base_branch=base, config=policy)
-        return owner, repo, head, base
 
     def post_pr_review(self, *, args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
         owner, repo = _owner_repo(args)
@@ -801,7 +797,11 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
             with urlopen(request, timeout=timeout) as response:  # noqa: S310
                 raw = response.read()
         except HTTPError as exc:
-            body_excerpt = _read_http_error_body(exc)
+            body_excerpt = (
+                ""
+                if getattr(ctx, "project_task_id", "")
+                else _read_http_error_body(exc)
+            )
             if exc.code in {401, 403}:
                 raise auth_invalid_error(
                     status_code=exc.code,
@@ -822,7 +822,9 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
                 "GitHub REST API request failed.",
                 {
                     "reason_code": "github_api_unreachable",
-                    "detail": str(exc.reason),
+                    "detail": ""
+                    if getattr(ctx, "project_task_id", "")
+                    else str(exc.reason),
                 },
             ) from exc
         return bytes(raw).decode("utf-8", errors="replace")
@@ -834,6 +836,19 @@ def _owner_repo(args: Mapping[str, Any]) -> tuple[str, str]:
 
 def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
+
+
+def _matches_open_pr(
+    row: Mapping[str, Any], head: str, base: str, head_sha: str | None
+) -> bool:
+    row_head = _mapping(row.get("head"))
+    row_base = _mapping(row.get("base"))
+    if head_sha is None:
+        return row_head.get("ref") == head and row_base.get("ref") == base
+    facts = (row_head.get("ref"), row_base.get("ref"), row_head.get("sha"))
+    if not all(isinstance(value, str) and value.strip() for value in facts):
+        raise _protocol_error("github.open_pr response omitted branch facts")
+    return facts == (head, base, head_sha)
 
 
 def _normalize_combined_status(raw: Mapping[str, Any]) -> str:

@@ -6,16 +6,12 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, cast
+from typing import Any
 
 from openminion.modules.brain.constants import BRAIN_ACTION_STATUS_SUCCESS
 from openminion.modules.task.project.effects import (
     ProjectEffectRecord,
-    ProjectEffectReplayDecision,
     ProjectEffectStatus,
-    evaluate_project_effect_replay,
-    load_project_effect_receipt,
-    load_project_effect_record,
     save_project_effect_record,
 )
 from openminion.modules.task.project.models import ProjectCheckpoint
@@ -28,6 +24,7 @@ from openminion.modules.tool.diagnostics.events import (
 )
 from openminion.modules.tool import RuntimeContext, ToolSpec
 from openminion.modules.tool.errors import ToolRuntimeError
+from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
 from openminion.tools.github.interfaces import TOOL_GITHUB_UPDATE_PR
 from openminion.tools.github.plugin import read_update_pr
 
@@ -36,6 +33,10 @@ from .project_github import (
     _raise_github_policy_denial,
     _require_project_checkpoint,
     _with_project_facts,
+    completed_github_receipt,
+    github_receipt_mismatch,
+    github_replay_effect,
+    github_replay_result,
 )
 from .results import run_tool_spec
 
@@ -140,34 +141,19 @@ def _begin_github_update_pr_project_effect(
     )
     data = _update_pr_data(preflight)
     head_sha = str(data.get("head_sha") or "")
-    existing = load_project_effect_record(
-        task_manager,
+    existing = github_replay_effect(
+        checkpoint,
         task_id=task_id,
         effect_id=effect_id,
-    )
-    replay = evaluate_project_effect_replay(
-        existing,
+        actor_ref=actor_ref,
+        tool_name=TOOL_GITHUB_UPDATE_PR,
         idempotency_key=action_key,
         precondition_refs=preconditions,
     )
-    if replay.decision == ProjectEffectReplayDecision.BLOCK_STALE_PRECONDITION:
-        raise ToolRuntimeError(
-            "INVALID_REQUEST",
-            "The pull-request state changed since this action was recorded.",
-            {
-                "reason_code": replay.reason,
-                "project_task_id": task_id,
-                "project_effect_id": effect_id,
-                "repository_action_scope": scope,
-            },
-        )
-    reconciled = existing is not None and replay.decision in {
-        ProjectEffectReplayDecision.REUSE_EXISTING,
-        ProjectEffectReplayDecision.BLOCK_DUPLICATE,
-    }
-    if reconciled:
+    if existing is not None:
         effect = _resume_github_update_pr_project_effect(
             task_manager,
+            checkpoint=checkpoint,
             existing=existing,
             args=args,
             preflight=preflight,
@@ -194,7 +180,7 @@ def _begin_github_update_pr_project_effect(
         scope=scope,
         head_sha=head_sha,
         number=number,
-        reconciled=reconciled,
+        reconciled=existing is not None,
     )
     emit_tool_invoke_operation_for_context(
         ctx=ctx,
@@ -232,6 +218,14 @@ def execute_github_update_pr_project_effect(
         args=args,
         ctx=ctx,
     )
+    if started.effect.status == ProjectEffectStatus.SUCCEEDED:
+        return github_replay_result(
+            ctx.github_update_pr_reconciled_result,
+            facts=started.facts(),
+            ctx=ctx,
+            start_time=start_time,
+            background_write_authorized=background_write_authorized,
+        )
     try:
         result = run_tool_spec(
             spec=spec,
@@ -372,6 +366,7 @@ def _authorize_github_update_pr_project_effect(
 def _resume_github_update_pr_project_effect(
     task_manager: Any,
     *,
+    checkpoint: ProjectCheckpoint,
     existing: ProjectEffectRecord,
     args: Mapping[str, Any],
     preflight: Mapping[str, Any],
@@ -379,11 +374,6 @@ def _resume_github_update_pr_project_effect(
     ctx: Any,
 ) -> ProjectEffectRecord:
     data = _update_pr_data(preflight)
-    receipt = load_project_effect_receipt(
-        task_manager,
-        task_id=existing.task_id,
-        effect_id=existing.effect_id,
-    )
     if existing.status == ProjectEffectStatus.STARTED:
         applied = all(
             args.get(field) is None or str(data.get(field) or "") == args.get(field)
@@ -408,16 +398,13 @@ def _resume_github_update_pr_project_effect(
         )
         existing = _succeeded_update_effect(existing, receipt, readback=True)
         save_project_effect_record(task_manager, existing, receipt=receipt)
-    if receipt is None:
-        raise ToolRuntimeError(
-            "INTERNAL_ERROR",
-            "The completed project effect has no pull-request receipt.",
-            {
-                "reason_code": "project_effect_receipt_missing",
-                "project_task_id": existing.task_id,
-                "project_effect_id": existing.effect_id,
-            },
+    else:
+        receipt = completed_github_receipt(checkpoint, existing)
+        _validate_update_pr_receipt(
+            receipt, args=args, head_sha=data["head_sha"], replay=True
         )
+        if existing.result_ref != _update_pr_result_ref(receipt):
+            raise github_receipt_mismatch()
     ctx.github_update_pr_reconciled_result = _update_pr_result_from_receipt(receipt)
     return existing
 
@@ -488,6 +475,10 @@ def _update_pr_failure_is_uncertain(error: BaseException) -> bool:
     )
 
 
+def _update_pr_result_ref(receipt: Mapping[str, Any]) -> str:
+    return f"github:pull:{receipt['owner']}/{receipt['repo']}#{receipt['number']}"
+
+
 def _succeeded_update_effect(
     effect: ProjectEffectRecord,
     receipt: Mapping[str, Any],
@@ -497,9 +488,7 @@ def _succeeded_update_effect(
     return effect.model_copy(
         update={
             "status": ProjectEffectStatus.SUCCEEDED,
-            "result_ref": (
-                f"github:pull:{receipt['owner']}/{receipt['repo']}#{receipt['number']}"
-            ),
+            "result_ref": _update_pr_result_ref(receipt),
             "verification_refs": (
                 ("github.update_pr:readback",) if readback else effect.verification_refs
             ),
@@ -510,6 +499,17 @@ def _succeeded_update_effect(
     )
 
 
+_UPDATE_PR_STRING_FIELDS = (
+    "owner",
+    "repo",
+    "html_url",
+    "title",
+    "body",
+    "state",
+    "head_sha",
+)
+
+
 def _update_pr_receipt(
     result: Mapping[str, Any],
     *,
@@ -517,47 +517,58 @@ def _update_pr_receipt(
     head_sha: str,
 ) -> dict[str, Any]:
     raw_data = result.get("data")
-    raw_source = result.get("source")
-    string_fields = (
-        "owner",
-        "repo",
-        "html_url",
-        "title",
-        "body",
-        "state",
-        "head_sha",
-    )
-    valid_shape = (
-        result.get("ok") is True
-        and isinstance(raw_data, Mapping)
-        and isinstance(raw_source, Mapping)
-        and all(isinstance(raw_data.get(field), str) for field in string_fields)
-        and isinstance(raw_data.get("number"), int)
-        and not isinstance(raw_data.get("number"), bool)
-        and isinstance(raw_source.get("provider_id"), str)
-    )
-    if not valid_shape:
+    data = raw_data if isinstance(raw_data, Mapping) else {}
+    source = result.get("source")
+    receipt = {
+        **{field: data.get(field) for field in _UPDATE_PR_STRING_FIELDS},
+        "number": data.get("number"),
+        "provider_id": (
+            source.get("provider_id") if isinstance(source, Mapping) else None
+        ),
+    }
+    if result.get("ok") is not True or not isinstance(receipt["provider_id"], str):
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub update returned an invalid pull-request result.",
             {"reason_code": "github_update_pr_result_invalid"},
         )
-    data = cast(Mapping[str, Any], raw_data)
-    source = cast(Mapping[str, Any], raw_source)
+    _validate_update_pr_receipt(receipt, args=args, head_sha=head_sha)
+    return receipt
+
+
+def _validate_update_pr_receipt(
+    receipt: Mapping[str, Any],
+    *,
+    args: Mapping[str, Any],
+    head_sha: str,
+    replay: bool = False,
+) -> None:
+    number = receipt.get("number")
+    if type(number) is not int or not all(
+        isinstance(receipt.get(field), str) for field in _UPDATE_PR_STRING_FIELDS
+    ):
+        if replay:
+            raise github_receipt_mismatch()
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub update returned an invalid pull-request result.",
+            {"reason_code": "github_update_pr_result_invalid"},
+        )
     expected_update_matches = all(
-        args.get(field) is None or data[field] == args[field]
+        args.get(field) is None or receipt[field] == args[field]
         for field in ("title", "body")
     )
     if (
         not all(
-            data[field] for field in ("owner", "repo", "html_url", "title", "head_sha")
+            receipt[field]
+            for field in ("owner", "repo", "html_url", "title", "head_sha")
         )
-        or not source["provider_id"]
-        or data["owner"] != args.get("owner")
-        or data["repo"] != args.get("repo")
-        or data["number"] != args.get("number")
-        or data["state"] != "open"
-        or data["head_sha"] != head_sha
+        or (not replay and receipt["provider_id"] != DEFAULT_GITHUB_PROVIDER_ID)
+        or receipt["owner"] != args.get("owner")
+        or receipt["repo"] != args.get("repo")
+        or number != args.get("number")
+        or receipt["state"] != "open"
+        or receipt["head_sha"] != head_sha
         or not expected_update_matches
     ):
         raise ToolRuntimeError(
@@ -565,34 +576,17 @@ def _update_pr_receipt(
             "GitHub update returned a mismatched pull-request result.",
             {"reason_code": "github_update_pr_result_mismatch"},
         )
-    return {
-        "owner": data["owner"],
-        "repo": data["repo"],
-        "number": data["number"],
-        "html_url": data["html_url"],
-        "title": data["title"],
-        "body": data["body"],
-        "state": data["state"],
-        "head_sha": data["head_sha"],
-        "provider_id": source["provider_id"],
-    }
 
 
 def _update_pr_result_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "data": {
-            "owner": str(receipt.get("owner") or ""),
-            "repo": str(receipt.get("repo") or ""),
-            "number": int(receipt.get("number") or 0),
-            "html_url": str(receipt.get("html_url") or ""),
-            "title": str(receipt.get("title") or ""),
-            "body": str(receipt.get("body") or ""),
-            "state": str(receipt.get("state") or ""),
-            "head_sha": str(receipt.get("head_sha") or ""),
+            **{field: receipt[field] for field in _UPDATE_PR_STRING_FIELDS},
+            "number": receipt["number"],
             "reconciled": True,
         },
-        "source": {"provider_id": str(receipt.get("provider_id") or "")},
+        "source": {"provider_id": receipt["provider_id"]},
     }
 
 
