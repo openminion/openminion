@@ -8,8 +8,8 @@ This file tracks package-facing release notes for `openminion`.
 ## Unreleased
 
 - Show unfinished prerequisites for project steps in session-scoped task
-  views. Project reports distinguish completed effects from uncertain writes
-  that need inspection before continuing. Interrupted cycles retain effects
+  views. Project reports distinguish confirmed Git pushes and tags from
+  uncertain writes. Interrupted cycles retain effects
   recorded before the interruption, even when the checkpoint ID is unchanged.
 - Connect session timeline entries to recorded decisions, approvals and
   provider attempts by ID. Hide policy prompt bodies and distinguish reported

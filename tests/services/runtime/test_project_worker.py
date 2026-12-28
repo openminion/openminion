@@ -1167,9 +1167,12 @@ def test_project_worker_reconciles_interruption_checkpoint_before_run_save(
     assert manager.get_task("task-1").state == TaskLifecycleState.PAUSED
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize(
+    ("interrupted", "receipt_number"),
+    [(False, 17), (True, 17), (True, 18)],
+)
 def test_project_cycle_preserves_effect_state_across_restart(
-    tmp_path, interrupted
+    tmp_path, interrupted, receipt_number
 ) -> None:
     store, manager, run = _project(tmp_path)
     effect = ProjectEffectRecord(
@@ -1186,7 +1189,7 @@ def test_project_cycle_preserves_effect_state_across_restart(
     receipt = {
         "owner": "openminion",
         "repo": "example",
-        "number": 17,
+        "number": receipt_number,
         "head_sha": "abc1234",
     }
 
@@ -1220,6 +1223,9 @@ def test_project_cycle_preserves_effect_state_across_restart(
         key = {"task_id": effect.task_id, "effect_id": effect.effect_id}
         assert load_project_effect_record(restarted, **key) == effect
         assert load_project_effect_receipt(restarted, **key) == receipt
+        report = build_project_report_from_task(restarted, task_id=effect.task_id)
+        assert not report.completed_effect_refs
+        assert report.uncertain_effect_refs == (effect.effect_id,)
 
 
 def test_project_checks_wait_fail_repair_and_pass_across_restart(tmp_path) -> None:

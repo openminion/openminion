@@ -108,10 +108,10 @@ ordinary chat replies do not approve it. The proposal retains the current
 permission profile and must have a usable verifier before work starts.
 
 Use `/project status [RUN_ID]` or `/project show RUN_ID` to inspect a project.
-The report separates completed effects with receipts from uncertain effects.
-If a push is uncertain, check the destination ref before taking further action.
-Do not repeat the push based on a missing receipt. Reading status does not
-resume work or use an approval.
+The report confirms Git pushes and tags only when the recorded action matches
+its readback. It lists other reported writes as uncertain, even with a receipt.
+Check the destination before repeating any uncertain write.
+Reading status does not resume work or use an approval.
 
 Use `/project pause RUN_ID`, then `/project redirect RUN_ID --direction TEXT`,
 to change the next cycle's direction. Redirect requires a paused project and

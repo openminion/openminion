@@ -229,11 +229,11 @@ class GitRemoteProjectAction:
 def checkpoint_effect_confirmed(
     checkpoint: ProjectCheckpoint, effect: ProjectEffectRecord
 ) -> bool:
+    if effect.capability_ref not in (MODEL_GIT_PUSH, MODEL_GIT_TAG):
+        return False
     receipt = checkpoint_effect_receipt(checkpoint, effect.effect_id)
     if not receipt:
         return False
-    if effect.capability_ref not in (MODEL_GIT_PUSH, MODEL_GIT_TAG):
-        return True
     try:
         action = GitRemoteProjectAction(
             tool_name=receipt["tool_name"],
