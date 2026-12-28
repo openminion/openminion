@@ -14,6 +14,7 @@ from openminion.base.redaction import redact_sensitive_text
 from openminion.modules.task.autonomy import (
     AutonomyProofPacket,
     AutonomyRun,
+    AutonomyRunStatus,
     AutonomyRunStore,
     TestEvidence,
     TestEvidenceStatus,
@@ -23,7 +24,12 @@ from openminion.modules.task.autonomy import (
     now_ms,
 )
 
-from .models import ProjectCheckpoint, ProjectRun, SecurityRepairContext
+from .models import (
+    ProjectCheckpoint,
+    ProjectRun,
+    ProjectVerificationState,
+    SecurityRepairContext,
+)
 
 if TYPE_CHECKING:
     from .turn import ProjectTurnResult
@@ -296,6 +302,46 @@ def evaluate_project_turn_verification(
             ),
         ),
     )
+
+
+def project_verification_refs(
+    cycle_id: str, checks: tuple[TestEvidence, ...]
+) -> tuple[str, ...]:
+    return tuple(
+        f"verification:{cycle_id}:{index}:{item.status.value}"
+        for index, item in enumerate(checks, start=1)
+    )
+
+
+def verified_project_checks(
+    checkpoint: ProjectCheckpoint, *, revision: str
+) -> tuple[str, ...]:
+    from .turn import approved_project_objective
+
+    run = checkpoint.project_run
+    commands = run.execution_selectors.verification_commands
+    checks = tuple(
+        TestEvidence.model_validate(item)
+        for item in cast(list[object], checkpoint.payload.get("verification", ()))
+    )
+    if (
+        run.status != AutonomyRunStatus.COMPLETED
+        or run.verification_state != ProjectVerificationState.VERIFIED
+        or approved_project_objective(checkpoint).get("verification") != list(commands)
+        or len(checks) != len(commands)
+    ):
+        return ()
+    for check, command in zip(checks, commands, strict=True):
+        if (
+            check.status != TestEvidenceStatus.PASSED
+            or check.exit_code != 0
+            or run.workspace_ref
+            != f"local:{check.cwd_ref}#commit={revision};dirty=clean"
+            or check.command != tuple(shlex.split(command))
+        ):
+            return ()
+    refs = project_verification_refs(checkpoint.checkpoint_id, checks)
+    return refs if set(refs).issubset(run.verifier_refs) else ()
 
 
 def build_project_terminal_proof(

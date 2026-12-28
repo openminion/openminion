@@ -28,7 +28,11 @@ from openminion.modules.task.plan import (
     TaskPlanStepCompleted,
     TaskPlanTerminalSignal,
 )
-from openminion.modules.tool.contracts.model_ids import MODEL_GIT_STATUS
+from openminion.modules.tool.contracts.model_ids import (
+    MODEL_GIT_STATUS,
+    MODEL_SECURITY_REVIEW_REPORT,
+)
+from openminion.modules.tool.diagnostics.events import security_receipt_fields
 
 from .progress import AutonomyLoopConditionKind
 from .models import ProjectCheckpoint, ProjectCycleDecision, SecurityRepairContext
@@ -80,6 +84,7 @@ class ProjectTurnResult:
     task_plan_abandoned: TaskPlanTerminalSignal | None = None
     task_plan_completed: TaskPlanTerminalSignal | None = None
     error: ErrorInfo | None = None
+    security_reviews: tuple[tuple[str, str], ...] = ()
 
 
 def _project_verification_guidance(
@@ -180,7 +185,7 @@ def project_cycle_prompt(
     ]
     lines.extend(_repository_status_guidance(run))
     active_plan = checkpoint_payload.get("task_plan")
-    objective = _approved_project_objective(checkpoint)
+    objective = approved_project_objective(checkpoint)
     lines.extend(_approved_source_request_guidance(objective))
     lines.extend(_approved_objective_guidance(objective))
     lines.extend(_security_repair_guidance(checkpoint))
@@ -323,7 +328,7 @@ def _approved_objective_guidance(objective: Mapping[str, object]) -> list[str]:
     ]
 
 
-def _approved_project_objective(
+def approved_project_objective(
     checkpoint: ProjectCheckpoint,
 ) -> Mapping[str, object]:
     lifecycle = cast(
@@ -403,6 +408,11 @@ def project_cycle_checkpoint_payload(
         "summary": turn.summary,
         "gateway_run_id": turn.gateway_run_id,
         "verification": verification_payload,
+        **(
+            {"security_reviews": dict(turn.security_reviews)}
+            if turn.security_reviews
+            else {}
+        ),
         "verification_history": verification_history,
         "plan_revision_required": revision_required,
         "verification_closure": dict(verification_closure),
@@ -608,10 +618,18 @@ def project_turn_result_from_response(
     )
     tool_results = _project_tool_results(metadata)
     collected_artifacts = list(project_metadata_refs(metadata, "artifact_refs"))
+    security_reviews = []
     for item in tool_results:
         data = item.get("data")
         if item.get("ok") and isinstance(data, Mapping):
             collected_artifacts.extend(project_metadata_refs(data, "artifact_refs"))
+            if item.get("tool_name") == MODEL_SECURITY_REVIEW_REPORT:
+                receipt = security_receipt_fields(MODEL_SECURITY_REVIEW_REPORT, data)
+                if receipt.get("artifact_count") == 1 and (
+                    source := receipt.get("source_report_ref")
+                ):
+                    security_reviews.append((receipt["artifact_refs"][0], source))
+                    collected_artifacts.append(source)
     artifact_refs = tuple(dict.fromkeys(collected_artifacts))
     evidence_refs = project_metadata_refs(metadata, "evidence_refs")
     evidence_kinds = project_metadata_refs(metadata, "evidence_kinds")
@@ -631,6 +649,7 @@ def project_turn_result_from_response(
         ),
         evidence_refs=tuple(dict.fromkeys((*evidence_refs, *artifact_refs))),
         artifact_refs=artifact_refs,
+        security_reviews=tuple(security_reviews),
         evidence_kinds=tuple(
             dict.fromkeys(
                 (
