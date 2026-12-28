@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Recheck pending SQLite session migrations after acquiring the existing write
+  transaction, so another store's committed migration is not applied twice.
+  Preserve per-migration rollback and current-database behavior; broader concurrent
+  startup remains separate. Credit to @aimanmalib. Refs #1323, #1223, #1271.
+
 - Project repairs preserve unaffected work but require fresh completion of
   reopened steps in dependency order. Linked goals wait for verified results.
 - Stopped or superseded parent runs cannot apply child changes. Previously

@@ -539,16 +539,17 @@ class SQLiteSessionStore(SessionStore):
                 )
                 """
             )
-            applied = {
-                int(row["version"])
-                for row in self._record_store.query_dicts(
-                    "SELECT version FROM migrations"
-                )
-            }
+            rows = self._record_store.query_dicts("SELECT version FROM migrations")
+            applied = {int(row["version"]) for row in rows}
             for migration in MIGRATIONS:
                 if migration.version in applied:
                     continue
                 with self._record_store.transaction():
+                    if self._record_store.query_dicts(
+                        "SELECT 1 FROM migrations WHERE version = ?",
+                        (migration.version,),
+                    ):
+                        continue  # Applied by another store while this one waited.
                     for statement in migration.statements:
                         self._record_store.execute_count(statement)
                     self._record_store.execute_count(
