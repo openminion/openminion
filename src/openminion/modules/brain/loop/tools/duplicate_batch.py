@@ -154,11 +154,16 @@ def _record_duplicate_batch_execution_facts(
             str(getattr(tool_call, "name", "") or "unknown").strip()
         )
         status = str(getattr(action_result, "status", "") or "").strip().lower()
-        all_retryable_reads = all_retryable_reads and _retryable_read_result(
-            tool_call=tool_call,
-            action_result=action_result,
-            command_outcome=command_outcome,
-        )
+        if not (
+            action_result.error is not None
+            and action_result.error.code == "DEPENDENCY_FAILED"
+            and command_outcome.dispatch_skipped
+        ):
+            all_retryable_reads = all_retryable_reads and _retryable_read_result(
+                tool_call=tool_call,
+                action_result=action_result,
+                command_outcome=command_outcome,
+            )
         if status != "success":
             all_success = False
             has_non_success = True

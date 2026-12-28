@@ -99,10 +99,10 @@ def test_live_focus_transcript_stays_top_down_during_minimax_turn(
             raise AssertionError("MiniMax turn did not complete")
 
 
-def _observed_call_count(token_report: str) -> int:
-    match = re.search(r"Calls: (\d+) metered · (\d+) unmetered", token_report)
+def _observed_event_count(token_report: str) -> int:
+    match = re.search(r"Model events: (\d+) metered · (\d+) unmetered", token_report)
     if match is None:
-        match = re.search(r"Calls: (\d+) observed", token_report)
+        match = re.search(r"Model events: (\d+) observed", token_report)
         assert match is not None, token_report
         return int(match.group(1))
     return int(match.group(1)) + int(match.group(2))
@@ -228,9 +228,9 @@ def test_live_focus_basic_turn(
         tokens = visible_text(
             focus_probe.run_slash(session, "/tokens", marker="Token usage")
         )
-        assert "No model calls in this session yet." not in tokens
+        assert "No recorded model events in this session yet." not in tokens
         assert "Tokens:" in tokens
-        calls_before_help = _observed_call_count(tokens)
+        events_before_help = _observed_event_count(tokens)
 
         token_help = visible_text(
             focus_probe.run_slash(session, "/help tokens", marker="/tokens —")
@@ -239,7 +239,7 @@ def test_live_focus_basic_turn(
         tokens_after_help = visible_text(
             focus_probe.run_slash(session, "/tokens", marker="Token usage")
         )
-        assert _observed_call_count(tokens_after_help) == calls_before_help
+        assert _observed_event_count(tokens_after_help) == events_before_help
 
         history = visible_text(
             focus_probe.run_slash(
@@ -248,7 +248,7 @@ def test_live_focus_basic_turn(
                 marker="Token history",
             )
         )
-        assert "sessions with model calls" in history
+        assert "sessions with model events" in history
 
         trace_listing = visible_text(
             focus_probe.run_slash(session, "/trace list", marker="trace files:")

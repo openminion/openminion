@@ -74,6 +74,7 @@ class ProjectTurnResult:
     task_plan: TaskPlan | None = None
     task_plan_revision: TaskPlanRevision | None = None
     task_plan_revisions: tuple[TaskPlanRevision, ...] = ()
+    task_plan_steps_completed: tuple[TaskPlanStepCompleted, ...] = ()
     task_plan_step_completed: TaskPlanStepCompleted | None = None
     task_plan_step_blocked: TaskPlanStepBlocked | None = None
     task_plan_abandoned: TaskPlanTerminalSignal | None = None
@@ -618,7 +619,9 @@ def project_turn_result_from_response(
         item.get("tool_name") == MODEL_GIT_STATUS and bool(item.get("ok"))
         for item in tool_results
     )
-    task_plan_revisions = _project_checkpoint_revisions(metadata)
+    task_plan_revisions = _project_metadata_models(
+        metadata, "task_plan.revisions", TaskPlanRevision
+    )
     return ProjectTurnResult(
         summary=summary,
         gateway_run_id=str(metadata.get("run_id") or "").strip(),
@@ -645,6 +648,9 @@ def project_turn_result_from_response(
             else _project_checkpoint_revision(metadata)
         ),
         task_plan_revisions=task_plan_revisions,
+        task_plan_steps_completed=_project_metadata_models(
+            metadata, "task_plan.steps_completed", TaskPlanStepCompleted
+        ),
         task_plan_step_completed=_project_metadata_model(
             metadata,
             "task_plan.step_completed",
@@ -694,18 +700,18 @@ def _project_checkpoint_revision(
     )
 
 
-def _project_checkpoint_revisions(
+def _project_metadata_models(
     metadata: Mapping[str, object],
-) -> tuple[TaskPlanRevision, ...]:
-    value = metadata.get("task_plan.revisions")
+    key: str,
+    model_type: type[_ProjectMetadataModel],
+) -> tuple[_ProjectMetadataModel, ...]:
+    value = metadata.get(key)
     if isinstance(value, str):
         value = json.loads(value)
     if not isinstance(value, list):
         return ()
     return tuple(
-        TaskPlanRevision.model_validate(item)
-        for item in value
-        if isinstance(item, Mapping)
+        model_type.model_validate(item) for item in value if isinstance(item, Mapping)
     )
 
 

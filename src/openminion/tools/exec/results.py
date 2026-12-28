@@ -1,3 +1,5 @@
+"""Render exec outcomes, output previews and artifact references."""
+
 import hashlib
 import json
 import time
@@ -31,7 +33,7 @@ from .constants import (
     EXEC_STATUS_TIMEOUT,
 )
 from .command_parser import CommandParseError, parse_command
-from .process import resolve_shell_family
+from .process import ShellFamily, resolve_shell_family
 from .schemas import (
     ExecErrorModel,
     ExecMetricsModel,
@@ -133,8 +135,11 @@ def _build_error(
 
 
 def _toolchain_discovery_failure_details(command: str) -> Dict[str, str]:
+    shell_family = resolve_shell_family()
+    if shell_family != ShellFamily.POSIX:
+        return {}
     try:
-        parsed = parse_command(command, shell_family=resolve_shell_family())
+        parsed = parse_command(command, shell_family=shell_family)
     except CommandParseError:
         return {}
     if len(parsed.segments) != 1:

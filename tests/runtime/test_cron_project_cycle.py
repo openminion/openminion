@@ -262,6 +262,7 @@ def _seed_project(
         )
     runtime_manager = _RuntimeManager()
     runtime = SimpleNamespace(
+        storage_path=data / "state.db",
         config=SimpleNamespace(
             runtime=SimpleNamespace(env=env),
             agents={"agent-main": SimpleNamespace(name="agent-main")},
@@ -394,6 +395,7 @@ def test_focus_created_wake_advances_then_cancelled_stale_wake_is_inert(
 
     runtime_manager = _RuntimeManager()
     runtime = SimpleNamespace(
+        storage_path=data / "state.db",
         config=SimpleNamespace(
             runtime=SimpleNamespace(
                 env={

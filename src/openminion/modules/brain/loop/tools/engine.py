@@ -8,6 +8,7 @@ from openminion.modules.brain.constants import STATE_KEY_MODULE_STATE
 from openminion.modules.brain.loop.constants import (
     PLAN_TOOL_LAST_SUBSTANTIVE_COUNT_SCRATCHPAD_KEY,
 )
+from openminion.modules.brain.runtime.review.observation import REVIEW_TOOL_NAME
 from openminion.modules.llm.schemas import Message
 from .contracts import (
     ADAPTIVE_TERM_CIRCULAR_PATTERN,
@@ -15,6 +16,7 @@ from .contracts import (
     AdaptiveToolLoopOutcome,
     AdaptiveToolLoopProfile,
     AdaptiveToolLoopState,
+    invalid_dependency_outcome,
     semantic_batch_signature,
 )
 from .correction import (
@@ -34,6 +36,7 @@ from .direct_tool import (
     _force_direct_tool_answer_only_closure,
 )
 from .status import emit_adaptive_status
+from .shortlisting import TOOL_REQUEST_TOOL_NAME
 from .postprocess.engine import (
     AdaptiveLoopRunnerPostprocessMixin,
 )
@@ -121,7 +124,11 @@ from .iteration.dispatch import prepare_iteration_dispatch
 from .iteration.execution import execute_iteration_results
 from .postprocess.loop import finalize_iteration_state
 from .iteration.termination import finalize_iteration_cap_exit
-from .transcript import persist_interrupted_tool_calls, persist_requested_tool_calls
+from .transcript import (
+    persist_interrupted_tool_calls,
+    persist_requested_tool_calls,
+    has_requested_call,
+)
 from .iteration.helpers import (
     _append_tool_result_payload,
     _build_enrichment_message,
@@ -146,6 +153,32 @@ from .duplicate_batch import (  # noqa: F401
     _force_duplicate_batch_answer_only_closure,
     _record_duplicate_batch_execution_facts,
 )
+
+
+def _invalid_dependency_reason(
+    calls: list[Any], runner: _AdaptiveLoopRunner
+) -> str | None:
+    if not any(getattr(call, "depends_on", None) for call in calls):
+        return None
+    ids = [(call.id or "").strip() for call in calls]
+    if not all(ids):
+        return "INVALID_CALL_SHAPE"
+    if len(set(ids)) != len(ids) or has_requested_call(
+        runner.loop_state, runner.turn_scope_id, ids
+    ):
+        return "DUPLICATE_CALL_ID"
+    controls = {
+        _DECOMPOSE_TOOL_NAME,
+        REVIEW_TOOL_NAME,
+        TOOL_REQUEST_TOOL_NAME,
+        "submit_output",
+    }
+    if any(
+        is_plan_family_tool_name(call.name) or call.name.strip() in controls
+        for call in calls
+    ):
+        return "INVALID_DEPENDENCY_GRAPH"
+    return None
 
 
 def run_adaptive_tool_loop(
@@ -491,6 +524,11 @@ class _AdaptiveLoopRunner(AdaptiveLoopRunnerPostprocessMixin):
                 return prepared
 
             tool_calls = list(getattr(prepared.response, "tool_calls", []) or [])
+            invalid_reason = _invalid_dependency_reason(tool_calls, self)
+            if invalid_reason:
+                return invalid_dependency_outcome(
+                    self.profile, self.loop_state, self.allowed_tools, invalid_reason
+                )
             continue_loop, outcome = self._handle_tool_suppressed_retry(
                 tool_calls=tool_calls,
                 response_was_tool_suppressed=prepared.response_was_tool_suppressed,
@@ -503,17 +541,11 @@ class _AdaptiveLoopRunner(AdaptiveLoopRunnerPostprocessMixin):
             tool_calls = _clamp_direct_tool_batch_to_requested_call(
                 self.loop_state, tool_calls
             )
-            selected_tool_name = (
-                str(getattr(tool_calls[0], "name", "") or "").strip()
-                if tool_calls
-                else ""
-            )
-            profile = self.profile
-            loop_state = self.loop_state
+            selected_tool_name = tool_calls[0].name.strip() if tool_calls else ""
             _set_turn_progress(
-                loop_state,
+                self.loop_state,
                 llm_call_count=self.loop_state.llm_calls,
-                llm_call_limit=_effective_cap(profile, loop_state),
+                llm_call_limit=_effective_cap(self.profile, self.loop_state),
                 progress_phase="thinking...",
                 tool_name=selected_tool_name,
                 detail_code="" if selected_tool_name else "composing_answer",

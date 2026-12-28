@@ -2,10 +2,14 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
+import sqlite3
+
+from openminion.modules.storage.record_store import configure_connection
+from openminion.modules.memory.storage.sqlite import store as sqlite_store
 
 import pytest
 
-from openminion.modules.memory.models import MemoryRecord
+from openminion.modules.memory.models import MemoryNamespace, MemoryRecord
 from openminion.modules.memory.portability.models import (
     MemoryBundleExportOptions,
     MemoryBundleImportOptions,
@@ -48,6 +52,7 @@ def _artifact() -> object:
 
 def _options() -> MemoryBundleImportOptions:
     return MemoryBundleImportOptions(
+        namespace_allowlist=[MemoryNamespace(agent_id="target")],
         scope_rewrites={"agent:source": "agent:target"},
         trust_mode="direct",
         conflict_mode="error",
@@ -106,6 +111,7 @@ def test_apply_rejects_target_and_option_drift_before_mutation(tmp_path) -> None
     )
 
     changed_options = MemoryBundleImportOptions(
+        namespace_allowlist=[MemoryNamespace(agent_id="target")],
         scope_rewrites=options.scope_rewrites,
         trust_mode="direct",
         conflict_mode="skip",
@@ -233,11 +239,18 @@ def test_rollback_failure_is_reported_without_partial_success(
         original_put(record)
         raise RuntimeError("injected apply failure")
 
-    def fail_restore(path):
-        raise RuntimeError("injected rollback failure")
+    class FailedRollbackConnection(sqlite3.Connection):
+        def rollback(self):
+            raise sqlite3.OperationalError("injected rollback failure")
+
+    def connect(path):
+        conn = sqlite3.connect(path, factory=FailedRollbackConnection)
+        conn.row_factory = sqlite3.Row
+        configure_connection(conn, wal=True)
+        return conn
 
     monkeypatch.setattr(store, "put", fail_after_write)
-    monkeypatch.setattr(store, "restore_from", fail_restore)
+    monkeypatch.setattr(sqlite_store, "connect_database", connect)
     with pytest.raises(MemoryReviewError) as exc_info:
         service.apply_review_import(
             artifact, plan, receipt, options, generated_root=tmp_path

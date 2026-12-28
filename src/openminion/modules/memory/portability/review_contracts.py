@@ -19,7 +19,7 @@ from openminion.modules.memory.portability.codec import (
 from openminion.modules.memory.portability.models import MemoryBundleSnapshot
 
 MEMORY_REVIEW_ARTIFACT_VERSION = "memory_review.v1"
-MEMORY_REVIEW_PLAN_VERSION = "memory_review_plan.v1"
+MEMORY_REVIEW_PLAN_VERSION = "memory_review_plan.v2"
 MEMORY_REVIEW_RECEIPT_VERSION = "memory_review_receipt.v1"
 
 UNSUPPORTED_SECTION = "unsupported_section"
@@ -34,6 +34,7 @@ ROLLBACK_SUCCEEDED = "rollback_succeeded"
 ROLLBACK_FAILED = "rollback_failed"
 UNSUPPORTED_APPLY_BACKEND = "unsupported_apply_backend"
 APPLY_INCOMPLETE = "apply_incomplete"
+EXTERNAL_IMPORT_INCOMPLETE = "external_import_incomplete"
 INVALID_REVIEW_DOCUMENT = "invalid_review_document"
 
 SUPPORTED_SECTIONS = (
@@ -493,6 +494,7 @@ def write_review_markdown(artifact: MemoryReviewArtifact, path: str | Path) -> P
 
 __all__ = [
     "APPLY_INCOMPLETE",
+    "EXTERNAL_IMPORT_INCOMPLETE",
     "ARTIFACT_DIGEST_MISMATCH",
     "IMPORT_OPTIONS_CHANGED",
     "INVALID_REVIEW_DOCUMENT",

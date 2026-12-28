@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from openminion.base.time import utc_now_iso
@@ -16,11 +18,17 @@ from ...schemas.goals import (
     evaluate_goal_cost_budget,
     goal_has_unresolved_external_blockers,
 )
-from ...storage.goals import GoalStore
+from ...paths import resolve_brain_runtime_db_path
+from ...storage.goals import GoalStore, SQLiteGoalStore
 from ...storage.missions import MissionStateStore
 from .policy import authorize_goal_action
 from .verification import GoalVerificationResult, verify_goal_completion
-from openminion.modules.task.autonomy import AutonomyRunStore
+from openminion.modules.task import (
+    ProjectCheckpoint,
+    ProjectVerificationState,
+    TaskLifecycleRepository,
+)
+from openminion.modules.task.autonomy import AutonomyRunStatus, AutonomyRunStore
 
 from .loop import (
     GoalRunController,
@@ -169,9 +177,17 @@ class LongRunningGoalRuntime:
         root_goal_id: str | None,
         terminal_status: str,
         reason: str,
+        tasks: TaskLifecycleRepository | None = None,
     ) -> Goal | None:
         goal = self.resolve_goal_for_plan(plan_id=plan_id, root_goal_id=root_goal_id)
         if goal is None:
+            return None
+        # Only the verified checkpoint can complete a project, even after turn reset.
+        if (
+            terminal_status == "completed"
+            and tasks is not None
+            and tasks.has_project_goal(goal.goal_id)
+        ):
             return None
         if goal.apd_plan_id != plan_id:
             goal = self.goal_store.set_apd_plan_id(goal.goal_id, plan_id)
@@ -188,6 +204,37 @@ class LongRunningGoalRuntime:
                 reason=reason,
             )
         return goal
+
+    @staticmethod
+    def complete_verified_project(
+        checkpoint: ProjectCheckpoint, storage_path: Path | None
+    ) -> None:
+        project = checkpoint.project_run
+        plan = checkpoint.payload.get("task_plan")
+        if (
+            project.status != AutonomyRunStatus.COMPLETED
+            or project.verification_state != ProjectVerificationState.VERIFIED
+            or not project.session_id
+            or not isinstance(plan, dict)
+            or plan.get("status") != "completed"
+            or plan.get("root_goal_id") not in (None, project.goal_id)
+            or storage_path is None
+        ):
+            return
+        path = resolve_brain_runtime_db_path(storage_path=storage_path)
+        if not path.is_file():
+            return
+        with closing(SQLiteGoalStore(path)) as goals:
+            goal = goals.get(project.goal_id)
+            if (
+                goal
+                and goal.status == GoalStatus.ACTIVE
+                and goal.apd_plan_id == plan["plan_id"]
+                and goals.is_bound_to_session(project.goal_id, project.session_id)
+            ):
+                goals.transition_status(
+                    project.goal_id, GoalStatus.COMPLETED, reason="project_verified"
+                )
 
     def resolve_goal_for_plan(
         self, *, plan_id: str, root_goal_id: str | None

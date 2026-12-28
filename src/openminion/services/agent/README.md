@@ -14,7 +14,12 @@ record. The package converts session-shaped input into provider-shaped
 history, runs the configured tool-call strategy, applies hook validation,
 and emits the agent-side telemetry events.
 
-## Public surface
+## Service surface
+
+The gateway uses the Brain bridge for dependency-aware execution. Direct
+`AgentService.run_turn` is a compatibility path. If a typed tool call has
+`depends_on`, the entire batch raises `ValueError` before tool admission.
+Earlier tool effects are not rolled back.
 
 Re-exported from `openminion.services.agent`:
 

@@ -1,3 +1,5 @@
+"""PostgreSQL candidate and supersession writes."""
+
 import datetime
 from typing import Any
 import uuid
@@ -32,17 +34,19 @@ def _upsert_candidate(
             INSERT INTO memory_candidates (
                 candidate_id, session_id, proposed_scope, type, key, title,
                 content_json, tags_json, entities_json, source, confidence,
-                evidence_json, meta_json, status, review_json, created_at, updated_at
+                evidence_json, meta_json, status, review_json, created_at, updated_at,
+                namespace_json
             ) VALUES (
                 :candidate_id, :session_id, :proposed_scope, :record_type, :key,
                 :title, CAST(:content_json AS JSONB), CAST(:tags_json AS JSONB),
                 CAST(:entities_json AS JSONB), :source, :confidence,
                 CAST(:evidence_json AS JSONB), CAST(:meta_json AS JSONB), :status,
-                CAST(:review_json AS JSONB), :created_at, :updated_at
+                CAST(:review_json AS JSONB), :created_at, :updated_at, :namespace_json
             )
             ON CONFLICT(candidate_id) DO UPDATE SET
                 session_id = EXCLUDED.session_id,
                 proposed_scope = EXCLUDED.proposed_scope,
+                namespace_json = EXCLUDED.namespace_json,
                 type = EXCLUDED.type,
                 key = EXCLUDED.key,
                 title = EXCLUDED.title,
@@ -206,6 +210,7 @@ def _insert_promoted_candidate(
         conn,
         record_id=new_id,
         scope=target_scope,
+        namespace=None,
         record_type=candidate.type,
         key=candidate.key,
         title=candidate.title,

@@ -8,7 +8,8 @@ from openminion.modules.memory.contracts.provenance import (
     MemoryProvenanceEntry,
     TurnProvenanceTrace,
 )
-from openminion.modules.memory.models import MemoryRecord
+from openminion.modules.memory.models import MemoryNamespace, MemoryRecord
+from openminion.modules.memory.errors import InvalidArgumentError
 from openminion.modules.memory.portability.codec import (
     read_bundle_snapshot,
     write_bundle_snapshot,
@@ -150,22 +151,19 @@ class TestBundleProvenanceRoundTrip(unittest.TestCase):
         target_db = self.tmp_path / "target.db"
         target_store = SQLiteMemoryStore(target_db)
         target_service = MemoryService(target_store)
-        result = target_service.import_bundle_snapshot(
-            reloaded,
-            MemoryBundleImportOptions(
-                trust_mode="direct",
-                conflict_mode="skip",
-                id_mode="preserve",
-            ),
-        )
-        self.assertTrue(result.applied)
-        self.assertEqual(result.imported_provenance_traces, 1)
-
-        roundtripped = fresh_recorder.get_turn_trace(session_id="s1", turn_id="t1")
-        self.assertIsNotNone(roundtripped)
-        self.assertEqual(roundtripped.entries[0].memory_id, "r1")
-        by_mem = fresh_recorder.find_traces_citing_memory("r1")
-        self.assertEqual(len(by_mem), 1)
+        with self.assertRaisesRegex(InvalidArgumentError, "unscoped provenance"):
+            target_service.import_bundle_snapshot(
+                reloaded,
+                MemoryBundleImportOptions(
+                    namespace_allowlist=[MemoryNamespace(session_id="s1")],
+                    trust_mode="direct",
+                    conflict_mode="skip",
+                    id_mode="preserve",
+                ),
+            )
+        self.assertEqual(target_store.list_all(), [])
+        self.assertIsNone(fresh_recorder.get_turn_trace(session_id="s1", turn_id="t1"))
+        self.assertEqual(fresh_recorder.find_traces_citing_memory("r1"), [])
 
     def test_session_scope_filter_isolates_traces(self) -> None:
         db_path = self.tmp_path / "src.db"
@@ -194,17 +192,18 @@ class TestBundleProvenanceRoundTrip(unittest.TestCase):
         target_db = self.tmp_path / "target.db"
         target_store = SQLiteMemoryStore(target_db)
         target_service = MemoryService(target_store)
-        result = target_service.import_bundle_snapshot(
-            snapshot,
-            MemoryBundleImportOptions(
-                trust_mode="direct",
-                conflict_mode="skip",
-                id_mode="preserve",
-                dry_run=True,
-            ),
-        )
-        self.assertFalse(result.applied)
-        self.assertEqual(result.imported_provenance_traces, 1)
+        with self.assertRaisesRegex(InvalidArgumentError, "unscoped provenance"):
+            target_service.import_bundle_snapshot(
+                snapshot,
+                MemoryBundleImportOptions(
+                    namespace_allowlist=[MemoryNamespace(session_id="s1")],
+                    trust_mode="direct",
+                    conflict_mode="skip",
+                    id_mode="preserve",
+                    dry_run=True,
+                ),
+            )
+        self.assertEqual(target_store.list_all(), [])
         self.assertIsNone(fresh_recorder.get_turn_trace(session_id="s1", turn_id="t1"))
 
     def test_cli_export_flag_threads_through(self) -> None:
@@ -243,6 +242,7 @@ class TestBundleProvenanceRoundTrip(unittest.TestCase):
         result = target_service.import_bundle_snapshot(
             snapshot,
             MemoryBundleImportOptions(
+                namespace_allowlist=[MemoryNamespace(session_id="s1")],
                 trust_mode="candidate",
                 conflict_mode="skip",
                 id_mode="preserve",

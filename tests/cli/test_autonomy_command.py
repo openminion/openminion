@@ -780,6 +780,31 @@ def test_autonomy_start_with_verify_command_records_test_evidence(
     assert proof["tests_run"][0]["summary"] == "verify ok"
 
 
+def test_invalid_project_config_closes_foreground_run(tmp_path: Path) -> None:
+    config = tmp_path / "broken.json"
+    config.write_text("{", encoding="utf-8")
+    with patch("openminion.cli.commands.autonomy.run_project_turn") as turn:
+        _run_cli(
+            [
+                *_root_args(tmp_path),
+                "--config",
+                str(config),
+                "autonomy",
+                "start",
+                "--goal",
+                "Check configuration",
+                "--verify-command",
+                f"{shlex.quote(sys.executable)} -V",
+                "--json",
+            ]
+        )
+    turn.assert_not_called()
+    store = AutonomyRunStore(root=resolve_autonomy_state_root(tmp_path / "home"))
+    (run,) = store.list_runs()
+    assert run.status == AutonomyRunStatus.FAILED
+    assert Path(run.proof_packet_ref).is_file()
+
+
 def test_autonomy_start_blocks_when_verify_command_fails(tmp_path: Path) -> None:
     verify_command = f"{shlex.quote(sys.executable)} -c 'raise SystemExit(7)'"
 

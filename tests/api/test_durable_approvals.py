@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import multiprocessing as mp
+import os
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from multiprocessing.connection import Connection
 from pathlib import Path
 from threading import Barrier, Event, Thread
 from typing import Any
@@ -87,7 +91,7 @@ class ApprovalEnv:
 
 
 @pytest.fixture
-def approval_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ApprovalEnv:
+def approval_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     state = {"tool_sent": False}
 
     class Handler(BaseHTTPRequestHandler):
@@ -171,6 +175,18 @@ def approval_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ApprovalEnv
     config.storage.path = str(tmp_path / "state.db")
     config_path = tmp_path / "agents.json"
     save_config(config, str(config_path))
+    (tmp_path / "lookups").touch()
+    try:
+        yield config_path
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@contextmanager
+def _open_approval_env(config_path: Path) -> Iterator[ApprovalEnv]:
+    tmp_path = config_path.parent
     runtime = APIRuntime.from_config_path(
         str(config_path), home_root=tmp_path, data_root=tmp_path / "data"
     )
@@ -178,6 +194,8 @@ def approval_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ApprovalEnv
 
     @tool(dangerous=True)
     def lookup_order(order_id: str) -> str:
+        with (tmp_path / "lookups").open("a") as witness:
+            witness.write(f"{os.getpid()}\n")
         calls.append(order_id)
         return "ready"
 
@@ -186,15 +204,18 @@ def approval_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ApprovalEnv
     try:
         yield ApprovalEnv(
             runtime=runtime,
-            config=config,
+            config=runtime.config,
             config_path=config_path,
             calls=calls,
         )
     finally:
         runtime.close()
-        server.shutdown()
-        server.server_close()
-        thread.join()
+
+
+@pytest.fixture
+def approval_env(approval_config: Path) -> Iterator[ApprovalEnv]:
+    with _open_approval_env(approval_config) as env:
+        yield env
 
 
 def _turn_body(session_id: str) -> dict[str, Any]:
@@ -730,6 +751,131 @@ def test_disconnect_and_reattach_do_not_rewrite_durable_facts(approval_env):
     after = _canonical_events(approval_env)
     assert [event["id"] for event in after] == [event["id"] for event in before]
     assert approval_env.calls == ["A-104"]
+
+
+@pytest.mark.parametrize(
+    ("decision", "outcome", "calls"),
+    [("allow_once", "applied", ["A-104"]), ("deny", "denied", [])],
+)
+def test_reattach_while_approval_pending(
+    approval_env, tmp_path, decision, outcome, calls
+):
+    run = _StreamRun(approval_env)
+
+    def disconnect(*, data, **kwargs):
+        if data["kind"] == "approval" and data["data"]["phase"] == "requested":
+            raise BrokenPipeError("client disconnected")
+
+    try:
+        assert not _emit_stream_chunks(
+            submission=run.submission,
+            run_id_for_meta=run.submission.run_id,
+            write_sse_event=disconnect,
+        )
+        (pending,) = _pending(approval_env)["approvals"]
+        assert pending["live"] is True
+        status, _payload = _stream_attached_turn(
+            handle=run.submission.handle.handle,
+            trace_id=run.submission.run_id,
+            after_sequence=0,
+            resolved_request_id="pending-reattach",
+            start_sse_response=lambda: None,
+            write_sse_event=lambda **kwargs: _resolve_with_decision(
+                run, kwargs, decision=decision
+            ),
+        )
+    finally:
+        close_submission(run.submission)
+
+    assert status == 200
+    assert run.resolution["approval_id"] == pending["approval_id"]
+    assert run.resolution["live"] is True
+    assert run.resolution["decision"] == decision
+    requested, resolved = _canonical_events(approval_env)
+    assert requested["payload"]["phase"] == "requested"
+    assert resolved["payload"]["phase"] == "resolved"
+    assert resolved["payload"]["approval_id"] == pending["approval_id"]
+    assert resolved["payload"]["outcome"] == outcome
+    assert _pending(approval_env)["approvals"] == []
+    assert approval_env.calls == calls
+    entries = (tmp_path / "lookups").read_text().splitlines()
+    assert entries == [str(os.getpid())] * len(calls)
+
+
+def _hold_approval(config_path: Path, phase: str, barrier: Connection) -> None:
+    with _open_approval_env(config_path) as env:
+        submission = _StreamRun(env).submission
+        requested = _wait_for_requested(submission)
+        body = _resolve_body(
+            approval_id=requested.data["approval_id"],
+            trace_id=requested.trace_id,
+            session_id=env.session_id,
+            decision="allow_once",
+        )
+        # The waiter must reacquire this lock before returning consent to dispatch.
+        with submission.handle.handle._stream_cv:
+            assert _pending(env)["approvals"][0]["live"] is True
+            if phase == "resolved":
+                result = process_approval_decision(
+                    config_path=None, runtime=env.runtime, body=body
+                )
+                assert result["live"] is True
+                assert result["durable_recorded"] is True
+            event = _canonical_events(env)[-1]
+            assert event["payload"]["phase"] == phase
+            barrier.send((body, event["id"]))
+            barrier.recv()
+
+
+@pytest.mark.parametrize("phase", ["requested", "resolved"])
+def test_process_death_before_dispatch(
+    approval_config, tmp_path, phase, record_property
+):
+    ctx = mp.get_context("spawn")
+    reader, writer = ctx.Pipe()
+    original = ctx.Process(target=_hold_approval, args=(approval_config, phase, writer))
+    with writer:
+        original.start()
+    with reader:
+        try:
+            assert reader.poll(30), f"did not reach {phase} barrier"
+            body, event_id = reader.recv()
+        finally:
+            original.kill()
+            original.join(timeout=10)
+    assert original.exitcode not in (None, 0)
+    record_property("writer_pid", original.pid)
+    record_property("reader_pid", os.getpid())
+
+    with _open_approval_env(approval_config) as env:
+        runtime = env.runtime
+        assert _canonical_events(env)[-1]["id"] == event_id
+        if phase == "requested":
+            (pending,) = _pending(env)["approvals"]
+            assert pending["live"] is False
+            result = process_approval_decision(
+                config_path=None, runtime=runtime, body=body
+            )
+            assert result["durable_only"] is True
+            assert result["grant_created"] is False
+            assert result["turn_resumed"] is False
+            assert result["tool_executed"] is False
+
+        repeated = process_approval_decision(
+            config_path=None, runtime=runtime, body=body
+        )
+        assert repeated["error"]["code"] == "APPROVAL_ALREADY_RESOLVED"
+        requested, resolved = _canonical_events(env)
+        assert requested["payload"]["phase"] == "requested"
+        assert resolved["payload"]["phase"] == "resolved"
+        assert resolved["payload"]["approval_id"] == body["approval_id"]
+        assert resolved["payload"]["decision"] == "allow_once"
+        assert resolved["payload"]["outcome"] == "applied"
+        assert resolved["payload"]["live"] is (phase == "resolved")
+        assert _pending(env)["approvals"] == []
+        assert runtime.runtime_manager.get_turn_handle(body["trace_id"]) is None
+        assert runtime.action_policy.list_grants() == []
+    assert (tmp_path / "lookups").read_text() == ""
 
 
 def _filler_resolution_payload(index: int, now: str) -> dict[str, Any]:

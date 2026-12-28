@@ -333,8 +333,13 @@ def test_security_repair_child_transport_enforces_canonical_lease(
     repair_runtime, tmp_path
 ):
     import json
+    from contextlib import closing
 
     from openminion.modules.brain.adapters.a2a.runtime import A2actlAdapter
+    from openminion.modules.brain.execution.worktree_children import (
+        load_child_worktree_record,
+        project_child_scope,
+    )
     from openminion.modules.brain.schemas import BudgetCounters, WorkingState
     from openminion.modules.brain.tools.executor.dispatch import (
         _inject_runtime_tool_metadata,
@@ -482,7 +487,12 @@ def test_security_repair_child_transport_enforces_canonical_lease(
         {"agent_id": "child"},
         {"agent_id": "reviewer"},
     ]
-    try:
+    claim = fixture.manager.lifecycle_repository.acquire_project_cycle_claim(
+        task_id="repair-task",
+        owner_id="repair-worker",
+        expected_checkpoint_id=fixture.checkpoint.checkpoint_id,
+    )
+    with closing(a2a), project_child_scope(claim):
         result = fixture.adapter.execute(
             command={
                 "tool_name": "task.delegate",
@@ -501,10 +511,6 @@ def test_security_repair_child_transport_enforces_canonical_lease(
         )
         assert result["status"] == "success", result
         assert (fixture.repository / "app.py").read_text() == "VALUE = 0\n"
-        from openminion.modules.brain.execution.worktree_children import (
-            load_child_worktree_record,
-        )
-
         artifact = result["outputs"]["child_artifact"]
         candidate_record.update(
             load_child_worktree_record(fixture.artifacts, artifact["record_alias"])
@@ -532,8 +538,7 @@ def test_security_repair_child_transport_enforces_canonical_lease(
             "security_repair_child"
             not in fixture.manager.get_task("repair-task").metadata
         )
-    finally:
-        a2a.close()
+    fixture.manager.lifecycle_repository.release_project_cycle_claim(claim)
 
 
 @pytest.mark.parametrize(

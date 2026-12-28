@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
 from tests.services.agent._agent_service_support import (
     AgentService,
     AgentServiceTestCase,
@@ -34,6 +39,9 @@ from tests.services.agent._agent_service_support import (
 )
 from tests._csc_fixtures import _csc_install_default_agent
 from openminion.modules.llm.providers.base import ProviderError, ProviderToolCall
+from openminion.modules.llm.providers.behavior.contracts import RetryOverridePolicy
+from openminion.modules.llm.schemas import LLMResponse, ToolCall
+from openminion.modules.telemetry.service import TelemetryCtl, TelemetryService
 from openminion.modules.tool.registry import ToolExecutionBatch
 
 
@@ -183,6 +191,151 @@ class _EmbeddedEnvelopeFollowUpProvider(LLMProvider):
             model="fake-model",
             finish_reason="stop",
         )
+
+
+@pytest.mark.parametrize(
+    "lane",
+    [
+        "ordinary",
+        "required",
+        "follow-up",
+        "missing-argument",
+        "mixed",
+        "missing",
+        "cycle",
+    ],
+)
+def test_direct_service_rejects_dependent_batch(lane, tmp_path):
+    config = OpenMinionConfig()
+    _csc_install_default_agent(config)
+    tool = _BudgetWeatherTool()
+    a = ProviderToolCall(tool.name, {"city": "Paris"}, id="A")
+    b = ProviderToolCall(
+        tool.name, {"city": "private-city-b"}, id="B", depends_on=["A"]
+    )
+    batch = [b, a]
+    if lane == "mixed":
+        batch.insert(0, ProviderToolCall(tool.name, {"city": "Rome"}, id="C"))
+    elif lane == "missing":
+        batch = [b]
+    elif lane == "cycle":
+        a.depends_on = ["B"]
+    elif lane == "missing-argument":
+        b.arguments = {}
+
+    responses = [ProviderResponse(text="", model="fake", tool_calls=batch)]
+    if lane == "follow-up":
+        prior = ProviderToolCall(tool.name, {"city": "Madrid"}, id="prior")
+        responses.insert(0, ProviderResponse(text="", model="fake", tool_calls=[prior]))
+    provider = _RecoveredEmptySequenceProvider(*responses)
+    policy = SecurityPolicyEngine(
+        rules={
+            ("tool", "execute"): SecurityPolicyRule(
+                required_scopes_any=frozenset({"tool.execute"}),
+                max_auto_risk="low" if lane == "required" else "medium",
+            )
+        }
+    )
+    forced = lane in {"required", "missing-argument", "follow-up"}
+    registry = ToolRegistry([tool])
+    telemetry = TelemetryService(home_root=tmp_path)
+    service = AgentService(
+        config,
+        PluginRegistry([]),
+        provider,
+        logging.getLogger("openminion.tests"),
+        tools=registry,
+        telemetryctl=TelemetryCtl(telemetry),
+        security_policy=policy if forced or lane == "ordinary" else None,
+    )
+    approve = AsyncMock(return_value=True)
+    try:
+        with (
+            patch.object(tool, "execute", wraps=tool.execute) as execute,
+            patch.object(policy, "evaluate", wraps=policy.evaluate) as evaluate,
+            patch.object(
+                registry, "sidecar_for", wraps=registry.sidecar_for
+            ) as sidecar,
+            patch.object(
+                policy, "evaluate_tool_budget", wraps=policy.evaluate_tool_budget
+            ) as budget,
+            pytest.raises(ValueError, match="does not support tool dependencies"),
+        ):
+            asyncio.run(
+                service.run_turn(
+                    Message(
+                        channel="console",
+                        target="me",
+                        body="weather",
+                        metadata={"session_id": "s", "request_id": "turn"},
+                    ),
+                    forced_tools=[tool.name] if forced else None,
+                    approval_callback=approve,
+                )
+            )
+        events = asyncio.run(telemetry.get_events())
+    finally:
+        telemetry.close_sync()
+    assert [e.event_type for e in events].count("agent.execution.failed") == 1
+    assert all("private-city-b" not in str(e.data) for e in events)
+    approve.assert_not_called()
+    assert provider.call_count == len(responses)
+    assert sidecar.call_count == execute.call_count
+    assert evaluate.call_count == execute.call_count
+    assert budget.call_count == execute.call_count == int(lane == "follow-up")
+    if lane == "follow-up":
+        assert execute.call_args.kwargs["arguments"]["city"] == "Madrid"
+
+
+@pytest.mark.parametrize("dependent", [False, True])
+def test_direct_runtime_client_batch(dependent):
+    config = OpenMinionConfig()
+    _csc_install_default_agent(config)
+    tool = _BudgetWeatherTool()
+    client = Mock()
+    client.complete.side_effect = [
+        LLMResponse(
+            ok=True,
+            provider="fixture",
+            model="fake",
+            tool_calls=[
+                ToolCall(
+                    id="B",
+                    name=tool.name,
+                    arguments={"city": "Tokyo"},
+                    depends_on=["A"] if dependent else [],
+                ),
+                ToolCall(id="A", name=tool.name, arguments={"city": "Paris"}),
+            ],
+        ),
+        LLMResponse(ok=True, provider="fixture", model="fake", output_text="Done"),
+    ]
+    service = AgentService(
+        config,
+        PluginRegistry([]),
+        None,
+        logging.getLogger("openminion.tests"),
+        tools=ToolRegistry([tool]),
+        llm_runtime=SimpleNamespace(
+            client=client,
+            name="fixture",
+            model="fake",
+            retry_override_policy=RetryOverridePolicy(),
+        ),
+    )
+    with patch.object(tool, "execute", wraps=tool.execute) as execute:
+        turn = service.run_turn(Message(channel="console", target="me", body="weather"))
+        if dependent:
+            with pytest.raises(ValueError, match="does not support tool dependencies"):
+                asyncio.run(turn)
+            execute.assert_not_called()
+            client.complete.assert_called_once()
+        else:
+            assert asyncio.run(turn).text == "Done"
+            assert [c.kwargs["arguments"]["city"] for c in execute.call_args_list] == [
+                "Tokyo",
+                "Paris",
+            ]
 
 
 class AgentServiceExecutionTests(AgentServiceTestCase):

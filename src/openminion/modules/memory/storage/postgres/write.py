@@ -1,10 +1,17 @@
+"""PostgreSQL memory record writes."""
+
 from __future__ import annotations
 
 import datetime
 from typing import TYPE_CHECKING, Any, Literal
 import uuid
 
-from ...models import ArtifactRef, MemoryRecord, MemoryType
+from openminion.modules.memory.models import (
+    ArtifactRef,
+    MemoryNamespace,
+    MemoryRecord,
+    MemoryType,
+)
 from .sql import _build_search_text, _json_dumps
 from .write_payloads import _feedback_update_values, _upsert_payload
 from ...errors import NotFoundError, StoreWriteError
@@ -107,6 +114,7 @@ def _insert_record(
     *,
     record_id: str,
     scope: str,
+    namespace: MemoryNamespace | None,
     record_type: MemoryType,
     key: str | None,
     title: str | None,
@@ -136,18 +144,19 @@ def _insert_record(
             id, scope, type, key, title, content_json, tags_json, entities_json, source,
             confidence, evidence_json, meta_json, last_hit_at, event_time, valid_to, tier, access_count, expires_at, created_at,
             updated_at, supersedes_id, superseded_by_id, supersession_reason,
-            is_deleted, search_text
+            is_deleted, search_text, namespace_json
         ) VALUES (
             :id, :scope, :record_type, :key, :title, CAST(:content_json AS JSONB),
             CAST(:tags_json AS JSONB), CAST(:entities_json AS JSONB), :source,
             :confidence, CAST(:evidence_json AS JSONB), CAST(:meta_json AS JSONB),
             :last_hit_at, :event_time, :valid_to, :tier, :access_count, :expires_at, :created_at, :updated_at, :supersedes_id,
-            :superseded_by_id, :supersession_reason, :is_deleted, :search_text
+            :superseded_by_id, :supersession_reason, :is_deleted, :search_text, :namespace_json
         )
         """,
         {
             "id": record_id,
             "scope": scope,
+            "namespace_json": _json_dumps(namespace.as_dict()) if namespace else None,
             "record_type": record_type,
             "key": key,
             "title": title,
@@ -191,6 +200,7 @@ def put(store: Any, record: MemoryRecord) -> str:
                 conn,
                 record_id=record.id,
                 scope=record.scope,
+                namespace=record.namespace,
                 record_type=record.type,
                 key=record.key,
                 title=record.title,
@@ -262,6 +272,7 @@ def upsert(
                 conn,
                 record_id=result_id,
                 scope=scope,
+                namespace=payload["namespace"],
                 record_type=type,
                 key=key,
                 title=payload["title"],

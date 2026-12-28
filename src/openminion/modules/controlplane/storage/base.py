@@ -165,7 +165,7 @@ class ControlplaneStore(ABC):
 
     @abstractmethod
     def claim_inbox(
-        self, *, lock_owner: str, reclaim_ttl_s: int = 120
+        self, *, lock_owner: str, reclaim_ttl_s: int = 120, channel: str | None = None
     ) -> dict[str, Any] | None: ...
 
     @abstractmethod

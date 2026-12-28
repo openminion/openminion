@@ -3072,7 +3072,8 @@ def test_coding_loop_serializes_write_then_read_same_path() -> None:
     assert payload["coding.tool_calls_sequential"] == 2
 
 
-def test_coding_loop_merges_parallel_results_in_tool_call_order() -> None:
+@pytest.mark.parametrize("dependent", [False, True])
+def test_coding_loop_merges_parallel_results_in_tool_call_order(dependent) -> None:
     executor = _TimedCommandExecutor(
         delays_by_path={"/src/slow.py": 0.2, "/src/fast.py": 0.01}
     )
@@ -3089,6 +3090,7 @@ def test_coding_loop_merges_parallel_results_in_tool_call_order() -> None:
                         id="tc-slow",
                         name="file.read",
                         arguments={"path": "/src/slow.py"},
+                        depends_on=["tc-fast"] if dependent else [],
                     ),
                     ToolCall(
                         id="tc-fast",
@@ -3113,6 +3115,9 @@ def test_coding_loop_merges_parallel_results_in_tool_call_order() -> None:
     result = handler.execute(ctx)
 
     assert result.status == "done"
+    if dependent:
+        assert [cmd.command_id for cmd in executor.calls] == ["tc-fast", "tc-slow"]
+        assert executor.call_windows[0][2] <= executor.call_windows[1][1]
     second_call_messages = llm_client.calls[2]["messages"]
     tool_messages = [
         message for message in second_call_messages if message.role == "tool"
