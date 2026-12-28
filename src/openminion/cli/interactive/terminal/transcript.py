@@ -7,6 +7,7 @@ from rich.text import Text
 
 from openminion.cli.presentation.styles import StyleToken
 from openminion.cli.presentation.markers import token_rich_style
+from openminion.cli.presentation.file_mentions import format_size
 from openminion.cli.presentation.models import ChatMessage, MessageKind
 from openminion.cli.presentation.tool.progress import build_tool_event_from_progress
 from openminion.cli.presentation.messages import (
@@ -129,6 +130,15 @@ class TerminalTranscript:
 
     def render_user_input(self, body: str) -> None:
         self._print(render_user_text(body))
+
+    def render_attached_files(self, files: tuple[Any, ...]) -> None:
+        for item in files:
+            self._print(
+                Text(
+                    f"Attached: {item.path} ({format_size(item.size_bytes)})",
+                    style="dim",
+                )
+            )
 
     def _maybe_print_hidden_tool_summary(self) -> None:
         if self._hidden_tool_count <= 0:
