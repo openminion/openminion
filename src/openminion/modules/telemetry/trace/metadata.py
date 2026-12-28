@@ -229,7 +229,7 @@ def _canonical_artifact_refs(value: Any) -> list[str]:
 
 
 def structural_artifact_fields(data: dict[str, Any]) -> dict[str, Any]:
-    fields = {}
+    fields: dict[str, Any] = {}
     if "artifact_refs" in data:
         fields["artifact_refs"] = _canonical_artifact_refs(data["artifact_refs"])
     ref = data.get("source_report_ref")

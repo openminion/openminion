@@ -507,7 +507,7 @@ def _open_pr_receipt(
     raw_source = result.get("source")
     source: Mapping[str, Any] = raw_source if isinstance(raw_source, Mapping) else {}
     draft = data.get("draft") is True
-    receipt = {
+    receipt: dict[str, Any] = {
         "owner": owner,
         "repo": repo,
         "number": int(data.get("number") or 0),
