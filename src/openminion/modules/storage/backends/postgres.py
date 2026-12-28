@@ -1,5 +1,8 @@
+"""PostgreSQL record storage and caller-owned transactions."""
+
 from __future__ import annotations
 
+from contextlib import contextmanager
 import re
 import threading
 import time
@@ -144,6 +147,24 @@ class RecordStorePostgres(RecordStore):
                 self._connection = None
             if self._owns_engine:
                 self._engine.dispose()
+
+    @contextmanager
+    def transaction(self) -> Iterator[None]:
+        """Keep nested work in the outer caller's transaction."""
+        with self._instrument_query("BEGIN", None), self._lock:
+            outermost = self._transaction is None
+            if outermost:
+                self.begin()
+            completed = False
+            try:
+                yield
+                completed = True
+            finally:
+                if outermost:
+                    if completed:
+                        self.commit()
+                    else:
+                        self.rollback()
 
     def begin(self) -> None:
         with self._lock:

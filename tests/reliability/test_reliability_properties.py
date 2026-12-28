@@ -212,6 +212,8 @@ class TestRetryPolicy:
         attempts: list[int] = []
 
         class _Client:
+            on_attempt_response = None
+
             def _retry_config(self, overrides):
                 return max_retries, 300
 

@@ -319,8 +319,7 @@ def _exit_code(value: object) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     try:
-        app(args=argv, standalone_mode=False)
-        return 0
+        return _exit_code(app(args=argv, standalone_mode=False))
     except typer.Exit as exc:
         return _exit_code(exc.exit_code)
     except SystemExit as exc:  # pragma: no cover - defensive compatibility

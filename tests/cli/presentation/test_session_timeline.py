@@ -646,3 +646,115 @@ def test_data_and_content_are_not_summarized() -> None:
     )
 
     assert entries[0].summary == "tool probe reported ok"
+
+
+def test_durable_approval_requested_maps_without_consent_preview() -> None:
+    sentinel = "SYNTHETIC-CONSENT-PREVIEW-SECRET"
+    (entry,) = build_timeline(
+        events=[
+            _event(
+                10,
+                "approval.requested",
+                {
+                    "phase": "requested",
+                    "approval_id": "apr-10",
+                    "session_id": "sess-1",
+                    "trace_id": "trace-10",
+                    "tool_name": "file.write",
+                    "consent_preview": f"Write {sentinel} with raw args",
+                    "requested_at": "2026-03-22T10:00:02+00:00",
+                    "expires_at": "2026-03-22T10:05:02+00:00",
+                },
+                created_at="2026-03-22T10:00:02+00:00",
+                canonical_event_id="approval:apr-10:requested",
+            )
+        ]
+    )
+
+    assert entry.kind == "approval"
+    assert entry.actor == "policy"
+    assert entry.status == "pending"
+    assert entry.event_type == "approval.requested"
+    assert entry.event_id == "approval:apr-10:requested"
+    assert entry.summary == "approval requested for file.write"
+    assert sentinel not in entry.summary
+    assert sentinel not in render_timeline(session_id="sess-1", entries=[entry])
+    assert sentinel not in json.dumps(
+        timeline_payload(session_id="sess-1", entries=[entry])
+    )
+
+
+@pytest.mark.parametrize(
+    ("decision", "outcome", "expected_summary"),
+    [
+        ("allow_once", "applied", "approval applied for exec.run (allow_once)"),
+        ("deny", "denied", "approval denied for exec.run (deny)"),
+        (None, "expired", "approval expired for exec.run"),
+        (None, "cancelled", "approval cancelled for exec.run"),
+    ],
+)
+def test_durable_approval_resolved_distinguishes_all_canonical_outcomes(
+    decision: str | None,
+    outcome: str,
+    expected_summary: str,
+) -> None:
+    sentinel = "SYNTHETIC-RESOLVED-CONSENT-SECRET"
+    entries = build_timeline(
+        events=[
+            _event(
+                11,
+                "approval.resolved",
+                {
+                    "phase": "resolved",
+                    "approval_id": "apr-11",
+                    "session_id": "sess-1",
+                    "trace_id": "trace-11",
+                    "tool_name": "exec.run",
+                    "consent_preview": sentinel,
+                    "decision": decision,
+                    "outcome": outcome,
+                    "resolved_at": "2026-03-22T10:00:05+00:00",
+                    "live": True,
+                },
+                created_at="2026-03-22T10:00:05+00:00",
+                canonical_event_id="approval:apr-11:resolved",
+            )
+        ]
+    )
+
+    assert len(entries) == 1
+    entry = entries[0]
+    assert entry.kind == "approval"
+    assert entry.actor == "policy"
+    assert entry.status == outcome
+    assert entry.event_type == "approval.resolved"
+    assert entry.event_id == "approval:apr-11:resolved"
+    assert entry.summary == expected_summary
+    assert not any(item.kind == "tool" for item in entries)
+    assert sentinel not in render_timeline(session_id="sess-1", entries=entries)
+    assert sentinel not in json.dumps(
+        timeline_payload(session_id="sess-1", entries=entries)
+    )
+
+
+def test_durable_approval_events_degrade_safely_on_missing_or_unknown_fields() -> None:
+    entries = build_timeline(
+        events=[
+            _event(
+                20, "approval.requested", {}, created_at="2026-03-22T10:00:01+00:00"
+            ),
+            _event(
+                21,
+                "approval.resolved",
+                {"decision": "arbitrary", "outcome": "unknown_state"},
+                created_at="2026-03-22T10:00:02+00:00",
+            ),
+        ]
+    )
+
+    assert [entry.kind for entry in entries] == ["approval", "approval"]
+    assert [entry.status for entry in entries] == ["pending", "resolved"]
+    assert [entry.summary for entry in entries] == [
+        "approval requested",
+        "approval resolved",
+    ]

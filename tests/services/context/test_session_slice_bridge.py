@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from unittest.mock import patch
 
 from openminion.modules.storage.runtime.migrations import migrate_database
@@ -98,6 +99,36 @@ def test_summary_short_does_not_fallback_to_recent_turn(tmp_path) -> None:
     assert slice_v15.summary_long is None
     assert slice_v15.summary_short == ""
     assert SUMMARY_SHORT_SOURCE == "session_context.summary_short"
+
+
+def test_recent_tool_events_keep_latest_matches_in_order_after_reopen(tmp_path) -> None:
+    connection, store = _build_store(tmp_path)
+    with closing(connection):
+        session = store.resolve_session(
+            agent_id="main", channel="console", target="tools"
+        )
+        for name in ("first", "second", "third", "fourth"):
+            if name == "third":
+                store.append_event(
+                    session_id=session.id, event_type="session.note", payload={}
+                )
+            store.append_event(
+                session_id=session.id,
+                event_type="tool.call",
+                payload={"tool_name": "read", "artifact_refs": [f"artifact:{name}"]},
+            )
+
+    connection, store = _build_store(tmp_path)
+    with closing(connection):
+        restored = build_session_slice_from_runtime_store(
+            store=store, session_id=session.id, limits={"tool_events_limit": 3}
+        )
+
+    assert [event.artifact_refs for event in restored.recent_tool_events] == [
+        ["artifact:second"],
+        ["artifact:third"],
+        ["artifact:fourth"],
+    ]
 
 
 def test_last_event_follows_insertion_order_when_clock_steps_back(tmp_path) -> None:

@@ -29,6 +29,10 @@ from openminion.modules.task import AutonomyRunStore
 
 
 GoalCliTone = Literal["info", "success", "error"]
+_SIMULATION_NOTICE = (
+    "Goal simulation only. No project launched. This can replace the active run, "
+    "change goal state and write proof records. Use an isolated goal."
+)
 
 
 class _CliLogger:
@@ -423,8 +427,13 @@ def _run_goal_command(
     session_id: str,
 ) -> tuple[GoalCliTone, str]:
     parts = line.split()
+    if any(arg.partition("=")[0] == "--project" for arg in parts[2:]):
+        return ("error", "--project is not supported by /goal run. Use /project start.")
     if len(parts) < 3:
-        return ("error", "usage: /goal run <goal_id> [--replay outcome:reason,...]")
+        return (
+            "error",
+            "usage: /goal run <goal_id> [--replay|--live outcome:reason,...]",
+        )
     goal_id = parts[2].strip()
     goal, error = _session_goal_or_error(
         runtime,
@@ -444,7 +453,7 @@ def _run_goal_command(
             )
         except (KeyError, ValueError) as exc:
             return ("error", str(exc))
-        return ("success", render_goal_run_status(state))
+        return ("success", f"{_SIMULATION_NOTICE}\n{render_goal_run_status(state)}")
     live_script = _option_value(parts[3:], "--live")
     if live_script:
         try:
@@ -461,7 +470,7 @@ def _run_goal_command(
             )
         except (KeyError, RuntimeError, ValueError) as exc:
             return ("error", str(exc))
-        return ("success", render_goal_run_status(state))
+        return ("success", f"{_SIMULATION_NOTICE}\n{render_goal_run_status(state)}")
     try:
         state = controller.start_goal_run(
             session_id=session_id,

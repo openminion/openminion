@@ -199,9 +199,13 @@ def _bundle_payloads(
             "trace_key",
             "agent_id",
             "llm_call_id",
+            "tool_call_id",
         ):
             if field in row:
                 row[field] = _alias(str(row[field]), aliases)
+        for result in row.get("tool_results", []):
+            if result["call_id"]:
+                result["call_id"] = _alias(result["call_id"], aliases)
     traces = [
         {"trace_alias": f"trace-{index:03d}", "kind": _bundle_trace_kind(path)}
         for index, path in enumerate(report.links.trace_paths, start=1)

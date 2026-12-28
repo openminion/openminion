@@ -121,6 +121,7 @@ def _finalize(
         user_input="Complete the requested update.",
         options=SimpleNamespace(profile=None),
         llm_adapter=SimpleNamespace(client=None),
+        context_llm_call_id=None,
         _services=SimpleNamespace(
             runner=SimpleNamespace(
                 skill_api=skill,

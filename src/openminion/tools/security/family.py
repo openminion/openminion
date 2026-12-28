@@ -145,7 +145,7 @@ SECURITY_FAMILY = ToolFamilySpec(
             TOOL_SECURITY_REVIEW_REPORT,
             SecurityReviewArgs,
             _h_review_report,
-            "Record independent finding decisions or fresh-revision follow-up review.",
+            "Record independent finding decisions, one same-revision evidence response, or a fresh-revision follow-up review.",
         ),
         ToolDecl(
             TOOL_SECURITY_SCAN_CODE,

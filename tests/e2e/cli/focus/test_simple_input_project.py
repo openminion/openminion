@@ -420,7 +420,8 @@ def _restart_and_repair(root: str, run_id: str) -> None:
                 subtask_id="silc-repair",
                 value=2,
                 verifier_ref="fixture:child-verifier",
-                session_id=run.session_id,
+                run=run,
+                manager=manager,
             )
 
             def review_call(**kwargs):
@@ -443,6 +444,9 @@ def _restart_and_repair(root: str, run_id: str) -> None:
                 ),
                 artifactctl=ctl,
                 session_id=run.session_id,
+                agent_id=run.execution_selectors.agent_id,
+                task_manager=manager,
+                project_task_id=run.task_id,
                 workspace=workspace,
                 policy=SimpleNamespace(raw={}),
             )

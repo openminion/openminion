@@ -298,11 +298,11 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
 
-      - name: Install code-search test dependency (3.11)
+      - name: Install regression test dependencies (3.11)
         if: matrix.python-version == '3.11'
         run: |
           sudo apt-get update
-          sudo apt-get install --no-install-recommends -y ripgrep
+          sudo apt-get install --no-install-recommends -y ripgrep sqlite3
 
       - name: Bootstrap repo venv (3.11 package suite)
         if: matrix.python-version == '3.11'
@@ -612,3 +612,4 @@ jobs:
           python -m pytest -q -m postgres tests/integration/test_module_baselines_postgres.py
           python -m pytest -q -m postgres tests/memory/test_gc_postgres.py
           python -m pytest -q -m postgres tests/integration/test_postgres_module_schemas.py
+          python -m pytest -q -m postgres tests/storage/test_backend_conformance.py tests/session/test_postgres_session_store.py

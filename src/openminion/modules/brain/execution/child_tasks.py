@@ -112,6 +112,24 @@ class ChildTaskResult(BaseModel):
     task_id: str | None = None
     result: SubtaskResult
     was_promoted: bool
+    retry_budget: BudgetCounters | None = Field(default=None, exclude=True)
+
+    @classmethod
+    def cancelled(
+        cls, subtask: SubtaskSpec, reason: str, *, task_id: str | None = None
+    ) -> ChildTaskResult:
+        return cls(
+            subtask_id=subtask.subtask_id,
+            task_id=task_id,
+            was_promoted=task_id is not None,
+            result=SubtaskResult(
+                subtask_id=subtask.subtask_id,
+                goal=subtask.goal,
+                status="cancelled",
+                mode_used=subtask.suggested_mode or "act",
+                error=reason,
+            ),
+        )
 
 
 @dataclass(slots=True)

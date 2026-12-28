@@ -477,6 +477,46 @@ def test_pair_wait_reports_active_runner_conflict(
     assert "--user-id" in output
 
 
+def test_telegram_foreground_supervises_existing_inbox_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openminion.modules.controlplane.channels.telegram import bot_api
+    from openminion.services.runtime import lifecycle
+
+    monkeypatch.setattr(bot_api, "TelegramBotAPI", FakeTelegramBotAPI)
+    profile = {
+        "base": channel.load_cli_config(str(_write_profile(tmp_path))),
+        "home_root": tmp_path,
+        "data_root": tmp_path / "data",
+        "logger_name": __name__,
+    }
+    components = channel._build_controlplane_components_from_base(**profile)
+    monkeypatch.setattr(
+        lifecycle, "build_controlplane_runtime_components", lambda **_: components
+    )
+    foreground = channel._build_unified_telegram_runtime_from_base(**profile)
+    try:
+        assert foreground.supervisor._inbox_worker is components.inbox_worker
+        assert components.inbox_worker.channel == "telegram"
+    finally:
+        foreground.stop()
+
+
+def test_telegram_lease_failure_precedes_worker_start():
+    def conflict():
+        raise RuntimeError("polling lease held")
+
+    foreground = channel._ForegroundChannelRuntime(
+        runner=SimpleNamespace(channel_id="telegram", initialize=conflict),
+        supervisor=SimpleNamespace(
+            start=lambda: pytest.fail("worker started without polling lease")
+        ),
+        registry=None,
+    )
+    with pytest.raises(RuntimeError, match="polling lease held"):
+        foreground.start()
+
+
 def test_run_starts_unified_profile_runner(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -191,6 +191,13 @@ SophiaGraph namespace ID options. Existing scope-only invocations remain part
 of the compatibility surface. Request details are documented in
 `docs/memory-namespace-queries.md`.
 
+Memory imports require caller-supplied destination restrictions; omitted
+`namespace_allowlist` no longer means unrestricted access. CLI operators use
+`--allow-scope`, and reviewed imports require a new `memory_review_plan.v2`
+plan and approval. Direct provenance import is refused pending a separate
+authority contract. See `docs/memory-review-workflow.md` for migration,
+namespace persistence and rollback guidance. The bundle format stays v1.
+
 The local HTTP API also exposes `POST /memory/records/list` and
 `POST /memory/records/search`. These are operator query surfaces, not a
 multi-tenant authentication or RBAC promise.
@@ -247,6 +254,22 @@ MCP server publication uses
 runtime-backed catalogs. `build_contract_fixture_published_tools()` is only for
 wire-shape tests, and `build_default_published_tools()` is a deprecated
 compatibility alias for that fixture catalog.
+
+## SQLite restore safety (Unreleased)
+
+SQLite restore now uses in-place copying under exclusive SQLite access instead
+of replacing a database pathname. Existing direct, module and CLI callers keep
+their signatures. Stop database users first; contention and invalid snapshots
+fail before copying. Corrupt target headers and missing targets with orphan
+sidecars require explicit offline recovery. Automatic migration rollback retains
+ordinary and SQLite-admissible recovery, but raises `RecoveryError` with the
+original migration failure and snapshot location when safe restoration fails.
+No unquiesced file-replacement fallback is provided.
+
+Failure can leave a newly created empty target. A cleanup failure can also be
+reported after the data copy has completed. Check the result and database contents,
+not file existence, before resuming. Preserve recovery files and follow the
+[SQLite recovery procedure](docs/runtime-database-upgrades.md#sqlite-restore-admission-unreleased).
 
 ## Non-promises
 

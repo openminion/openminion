@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 from openminion.modules.brain.schemas.commands import AskUserCommand
 
@@ -168,6 +168,7 @@ class _AdaptiveLoopContextAdapter:
             )
         )
         self._intent_step_index = 0
+        self.advance_outcome: Literal["missing_plan"] | None = None
 
     def apply_turn_steering(self, messages: list[Message]) -> list[Message]:
         return apply_turn_steering(
@@ -264,7 +265,8 @@ class _AdaptiveLoopContextAdapter:
         action_result: ActionResult,
         force_replan: bool = False,
     ) -> None:
-        self._ctx.command_executor.advance_after_action(
+        self.advance_outcome = None
+        self.advance_outcome = self._ctx.command_executor.advance_after_action(
             state=self._ctx.state,
             action_result=action_result,
             force_replan=force_replan,
@@ -280,6 +282,7 @@ class _AdaptiveLoopContextAdapter:
             isinstance(approved_command, AskUserCommand)
             and approved_command.disposition == "policy_denied"
         ):
+            self.advance_outcome = None
             self.state.post_action_user_message = approved_command.question
         elif (
             str(getattr(approved_command, "kind", "") or "").strip().lower()
@@ -289,6 +292,7 @@ class _AdaptiveLoopContextAdapter:
                 _store_pending_confirmation_metadata,
             )  # noqa: PLC0415
 
+            self.advance_outcome = None
             pending_command = (
                 original_command.model_copy(deep=True)
                 if original_command is not None
@@ -317,6 +321,7 @@ class _AdaptiveLoopContextAdapter:
                     _store_pending_confirmation_metadata,
                 )  # noqa: PLC0415
 
+                self.advance_outcome = None
                 self.state.pending_confirmation_command = approved_command.model_copy(
                     deep=True
                 )

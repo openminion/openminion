@@ -127,6 +127,17 @@ domain state before deciding what to do next.
 cancellation use structured `TurnError` entries. Do not decide success by
 matching prose in `final_text`.
 
+In the built-in Telegram runner, a paired sender with `run.cancel` can send
+`/cancel current` in the same chat or topic. It targets one active turn for
+that sender, session and agent in this process, not queued messages or another
+worker. The acknowledgement means cancellation was requested, not that
+side effects were reversed. `/stop` controls the profile, and `/cancel <run_id>`
+requires a separate run client.
+
+If a non-streaming Brain call is interrupted after the provider returns,
+the last received usage and reported cost are recorded as a failed call.
+A missing cost is unknown, not zero. This is not a provider billing ledger.
+
 ## Identity and idempotency
 
 Keep an application table similar to:

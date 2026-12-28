@@ -4,6 +4,7 @@ import asyncio
 import io
 import sys
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from rich.console import Console
@@ -425,6 +426,39 @@ def test_terminal_project_denial_records_fact_without_creating_project(
         == []
     )
     assert telemetry.operations[0][0][3] == "project_launch_denied"
+
+
+@pytest.mark.parametrize(
+    ("options", "expected"),
+    [
+        ("", "status=active"),
+        ("--replay satisfied:done", "Goal simulation only"),
+        ("--live satisfied:done", "Goal simulation only"),
+        ("--project", "--project is not supported"),
+        ("--replay satisfied:done --project=p", "--project is not supported"),
+        ("--project=p --live satisfied:done", "--project is not supported"),
+    ],
+)
+def test_terminal_goal_run_never_launches_project(tmp_path, options, expected) -> None:
+    storage = tmp_path / "openminion.db"
+    session = "focus-goal-session"
+    runtime = _runtime(storage_path=storage, session_id=session)
+    runtime._working_dir = str(tmp_path)
+    goal_id, _ = _seed_goal(storage_path=storage, session_id=session)
+    approval = AsyncMock()
+    with patch("openminion.cli.commands.autonomy_project.launch_project") as launch:
+        output = asyncio.run(
+            _dispatch(
+                f"/goal run {goal_id} {options}",
+                runtime=runtime,
+                status_line=TerminalStatusLine(),
+                approval_callback=approval,
+            )
+        )
+
+    assert expected in output
+    approval.assert_not_called()
+    launch.assert_not_called()
 
 
 def test_default_terminal_goal_run_persists_two_steps_and_renders_card(

@@ -1,5 +1,7 @@
 import json
 import logging
+import re
+import shlex
 
 import pytest
 from pathlib import Path
@@ -12,6 +14,7 @@ from openminion.base.config import (
     build_runtime_config,
     resolve_agent_config,
 )
+from openminion.modules.artifact.cli import _build_parser as artifactctl_parser
 from openminion.modules.brain.schemas import BudgetCounters, StepOutput, WorkingState
 from openminion.modules.brain.runner import BrainRunner
 from openminion.modules.brain.tools.schema import collect_runtime_tool_names
@@ -103,6 +106,19 @@ def test_researcher_skill_is_agent_scoped_and_admitted(
     assert package.agent_id == name
     assert set(package.tools) == expected_tools
     assert not any(item.startswith("lint.error:") for item in warnings)
+
+
+def test_reviewer_skill_artifact_command_parses_as_artifactctl() -> None:
+    skill_text = (
+        ROOT / "examples" / "skills" / "security-reviewer-readonly" / "SKILL.md"
+    ).read_text()
+    match = re.search(r"`([^`]*view <ref> --type json)`", skill_text)
+
+    assert match is not None
+    script, *argv = shlex.split(match.group(1).replace("<ref>", "artifact-ref"))
+    args = artifactctl_parser().parse_args(argv)
+    assert script == "artifactctl"
+    assert (args.cmd, args.target, args.type) == ("view", "artifact-ref", "json")
 
 
 def test_researcher_profile_and_identity_require_explicit_selection(

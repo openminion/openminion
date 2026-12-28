@@ -130,6 +130,20 @@ def _append_session_summaries(
         and session_slice.summary_long
     ):
         summary_text = f"{summary_text}\n\n{session_slice.summary_long}"
+    if session_slice.session_guidance:
+        remaining_tokens, guidance_added = _append_summary_segment(
+            runtime,
+            segment_id="session_guidance",
+            text=session_slice.session_guidance,
+            remaining_tokens=remaining_tokens,
+        )
+        summary_items += int(guidance_added)
+    remaining_tokens, archive_added = _append_archive_refs(
+        runtime,
+        session_slice=session_slice,
+        remaining_tokens=remaining_tokens,
+    )
+    summary_items += int(archive_added)
     summary_cap_tokens = remaining_tokens
     session_work_summary_cap_tokens = remaining_tokens
     if summary_text.strip() and session_work_summary_text:
@@ -145,12 +159,6 @@ def _append_session_summaries(
         remaining_tokens=remaining_tokens,
     )
     summary_items += added
-    remaining_tokens, archive_added = _append_archive_refs(
-        runtime,
-        session_slice=session_slice,
-        remaining_tokens=remaining_tokens,
-    )
-    summary_items += int(archive_added)
     runtime.bucket_stats["summaries"] = {"total_available": summary_items, "dropped": 0}
     _append_conversation_summary(
         runtime,

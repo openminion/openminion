@@ -161,6 +161,15 @@ class CommandRegistryBaseMixin:
             "Profile = runtime/model/tools config. Session = conversation context.",
             "Use /profile use <profile_id> to switch runtime profile; use /session new for fresh context.",
         ]
+        if (
+            ctx.channel == "telegram"
+            and self.cancel_current
+            and ctx.auth
+            and "run.cancel" in ctx.auth.scopes
+        ):
+            lines.append(
+                "  /cancel current - Stop your active turn in this chat or topic."
+            )
         for name, desc in sorted(COMMAND_HELP.items()):
             if name in HELP_HIDDEN_COMMANDS:
                 continue

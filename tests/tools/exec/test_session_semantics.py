@@ -4,12 +4,17 @@ from dataclasses import dataclass, field
 from pathlib import Path
 import time
 from typing import Any, Mapping
+from unittest.mock import Mock, call
 
 import pytest
 
 from openminion.modules.tool.runtime import RuntimeContext
 from openminion.modules.tool.runtime.policy import Policy
-from openminion.modules.runtime.sandboxes.daytona import DaytonaRunner
+from openminion.modules.runtime.sandboxes.daytona import (
+    DaytonaClientError,
+    DaytonaRunner,
+    DaytonaTransportError,
+)
 from openminion.tools.exec.plugin import (
     _h_exec_run,
     _h_process_clear,
@@ -244,6 +249,53 @@ def _runner() -> DaytonaRunner:
     )
 
 
+@pytest.mark.parametrize("malformed_response", [False, True])
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_sandbox_failed_start_rolls_back_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    malformed_response: bool,
+    cleanup_fails: bool,
+) -> None:
+    runner = _runner()
+    ctx = _ctx(tmp_path, sandbox_runner=runner)
+    transport = runner._client._transport  # noqa: SLF001
+    start_error = DaytonaClientError(
+        code="SANDBOX_NETWORK_DENIED",
+        message="start denied",
+    )
+    start = (
+        Mock(return_value={}) if malformed_response else Mock(side_effect=start_error)
+    )
+    destroy = Mock(
+        wraps=transport.destroy_workspace,
+        side_effect=(
+            DaytonaTransportError(code="UNAVAILABLE", message="delete denied")
+            if cleanup_fails
+            else None
+        ),
+    )
+    monkeypatch.setattr(transport, "start_session", start)
+    monkeypatch.setattr(transport, "destroy_workspace", destroy)
+
+    result = _h_exec_run({"command": "echo ok", "background": True}, ctx)
+
+    assert result["error"]["code"] == "EXEC_ERROR"
+    message = result["error"]["message"]
+    assert ("missing session_id" if malformed_response else "start denied") in message
+    start.assert_called_once()
+    destroy.assert_called_once_with("ws-1")
+    assert len(transport.workspaces) == 1
+    assert runner.session_manager.list(agent_id="default", include_exited=True) == []
+    assert transport.sessions == {}
+    assert transport.destroyed == ([] if cleanup_fails else ["ws-1"])
+    if cleanup_fails:
+        assert "ws-1" in message
+        assert "delete denied" in message
+    else:
+        assert "cleanup failed" not in message
+
+
 def test_sandbox_background_session_polls_to_exit(tmp_path: Path) -> None:
     ctx = _ctx(tmp_path, sandbox_runner=_runner())
 
@@ -335,3 +387,87 @@ def test_sandbox_kill_and_clear_flow(tmp_path: Path) -> None:
     missing = _h_process_poll({"session_id": session_id, "tail_lines": 10}, ctx)
     assert missing["status"] == "killed"
     assert missing["error"]["code"] == "NOT_FOUND"
+
+
+def test_sandbox_clear_failure_retains_session_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _runner()
+    ctx = _ctx(tmp_path, sandbox_runner=runner)
+    ctx.policy.raw["agent_id"] = "clear-owner"
+    manager = runner.session_manager
+    transport = runner._client._transport  # noqa: SLF001
+    started = _h_exec_run({"command": "sleep 10", "background": True}, ctx)
+    session_id = str(started["session_id"])
+    entry = manager.snapshot(session_id=session_id, agent_id="clear-owner")
+    assert entry is not None
+    state = transport.sessions[entry.remote_session_id]
+    state.running = False
+    state.exit_code = 7
+    state.stdout = "retained output"
+    state.stderr = "retained error"
+    destroy = Mock(
+        wraps=transport.destroy_workspace,
+        side_effect=DaytonaTransportError(code="UNAVAILABLE", message="delete failed"),
+    )
+    monkeypatch.setattr(transport, "destroy_workspace", destroy)
+
+    failed = _h_process_clear({"session_id": session_id}, ctx)
+
+    assert failed["status"] == "error"
+    assert failed["error"]["code"] == "INVALID_REQUEST"
+    assert failed["summary"] == "failed to clear remote workspace"
+    assert manager.snapshot(session_id=session_id, agent_id="clear-owner") is entry
+    assert entry.workspace_id == "ws-1"
+    assert entry.exit_code == 7
+    assert manager.full_output(session_id=session_id, agent_id="clear-owner") == (
+        b"retained output",
+        b"retained error",
+    )
+    destroy.assert_called_once_with(entry.workspace_id)
+    assert transport.destroyed == []
+
+    destroy.side_effect = None
+    cleared = _h_process_clear({"session_id": session_id}, ctx)
+
+    assert cleared["status"] == "ok"
+    assert cleared["summary"] == "session cleared"
+    assert destroy.call_args_list == [
+        call(entry.workspace_id),
+        call(entry.workspace_id),
+    ]
+    assert transport.destroyed == [entry.workspace_id]
+    assert manager.snapshot(session_id=session_id, agent_id="clear-owner") is None
+    missing = _h_process_poll({"session_id": session_id}, ctx)
+    assert missing["error"]["code"] == "NOT_FOUND"
+
+
+@pytest.mark.parametrize("agent_id", ["clear-owner", "other-agent"])
+def test_sandbox_clear_rejects_running_or_other_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent_id: str
+) -> None:
+    runner = _runner()
+    ctx = _ctx(tmp_path, sandbox_runner=runner)
+    ctx.policy.raw["agent_id"] = "clear-owner"
+    manager = runner.session_manager
+    transport = runner._client._transport  # noqa: SLF001
+    started = _h_exec_run({"command": "sleep 10", "background": True}, ctx)
+    session_id = str(started["session_id"])
+    entry = manager.snapshot(session_id=session_id, agent_id="clear-owner")
+    assert entry is not None
+    if agent_id == "other-agent":
+        _h_process_kill({"session_id": session_id}, ctx)
+    destroy = Mock(wraps=transport.destroy_workspace)
+    monkeypatch.setattr(transport, "destroy_workspace", destroy)
+
+    result = manager.clear(session_id=session_id, agent_id=agent_id)
+
+    message = (
+        "cannot clear a running session"
+        if agent_id == "clear-owner"
+        else "session not found"
+    )
+    assert result == (False, message)
+    assert manager.snapshot(session_id=session_id, agent_id="clear-owner") is entry
+    destroy.assert_not_called()
+    assert transport.destroyed == []
