@@ -1,5 +1,5 @@
 from collections.abc import Mapping
-from http.client import IncompleteRead
+from http.client import HTTPException
 from typing import Any, Callable
 
 from openminion.modules.tool.errors import ToolRuntimeError
@@ -199,7 +199,7 @@ def _h_open_pr(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
 
     try:
         result = _dispatch(TOOL_GITHUB_OPEN_PR, args, ctx)
-    except (TimeoutError, ConnectionError, IncompleteRead):
+    except (OSError, HTTPException):
         raise ToolRuntimeError(
             "UPSTREAM_ERROR",
             "GitHub pull request could not be confirmed.",

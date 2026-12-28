@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from collections.abc import Callable
 from hashlib import sha256
-from http.client import IncompleteRead
+from http.client import BadStatusLine, IncompleteRead
 from typing import Any, Mapping
 from unittest.mock import Mock, patch
 
@@ -506,7 +506,12 @@ def test_project_open_pr_only_retries_known_refusal_with_new_grant(
 
 
 @pytest.mark.parametrize(
-    "failure", [TimeoutError("private-timeout"), IncompleteRead(b"private-body")]
+    "failure",
+    [
+        TimeoutError("private-timeout"),
+        IncompleteRead(b"private-body"),
+        BadStatusLine("private-status"),
+    ],
 )
 def test_project_open_pr_transport_loss_keeps_private_key_and_blocks_repeat(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any, failure: Exception

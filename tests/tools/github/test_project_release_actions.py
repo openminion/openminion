@@ -412,10 +412,11 @@ def test_changed_policy_denies_replay_without_rewriting_history(
     )
     assert error["code"] == "POLICY_DENIED"
     assert error["details"]["reason_code"] == reason
-    if reason == "POLICY_DENIED_WORKFLOW_INPUT":
-        assert error["details"]["input_key"] == "request_id"
+    if tool == "github.dispatch_workflow":
+        key = "target" if reason == "POLICY_DENIED_WORKFLOW_TARGET" else "request_id"
+        assert error["details"]["input_key"] == key
         assert "input_value" not in error["details"]
-        assert _WORKFLOW_ARGS["request_id"] not in str((error, telemetry.operations))
+        assert _WORKFLOW_ARGS[key] not in str((error, telemetry.operations))
     assert sum(call.get("method") == "POST" for call in provider.calls) == 1
 
 

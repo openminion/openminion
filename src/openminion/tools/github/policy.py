@@ -184,8 +184,7 @@ def ensure_workflow_allowed(
         _deny(
             GITHUB_POLICY_DENIED_WORKFLOW_TARGET,
             "GitHub workflow dispatch is not allowed for this target.",
-            target=target,
-            allowed_workflow_targets=list(config.allowed_workflow_targets),
+            input_key="target",
         )
     for key, value in inputs.items():
         if value in config.allowed_workflow_inputs.get(key, ()):
