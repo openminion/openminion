@@ -17,7 +17,10 @@ from openminion.modules.task.constants import DEFAULT_INTEGRATED_SQLITE_SUBPATH
 from openminion.modules.task.project.checkpoints import load_latest_project_checkpoint
 from openminion.modules.task.project.constants import REPOSITORY_LIFECYCLE_PAYLOAD_KEY
 from openminion.modules.task.project.models import ProjectVerificationState
-from openminion.modules.task.project.turn import project_turn_result_from_response
+from openminion.modules.task.project.turn import (
+    project_turn_inbound_metadata,
+    project_turn_result_from_response,
+)
 from openminion.modules.task.project.verification import (
     run_project_verification_commands,
 )
@@ -139,7 +142,7 @@ def test_review_failure_and_cancellation_keep_diagnostics_private(
         assert canary not in contents and canary not in str(rows)
 
 
-@pytest.fixture(params=["autonomy", "focus"])
+@pytest.fixture(params=[("autonomy", False), ("focus", False), ("focus", True)])
 def review_cycle(audit_context, tmp_path, request):
     ctx, revision = audit_context
     source = _source(ctx, revision)
@@ -151,14 +154,10 @@ def review_cycle(audit_context, tmp_path, request):
     export = ["--config", path, "export", "security-review", "--review-ref"]
     store = AutonomyRunStore(root=tmp_path / "autonomy")
     commands = ("git diff --exit-code HEAD -- app.py",)
-    target = request.param
-    session = "review-session"
-    reviewer_session = (
-        "review-session::conv:focus-review-session" if target == "focus" else session
-    )
+    target, interactive = request.param
     launch = build_project_launch_request(
         goal="Check the reviewed fixture at the approved revision",
-        session_id=session,
+        session_id="review-session",
         turn_target=target,
         agent_id="reviewer",
         workspace_boundary=tmp_path,
@@ -180,6 +179,11 @@ def review_cycle(audit_context, tmp_path, request):
         )
 
         def turn(project):
+            conversation = (
+                f"focus-{project.session_id}"
+                if interactive
+                else project_turn_inbound_metadata(project)["conversation_id"]
+            )
             tool = "security.review_report"
             result = adapter.execute(
                 command={
@@ -189,7 +193,7 @@ def review_cycle(audit_context, tmp_path, request):
                     "inputs": {"permission_mode": "readonly"},
                     "meta": {"orchestration": {"project_task_id": project.task_id}},
                 },
-                session_id=reviewer_session,
+                session_id=f"{project.session_id}::conv:{conversation}",
                 trace_id="review-trace",
             )
             assert result["status"] == "success", result
@@ -281,7 +285,12 @@ def test_project_review_rejects_mismatched_evidence(review_cycle, audit_context)
             render_security_review(ctx.artifactctl, args.review_ref, project=changed)
     for change in (
         {"session_id": "other"},
-        {"session_id": "review-session::conv:another"},
+        {
+            "project_run_id": "prun_sibling",
+            "execution_selectors": run.execution_selectors.model_copy(
+                update={"turn_target": "autonomy"}
+            ),
+        },
         {
             "execution_selectors": run.execution_selectors.model_copy(
                 update={"agent_id": "other"}

@@ -369,14 +369,23 @@ def _project_verification(
     run = checkpoint.project_run
     selectors = run.execution_selectors
     reviews = checkpoint.payload.get("security_reviews")
-    session = usage_event_session_id(
-        {"session_id": run.session_id, "target": selectors.turn_target}
-    )
+    sessions = {
+        usage_event_session_id(
+            {
+                "session_id": run.session_id,
+                "metadata": {"conversation_id": run.project_run_id},
+            }
+        )
+    }
+    if selectors.turn_target == "focus":
+        sessions.add(
+            usage_event_session_id({"session_id": run.session_id, "target": "focus"})
+        )
     if (
         not isinstance(reviews, dict)
         or reviews.get(review_ref) != review.source_report_ref
         or selectors.agent_id != review.reviewer_agent_id
-        or session != review.reviewer_session_id
+        or review.reviewer_session_id not in sessions
         or review.review_kind != "initial"
         or review.scope.target != "."
         or not repository_project_launch_approved(checkpoint)
