@@ -167,9 +167,7 @@ def valid_workflow_run_ids(run: Mapping[str, Any]) -> bool:
 
 
 def _workflow_run(row: Mapping[str, Any]) -> dict[str, Any]:
-    ids = {"run_id": row.get("id")}
-    if "workflow_id" in row:
-        ids["workflow_id"] = row["workflow_id"]
+    ids = {"run_id": row.get("id"), "workflow_id": row.get("workflow_id")}
     if not valid_workflow_run_ids(ids):
         raise _workflow_protocol_error("workflow run has invalid numeric identity")
     request_id = str(row.get("display_title") or row.get("name") or "").strip()

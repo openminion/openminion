@@ -571,10 +571,6 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
                     "provider_message": str(row.get("message") or "")[:200],
                 },
             )
-        if not str(row.get("sha") or ""):
-            raise _protocol_error(
-                "github.merge_pr response omitted the merge commit SHA"
-            )
         return merge_pr_result(
             row,
             owner=owner,

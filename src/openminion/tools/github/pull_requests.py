@@ -210,7 +210,11 @@ def merge_pr_result(
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub merge response returned an invalid merge commit SHA.",
-            {"reason_code": "github_merge_pr_result_incomplete"},
+            {
+                "reason_code": "github_merge_pr_result_incomplete"
+                if merge_commit_sha
+                else "github_response_shape_invalid"
+            },
         )
     return {
         "ok": True,

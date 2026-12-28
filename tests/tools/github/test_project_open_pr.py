@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from collections.abc import Callable
 from hashlib import sha256
+from http.client import IncompleteRead
 from typing import Any, Mapping
 from unittest.mock import Mock, patch
 
@@ -504,8 +505,11 @@ def test_project_open_pr_only_retries_known_refusal_with_new_grant(
         assert uses == [1, 1]
 
 
-def test_project_open_pr_timeout_keeps_private_key_and_blocks_repeat(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+@pytest.mark.parametrize(
+    "failure", [TimeoutError("private-timeout"), IncompleteRead(b"private-body")]
+)
+def test_project_open_pr_transport_loss_keeps_private_key_and_blocks_repeat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, failure: Exception
 ) -> None:
     monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
     manager = _project_manager(tmp_path)
@@ -515,7 +519,7 @@ def test_project_open_pr_timeout_keeps_private_key_and_blocks_repeat(
     telemetry = _Telemetry()
     key = "private-command"
     command = _command(idempotency_key=f"  {key}  ")
-    provider.on_open_pr = Mock(side_effect=TimeoutError("private-timeout"))
+    provider.on_open_pr = Mock(side_effect=failure)
     first = _adapter(tmp_path, manager, telemetry=telemetry).execute(
         command=command, session_id="session-1", trace_id="turn-1"
     )
@@ -527,6 +531,9 @@ def test_project_open_pr_timeout_keeps_private_key_and_blocks_repeat(
         command=command, session_id="session-1", trace_id="turn-2"
     )
     assert provider.mutation_calls == 1
+    assert [
+        g.uses for g in load_project_policy_state(restarted, task_id="task-1").grants
+    ] == [1, 0]
     effect = load_project_effect_record(
         restarted, task_id="task-1", effect_id=f"effect:github.open_pr:{key}"
     )

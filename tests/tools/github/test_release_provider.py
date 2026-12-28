@@ -146,14 +146,13 @@ def test_workflow_readback_rejects_invalid_ids(field: str, value: Any) -> None:
     assert exc.value.details["reason_code"] == "github_workflow_response_invalid"
 
 
-def test_workflow_readback_does_not_require_workflow_id() -> None:
+def test_rest_workflow_readback_requires_workflow_id() -> None:
     row = _run()
     del row["workflow_id"]
     provider = _Provider([{"workflow_runs": [row]}])
-    result = provider.read_dispatch_workflow(args=_workflow_args(), ctx=_ctx())
-    (run,) = result["data"]["runs"]
-    assert run["run_id"] == 7
-    assert "workflow_id" not in run
+    with pytest.raises(ToolRuntimeError) as exc:
+        provider.read_dispatch_workflow(args=_workflow_args(), ctx=_ctx())
+    assert exc.value.details["reason_code"] == "github_workflow_response_invalid"
 
 
 def test_list_workflow_runs_reports_ambiguous_bounded_matches() -> None:
