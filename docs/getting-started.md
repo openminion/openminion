@@ -517,6 +517,39 @@ with the OpenMinion process's OS permissions; commands are not confined to the
 workspace or added directories. Full access does not enable host execution.
 A native local sandbox and approval-free command parity remain future work.
 
+### Command consent and its limits
+
+The registered command tool is `exec.run`. The retained legacy `cmd.run`
+handler is not registered by the built-in runtime. A custom tool specification
+does not establish the permissions of the registered tool.
+
+An executable allowlist admits a program under the configured policy; it does
+not establish that its arguments, scripts, imports or repository hooks are safe.
+`exec.run` is declared dangerous, so an allowlist entry alone does not remove its
+confirmation requirement. Dangerous-command patterns are an additional policy
+check, not a complete command-language safety classifier. Confirmation does not
+override explicit command denial or enable unsandboxed host execution.
+
+| Caller | Confirmation boundary |
+| --- | --- |
+| Tool CLI | Schema and policy checks precede dispatch. Policy explanation and dry-run do not execute the command; they do not prove backend readiness. |
+| Agent tool adapter in ask mode | For commands requiring consent, missing approval returns a confirmation request and refusal prevents dispatch. Bounded read-only commands and existing permission modes retain their separate contracts. |
+| Direct tools API | The registered tool requires explicit confirmation. Treat that input as trusted caller consent, not a transferable durable grant or an authentication mechanism. |
+| Published MCP tools | Publication does not grant confirmation. The published call context is unconfirmed, so a command needing confirmation returns an error. |
+| Pre-turn routine | Including a tool in the routine's allowed list does not grant confirmation. |
+
+Inspect the command, working directory and effective execution backend before
+approving. Current command preparation can normalize arguments and apply the
+configured host fallback. A boolean confirmation is not proof of durable binding
+to every resolved execution detail. The exact-invocation work tracked in
+[#1352](https://github.com/openminion/openminion/issues/1352) remains separate;
+this guidance does not introduce that guarantee or change existing grants.
+
+Starting a process and sending later interactive input are different actions.
+Process-session ownership checks do not prove that a one-shot approval covers
+arbitrary future input. Managed `ops.command.run` uses its own reviewed-plan and
+approval contract; see [System operations](system-operations.md).
+
 ## Read first
 
 Before substantial code changes, read:

@@ -14,6 +14,11 @@ This file tracks package-facing release notes for `openminion`.
   parameter `ctx`. Credit to @Tharun2075 for the report, proposal and controls.
   Refs #1331, #1150.
 
+- Add registered command-route confirmation regression coverage and clarify
+  executable allowlists, caller consent and host-isolation limits. Runtime
+  permissions and target selection are unchanged. Credit @0xNexuz for the
+  original report and policy evidence. Refs #1352, #1086.
+
 - Stop offering memory search, write and forget tools when
   `runtime.memory_enabled` is false. These tools require the disabled service.
 
