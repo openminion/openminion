@@ -594,7 +594,8 @@ def test_parallel_stop_during_workspace_setup_blocks_first_invocation(
     observed = Event()
     invoked = []
 
-    def allocate(*, subtask, child_state):
+    def allocate(*, subtask, child_state, task_manager):
+        assert task_manager is runner.task_manager
         setup.wait()
         if subtask.subtask_id == "A":
             assert observed.wait(timeout=5)

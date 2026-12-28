@@ -442,7 +442,7 @@ def repository_task_plan_progress(
     checkpoint: ProjectCheckpoint,
     turn: ProjectTurnResult,
 ) -> tuple[bool, str | None]:
-    plan, _, _ = project_checkpoints.updated_checkpoint_task_plan(checkpoint, turn)
+    plan, _, _, _ = project_checkpoints.updated_checkpoint_task_plan(checkpoint, turn)
     required = project_checkpoints.repository_task_plan_required(checkpoint)
     lifecycle = cast(
         Mapping[str, object],

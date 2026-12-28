@@ -2,6 +2,11 @@ from __future__ import annotations
 
 from enum import StrEnum
 
+from openminion.modules.session import (
+    RESPOND_KIND_POLICY_CONFIRMATION_PROMPT as RESPOND_KIND_POLICY_CONFIRMATION_PROMPT,
+    SESSION_EVENT_POLICY_CONFIRMATION_PROMPT as SESSION_EVENT_POLICY_CONFIRMATION_PROMPT,
+)
+
 from openminion.modules.prompting.decision import (
     BRAIN_FRESHNESS_POLICY_CONSTRAINT as _BRAIN_FRESHNESS_POLICY_CONSTRAINT,
 )
@@ -366,11 +371,6 @@ VGD_DEFAULT_TIMEOUT_SECONDS: int = 3
 
 RespondKindLiteral = Literal["assistant", "policy_confirmation_prompt"]
 RESPOND_KIND_ASSISTANT: RespondKindLiteral = "assistant"
-RESPOND_KIND_POLICY_CONFIRMATION_PROMPT: RespondKindLiteral = (
-    "policy_confirmation_prompt"
-)
 RESPOND_KIND_VALUES: frozenset[str] = frozenset(
     {RESPOND_KIND_ASSISTANT, RESPOND_KIND_POLICY_CONFIRMATION_PROMPT}
 )
-# PCHC: typed event name for policy-confirmation prompt audit records.
-SESSION_EVENT_POLICY_CONFIRMATION_PROMPT = "policy_confirmation_prompt"

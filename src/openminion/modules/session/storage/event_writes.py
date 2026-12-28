@@ -375,7 +375,7 @@ class SessionEventWriter:
                     or revision.revised_steps != revised.steps
                 ):
                     raise ValueError("task plan revision does not match its snapshot")
-            validate_task_plan_progress(revised)
+            validate_task_plan_progress(revised, previous=plan)
             if revised.root_goal_id != plan.root_goal_id:
                 if "plan" in payload:
                     payload["plan"] = {**raw, "root_goal_id": plan.root_goal_id}

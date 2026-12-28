@@ -235,7 +235,9 @@ def _stage_plan_snapshot(
                         )
                     steps.append(step)
                 plan = plan.model_copy(update={"steps": steps})
-                validate_task_plan_progress(plan)
+                validate_task_plan_progress(
+                    plan, previous=TaskPlan.model_validate(active_plan)
+                )
                 revision = revision.model_copy(update={"revised_steps": plan.steps})
             event["revision"] = revision.model_dump(mode="json")
             event["reason"] = revision.reason

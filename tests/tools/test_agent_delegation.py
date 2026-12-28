@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
@@ -622,7 +626,22 @@ def test_task_delegate_rejects_incompatible_child_permission_modes(
 
 
 @pytest.mark.parametrize(
-    "entry", ["native", "confirmation_replay", "generic_only", "failed_review"]
+    "entry",
+    [
+        "native",
+        "confirmation_replay",
+        "generic_only",
+        "failed_review",
+        "cancelled",
+        "wrong_parent",
+        "cancel_before_accept",
+        "released",
+        "next_cycle",
+        "foreign_worker",
+        "unbound",
+        "cancel_during_diff",
+        "replace_during_diff",
+    ],
 )
 def test_tool_adapter_binds_code_delegate_to_project_worktree_and_verifier(
     tmp_path: Path,
@@ -630,7 +649,9 @@ def test_tool_adapter_binds_code_delegate_to_project_worktree_and_verifier(
     entry: str,
 ) -> None:
     from openminion.modules.brain.execution.worktree_children import (
+        allocate_delegated_worktree,
         load_child_worktree_record,
+        project_child_scope,
     )
     from openminion.modules.tool.runtime.delegation import A2ADelegateResult
     from openminion.modules.task.project.verification import (
@@ -700,7 +721,14 @@ def test_tool_adapter_binds_code_delegate_to_project_worktree_and_verifier(
 
     delegate_timeouts: list[int] = []
     verifier_timeouts: list[int] = []
+    allocate = Mock(wraps=allocate_delegated_worktree)
+    monkeypatch.setattr(
+        "openminion.tools.agent.plugin.allocate_delegated_worktree", allocate
+    )
     caller_instruction = f"Set VALUE to 1 in {repository / 'value.py'}."
+    claim = manager.lifecycle_repository.acquire_project_cycle_claim(
+        task_id="task-1", owner_id="worker", expected_checkpoint_id="checkpoint-1"
+    )
 
     def run_verifier(commands, *, workspace, timeout_seconds):  # noqa: ANN001
         verifier_timeouts.append(timeout_seconds)
@@ -762,7 +790,8 @@ def test_tool_adapter_binds_code_delegate_to_project_worktree_and_verifier(
                 },
             )
 
-    with artifact_ctl(tmp_path) as ctl:
+    scope = nullcontext() if entry == "unbound" else project_child_scope(claim)
+    with artifact_ctl(tmp_path) as ctl, scope:
         adapter = ToolAdapter(
             workspace_root=tmp_path,
             artifactctl=ctl,
@@ -772,7 +801,7 @@ def test_tool_adapter_binds_code_delegate_to_project_worktree_and_verifier(
                 {"agent_id": "reviewer"},
             ],
             task_manager=manager,
-            agent_id="parent",
+            agent_id="other-parent" if entry == "wrong_parent" else "parent",
         )
         from openminion.modules.brain.schemas import (
             BudgetCounters,
@@ -829,9 +858,30 @@ def test_tool_adapter_binds_code_delegate_to_project_worktree_and_verifier(
             lineage=_command_lineage_payload(state=state, command=command),
             permission_mode="default" if entry == "confirmation_replay" else "bypass",
         )
+        if entry == "foreign_worker":
+            manager.lifecycle_repository.release_project_cycle_claim(claim)
+            manager.lifecycle_repository.acquire_project_cycle_claim(
+                task_id=claim.task_id,
+                owner_id="other-worker",
+                expected_checkpoint_id=claim.expected_checkpoint_id,
+            )
+        if entry == "cancelled":
+            manager.transition_task(task_id="task-1", to_state="cancelled")
+            assert (
+                manager.lifecycle_repository.get_project_cycle_claim("task-1") == claim
+            )
         result = adapter.execute(
             command=payload, session_id="session-1", trace_id="turn-1"
         )
+        if entry in {"cancelled", "wrong_parent", "foreign_worker", "unbound"}:
+            allocate.assert_not_called()
+            assert not delegate_timeouts
+            assert not verifier_timeouts
+            assert result["status"] != "success"
+            assert result["error"]["code"] == "POLICY_DENIED"
+            assert result["error"]["details"]["reason_code"] == "child_parent_mismatch"
+            manager.close()
+            return
         if entry == "generic_only":
             manager.close()
             assert (
@@ -853,6 +903,7 @@ def test_tool_adapter_binds_code_delegate_to_project_worktree_and_verifier(
             command={
                 "tool_name": "task.delegate",
                 "command_id": "review-code",
+                "meta": {"orchestration": {"project_task_id": "task-1"}},
                 "args": {
                     "mode": "review",
                     "agent_id": "reviewer",
@@ -874,21 +925,92 @@ def test_tool_adapter_binds_code_delegate_to_project_worktree_and_verifier(
         )
         assert review["outputs"]["child_artifact"] == artifact
         reviewed = load_child_worktree_record(ctl, artifact["record_alias"])
+        assert reviewed["agent_id"] == "implementer"
         assert reviewed["review_receipt"]["passed"] is (entry != "failed_review")
         assert reviewed["integration_status"] == "pending_parent_review"
         assert (repository / "value.py").read_text() == "VALUE = 0\n"
-        accepted = adapter.execute(
-            command={
-                "tool_name": "task.delegate",
-                "command_id": "accept-code",
-                "args": {"mode": "accept", "child_artifact": artifact},
-                "inputs": {"permission_mode": "bypass"},
-            },
-            session_id="session-1",
-            trace_id="turn-3",
-        )
-        if entry == "failed_review":
+
+        def accept(project_task_id):
+            return adapter.execute(
+                command={
+                    "tool_name": "task.delegate",
+                    "command_id": "accept-code",
+                    "args": {"mode": "accept", "child_artifact": artifact},
+                    "inputs": {"permission_mode": "bypass"},
+                    "meta": {"orchestration": {"project_task_id": project_task_id}},
+                },
+                session_id="session-1",
+                trace_id="turn-3",
+            )
+
+        if entry == "native":
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                detached = pool.submit(accept, "task-1").result()
+            assert detached["error"]["code"] == "POLICY_DENIED"
+            for task_id in ("", "other-project"):
+                denied = accept(task_id)
+                assert denied["status"] != "success", task_id
+                assert (
+                    denied["error"]["details"]["reason_code"] == "child_parent_mismatch"
+                )
+        if entry == "cancel_before_accept":
+            manager.transition_task(task_id="task-1", to_state="cancelled")
+        if entry in {"released", "next_cycle"}:
+            manager.lifecycle_repository.release_project_cycle_claim(claim)
+            manager.close()
+            manager = TaskManager.for_lifecycle_db(db_path=tmp_path / "task.db")
+            adapter.task_manager = manager
+            if entry == "next_cycle":
+                current = manager.lifecycle_repository.acquire_project_cycle_claim(
+                    task_id="task-1",
+                    owner_id=claim.owner_id,
+                    expected_checkpoint_id=claim.expected_checkpoint_id,
+                )
+                assert current.fence_token > claim.fence_token
+        if entry in {"cancel_during_diff", "replace_during_diff"}:
+            from openminion.modules.brain.execution import worktree_children
+
+            git = worktree_children._git
+
+            def interrupt(repo, *args):
+                result = git(repo, *args)
+                if args[:2] == ("diff", "--binary"):
+                    if entry == "cancel_during_diff":
+                        manager.transition_task(task_id="task-1", to_state="cancelled")
+                    else:
+                        manager.lifecycle_repository.release_project_cycle_claim(claim)
+                        manager.lifecycle_repository.acquire_project_cycle_claim(
+                            task_id=claim.task_id,
+                            owner_id="other-worker",
+                            expected_checkpoint_id=claim.expected_checkpoint_id,
+                        )
+                return result
+
+            monkeypatch.setattr(worktree_children, "_git", interrupt)
+        if entry == "native":
+            from openminion.services.runtime.ingress.gateway_call import _run_coro_sync
+
+            async def gateway_accept():
+                return _run_coro_sync(
+                    lambda: asyncio.to_thread(accept, "task-1"), timeout=10
+                )
+
+            accepted = asyncio.run(gateway_accept())
+        elif entry == "next_cycle":
+            with project_child_scope(current):
+                accepted = accept("task-1")
+        else:
+            accepted = accept("task-1")
+        if entry not in {"native", "confirmation_replay"}:
+            assert accepted["status"] != "success"
             assert accepted["error"]["code"] == "POLICY_DENIED"
+            assert load_child_worktree_record(ctl, artifact["record_alias"]) == reviewed
+            assert not subprocess.check_output(
+                ["git", "for-each-ref", "refs/openminion/child/"], cwd=repository
+            )
+            assert not subprocess.check_output(
+                ["git", "diff", "--cached"], cwd=repository
+            )
             assert (repository / "value.py").read_text() == "VALUE = 0\n"
             manager.close()
             return
@@ -927,6 +1049,9 @@ def test_code_bearing_delegate_releases_worktree_when_delegate_raises(
         lambda **_kwargs: lease,
     )
     monkeypatch.setattr(
+        "openminion.tools.agent.plugin.require_project_cycle_fence", lambda *_: 1
+    )
+    monkeypatch.setattr(
         "openminion.modules.task.project.policy.load_latest_project_checkpoint",
         lambda *_args, **_kwargs: checkpoint,
     )
@@ -956,6 +1081,7 @@ def test_code_bearing_delegate_releases_worktree_when_delegate_raises(
                     workspace=tmp_path,
                     task_manager=object(),
                     project_task_id="task-1",
+                    agent_id="parent",
                     base_permission_mode="ask",
                     permission_overrides={},
                 ),

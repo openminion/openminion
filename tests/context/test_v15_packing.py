@@ -34,9 +34,10 @@ class _IdentityClient:
 class _SessionClient:
     contract_version = "v1"
 
-    def __init__(self, tool_events=None):
+    def __init__(self, tool_events=None, *, active_task_plan=None):
         self.events = []
         self._tool_events = tool_events or []
+        self._active_task_plan = active_task_plan
 
     def get_slice(
         self, *, session_id: str, purpose: str, limits: dict[str, int]
@@ -48,6 +49,7 @@ class _SessionClient:
             last_event_id="evt-last",
             summary_short="summary short",
             recent_tool_events=self._tool_events,
+            active_task_plan=self._active_task_plan,
         )
 
     def append_event(self, session_id: str, event_type: str, payload: dict, **kwargs):
@@ -145,6 +147,25 @@ def _make_service(session_client=None, artifact_client=None) -> ContextCtlServic
         sessctl=session_client or _SessionClient(),
         memctl=_MemoryClient(),
         artifactctl=artifact_client or _ArtifactClient(),
+    )
+
+
+def _pack_with_plan(purpose, steps, budgets=None):
+    session = _SessionClient(
+        active_task_plan={
+            "plan_id": "migration",
+            "objective": "Migrate Atlas",
+            "steps": steps,
+        }
+    )
+    return _make_service(session).build_pack(
+        BuildPackRequest(
+            session_id="session",
+            agent_id="agent",
+            purpose=purpose,
+            query="Continue.",
+            budgets_override=budgets,
+        )
     )
 
 
@@ -741,6 +762,54 @@ class V15PackingBehaviorTests(unittest.TestCase):
         rendered = "\n".join(msg.content for msg in pack.messages)
         self.assertIn("[ACTIVE PLAN]", rendered)
         self.assertNotIn("old raw turn old raw turn", rendered)
+
+    def test_act_pack_fits_long_plan_with_reduced_total_budget(self) -> None:
+        budgets = default_budgets_for("act")
+        steps = [{"step_id": "build", "description": "Check build " * 200}]
+        budgets.total_max_tokens = 256
+        pack = _pack_with_plan("act", steps, budgets)
+        self.assertLessEqual(pack.token_budget_report.total_used_tokens, 256)
+
+        budgets.total_max_tokens = 400
+        pack = _pack_with_plan("act", steps, budgets)
+        self.assertLessEqual(pack.token_budget_report.total_used_tokens, 400)
+        self.assertTrue(any("Migrate Atlas" in m.content for m in pack.messages))
+
+    def test_decide_keeps_prerequisite_output_before_long_pending_tail(self) -> None:
+        steps = [
+            {
+                "step_id": "region",
+                "description": "Check region",
+                "status": "completed",
+                "output_summary": "artifact:east-42",
+            },
+            {"step_id": "deploy", "description": "Ship", "depends_on": ["region"]},
+        ]
+        steps.extend(
+            {"step_id": f"check-{i}", "description": "Validate component"}
+            for i in range(20)
+        )
+        pack = _pack_with_plan("decide", steps)
+        plan = next(s.content for s in pack.segments if s.bucket == "active_plan")
+        self.assertIn('depends_on=["region"]', plan)
+        self.assertIn("artifact:east-42", plan)
+
+    def test_pending_step_survives_long_completed_history(self) -> None:
+        steps = [
+            {
+                "step_id": f"check-{i}",
+                "description": "Validate component",
+                "status": "completed",
+            }
+            for i in range(20)
+        ]
+        steps.append({"step_id": "deploy", "description": "Ship"})
+        for purpose in ("act", "decide"):
+            with self.subTest(purpose=purpose):
+                pack = _pack_with_plan(purpose, steps)
+                self.assertTrue(
+                    any("id=deploy; status=pending" in m.content for m in pack.messages)
+                )
 
     def test_decide_pack_injects_pinned_task_digest_before_summaries(self) -> None:
         class _TaskDigestSessionClient(_SessionClient):
