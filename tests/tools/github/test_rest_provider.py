@@ -700,6 +700,42 @@ def test_open_pr_request_shape(
     ]
 
 
+def test_open_draft_requires_observed_branch_and_revision(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    args = dict(
+        owner="openminion",
+        repo="test-repo-for-agent",
+        head="openminion-smoke/test",
+        base="main",
+        title="Review",
+        body="Evidence",
+        draft=True,
+    )
+    row = dict(
+        number=12,
+        state="open",
+        title="Review",
+        body="Evidence",
+        draft=True,
+        head={"ref": args["head"], "sha": "abc1234"},
+        base={"ref": "main"},
+    )
+
+    def request(self, *, body, **kwargs):
+        assert body["draft"] is True
+        return row
+
+    monkeypatch.setattr(GithubRestProvider, "_request_json", request)
+    provider = GithubRestProvider()
+    ctx = SimpleNamespace(github_open_pr_head_sha="abc1234")
+    result = provider.open_pr(args=args, ctx=ctx)
+    assert result["data"]["draft"] is True
+    assert result["data"]["body"] == args["body"]
+    row["head"]["sha"] = "def5678"
+    with pytest.raises(ToolRuntimeError, match="Unexpected draft"):
+        provider.open_pr(args=args, ctx=ctx)
+
+
 def test_update_pr_reads_open_pr_and_patches_only_requested_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

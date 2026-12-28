@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from hashlib import sha256
@@ -82,8 +83,15 @@ def github_open_pr_action_scope(
     head: str,
     base: str,
     head_sha: str,
+    draft: bool = False,
+    title: str = "",
+    body: str = "",
 ) -> str:
-    return f"repository={owner}/{repo};head={head};base={base};head_sha={head_sha}"
+    scope = f"repository={owner}/{repo};head={head};base={base};head_sha={head_sha}"
+    if not draft:
+        return scope
+    digest = sha256(json.dumps([title, body]).encode()).hexdigest()
+    return f"{scope};draft_sha256={digest}"
 
 
 def _require_project_checkpoint(task_manager: Any, task_id: str) -> ProjectCheckpoint:
@@ -261,14 +269,18 @@ def _open_pr_effect_identity(
     head = str(args.get("head") or "")
     base = str(args.get("base") or "")
     head_sha = resolve_open_pr_head_sha(args, ctx)
+    draft = bool(args.get("draft"))
     scope = github_open_pr_action_scope(
         owner=owner,
         repo=repo,
         head=head,
         base=base,
         head_sha=head_sha,
+        draft=draft,
+        title=args["title"],
+        body=args["body"],
     )
-    action_key = idempotency_key.strip() or scope
+    action_key = scope if draft else idempotency_key.strip() or scope
     return (
         head_sha,
         scope,
@@ -278,6 +290,7 @@ def _open_pr_effect_identity(
             f"github:repository:{owner}/{repo}",
             f"github:head:{head}@{head_sha}",
             f"github:base:{base}",
+            *((scope,) if draft else ()),
         ),
     )
 
@@ -622,6 +635,11 @@ def _open_pr_data(data: Mapping[str, Any]) -> dict[str, Any]:
         "base": data["base"],
         "head_sha": data["head_sha"],
         "state": str(data.get("state") or ""),
+        **(
+            {"draft": True, "title": data["title"], "body": data["body"]}
+            if data.get("draft")
+            else {}
+        ),
     }
 
 

@@ -61,8 +61,16 @@ def valid_pr_number(number: Any) -> bool:
 def open_pr_matches(
     data: Mapping[str, Any], args: Mapping[str, Any], head_sha: str
 ) -> bool:
+    draft = bool(args.get("draft"))
+    if draft and (
+        data.get("state") != "open"
+        or data.get("title") != args["title"]
+        or data.get("body") != args["body"]
+    ):
+        return False
     return (
         valid_pr_number(data.get("number"))
+        and data.get("draft", False) is draft
         and data.get("head_sha") == head_sha
         and all(data.get(key) == args[key] for key in ("owner", "repo", "head", "base"))
     )
@@ -90,6 +98,7 @@ def require_open_pr_result(
 def open_pr_result(
     row: Mapping[str, Any],
     *,
+    draft: bool,
     owner: str,
     repo: str,
     head: str,
@@ -111,6 +120,10 @@ def open_pr_result(
     }
     if head_sha:
         data["head_sha"] = head_sha
+    if row.get("draft", False) is not draft:
+        raise ToolRuntimeError("INVALID_RESPONSE", "Unexpected draft status.")
+    if draft:
+        data.update(draft=True, title=row.get("title"), body=row.get("body"))
     return {
         "ok": True,
         "data": data,

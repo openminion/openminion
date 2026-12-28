@@ -101,6 +101,12 @@ Workflow dispatch additionally uses explicit workflow, ref, target, and input
 allowlists. Release creation requires an existing exact tag and verifies its
 target before creation.
 
+For a draft, set `draft=true` on `github.open_pr`. Project approval covers the
+repository, branches, head commit and a digest of the normalized title and
+body. The project reuses the receipt for the same approved draft even if the
+caller supplies a new command ID. An uncertain write requires matching
+readback before it can count as successful.
+
 ## Pull-request review watches
 
 The `github_pr_review` watch routine stores typed cursor state in the existing

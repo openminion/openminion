@@ -344,7 +344,13 @@ class BrainBridgeTurnMixin:
             and hasattr(self._llm_wrapper, "_set_context")
         ):
             self._llm_wrapper._set_context(session_id, turn_id)
-        for api_name in ("session_api", "memory_api", "skill_api", "compress_api"):
+        for api_name in (
+            "session_api",
+            "memory_api",
+            "skill_api",
+            "compress_api",
+            "tool_api",
+        ):
             api = getattr(runner, api_name, None)
             setter = getattr(api, "set_telemetry_context", None)
             if callable(setter):

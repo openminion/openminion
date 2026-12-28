@@ -299,6 +299,7 @@ _RECEIPT_MISMATCH = "project_effect_receipt_mismatch"
         ("open_pr", {"base": "other"}, _RECEIPT_MISMATCH),
         ("open_pr", {"head_sha": "def5678"}, _RECEIPT_MISMATCH),
         ("open_pr", {"head_sha": ""}, _RECEIPT_MISMATCH),
+        ("open_pr", {"draft": True}, _RECEIPT_MISMATCH),
         ("update_pr", {"title": "Other"}, "github_update_pr_result_mismatch"),
         ("update_pr", {"state": "closed"}, "github_update_pr_result_mismatch"),
         ("update_pr", {"body": None}, _RECEIPT_MISMATCH),

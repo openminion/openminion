@@ -337,6 +337,7 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
 
     def open_pr(self, *, args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
         owner, repo, head, base = allowed_open_pr(args, ctx)
+        draft = bool(args.get("draft"))
 
         reconciled = getattr(ctx, "github_open_pr_reconciled_result", None)
         if isinstance(reconciled, Mapping):
@@ -351,15 +352,21 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
                 "body": str(args.get("body") or ""),
                 "head": head,
                 "base": base,
+                **({"draft": True} if draft else {}),
             },
         )
         if not isinstance(row, Mapping):
             raise _protocol_error("github.open_pr expected an object response")
         head_sha = str(getattr(ctx, "github_open_pr_head_sha", "") or "")
-        if head_sha and not _matches_open_pr(row, head, base, head_sha):
+        if (head_sha or draft) and not _matches_open_pr(
+            row, head, base, head_sha or None
+        ):
+            if draft:
+                raise _protocol_error("Unexpected draft pull request.")
             raise _protocol_error("github.open_pr returned different branches or SHA")
         result = open_pr_result(
             row,
+            draft=draft,
             owner=owner,
             repo=repo,
             head=head,
@@ -417,6 +424,7 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
             return None
         return open_pr_result(
             match,
+            draft=bool(args.get("draft")),
             owner=owner,
             repo=repo,
             head=head,
@@ -831,10 +839,12 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 
 
 def _matches_open_pr(
-    row: Mapping[str, Any], head: str, base: str, head_sha: str
+    row: Mapping[str, Any], head: str, base: str, head_sha: str | None
 ) -> bool:
     row_head = _mapping(row.get("head"))
     row_base = _mapping(row.get("base"))
+    if head_sha is None:
+        return row_head.get("ref") == head and row_base.get("ref") == base
     facts = (row_head.get("ref"), row_base.get("ref"), row_head.get("sha"))
     if not all(isinstance(value, str) and value.strip() for value in facts):
         raise _protocol_error("github.open_pr response omitted branch facts")
