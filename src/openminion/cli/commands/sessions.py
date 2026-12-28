@@ -13,13 +13,14 @@ from openminion.cli.parser.flags import add_json_output_flag
 from openminion.cli.presentation.json_output import print_json_payload
 from openminion.cli.presentation.session_timeline import (
     build_timeline,
+    read_timeline_telemetry,
     render_timeline,
     timeline_payload,
 )
 from openminion.modules.artifact.config import from_base_config
 from openminion.modules.artifact.control import ArtifactCtl
 from openminion.modules.session.schemas import ContinuationError
-from openminion.modules.storage import build_runtime_storage
+from openminion.modules.storage import build_runtime_storage, open_session_reader
 
 
 def _load_runtime(args: Any) -> APIRuntime:
@@ -417,38 +418,31 @@ def run_sessions_timeline(args: Any) -> int:
     output_json = bool(getattr(args, "output_json", False))
 
     try:
-        runtime = _load_session_storage(args)
-    except _TIMELINE_ERRORS as exc:
-        print(f"openminion sessions timeline: {exc}", file=sys.stderr)
-        return 1
-
-    try:
-        if runtime.sessions.get_session(session_id) is None:
-            print(
-                f"openminion sessions timeline: unknown session {session_id!r}",
-                file=sys.stderr,
+        manager = load_cli_manager_from_args(args)
+        with open_session_reader(
+            manager.base_config.storage, env=manager.env
+        ) as sessions:
+            if sessions.get_session(session_id) is None:
+                print(
+                    f"openminion sessions timeline: unknown session {session_id!r}",
+                    file=sys.stderr,
+                )
+                return 1
+            entries = build_timeline(
+                messages=sessions.list_recent_messages(
+                    session_id=session_id, limit=limit
+                ),
+                events=sessions.list_events(
+                    session_id=session_id, limit=limit, newest_first=True
+                ),
+                telemetry=read_timeline_telemetry(manager, session_id, limit=limit),
             )
-            return 1
-        entries = build_timeline(
-            messages=runtime.sessions.list_recent_messages(
-                session_id=session_id,
-                limit=limit,
-            ),
-            events=runtime.sessions.list_events(
-                session_id=session_id,
-                limit=limit,
-                newest_first=True,
-            ),
-        )
     except _TIMELINE_ERRORS as exc:
         print(
             f"openminion sessions timeline: could not read timeline: {exc}",
             file=sys.stderr,
         )
         return 1
-    finally:
-        runtime.close()
-
     total = len(entries)
     latest = entries[-limit:]
     if output_json:

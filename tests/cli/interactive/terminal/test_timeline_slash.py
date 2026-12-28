@@ -17,6 +17,8 @@ from openminion.modules.storage.runtime.session_store import (
     EventRecord,
     MessageRecord,
 )
+from openminion.modules.telemetry.schemas import TelemetryEvent
+from openminion.modules.telemetry.service import TelemetryService
 
 TS = "2026-03-22T10:00:00+00:00"
 
@@ -133,6 +135,57 @@ def test_timeline_uses_explicit_session() -> None:
     assert "other message" in out
     assert ("messages", "other", "500") in runtime.calls
     assert ("events", "other", "500") in runtime.calls
+
+
+def test_timeline_reports_missing_evidence_without_exposing_arguments() -> None:
+    message = _message("outbound", "token=private-credential")
+    message.metadata["tool_results"] = [
+        {"tool_name": "probe", "call_id": "token=private-id", "args": "private-args"}
+    ]
+    runtime = _Runtime(messages={"current": [message]})
+
+    out = _dispatch("/timeline", runtime)
+
+    assert "private-" not in out
+    assert "tool probe reported unknown" in out
+    assert "call_id=unknown" in out
+    assert "physical_attempt=unknown" in out
+
+
+def test_timeline_reads_selected_session_telemetry_without_prompt_preview(
+    tmp_path,
+) -> None:
+    service = TelemetryService(home_root=tmp_path)
+    try:
+        for session in ("current", "other"):
+            service.record_event_sync(
+                TelemetryEvent(
+                    session_id=session,
+                    turn_id=f"turn-{session}",
+                    event_type="tool.execution.failed",
+                    data={"tool_call_id": "call-2", "error": "private-error"},
+                )
+            )
+    finally:
+        service.close_sync()
+    prompt = EventRecord(
+        id=1,
+        session_id="other",
+        event_type="policy_confirmation_prompt",
+        payload={"body": "Policy confirmation required.\nprobe (path=private-path)"},
+        created_at=TS,
+    )
+    runtime = _Runtime(events={"other": [prompt]}, existing=("current", "other"))
+    runtime.api_runtime = SimpleNamespace(
+        home_root=tmp_path, data_root=tmp_path / ".openminion"
+    )
+    out = _dispatch("/timeline other", runtime)
+
+    assert "private-" not in out
+    assert "turn-current" not in out
+    assert "turn_id=turn-other" in out
+    assert "tool_call_id=call-2" in out
+    assert "physical_attempt=unknown" in out
 
 
 def test_timeline_reports_unknown_session() -> None:

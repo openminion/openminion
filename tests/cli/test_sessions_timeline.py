@@ -8,15 +8,23 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from openminion.base.config import OpenMinionConfig
+from openminion.base.config import OpenMinionConfig, save_config
 from openminion.base.config.env import EnvironmentConfig
 from openminion.cli.commands import sessions as sessions_command
 from openminion.cli.commands.sessions import run_sessions_list, run_sessions_timeline
 from openminion.cli.parser.base import build_parser
+from openminion.modules.session.approval import append_approval_event
 from openminion.modules.storage import build_runtime_storage
+from openminion.modules.storage.migrations import postgres_schema
 from openminion.modules.storage.runtime.session_store import (
     EventRecord,
     MessageRecord,
+)
+from openminion.modules.telemetry.schemas import TelemetryEvent
+from openminion.modules.telemetry.service import TelemetryService
+from openminion.modules.telemetry.trace.phase_timing import (
+    ChatPhaseTimingPayload,
+    record_chat_phase_timing_payload,
 )
 
 TS = "2026-03-22T10:00:00+00:00"
@@ -88,16 +96,18 @@ def _runtime(
     runtime.sessions.list_events.return_value = list(events or [])
     if read_error is not None:
         runtime.sessions.list_recent_messages.side_effect = read_error
-    runtime.close.return_value = None
+    runtime.__enter__.return_value = runtime.sessions
     return runtime
 
 
 def _run(runtime: MagicMock, args: SimpleNamespace) -> int:
-    with patch.object(
-        sessions_command,
-        "_load_session_storage",
-        return_value=runtime,
+    with (
+        patch.object(sessions_command, "load_cli_manager_from_args") as load,
+        patch.object(sessions_command, "open_session_reader", return_value=runtime),
     ):
+        load.return_value = SimpleNamespace(
+            base_config=OpenMinionConfig(), env={}, data_root=None
+        )
         return run_sessions_timeline(args)
 
 
@@ -134,7 +144,7 @@ def test_timeline_renders_messages_and_tools(capsys) -> None:
     runtime.sessions.list_events.assert_called_once_with(
         session_id="sess-1", limit=500, newest_first=True
     )
-    runtime.close.assert_called_once_with()
+    runtime.__exit__.assert_called_once()
 
 
 def test_timeline_reports_unknown_session(capsys) -> None:
@@ -145,7 +155,7 @@ def test_timeline_reports_unknown_session(capsys) -> None:
     assert "unknown session 'sess-1'" in capsys.readouterr().err
     runtime.sessions.list_recent_messages.assert_not_called()
     runtime.sessions.list_events.assert_not_called()
-    runtime.close.assert_called_once_with()
+    runtime.__exit__.assert_called_once()
 
 
 def test_timeline_empty_session_succeeds(capsys) -> None:
@@ -293,7 +303,7 @@ def test_timeline_missing_session_id_exits_two(capsys) -> None:
 def test_timeline_storage_startup_error_exits_one(capsys) -> None:
     with patch.object(
         sessions_command,
-        "_load_session_storage",
+        "load_cli_manager_from_args",
         side_effect=RuntimeError("bad storage"),
     ):
         assert run_sessions_timeline(_args()) == 1
@@ -307,7 +317,7 @@ def test_timeline_storage_read_error_exits_one(capsys) -> None:
     assert _run(runtime, _args()) == 1
 
     assert "could not read timeline: boom" in capsys.readouterr().err
-    runtime.close.assert_called_once_with()
+    runtime.__exit__.assert_called_once()
 
 
 def test_timeline_storage_read_error_catches_sqlite_database_error(capsys) -> None:
@@ -383,16 +393,12 @@ def test_timeline_reads_the_configured_messages_and_events(tmp_path, capsys) -> 
     finally:
         storage.close()
 
-    reopened = build_runtime_storage(
-        config.storage.path,
-        env=env,
-        record_backend=config.storage.record_backend(),
-        record_backend_options=config.storage.record_backend_options(),
+    save_config(config, str(tmp_path / "agents.json"))
+    args = _args(
+        session_id="sess-real", home_root=tmp_path, config=tmp_path / "agents.json"
     )
-    try:
-        assert _run(reopened, _args(session_id="sess-real")) == 0
-    finally:
-        reopened.close()
+    assert run_sessions_timeline(args) == 0
+    assert not (data_root / "telemetry").exists()
 
     out = capsys.readouterr().out
     assert "Session: sess-real" in out
@@ -402,6 +408,247 @@ def test_timeline_reads_the_configured_messages_and_events(tmp_path, capsys) -> 
     assert "run.waiting_tool" not in out
     assert out.index("hello from store") < out.index("tool probe_tool")
     assert out.index("tool probe_tool") < out.index("done from store")
+
+
+def test_timeline_rejects_empty_postgres_schema_before_session_lookup(capsys) -> None:
+    config = OpenMinionConfig()
+    config.storage.backend = "postgres"
+    config.storage.postgres_url = (
+        "postgresql://example.invalid/db?options=-csearch_path=empty,other"
+    )
+    manager = SimpleNamespace(base_config=config, env={}, data_root=None)
+    empty = postgres_schema.SchemaLayout("empty", exists=True, usage=True, create=True)
+    engine = MagicMock()
+    with (
+        patch.object(
+            sessions_command, "load_cli_manager_from_args", return_value=manager
+        ),
+        patch("openminion.modules.storage.runtime.validation.validate_postgres_config"),
+        patch.dict("sys.modules", sqlalchemy=MagicMock(create_engine=engine)),
+        patch.object(postgres_schema, "read_schema", return_value=empty),
+        patch(
+            "openminion.modules.storage.runtime.context.default_backend_registry"
+        ) as registry,
+    ):
+        connection = engine.return_value.connect.return_value
+        connection.execute.return_value.scalar.return_value = "empty"
+        registry.return_value.create_record.return_value.query_dicts.return_value = []
+        assert run_sessions_timeline(_args()) == 1
+        assert "No runtime storage ledger" in capsys.readouterr().err
+        registry.return_value.create_record.assert_not_called()
+        engine.return_value.dispose.assert_called_once()
+
+
+def test_timeline_uses_configured_postgres_without_migrations(tmp_path) -> None:
+    config = OpenMinionConfig()
+    config.storage.backend = "postgres"
+    config.storage.postgres_url = "postgresql://example.invalid/openminion"
+    engine = MagicMock()
+    manager = SimpleNamespace(
+        base_config=config,
+        env={},
+        home_root=tmp_path,
+        data_root=tmp_path / ".openminion",
+    )
+    with (
+        patch.object(
+            sessions_command, "load_cli_manager_from_args", return_value=manager
+        ),
+        patch("openminion.modules.storage.runtime.validation.validate_postgres_config"),
+        patch.dict("sys.modules", sqlalchemy=MagicMock(create_engine=engine)),
+        patch.object(postgres_schema, "check_module_connection") as inspect,
+        patch(
+            "openminion.modules.storage.runtime.context.default_backend_registry"
+        ) as registry,
+    ):
+        inspect.return_value.ledger = "v15"
+        create = registry.return_value.create_record
+        create.return_value.query_dicts.return_value = []
+        assert run_sessions_timeline(_args()) == 1
+        inspect.assert_called_once_with(engine.return_value, postgres_schema.RUNTIME)
+        create.assert_called_once_with(
+            "record.postgres", config.storage.record_backend_options()
+        )
+        create.return_value.close.assert_called_once_with()
+
+
+def test_timeline_does_not_initialize_missing_storage(tmp_path, capsys) -> None:
+    config = OpenMinionConfig()
+    path = tmp_path / "absent.db"
+    config.storage.path = str(path)
+    save_config(config, str(tmp_path / "agents.json"))
+    args = _args(home_root=tmp_path, config=tmp_path / "agents.json")
+
+    assert run_sessions_timeline(args) == 1
+    assert not path.exists()
+    assert not (tmp_path / ".openminion" / "telemetry").exists()
+    assert capsys.readouterr().err
+
+
+@pytest.mark.parametrize("live_writer", [False, True])
+def test_timeline_preserves_sqlite_files_and_reads_committed_wal(
+    tmp_path, capsys, live_writer
+) -> None:
+    path = tmp_path / "state.db"
+    config = OpenMinionConfig()
+    config.storage.path = str(path)
+    save_config(config, str(tmp_path / "agents.json"))
+    storage = build_runtime_storage(path)
+    try:
+        session = storage.sessions.resolve_session(
+            agent_id="agent", channel="cli", target="tests"
+        )
+        storage.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        storage.sessions.append_message(
+            session_id=session.id, role="inbound", body="committed message"
+        )
+        if not live_writer:
+            storage.close()
+        files = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+        assert (tmp_path / "state.db-wal" in files) is live_writer
+        args = _args(
+            session_id=session.id, home_root=tmp_path, config=tmp_path / "agents.json"
+        )
+        assert run_sessions_timeline(args) == 0
+        assert "committed message" in capsys.readouterr().out
+        assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == files
+    finally:
+        storage.close()
+
+
+def test_timeline_correlates_reopened_session_and_telemetry(tmp_path, capsys) -> None:
+    path = tmp_path / "state.db"
+    config = OpenMinionConfig()
+    config.storage.path = str(path)
+    save_config(config, str(tmp_path / "agents.json"))
+    storage = build_runtime_storage(path)
+    telemetry = TelemetryService(home_root=tmp_path, include_local_content=True)
+    try:
+        sessions = storage.sessions
+        session_id = sessions.resolve_session(
+            agent_id="agent", channel="cli", target="tests"
+        ).id
+        sessions.append_event(
+            session_id=session_id,
+            event_type="thread.decision",
+            payload={"thread_id": "thread-1", "action": "resume_thread"},
+        )
+        telemetry.record_event_sync(
+            TelemetryEvent(
+                session_id=session_id,
+                turn_id="request-1",
+                event_type="tool.call.requested",
+                data={
+                    "turn_scope_id": "trace-1",
+                    "call_id": "call-1",
+                    "canonical_name": "probe",
+                    "sanitized_normalized_arguments": {"tag": "private-argument"},
+                },
+            )
+        )
+        append_approval_event(
+            sessions,
+            session_id=session_id,
+            phase="resolved",
+            payload={
+                "approval_id": "approval-1",
+                "trace_id": "trace-1",
+                "tool_name": "probe",
+                "consent_preview": "private-preview",
+                "decision": "allow_once",
+                "outcome": "applied",
+                "resolved_at": TS,
+            },
+            live=True,
+        )
+        for owner in (session_id, "other-session"):
+            telemetry.record_event_sync(
+                TelemetryEvent(
+                    session_id=owner,
+                    turn_id="request-1",
+                    event_type="tool.execution.started",
+                    data={"tool_call_id": "call-1", "tool_name": "probe"},
+                )
+            )
+        sessions.append_message(
+            session_id=session_id,
+            role="outbound",
+            body="done token=private-credential",
+            metadata={
+                "request_id": "request-1",
+                "run_id": "run-1",
+                "tool_results": [
+                    {"call_id": "call-1", "tool_name": "probe", "ok": True}
+                ],
+            },
+        )
+        sessions.append_event(
+            session_id=session_id,
+            event_type="run.completed",
+            payload={"run_id": "run-1", "thread_id": "thread-1"},
+        )
+        record_chat_phase_timing_payload(
+            telemetry,
+            ChatPhaseTimingPayload(
+                session_id=session_id,
+                turn_id="request-1",
+                cold_start=False,
+                total_turn_ms=30,
+                time_to_first_text_ms=None,
+                provider_attempts=(
+                    {"logical_call_id": "model-1", "attempt": 1, "outcome": "error"},
+                    {"logical_call_id": "model-1", "attempt": 2, "outcome": "ok"},
+                ),
+            ),
+        )
+    finally:
+        storage.close()
+        telemetry.close_sync()
+
+    args = _args(
+        session_id=session_id,
+        home_root=tmp_path,
+        config=tmp_path / "agents.json",
+        output_json=True,
+    )
+    databases = {db: db.read_bytes() for db in tmp_path.rglob("*.db")}
+    assert run_sessions_timeline(args) == 0
+    encoded = capsys.readouterr().out
+    rows = json.loads(encoded)["entries"]
+    assert [row["event_type"] for row in rows] == [
+        "thread.decision",
+        "tool.call.requested",
+        "approval.resolved",
+        "tool.execution.started",
+        "tool.result.reported",
+        "message.outbound",
+        "run.completed",
+        "chat.phase_timing",
+    ]
+    decision, request, approval, start, result, _, stop, timing = [
+        row["facts"] for row in rows
+    ]
+    assert decision["thread_id"] == stop["thread_id"] == "thread-1"
+    assert decision["action"] == "resume_thread"
+    assert request["turn_scope_id"] == approval["trace_id"] == "trace-1"
+    assert approval["approval_id"] == "approval-1"
+    assert request["call_id"] == start["tool_call_id"] == result["call_id"] == "call-1"
+    assert start["physical_attempt"] == result["physical_attempt"] == "unknown"
+    assert start["turn_id"] == result["request_id"] == timing["turn_id"] == "request-1"
+    assert result["run_id"] == stop["run_id"] == "run-1"
+    assert timing["provider_attempts"] == [
+        {"logical_call_id": "model-1", "attempt": 1, "outcome": "error"},
+        {"logical_call_id": "model-1", "attempt": 2, "outcome": "ok"},
+    ]
+    args.output_json = False
+    assert run_sessions_timeline(args) == 0
+    assert {db: db.read_bytes() for db in tmp_path.rglob("*.db")} == databases
+    text = capsys.readouterr().out
+    for rendered in (text, encoded):
+        assert "private-" not in rendered
+        assert "approval applied for probe (allow_once)" in rendered
+    assert "physical_attempt=unknown" in text
+    assert "logical_call_id=model-1 attempt=2 outcome=ok" in text
 
 
 def test_timeline_unknown_session_escapes_control_characters(capsys) -> None:

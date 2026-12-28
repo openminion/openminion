@@ -3,14 +3,18 @@ from __future__ import annotations
 import argparse
 import subprocess
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from openminion.cli.commands.task_tools import execute_task_tool
 from openminion.cli.status import format_token_usage_summary
+from openminion.cli.status.overview import task_dependency_lines
 from openminion.modules.brain.adapters.tool.permission_mode import (
     effective_permission_mode_for_tool,
     is_tool_blocked_by_readonly,
 )
+
+if TYPE_CHECKING:
+    from openminion.modules.task.surface import TaskSurface
 
 
 EFFORT_VALUES: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
@@ -349,13 +353,13 @@ def render_tasks_report(runtime: Any, task_id: str = "") -> str:
             return _task_failure_text("Task inventory failed", exc)
         if task is None:
             return f"Task not found: {selected_id}"
-        return _render_task_detail(runtime, task)
+        return _render_task_detail(runtime, task, surface)
 
     try:
         payload = surface.inventory()
     except (AttributeError, TypeError, RuntimeError) as exc:
         return _task_failure_text("Task inventory failed", exc)
-    return _render_task_inventory(runtime, payload)
+    return _render_task_inventory(runtime, payload, surface)
 
 
 def _execute_focus_task_tool(
@@ -411,7 +415,9 @@ def _render_task_scheduler_status(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def _render_task_detail(runtime: Any, task: dict[str, Any]) -> str:
+def _render_task_detail(
+    runtime: Any, task: dict[str, Any], surface: TaskSurface
+) -> str:
     lines = [
         "Task",
         "====",
@@ -420,6 +426,7 @@ def _render_task_detail(runtime: Any, task: dict[str, Any]) -> str:
         f"status: {task.get('status')}",
         f"operator_state: {task.get('operator_state', '-')}",
         f"resume_action: {task.get('resume_action', '-')}",
+        *task_dependency_lines(surface, task),
     ]
     if task.get("due_at"):
         lines.append(f"due: {task.get('due_at')}")
@@ -475,7 +482,9 @@ def _append_task_run_detail(lines: list[str], task: dict[str, Any]) -> None:
             )
 
 
-def _render_task_inventory(runtime: Any, payload: dict[str, Any]) -> str:
+def _render_task_inventory(
+    runtime: Any, payload: dict[str, Any], surface: TaskSurface
+) -> str:
     lines = ["Tasks", "====="]
     scheduler = _runtime_scheduler_readiness(runtime)
     scheduler_line = (
@@ -503,6 +512,7 @@ def _render_task_inventory(runtime: Any, payload: dict[str, Any]) -> str:
                 f"last={last_run.get('state') or '-'} "
                 f"operator={task.get('operator_state', '-')} | "
                 f"resume={task.get('resume_action', '-')}",
+                *task_dependency_lines(surface, task),
             )
         )
     pending = list(payload.get("pending_actions", []))

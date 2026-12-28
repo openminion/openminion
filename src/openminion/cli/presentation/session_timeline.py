@@ -4,35 +4,67 @@ from __future__ import annotations
 
 import json
 import re
+import textwrap
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Final
 
+from openminion.base.redaction import redact_sensitive_text
 from openminion.modules.session.approval import (
     APPROVAL_DECISIONS,
     APPROVAL_EVENT_REQUESTED,
     APPROVAL_EVENT_RESOLVED,
     APPROVAL_OUTCOMES,
 )
+from openminion.modules.telemetry.constants import DEFAULT_INTEGRATED_SQLITE_SUBPATH
+from openminion.modules.telemetry.events import catalog
+from openminion.modules.telemetry.inspection import open_telemetry_inspection
+from openminion.modules.telemetry.invocation_inspection import read_session_events
 
 if TYPE_CHECKING:
     from openminion.modules.storage.runtime.session_store import (
         EventRecord,
         MessageRecord,
     )
+    from openminion.modules.telemetry.schemas import TelemetryEvent
 
 _ANSI_PATTERN: Final = re.compile(
     r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))"
 )
 _CONTROL_PATTERN: Final = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 _SPACE_PATTERN: Final = re.compile(r"\s+")
+_SENSITIVE_FIELD: Final = re.compile(
+    r"""(?i)\b(?:args|arguments|api[_-]?key|token|secret|password|authorization)["']?\s*[:=]"""
+)
 _SUMMARY_LIMIT: Final = 160
 _EPOCH: Final = datetime.min.replace(tzinfo=UTC)
 _MESSAGE_ACTORS: Final = {"inbound": "user", "outbound": "assistant"}
 _TOOL_RESULTS_KEYS: Final = ("tool_results", "tool_calls_cumulative")
 # Timeline label for a recorded outbound result, not a stored runtime event.
 _REPORTED_TOOL_EVENT: Final = "tool.result.reported"
+_TOOL_EXECUTION_EVENTS: Final = (
+    catalog.TOOL_EXECUTION_STARTED,
+    catalog.TOOL_EXECUTION_COMPLETED,
+    catalog.TOOL_EXECUTION_FAILED,
+)
+_TOOL_CALL_EVENTS: Final = (
+    "tool.call.requested",
+    "tool.call.completed",
+    "tool.call.blocked",
+)
+_TELEMETRY_EVENTS: Final = (
+    *_TOOL_EXECUTION_EVENTS,
+    *_TOOL_CALL_EVENTS,
+    "policy.applied",
+    catalog.AGENT_INVOCATION_STARTED,
+    catalog.AGENT_INVOCATION_COMPLETED,
+    catalog.AGENT_INVOCATION_CANCELLED,
+    catalog.AGENT_INVOCATION_FAILED,
+    catalog.LLM_CALL_COMPLETED,
+    catalog.LLM_CALL_FAILED,
+    catalog.CHAT_PHASE_TIMING,
+)
 # Exact duplicate/progress records only. Each names a step already represented by
 # a message row or an aggregate observation, so omitting it loses no outcome fact.
 _OMITTED_EVENT_TYPES: Final = frozenset(
@@ -64,12 +96,29 @@ class TimelineEntry:
     status: str
     event_type: str
     event_id: str
+    facts: dict[str, Any] = field(default_factory=dict)
+
+
+def read_timeline_telemetry(
+    owner: Any, session_id: str, *, limit: int
+) -> list[TelemetryEvent]:
+    if owner is None or owner.data_root is None:
+        return []
+    path = owner.data_root / DEFAULT_INTEGRATED_SQLITE_SUBPATH
+    with open_telemetry_inspection(db_path=path, home_root=owner.home_root) as service:
+        if service is None:
+            return []
+        events: list[TelemetryEvent] = read_session_events(
+            service, session_id, event_types=_TELEMETRY_EVENTS, limit=limit
+        )
+    return events
 
 
 def build_timeline(
     *,
     messages: Iterable[MessageRecord] = (),
     events: Iterable[EventRecord] = (),
+    telemetry: Iterable[TelemetryEvent] = (),
 ) -> list[TimelineEntry]:
     """Build one chronological timeline from the fetched messages and events."""
     event_list = sorted(events, key=lambda event: event.id)
@@ -82,6 +131,26 @@ def build_timeline(
             continue
         entry, sort_at = candidate
         candidates.append((sort_at, _KIND_PRIORITY[entry.kind], source, entry))
+    for event in telemetry:
+        observed = datetime.fromtimestamp(event.timestamp, UTC)
+        facts = _event_facts(event.event_type, event.data)
+        facts["turn_id"] = _identifier(event.turn_id)
+        if event.invocation_id:
+            facts["invocation_id"] = _identifier(event.invocation_id)
+        if event.execution_id:
+            facts["execution_id"] = _identifier(event.execution_id)
+        entry = TimelineEntry(
+            seq=0,
+            timestamp=observed.strftime("%Y-%m-%d %H:%M:%S"),
+            kind="telemetry",
+            actor="",
+            summary=event.event_type,
+            status="",
+            event_type=event.event_type,
+            event_id=_identifier(event.event_id),
+            facts=facts,
+        )
+        candidates.append((observed, 3, len(candidates), entry))
     candidates.sort(key=lambda item: (item[0], item[1], item[2]))
     return [
         replace(entry, seq=seq)
@@ -110,8 +179,25 @@ def render_timeline(
             if entry.kind == "message" and entry.actor
             else entry.summary
         )
-        lines.append(f"{entry.timestamp:<19}  {entry.kind:<8}  {summary}")
-    return "\n".join(lines)
+        details = " ".join(
+            f"{key}={value}"
+            for key, value in entry.facts.items()
+            if key != "provider_attempts"
+        )
+        lines.append(
+            f"{entry.timestamp:<19}  {entry.kind:<8}  {summary}  {details}".rstrip()
+        )
+        for attempt in entry.facts.get("provider_attempts", ()):
+            lines.append(
+                "  provider "
+                + " ".join(f"{key}={value}" for key, value in attempt.items())
+            )
+    return "\n".join(
+        textwrap.fill(line, width=_SUMMARY_LIMIT, break_on_hyphens=False)
+        if len(line) > _SUMMARY_LIMIT
+        else line
+        for line in lines
+    )
 
 
 def timeline_payload(
@@ -137,6 +223,7 @@ def timeline_payload(
                 "status": entry.status,
                 "event_type": entry.event_type,
                 "event_id": entry.event_id,
+                **({"facts": entry.facts} if entry.facts else {}),
             }
             for entry in items
         ],
@@ -151,6 +238,7 @@ def _message_candidates(
         role = _raw(message.role)
         actor = _MESSAGE_ACTORS.get(role, _text(role))
         timestamp, sort_at = _timestamp(message.created_at)
+        ids = _ids(metadata, "run_id", "request_id", "invocation_id")
         yield (
             TimelineEntry(
                 seq=0,
@@ -161,12 +249,16 @@ def _message_candidates(
                 status="",
                 event_type=f"message.{_text(role)}" if role else "message",
                 event_id=_text(message.id),
+                facts=ids,
             ),
             sort_at,
         )
+        if role != "outbound":
+            continue
         for index, result in enumerate(_tool_results(metadata)):
             yield _tool_candidate(
                 message_id=_text(message.id),
+                ids=ids,
                 index=index,
                 result=result,
                 observation_time=message.created_at,
@@ -198,16 +290,18 @@ def _parse_tool_results(value: object) -> list[Mapping[str, Any]]:
 def _tool_candidate(
     *,
     message_id: str,
+    ids: dict[str, str],
     index: int,
     result: Mapping[str, Any],
     observation_time: object,
 ) -> tuple[TimelineEntry, datetime]:
     """Project one recorded result; never an execution claim or a payload dump."""
-    name = _raw(result.get("tool_name")) or "unknown"
-    ok = result.get("ok") is True
-    status = "ok" if ok else "failed"
+    name = _identifier(result.get("tool_name"))
+    call_id = _identifier(result.get("call_id"))
+    ok = result.get("ok")
+    status = "ok" if ok is True else "failed" if ok is False else "unknown"
     summary = f"tool {name} reported {status}"
-    error_code = "" if ok else _tool_error_code(result)
+    error_code = _tool_error_code(result) if ok is False else ""
     if error_code:
         summary = f"{summary} ({error_code})"
     timestamp, sort_at = _timestamp(observation_time)
@@ -219,7 +313,13 @@ def _tool_candidate(
         summary=_text(summary),
         status=status,
         event_type=_REPORTED_TOOL_EVENT,
-        event_id=_raw(result.get("call_id")) or f"{message_id}:tool:{index}",
+        event_id=call_id if call_id != "unknown" else f"{message_id}:tool:{index}",
+        facts={
+            **ids,
+            **_ids(result, "turn_scope_id", "research_invocation_id"),
+            "call_id": call_id,
+            "physical_attempt": "unknown",
+        },
     )
     return entry, sort_at
 
@@ -234,8 +334,67 @@ def _tool_error_code(result: Mapping[str, Any]) -> str:
     return ""
 
 
+def _identifier(value: object) -> str:
+    if (
+        isinstance(value, str)
+        and re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", value)
+        and not redact_sensitive_text(value)[1]
+    ):
+        return value
+    return "unknown"
+
+
+def _ids(payload: Mapping[str, Any], *keys: str) -> dict[str, str]:
+    return {key: _identifier(payload[key]) for key in keys if key in payload}
+
+
+def _event_facts(event_type: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    facts: dict[str, Any] = _ids(
+        payload,
+        "run_id",
+        "request_id",
+        "thread_id",
+        "invocation_id",
+        "trace_id",
+        "research_invocation_id",
+    )
+    if event_type == catalog.THREAD_DECISION:
+        facts["action"] = _identifier(payload.get("action"))
+    elif event_type in {APPROVAL_EVENT_REQUESTED, APPROVAL_EVENT_RESOLVED}:
+        facts["approval_id"] = _identifier(payload.get("approval_id"))
+    elif event_type in {catalog.POLICY_DENIED, "approval_required"}:
+        facts.update(_ids(payload, "call_id", "decision"))
+    elif event_type == "policy.applied":
+        facts["outcome"] = _identifier(payload.get("outcome"))
+    elif event_type in _TOOL_EXECUTION_EVENTS:
+        facts["tool_call_id"] = _identifier(payload.get("tool_call_id"))
+        facts["physical_attempt"] = "unknown"
+    elif event_type in _TOOL_CALL_EVENTS:
+        facts["turn_scope_id"] = _identifier(payload.get("turn_scope_id"))
+        facts["call_id"] = _identifier(payload.get("call_id"))
+        facts.update(_ids(payload, "canonical_name", "status"))
+        facts["physical_attempt"] = "unknown"
+    elif event_type in {catalog.LLM_CALL_COMPLETED, catalog.LLM_CALL_FAILED}:
+        facts["llm_call_id"] = _identifier(payload.get("llm_call_id"))
+    elif event_type == catalog.CHAT_PHASE_TIMING:
+        attempts = payload.get("provider_attempts")
+        if isinstance(attempts, list):
+            facts["provider_attempts"] = [
+                {
+                    "logical_call_id": _identifier(item.get("logical_call_id")),
+                    "attempt": item["attempt"],
+                    "outcome": _identifier(item.get("outcome")),
+                }
+                for item in attempts
+                if isinstance(item, Mapping)
+                and type(item.get("attempt")) is int
+                and item["attempt"] > 0
+            ]
+    return facts
+
+
 def _event_candidate(event: EventRecord) -> tuple[TimelineEntry, datetime] | None:
-    event_type = _raw(event.event_type)
+    event_type = _text(event.event_type)
     if event_type in _OMITTED_EVENT_TYPES:
         return None
     timestamp, sort_at = _timestamp(event.created_at)
@@ -247,7 +406,7 @@ def _event_candidate(event: EventRecord) -> tuple[TimelineEntry, datetime] | Non
             timestamp=timestamp,
             kind="approval",
             actor="policy",
-            summary=_text(payload.get("body")) or "policy confirmation prompt",
+            summary="policy confirmation prompt",
             status="pending",
             event_type=event_type,
             event_id=event_id,
@@ -303,7 +462,7 @@ def _event_candidate(event: EventRecord) -> tuple[TimelineEntry, datetime] | Non
             event_type=event_type,
             event_id=event_id,
         )
-    return entry, sort_at
+    return replace(entry, facts=_event_facts(event_type, payload)), sort_at
 
 
 def _approval_event_entry(
@@ -313,7 +472,9 @@ def _approval_event_entry(
     timestamp: str,
     event_id: str,
 ) -> TimelineEntry:
-    tool_name = _text(payload.get("tool_name"), limit=64)
+    tool_name = (
+        _identifier(payload.get("tool_name")) if payload.get("tool_name") else ""
+    )
     if event_type == APPROVAL_EVENT_REQUESTED:
         status = "pending"
         summary = (
@@ -378,7 +539,9 @@ def _text(value: object, *, limit: int = _SUMMARY_LIMIT) -> str:
         " ",
         _CONTROL_PATTERN.sub(" ", _ANSI_PATTERN.sub("", _raw(value))),
     ).strip()
-    return _cut(text, limit)
+    if _SENSITIVE_FIELD.search(text):
+        return "[REDACTED]"
+    return _cut(redact_sensitive_text(text)[0], limit)
 
 
 def _cut(text: str, limit: int) -> str:
@@ -388,6 +551,7 @@ def _cut(text: str, limit: int) -> str:
 __all__ = (
     "TimelineEntry",
     "build_timeline",
+    "read_timeline_telemetry",
     "render_timeline",
     "timeline_payload",
 )
