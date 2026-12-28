@@ -7,6 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Include saved project verification references in a security review export
+  with `--project-task-id`. The original finding assessment stays unchanged.
+
 - Reject blank manual evidence and reviewer guidance. Keep the latest execution
   status in inspection and exclude private artifact paths from debug exports.
 - Support separately approved draft pull requests with revision and content
