@@ -303,6 +303,7 @@ def subagent(
         model=model,
         tools=tools,
         name=name,
+        agent_id=parent.agent_id,
         delegated_memory_request=memory,
     )
     child.subagent_context = SubagentRunContext(
