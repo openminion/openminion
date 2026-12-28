@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from typing import Any
 
 from openminion.modules.brain.constants import BRAIN_ACTION_STATUS_SUCCESS
@@ -12,9 +13,9 @@ from openminion.modules.task.project.effects import (
     ProjectEffectRecord,
     ProjectEffectReplayDecision,
     ProjectEffectStatus,
+    checkpoint_effect_receipt,
+    checkpoint_replay_record,
     evaluate_project_effect_replay,
-    load_project_effect_receipt,
-    load_project_effect_record,
     save_project_effect_record,
 )
 from openminion.modules.task.project.policy import (
@@ -30,13 +31,21 @@ from openminion.modules.tool.diagnostics.events import (
     emit_tool_invoke_operation_for_context,
 )
 from openminion.modules.tool.errors import ToolRuntimeError
-from openminion.tools.github.interfaces import TOOL_GITHUB_OPEN_PR
+from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
+from openminion.tools.github.interfaces import (
+    TOOL_GITHUB_DISPATCH_WORKFLOW,
+    TOOL_GITHUB_OPEN_PR,
+)
 from openminion.tools.github.plugin import (
     find_open_pr,
     resolve_open_pr_head_sha,
 )
+from openminion.tools.github.pull_requests import (
+    open_pr_matches,
+    require_open_pr_result,
+)
 
-from .results import run_tool_spec
+from .results import run_tool_spec, tool_result_envelope
 
 
 @dataclass(frozen=True)
@@ -52,11 +61,18 @@ class GithubOpenPrProjectEffect:
             "project_task_id": self.task_id,
             "project_run_id": self.project_run_id,
             "project_permission_grant_id": self.effect.approval_ref,
-            "project_effect_id": self.effect.effect_id,
+            "project_effect_id": _open_pr_fact_id(self.effect, self.scope),
             "project_effect_status": self.effect.status.value,
             "repository_action_scope": self.scope,
             "repository_head_sha": self.head_sha,
         }
+
+
+def _open_pr_fact_id(effect: ProjectEffectRecord, scope: str) -> str:
+    if effect.idempotency_key == scope:
+        return f"effect:github.open_pr:{scope}"
+    digest = sha256(effect.idempotency_key.encode()).hexdigest()
+    return f"effect:github.open_pr:sha256:{digest}"
 
 
 def github_open_pr_action_scope(
@@ -79,6 +95,124 @@ def _require_project_checkpoint(task_manager: Any, task_id: str) -> ProjectCheck
             {"reason_code": "project_checkpoint_missing", "project_task_id": task_id},
         )
     return checkpoint
+
+
+def github_replay_effect(
+    checkpoint: ProjectCheckpoint,
+    *,
+    task_id: str,
+    effect_id: str,
+    actor_ref: str,
+    tool_name: str,
+    idempotency_key: str,
+    precondition_refs: tuple[str, ...],
+) -> ProjectEffectRecord | None:
+    try:
+        effect = checkpoint_replay_record(checkpoint, effect_id)
+    except ValueError:
+        raise _identity_mismatch() from None
+    run = checkpoint.project_run
+    if run.task_id != task_id:
+        raise _identity_mismatch()
+    if effect is None:
+        return None
+    if (
+        effect_id not in run.effect_refs
+        or effect.effect_id != effect_id
+        or effect.task_id != task_id
+        or effect.actor_ref != actor_ref
+        or effect.capability_ref != tool_name
+        or effect.idempotency_key != idempotency_key
+    ):
+        raise _identity_mismatch()
+
+    replay = evaluate_project_effect_replay(
+        effect, idempotency_key=idempotency_key, precondition_refs=precondition_refs
+    )
+    if replay.decision == ProjectEffectReplayDecision.BLOCK_STALE_PRECONDITION:
+        raise ToolRuntimeError(
+            "INVALID_REQUEST",
+            "The GitHub action changed since it was recorded.",
+            {"reason_code": replay.reason, "project_task_id": task_id},
+        )
+    if effect.status == ProjectEffectStatus.SUCCEEDED:
+        return effect
+
+    receipt = checkpoint_effect_receipt(checkpoint, effect_id)
+    pending_workflow = (
+        tool_name == TOOL_GITHUB_DISPATCH_WORKFLOW
+        and effect.status == ProjectEffectStatus.STARTED
+        and receipt is not None
+        and receipt.get("match") in ("ambiguous", "not_found")
+        and receipt.get("run_id") is None
+        and not receipt.get("run")
+    )
+    if (
+        effect.status not in (ProjectEffectStatus.STARTED, ProjectEffectStatus.FAILED)
+        or effect.result_ref is not None
+        or (receipt is not None and not pending_workflow)
+    ):
+        raise ToolRuntimeError(
+            "INTERNAL_ERROR",
+            "The stored GitHub action cannot be resumed in this state.",
+            {"reason_code": "project_effect_status_unsupported"},
+        )
+    return effect if effect.status == ProjectEffectStatus.STARTED else None
+
+
+def _identity_mismatch() -> ToolRuntimeError:
+    return ToolRuntimeError(
+        "INTERNAL_ERROR",
+        "The saved project action does not match this invocation.",
+        {"reason_code": "project_effect_identity_mismatch"},
+    )
+
+
+def completed_github_receipt(
+    checkpoint: ProjectCheckpoint, effect: ProjectEffectRecord
+) -> dict[str, Any]:
+    receipt: dict[str, Any] | None = checkpoint_effect_receipt(
+        checkpoint, effect.effect_id
+    )
+    if receipt is None:
+        raise ToolRuntimeError(
+            "INTERNAL_ERROR",
+            "The completed GitHub action has no receipt.",
+            {"reason_code": "project_effect_receipt_missing"},
+        )
+    if receipt.get("provider_id") != DEFAULT_GITHUB_PROVIDER_ID:
+        raise github_receipt_mismatch()
+    return receipt
+
+
+def github_receipt_mismatch() -> ToolRuntimeError:
+    return ToolRuntimeError(
+        "INTERNAL_ERROR",
+        "The stored GitHub receipt does not match the project action.",
+        {"reason_code": "project_effect_receipt_mismatch"},
+    )
+
+
+def github_replay_result(
+    data: dict[str, Any],
+    *,
+    facts: dict[str, Any],
+    ctx: RuntimeContext,
+    start_time: float,
+    background_write_authorized: bool,
+) -> dict[str, Any]:
+    result = tool_result_envelope(
+        data,
+        context=ctx,
+        tool_name=ctx.tool_name,
+        start_time=start_time,
+        background_write_authorized=background_write_authorized,
+    )
+    result["outputs"] = _with_project_facts(result["outputs"], facts)
+    emit_tool_invoke_operation_for_context(
+        ctx=ctx, operation="completed", tool_name=ctx.tool_name, extra=facts
+    )
+    return result
 
 
 def _raise_github_policy_denial(
@@ -161,33 +295,17 @@ def begin_github_open_pr_project_effect(
     head_sha, scope, action_key, effect_id, precondition_refs = (
         _open_pr_effect_identity(args, ctx, idempotency_key)
     )
-    existing = load_project_effect_record(
-        task_manager,
+    existing = github_replay_effect(
+        checkpoint,
         task_id=task_id,
         effect_id=effect_id,
-    )
-    replay = evaluate_project_effect_replay(
-        existing,
+        actor_ref=actor_ref,
+        tool_name=TOOL_GITHUB_OPEN_PR,
         idempotency_key=action_key,
         precondition_refs=precondition_refs,
     )
-    if replay.decision == ProjectEffectReplayDecision.BLOCK_STALE_PRECONDITION:
-        raise ToolRuntimeError(
-            "INVALID_REQUEST",
-            "The repository state changed since this project action was recorded.",
-            {
-                "reason_code": replay.reason,
-                "project_task_id": task_id,
-                "project_effect_id": effect_id,
-                "repository_action_scope": scope,
-            },
-        )
-
-    if existing is not None and replay.decision in {
-        ProjectEffectReplayDecision.REUSE_EXISTING,
-        ProjectEffectReplayDecision.BLOCK_DUPLICATE,
-    }:
-        return _reuse_or_reconcile_open_pr_effect(
+    if existing is not None:
+        effect = _reuse_or_reconcile_open_pr_effect(
             task_manager=task_manager,
             checkpoint=checkpoint,
             existing=existing,
@@ -196,39 +314,39 @@ def begin_github_open_pr_project_effect(
             args=args,
             ctx=ctx,
         )
-
-    permission = evaluate_project_permission(
-        task_manager,
-        task_id=task_id,
-        tool_name=TOOL_GITHUB_OPEN_PR,
-        scope=scope,
-    )
-    if not permission.allowed:
-        _raise_github_policy_denial(
-            checkpoint=checkpoint,
-            permission=permission,
+    else:
+        permission = evaluate_project_permission(
+            task_manager,
             task_id=task_id,
-            scope=scope,
-            head_sha=head_sha,
-            ctx=ctx,
             tool_name=TOOL_GITHUB_OPEN_PR,
+            scope=scope,
+        )
+        if not permission.allowed:
+            _raise_github_policy_denial(
+                checkpoint=checkpoint,
+                permission=permission,
+                task_id=task_id,
+                scope=scope,
+                head_sha=head_sha,
+                ctx=ctx,
+                tool_name=TOOL_GITHUB_OPEN_PR,
+            )
+        effect = ProjectEffectRecord(
+            effect_id=effect_id,
+            task_id=task_id,
+            idempotency_key=action_key,
+            actor_ref=actor_ref,
+            capability_ref=TOOL_GITHUB_OPEN_PR,
+            precondition_refs=precondition_refs,
+            approval_ref=permission.grant_id,
+        )
+        save_project_effect_record(task_manager, effect)
+        consume_project_permission_grant(
+            task_manager,
+            task_id=task_id,
+            grant_id=str(permission.grant_id or ""),
         )
 
-    effect = ProjectEffectRecord(
-        effect_id=effect_id,
-        task_id=task_id,
-        idempotency_key=action_key,
-        actor_ref=actor_ref,
-        capability_ref=TOOL_GITHUB_OPEN_PR,
-        precondition_refs=precondition_refs,
-        approval_ref=permission.grant_id,
-    )
-    save_project_effect_record(task_manager, effect)
-    consume_project_permission_grant(
-        task_manager,
-        task_id=task_id,
-        grant_id=str(permission.grant_id or ""),
-    )
     started = GithubOpenPrProjectEffect(
         task_id=task_id,
         project_run_id=checkpoint.project_run.project_run_id,
@@ -253,19 +371,8 @@ def complete_github_open_pr_project_effect(
     result: Mapping[str, Any],
     ctx: Any,
 ) -> dict[str, Any]:
-    receipt = _open_pr_receipt(result, head_sha=started.head_sha)
-    terminal = started.effect.model_copy(
-        update={
-            "status": ProjectEffectStatus.SUCCEEDED,
-            "result_ref": (
-                f"github:pull:{receipt['owner']}/{receipt['repo']}#{receipt['number']}"
-            ),
-            "non_reversible_reason": (
-                "OpenMinion does not automatically close a created pull request."
-            ),
-        }
-    )
-    save_project_effect_record(task_manager, terminal, receipt=receipt)
+    receipt = _open_pr_receipt(result)
+    terminal = _save_open_pr_success(task_manager, started.effect, receipt)
     completed = GithubOpenPrProjectEffect(
         task_id=started.task_id,
         project_run_id=started.project_run_id,
@@ -312,6 +419,14 @@ def execute_github_open_pr_project_effect(
         args=args,
         ctx=ctx,
     )
+    if started.effect.status == ProjectEffectStatus.SUCCEEDED:
+        return github_replay_result(
+            getattr(ctx, "github_open_pr_reconciled_result"),
+            facts=started.facts(),
+            ctx=ctx,
+            start_time=start_time,
+            background_write_authorized=background_write_authorized,
+        )
     try:
         return finalize_github_open_pr_project_result(
             task_manager,
@@ -341,10 +456,20 @@ def fail_github_open_pr_project_effect(
     task_manager: Any,
     started: GithubOpenPrProjectEffect,
     *,
-    error: BaseException,
+    error: ToolRuntimeError,
     ctx: Any,
 ) -> dict[str, Any]:
-    uncertain = _is_uncertain_github_error(error)
+    status_code = error.details.get("status_code")
+    uncertain = (
+        _is_uncertain_github_error(error)
+        or error.code == "INVALID_RESPONSE"
+        or error.details.get("provider_error_code") == "INVALID_RESPONSE"
+        or (
+            error.details.get("reason_code") == "github_api_error"
+            and isinstance(status_code, int)
+            and 500 <= status_code < 600
+        )
+    )
     effect = started.effect
     if not uncertain:
         effect = effect.model_copy(update={"status": ProjectEffectStatus.FAILED})
@@ -416,18 +541,13 @@ def finalize_github_open_pr_project_result(
 def _reuse_or_reconcile_open_pr_effect(
     *,
     task_manager: Any,
-    checkpoint: Any,
+    checkpoint: ProjectCheckpoint,
     existing: ProjectEffectRecord,
     scope: str,
     head_sha: str,
     args: Mapping[str, Any],
     ctx: Any,
-) -> GithubOpenPrProjectEffect:
-    receipt = load_project_effect_receipt(
-        task_manager,
-        task_id=existing.task_id,
-        effect_id=existing.effect_id,
-    )
+) -> ProjectEffectRecord:
     if existing.status == ProjectEffectStatus.STARTED:
         result = find_open_pr(args, ctx, head_sha=head_sha)
         if result is None:
@@ -437,88 +557,71 @@ def _reuse_or_reconcile_open_pr_effect(
                 {
                     "reason_code": "github_open_pr_readback_not_found",
                     "project_task_id": existing.task_id,
-                    "project_effect_id": existing.effect_id,
+                    "project_effect_id": _open_pr_fact_id(existing, scope),
                     "project_effect_status": existing.status.value,
                     "repository_action_scope": scope,
                 },
             )
-        receipt = _open_pr_receipt(result, head_sha=head_sha)
-        existing = existing.model_copy(
-            update={
-                "status": ProjectEffectStatus.SUCCEEDED,
-                "result_ref": (
-                    f"github:pull:{receipt['owner']}/{receipt['repo']}"
-                    f"#{receipt['number']}"
-                ),
-                "verification_refs": ("github.open_pr:readback",),
-                "non_reversible_reason": (
-                    "OpenMinion does not automatically close a created pull request."
-                ),
-            }
-        )
-        save_project_effect_record(task_manager, existing, receipt=receipt)
-    if receipt is None:
-        raise ToolRuntimeError(
-            "INTERNAL_ERROR",
-            "The completed project effect has no pull-request receipt.",
-            {
-                "reason_code": "project_effect_receipt_missing",
-                "project_task_id": existing.task_id,
-                "project_effect_id": existing.effect_id,
-            },
-        )
-
-    current = GithubOpenPrProjectEffect(
-        task_id=existing.task_id,
-        project_run_id=checkpoint.project_run.project_run_id,
-        scope=scope,
-        effect=existing,
-        head_sha=head_sha,
-    )
-    ctx.github_open_pr_head_sha = head_sha
-    ctx.github_open_pr_reconciled_result = _result_from_receipt(receipt)
-    return current
+        require_open_pr_result(result, args, head_sha)
+        receipt = _open_pr_receipt(result)
+        existing = _save_open_pr_success(task_manager, existing, receipt, readback=True)
+    else:
+        receipt = completed_github_receipt(checkpoint, existing)
+        if not open_pr_matches(
+            receipt, args, head_sha
+        ) or existing.result_ref != _open_pr_result_ref(receipt):
+            raise github_receipt_mismatch()
+    ctx.github_open_pr_reconciled_result = {
+        "ok": True,
+        "data": {**_open_pr_data(receipt), "reconciled": True},
+        "source": {"provider_id": receipt["provider_id"]},
+    }
+    return existing
 
 
-def _open_pr_receipt(
-    result: Mapping[str, Any],
+def _open_pr_result_ref(receipt: Mapping[str, Any]) -> str:
+    return f"github:pull:{receipt['owner']}/{receipt['repo']}#{receipt['number']}"
+
+
+def _save_open_pr_success(
+    task_manager: Any,
+    effect: ProjectEffectRecord,
+    receipt: Mapping[str, Any],
     *,
-    head_sha: str,
-) -> dict[str, Any]:
-    raw_data = result.get("data")
-    data: Mapping[str, Any] = raw_data if isinstance(raw_data, Mapping) else {}
-    owner = str(data.get("owner") or "")
-    repo = str(data.get("repo") or "")
-    raw_source = result.get("source")
-    source: Mapping[str, Any] = raw_source if isinstance(raw_source, Mapping) else {}
+    readback: bool = False,
+) -> ProjectEffectRecord:
+    terminal = effect.model_copy(
+        update={
+            "status": ProjectEffectStatus.SUCCEEDED,
+            "result_ref": _open_pr_result_ref(receipt),
+            "verification_refs": (
+                ("github.open_pr:readback",) if readback else effect.verification_refs
+            ),
+            "non_reversible_reason": (
+                "OpenMinion does not automatically close a created pull request."
+            ),
+        }
+    )
+    return save_project_effect_record(task_manager, terminal, receipt=receipt)
+
+
+def _open_pr_receipt(result: Mapping[str, Any]) -> dict[str, Any]:
     return {
-        "owner": owner,
-        "repo": repo,
-        "number": int(data.get("number") or 0),
-        "html_url": str(data.get("html_url") or ""),
-        "head": str(data.get("head") or ""),
-        "base": str(data.get("base") or ""),
-        "head_sha": str(data.get("head_sha") or head_sha),
-        "state": str(data.get("state") or ""),
-        "provider_id": str(source.get("provider_id") or ""),
+        **_open_pr_data(result["data"]),
+        "provider_id": result["source"]["provider_id"],
     }
 
 
-def _result_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
+def _open_pr_data(data: Mapping[str, Any]) -> dict[str, Any]:
     return {
-        "ok": True,
-        "data": {
-            "owner": str(receipt.get("owner") or ""),
-            "repo": str(receipt.get("repo") or ""),
-            "number": int(receipt.get("number") or 0),
-            "html_url": str(receipt.get("html_url") or ""),
-            "head": str(receipt.get("head") or ""),
-            "base": str(receipt.get("base") or ""),
-            "head_sha": str(receipt.get("head_sha") or ""),
-            "state": str(receipt.get("state") or ""),
-            "reconciled": True,
-        },
-        "source": {"provider_id": str(receipt.get("provider_id") or "")},
+        "owner": data["owner"],
+        "repo": data["repo"],
+        "number": data["number"],
+        "html_url": str(data.get("html_url") or ""),
+        "head": data["head"],
+        "base": data["base"],
+        "head_sha": data["head_sha"],
+        "state": str(data.get("state") or ""),
     }
 
 

@@ -31,6 +31,9 @@ There are no close-PR, delete-branch, force-push, or arbitrary GitHub API
 tools. Merge and release actions require exact expected state and explicit
 profile policy.
 
+For the five project actions above that open, update or merge PRs, dispatch
+workflows or create releases, see [replay and recovery](../../../../docs/long-horizon-project-worker.md#repeating-a-github-action).
+
 ## Credentials and endpoint
 
 Set a GitHub personal access token in `GITHUB_TOKEN`. A profile can select a

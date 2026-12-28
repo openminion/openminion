@@ -14,34 +14,37 @@ from .policy import (
 )
 
 
+def validate_workflow_dispatch(
+    args: Mapping[str, Any], ctx: Any
+) -> tuple[str, str, str, str, dict[str, str]]:
+    owner, repo, workflow, ref, request_id = _workflow_identity(args)
+    target = str(args.get("target") or "")
+    inputs = dict(args.get("inputs") or {})
+    policy = profile_config_from_context(ctx)
+    ensure_repository_allowed(owner=owner, repo=repo, config=policy)
+    ensure_workflow_allowed(
+        workflow=workflow, ref=ref, target=target, inputs=inputs, config=policy
+    )
+    if inputs.get("request_id") != request_id:
+        raise ToolRuntimeError(
+            "INVALID_REQUEST",
+            "Workflow input request_id must match the dispatch request identity.",
+            {"reason_code": "github_workflow_request_id_mismatch"},
+        )
+    if inputs.get("target") != target:
+        raise ToolRuntimeError(
+            "INVALID_REQUEST",
+            "Workflow input target must match the dispatch target.",
+            {"reason_code": "github_workflow_target_mismatch"},
+        )
+    return owner, repo, workflow, ref, inputs
+
+
 class GithubWorkflowRestOperations:
     provider_id: str
 
     def dispatch_workflow(self, *, args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
-        owner, repo, workflow, ref, request_id = _workflow_identity(args)
-        target = str(args.get("target") or "")
-        inputs = dict(args.get("inputs") or {})
-        policy = profile_config_from_context(ctx)
-        ensure_repository_allowed(owner=owner, repo=repo, config=policy)
-        ensure_workflow_allowed(
-            workflow=workflow,
-            ref=ref,
-            target=target,
-            inputs=inputs,
-            config=policy,
-        )
-        if inputs.get("request_id") != request_id:
-            raise ToolRuntimeError(
-                "INVALID_REQUEST",
-                "Workflow input request_id must match the dispatch request identity.",
-                {"reason_code": "github_workflow_request_id_mismatch"},
-            )
-        if inputs.get("target") != target:
-            raise ToolRuntimeError(
-                "INVALID_REQUEST",
-                "Workflow input target must match the dispatch target.",
-                {"reason_code": "github_workflow_target_mismatch"},
-            )
+        owner, repo, workflow, ref, inputs = validate_workflow_dispatch(args, ctx)
         reconciled = getattr(ctx, "github_dispatch_workflow_reconciled_result", None)
         if isinstance(reconciled, Mapping):
             return dict(reconciled)
@@ -53,7 +56,7 @@ class GithubWorkflowRestOperations:
         )
         readback = self.list_workflow_runs(args=args, ctx=ctx)
         data = dict(readback["data"])
-        data.update({"target": target, "dispatched": True})
+        data.update({"target": inputs["target"], "dispatched": True})
         return {"ok": True, "data": data, "source": {"provider_id": self.provider_id}}
 
     def read_dispatch_workflow(
@@ -153,15 +156,25 @@ def _workflow_identity(args: Mapping[str, Any]) -> tuple[str, str, str, str, str
     )
 
 
+def valid_workflow_run_ids(run: Mapping[str, Any]) -> bool:
+    run_id = run.get("run_id")
+    if type(run_id) is not int or run_id <= 0:
+        return False
+    if "workflow_id" not in run:
+        return True
+    workflow_id = run["workflow_id"]
+    return type(workflow_id) is int and workflow_id > 0
+
+
 def _workflow_run(row: Mapping[str, Any]) -> dict[str, Any]:
-    run_id = row.get("id")
-    workflow_id = row.get("workflow_id")
-    if not isinstance(run_id, int) or not isinstance(workflow_id, int):
-        raise _workflow_protocol_error("workflow run omitted numeric identity")
+    ids = {"run_id": row.get("id")}
+    if "workflow_id" in row:
+        ids["workflow_id"] = row["workflow_id"]
+    if not valid_workflow_run_ids(ids):
+        raise _workflow_protocol_error("workflow run has invalid numeric identity")
     request_id = str(row.get("display_title") or row.get("name") or "").strip()
     return {
-        "run_id": run_id,
-        "workflow_id": workflow_id,
+        **ids,
         "request_id": request_id,
         "head_branch": str(row.get("head_branch") or ""),
         "head_sha": str(row.get("head_sha") or ""),
@@ -180,4 +193,8 @@ def _workflow_protocol_error(message: str) -> ToolRuntimeError:
     )
 
 
-__all__ = ["GithubWorkflowRestOperations"]
+__all__ = [
+    "GithubWorkflowRestOperations",
+    "valid_workflow_run_ids",
+    "validate_workflow_dispatch",
+]

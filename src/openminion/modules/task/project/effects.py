@@ -146,6 +146,26 @@ def load_project_effect_record(
     return checkpoint_effect_record(checkpoint, effect_id)
 
 
+def checkpoint_replay_record(
+    checkpoint: ProjectCheckpoint, effect_id: str
+) -> ProjectEffectRecord | None:
+    """Only a genuinely empty slot can authorize a new action."""
+    effects = checkpoint.payload.get(_PROJECT_EFFECTS_PAYLOAD_KEY, {})
+    receipts = checkpoint.payload.get(_PROJECT_EFFECT_RECEIPTS_PAYLOAD_KEY, {})
+    if not isinstance(effects, Mapping) or not isinstance(receipts, Mapping):
+        raise ValueError("Invalid checkpoint effect index")
+    if effect_id in receipts and not isinstance(receipts[effect_id], Mapping):
+        raise ValueError("Invalid checkpoint receipt")
+    record = checkpoint_effect_record(checkpoint, effect_id)
+    if record is None and (
+        effect_id in effects
+        or effect_id in receipts
+        or effect_id in checkpoint.project_run.effect_refs
+    ):
+        raise ValueError("Missing checkpoint effect")
+    return record
+
+
 def checkpoint_effect_record(
     checkpoint: ProjectCheckpoint, effect_id: str
 ) -> ProjectEffectRecord | None:
@@ -320,6 +340,7 @@ __all__ = [
     "checkpoint_effect_confirmed",
     "checkpoint_effect_receipt",
     "checkpoint_effect_record",
+    "checkpoint_replay_record",
     "evaluate_project_effect_replay",
     "load_project_effect_receipt",
     "load_project_effect_record",

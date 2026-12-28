@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from collections.abc import Callable
+from hashlib import sha256
 from typing import Any, Mapping
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -28,10 +30,12 @@ from openminion.modules.task.project.policy import (
     load_project_policy_state,
 )
 from openminion.modules.task.autonomy import now_ms
+from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool.registry import ToolRegistry
 from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
 from openminion.tools.github.plugin import register
 from openminion.tools.github.providers import provider_registry, register_provider
+from openminion.tools.github.rest import GithubRestProvider
 
 
 _ARGS = {
@@ -43,6 +47,10 @@ _ARGS = {
     "body": "Project-owned pull request",
 }
 _HEAD_SHA = "abc1234"
+_BRANCHES = {
+    "head": {"ref": _ARGS["head"], "sha": _HEAD_SHA},
+    "base": {"ref": _ARGS["base"]},
+}
 
 
 @dataclass
@@ -427,6 +435,182 @@ def test_uncertain_open_pr_stays_started_and_reconciles_after_restart(
     )
     assert effect is not None and effect.status == ProjectEffectStatus.SUCCEEDED
     assert effect.verification_refs == ("github.open_pr:readback",)
+
+
+@pytest.mark.parametrize("status_code", [502, 422])
+@pytest.mark.parametrize("raised", [False, True], ids=["returned", "raised"])
+def test_project_open_pr_only_retries_known_refusal_with_new_grant(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, status_code: int, raised: bool
+) -> None:
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    manager = _project_manager(tmp_path)
+    _issue_grant(manager)
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    details = {
+        "reason_code": "github_api_error",
+        "status_code": status_code,
+        "body_excerpt": "private-body",
+        "detail": "private-detail",
+    }
+    message = "private-message"
+    telemetry = _Telemetry()
+    with patch.object(provider, "open_pr") as write:
+        if raised:
+            write.side_effect = ToolRuntimeError("UPSTREAM_ERROR", message, details)
+        else:
+            write.return_value = {
+                "ok": False,
+                "error": {
+                    "code": "REMOTE_ERROR",
+                    "message": message,
+                    "details": details,
+                },
+            }
+        first = _adapter(tmp_path, manager, telemetry=telemetry).execute(
+            command=_command(), session_id="session-1", trace_id="turn-1"
+        )
+        write.assert_called_once()
+    effect = load_project_effect_record(
+        manager, task_id="task-1", effect_id="effect:github.open_pr:open-pr-1"
+    )
+    _issue_grant(manager, grant_id="spare")
+    manager.close()
+
+    restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    second = _adapter(tmp_path, restarted).execute(
+        command=_command(), session_id="session-1", trace_id="turn-2"
+    )
+    policy = load_project_policy_state(restarted, task_id="task-1")
+    assert first["error"]["code"] == "UPSTREAM_ERROR"
+    assert first["error"]["details"]["status_code"] == status_code
+    assert "private-" not in str((first, telemetry.operations))
+    assert effect is not None and policy is not None
+    uses = [grant.uses for grant in policy.grants]
+    if status_code == 502:
+        assert effect.status == ProjectEffectStatus.STARTED
+        assert first["error"]["details"]["project_effect_uncertain"] is True
+        assert (
+            second["error"]["details"]["reason_code"]
+            == "github_open_pr_readback_not_found"
+        )
+        assert provider.mutation_calls == 0
+        assert uses == [1, 0]
+    else:
+        assert effect.status == ProjectEffectStatus.FAILED
+        assert first["error"]["details"]["project_effect_uncertain"] is False
+        assert second["status"] == "success"
+        assert provider.mutation_calls == 1
+        assert uses == [1, 1]
+
+
+def test_project_open_pr_timeout_keeps_private_key_and_blocks_repeat(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    manager = _project_manager(tmp_path)
+    _issue_grant(manager)
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    telemetry = _Telemetry()
+    key = "private-command"
+    command = _command(idempotency_key=f"  {key}  ")
+    provider.on_open_pr = Mock(side_effect=TimeoutError("private-timeout"))
+    first = _adapter(tmp_path, manager, telemetry=telemetry).execute(
+        command=command, session_id="session-1", trace_id="turn-1"
+    )
+    _issue_grant(manager, grant_id="spare")
+    manager.close()
+
+    restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    second = _adapter(tmp_path, restarted, telemetry=telemetry).execute(
+        command=command, session_id="session-1", trace_id="turn-2"
+    )
+    assert provider.mutation_calls == 1
+    effect = load_project_effect_record(
+        restarted, task_id="task-1", effect_id=f"effect:github.open_pr:{key}"
+    )
+    assert effect is not None and effect.status == ProjectEffectStatus.STARTED
+    assert first["error"]["details"]["reason_code"] == "github_api_unreachable"
+    assert first["error"]["details"]["project_effect_uncertain"] is True
+    public_id = f"effect:github.open_pr:sha256:{sha256(key.encode()).hexdigest()}"
+    for result in (first, second):
+        assert result["error"]["details"]["project_effect_id"] == public_id
+    assert "private-" not in str((first, second, telemetry.operations))
+
+
+def test_project_open_pr_invalid_provider_number_fails_before_completion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+) -> None:
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    manager = _project_manager(tmp_path)
+    _issue_grant(manager)
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    telemetry = _Telemetry()
+    telemetry.emit_canonical_event = Mock()
+    response = _open_pr_result()
+    response["data"]["number"] = True
+    with patch.object(provider, "open_pr", return_value=response):
+        result = _adapter(tmp_path, manager, telemetry=telemetry).execute(
+            command=_command(), session_id="session-1", trace_id="turn-1"
+        )
+    assert result["error"]["code"] == "INVALID_RESPONSE"
+    assert result["error"]["details"]["project_effect_uncertain"] is True
+    events = [call.args[2] for call in telemetry.emit_canonical_event.call_args_list]
+    assert "tool.execution.completed" not in events
+    assert events.count("tool.execution.failed") == 1
+
+
+@pytest.mark.parametrize(
+    "row",
+    [
+        pytest.param(None, id="non-object"),
+        pytest.param({}, id="missing"),
+        pytest.param({"number": 17}, id="missing-branches"),
+        pytest.param({**_BRANCHES, "number": True}, id="boolean"),
+        pytest.param({**_BRANCHES, "number": 0}, id="zero"),
+        pytest.param({**_BRANCHES, "number": "17"}, id="numeric-text"),
+        pytest.param({**_BRANCHES, "number": "bad"}, id="text"),
+        pytest.param(
+            {
+                "number": 17,
+                "head": {"ref": _ARGS["head"], "sha": "def5678"},
+                "base": {"ref": _ARGS["base"]},
+            },
+            id="stale-sha",
+        ),
+        pytest.param(
+            {
+                "number": 17,
+                "head": {"ref": _ARGS["head"], "sha": _HEAD_SHA},
+                "base": {"ref": "dev"},
+            },
+            id="wrong-base",
+        ),
+    ],
+)
+def test_project_open_pr_malformed_rest_success_stays_started(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, row: Any
+) -> None:
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    manager = _project_manager(tmp_path)
+    _issue_grant(manager)
+    provider = GithubRestProvider()
+    register_provider(provider)
+    ref = {"object": {"sha": _HEAD_SHA}}
+    with patch.object(provider, "_request_json", side_effect=[ref, row]) as request:
+        result = _adapter(tmp_path, manager).execute(
+            command=_command(), session_id="session-1", trace_id="turn-1"
+        )
+        assert request.call_args.kwargs["method"] == "POST"
+    effect = load_project_effect_record(
+        manager, task_id="task-1", effect_id="effect:github.open_pr:open-pr-1"
+    )
+    assert result["status"] == "error"
+    assert result["error"]["details"]["project_effect_uncertain"] is True
+    assert effect is not None and effect.status == ProjectEffectStatus.STARTED
+    assert effect.result_ref is None
 
 
 def test_missing_command_id_uses_exact_action_scope_as_stable_key(

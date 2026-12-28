@@ -3,8 +3,8 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -26,6 +26,7 @@ from openminion.modules.task import (
 from openminion.modules.task.autonomy import now_ms
 from openminion.modules.task.project.effects import (
     ProjectEffectStatus,
+    load_project_effect_receipt,
     load_project_effect_record,
 )
 from openminion.modules.task.project.policy import (
@@ -37,6 +38,8 @@ from openminion.modules.tool.registry import ToolRegistry
 from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
 from openminion.tools.github.plugin import register
 from openminion.tools.github.providers import provider_registry, register_provider
+
+from . import test_release_provider as rest
 
 
 _WORKFLOW_ARGS = {
@@ -89,7 +92,7 @@ class _Provider:
         self.workflow_match = "exact"
         self.workflow_mutations = 0
         self.workflow_status_code: int | None = None
-        self.workflow_data_overrides: dict[str, Any] = {}
+        self.workflow_data_overrides: dict[str, Any] = {"truncated": False}
         self.workflow_run_overrides: dict[str, Any] = {}
         self.release: dict[str, Any] | None = None
         self.release_mutations = 0
@@ -126,7 +129,6 @@ class _Provider:
             "target": args.get("target", ""),
             "match": self.workflow_match,
             "runs": runs,
-            "truncated": False,
         }
         data.update(self.workflow_data_overrides)
         return {
@@ -253,10 +255,17 @@ def _manager(tmp_path: Any) -> TaskManager:
 
 
 def _adapter(
-    tmp_path: Any, manager: TaskManager, telemetry: _Telemetry | None = None
+    tmp_path: Any,
+    manager: TaskManager,
+    telemetry: _Telemetry | None = None,
+    *,
+    github_policy: dict[str, Any] | None = None,
 ) -> ToolAdapter:
     registry = ToolRegistry()
     register(registry)
+    profile = rest._ctx().agent_profile
+    if github_policy:
+        profile.provider_config_overrides["github"].update(github_policy)
     return ToolAdapter(
         workspace_root=tmp_path,
         runtime_registry=registry,
@@ -268,7 +277,7 @@ def _adapter(
         task_manager=manager,
         telemetryctl=telemetry,
         agent_id="agent-1",
-        agent_profile=SimpleNamespace(provider_config_overrides={"github": {}}),
+        agent_profile=profile,
     )
 
 
@@ -297,6 +306,152 @@ def _grant(manager: TaskManager, tool: str, scope: str) -> None:
 
 def _effect(tool: str, scope: str) -> str:
     return f"effect:{tool}:{hashlib.sha256(scope.encode()).hexdigest()}"
+
+
+def _approved_action(
+    tmp_path: Any, manager: TaskManager, tool: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    if tool == "github.dispatch_workflow":
+        command = _command(tool, _WORKFLOW_ARGS, "dispatch-1")
+        scope = github_workflow_action_scope(_WORKFLOW_ARGS)
+    else:
+        command = _command(tool, _RELEASE_ARGS, "release-1")
+        scope = github_release_action_scope(_RELEASE_ARGS)
+    _grant(manager, tool, scope)
+    result = _adapter(tmp_path, manager).execute(
+        command=command, session_id="session-1", trace_id="turn-1"
+    )
+    assert result["status"] == "success"
+    checkpoint = manager.get_checkpoint("task-1", "checkpoint-1")
+    assert checkpoint is not None
+    effect = checkpoint["payload"]["project_effects"][_effect(tool, scope)]
+    assert effect["status"] == "succeeded"
+    policy = load_project_policy_state(manager, task_id="task-1")
+    assert policy is not None and policy.grants[0].uses == 1
+    return command, checkpoint
+
+
+def _replay_after_restart(
+    tmp_path: Any,
+    manager: TaskManager,
+    command: dict[str, Any],
+    checkpoint: dict[str, Any],
+    *,
+    telemetry: _Telemetry | None = None,
+    github_policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    manager.save_checkpoint("task-1", "checkpoint-1", checkpoint)
+    manager.close()
+    restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    try:
+        adapter = _adapter(tmp_path, restarted, telemetry, github_policy=github_policy)
+        with patch.object(
+            restarted, "save_checkpoint", wraps=restarted.save_checkpoint
+        ) as save:
+            result = adapter.execute(
+                command=command, session_id="session-1", trace_id="turn-2"
+            )
+        assert result["status"] == "error"
+        assert save.call_count == 0
+        assert restarted.get_checkpoint("task-1", "checkpoint-1") == checkpoint
+        return result["error"]
+    finally:
+        restarted.close()
+
+
+@pytest.mark.parametrize("status", ["succeeded", "started"])
+@pytest.mark.parametrize(
+    ("github_policy", "reason"),
+    [
+        ({"allowed_workflow_targets": ["pypi"]}, "POLICY_DENIED_WORKFLOW_TARGET"),
+        (
+            {"allowed_workflow_inputs": {"target": ["testpypi"]}},
+            "POLICY_DENIED_WORKFLOW_INPUT",
+        ),
+        ({"allowed_repositories": ["openminion/other"]}, "POLICY_DENIED_REPO"),
+    ],
+)
+def test_changed_policy_denies_replay_without_rewriting_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+    status: str,
+    github_policy: dict[str, Any],
+    reason: str,
+) -> None:
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    manager = _manager(tmp_path)
+    if reason == "POLICY_DENIED_REPO":
+        tool = "github.create_release"
+        tag = {"object": {"type": "commit", "sha": "a" * 40}}
+        provider = rest._Provider([rest._release()], [tag, None, tag, rest._release()])
+    else:
+        tool = "github.dispatch_workflow"
+        runs = {"workflow_runs": [rest._run(10)]}
+        provider = rest._Provider([None, runs, runs])
+    register_provider(provider)
+    command, checkpoint = _approved_action(tmp_path, manager, tool)
+    if status == "started":
+        payload = checkpoint["payload"]
+        (effect,) = payload["project_effects"].values()
+        effect.update(
+            status=status,
+            result_ref=None,
+            verification_refs=[],
+            non_reversible_reason=None,
+        )
+        payload["project_effect_receipts"].clear()
+
+    telemetry = _Telemetry()
+    error = _replay_after_restart(
+        tmp_path,
+        manager,
+        command,
+        checkpoint,
+        telemetry=telemetry,
+        github_policy=github_policy,
+    )
+    assert error["code"] == "POLICY_DENIED"
+    assert error["details"]["reason_code"] == reason
+    if reason == "POLICY_DENIED_WORKFLOW_INPUT":
+        assert error["details"]["input_key"] == "request_id"
+        assert "input_value" not in error["details"]
+        assert _WORKFLOW_ARGS["request_id"] not in str((error, telemetry.operations))
+    assert sum(call.get("method") == "POST" for call in provider.calls) == 1
+
+
+@pytest.mark.parametrize("approved", [False, True])
+def test_denied_workflow_input_stays_private_before_grant_or_invoke(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, approved: bool
+) -> None:
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    manager = _manager(tmp_path)
+    if approved:
+        scope = github_workflow_action_scope(_WORKFLOW_ARGS)
+        _grant(manager, "github.dispatch_workflow", scope)
+    provider = rest._Provider([])
+    register_provider(provider)
+    telemetry = _Telemetry()
+    adapter = _adapter(
+        tmp_path,
+        manager,
+        telemetry,
+        github_policy={"allowed_workflow_inputs": {"target": ["testpypi"]}},
+    )
+    before = manager.get_latest_checkpoint("task-1")
+    result = adapter.execute(
+        command=_command("github.dispatch_workflow", _WORKFLOW_ARGS, "dispatch-1"),
+        session_id="session-1",
+        trace_id="turn-1",
+    )
+
+    error = result["error"]
+    assert error["code"] == "POLICY_DENIED"
+    assert error["details"]["reason_code"] == "POLICY_DENIED_WORKFLOW_INPUT"
+    assert error["details"]["input_key"] == "request_id"
+    assert _WORKFLOW_ARGS["request_id"] not in str((result, telemetry.operations))
+    assert not any(row["operation"] == "invoke" for row in telemetry.operations)
+    assert manager.get_latest_checkpoint("task-1") == before
+    assert provider.calls == []
 
 
 def test_approved_workflow_dispatch_persists_receipt_and_telemetry(
@@ -417,12 +572,18 @@ def test_workflow_identity_input_mismatch_stops_before_approval_or_mutation(
 
 
 @pytest.mark.parametrize(
-    ("location", "field", "value"),
+    ("location", "field", "value", "reason"),
     [
-        ("data", "target", "pypi"),
-        ("run", "request_id", "different-request"),
-        ("run", "head_branch", "different-ref"),
-        ("run", "event", "push"),
+        ("data", "target", "pypi", "github_workflow_result_mismatch"),
+        ("run", "request_id", "different-request", "github_workflow_result_mismatch"),
+        ("run", "head_branch", "different-ref", "github_workflow_result_mismatch"),
+        ("run", "event", "push", "github_workflow_result_mismatch"),
+        ("run", "run_id", True, "github_workflow_result_incomplete"),
+        ("run", "run_id", 0, "github_workflow_result_incomplete"),
+        ("run", "workflow_id", False, "github_workflow_result_incomplete"),
+        ("run", "workflow_id", -1, "github_workflow_result_incomplete"),
+        ("data", "truncated", True, "github_workflow_result_invalid"),
+        ("data", "truncated", None, "github_workflow_result_invalid"),
     ],
 )
 def test_workflow_rejects_mismatched_exact_provider_receipt_without_repeat(
@@ -430,7 +591,8 @@ def test_workflow_rejects_mismatched_exact_provider_receipt_without_repeat(
     tmp_path: Any,
     location: str,
     field: str,
-    value: str,
+    value: Any,
+    reason: str,
 ) -> None:
     monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
     manager = _manager(tmp_path)
@@ -442,7 +604,10 @@ def test_workflow_rejects_mismatched_exact_provider_receipt_without_repeat(
         if location == "data"
         else provider.workflow_run_overrides
     )
-    overrides[field] = value
+    if value is None:
+        del overrides[field]
+    else:
+        overrides[field] = value
     register_provider(provider)
 
     for command_id in ("dispatch-1", "dispatch-2"):
@@ -451,9 +616,7 @@ def test_workflow_rejects_mismatched_exact_provider_receipt_without_repeat(
             session_id="session-1",
             trace_id=command_id,
         )
-        assert result["error"]["details"]["reason_code"] == (
-            "github_workflow_result_mismatch"
-        )
+        assert result["error"]["details"]["reason_code"] == reason
         assert result["error"]["details"]["project_effect_uncertain"] is True
 
     effect = load_project_effect_record(
@@ -649,6 +812,13 @@ def test_approved_draft_prerelease_persists_exact_receipt(
     scope = github_release_action_scope(_RELEASE_ARGS)
     _grant(manager, "github.create_release", scope)
     provider = _Provider()
+    provider.release_result_overrides = {
+        "owner": "other",
+        "repo": "other",
+        "tag_sha": "b" * 40,
+        "provider_id": "other",
+        "extra": "untrusted",
+    }
     telemetry = _Telemetry()
     register_provider(provider)
     result = _adapter(tmp_path, manager, telemetry).execute(
@@ -664,19 +834,36 @@ def test_approved_draft_prerelease_persists_exact_receipt(
         manager, task_id="task-1", effect_id=_effect("github.create_release", scope)
     )
     assert effect is not None and effect.status == ProjectEffectStatus.SUCCEEDED
+    receipt = load_project_effect_receipt(
+        manager, task_id="task-1", effect_id=effect.effect_id
+    )
+    assert receipt is not None
+    assert receipt["owner"] == _RELEASE_ARGS["owner"]
+    assert receipt["repo"] == _RELEASE_ARGS["repo"]
+    assert receipt["tag_sha"] == _RELEASE_ARGS["expected_commit_sha"]
+    assert receipt["provider_id"] == DEFAULT_GITHUB_PROVIDER_ID
+    assert "extra" not in receipt
     assert telemetry.operations[-1]["session_id"] == "session-1"
     assert telemetry.operations[-1]["turn_id"] == "turn-1"
 
 
-def test_release_rejects_non_boolean_custom_provider_flags(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Any
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"draft": "false", "prerelease": "false"},
+        {"release_id": True},
+        {"release_id": 0},
+    ],
+)
+def test_release_rejects_invalid_custom_provider_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Any, overrides: dict[str, Any]
 ) -> None:
     monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
     manager = _manager(tmp_path)
     scope = github_release_action_scope(_RELEASE_ARGS)
     _grant(manager, "github.create_release", scope)
     provider = _Provider()
-    provider.release_result_overrides = {"draft": "false", "prerelease": "false"}
+    provider.release_result_overrides = overrides
     register_provider(provider)
 
     result = _adapter(tmp_path, manager).execute(
