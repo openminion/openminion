@@ -1,11 +1,13 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-27
+Last updated: 2026-12-28
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+## Current package line - 2026-12-28
 
 - Recheck pending SQLite session migrations after acquiring the existing write
   transaction, so another store's committed migration is not applied twice.
@@ -150,7 +152,7 @@ This file tracks package-facing release notes for `openminion`.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
 
-## Current package line - 2026-12-14
+## 0.1.27 - 2026-12-14
 
 - Carry missing-plan outcomes through the Brain execution loop as typed results
   instead of matching error prose, so recovery and termination use the actual
