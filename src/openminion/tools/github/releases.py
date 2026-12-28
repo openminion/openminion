@@ -1,7 +1,7 @@
 """GitHub tag verification and release creation."""
 
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, TypeGuard
 
 from openminion.modules.tool.errors import ToolRuntimeError
 
@@ -146,6 +146,10 @@ def _release_identity(args: Mapping[str, Any]) -> tuple[str, str, str]:
     )
 
 
+def valid_release_id(release_id: object) -> TypeGuard[int]:
+    return type(release_id) is int and release_id > 0
+
+
 def _release_result(
     row: Mapping[str, Any] | None,
     *,
@@ -158,8 +162,8 @@ def _release_result(
     release = None
     if row is not None:
         release_id = row.get("id")
-        if not isinstance(release_id, int):
-            raise _release_protocol_error("release omitted numeric identity")
+        if not valid_release_id(release_id):
+            raise _release_protocol_error("release has invalid numeric identity")
         if not isinstance(row.get("draft"), bool) or not isinstance(
             row.get("prerelease"), bool
         ):
@@ -194,4 +198,4 @@ def _release_protocol_error(message: str) -> ToolRuntimeError:
     )
 
 
-__all__ = ["GithubReleaseRestOperations"]
+__all__ = ["GithubReleaseRestOperations", "valid_release_id"]

@@ -10,6 +10,9 @@ This file tracks package-facing release notes for `openminion`.
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.
 
+- Replaying a completed project pull request, workflow dispatch or release
+  now checks the saved receipt without re-entering the write handler. An
+  uncertain pull-request creation stays pending until a unique match is found.
 - Reject blank manual evidence and reviewer guidance. Keep the latest execution
   status in inspection and exclude private artifact paths from debug exports.
 - Support separately approved draft pull requests with revision and content

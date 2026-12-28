@@ -200,6 +200,37 @@ def run_tool_spec(
             latency_ms=int((time.monotonic() - start_time) * 1000),
             details={"error_type": type(exc).__name__},
         )
+    result = tool_result_envelope(
+        data,
+        context=context,
+        start_time=start_time,
+        tool_name=tool_name,
+        background_write_authorized=background_write_authorized,
+    )
+    succeeded = result["status"] in (
+        BRAIN_ACTION_STATUS_SUCCESS,
+        BRAIN_ACTION_STATUS_NEEDS_USER,
+    )
+    event_payload.update(security_receipt_fields(tool_name, result["outputs"]))
+    emit_tool_execution_event(
+        ctx=context,
+        event_type=(
+            "tool.execution.completed" if succeeded else "tool.execution.failed"
+        ),
+        status="succeeded" if succeeded else "failed",
+        payload=event_payload,
+    )
+    return result
+
+
+def tool_result_envelope(
+    data: Any,
+    *,
+    context: RuntimeContext,
+    start_time: float,
+    tool_name: str,
+    background_write_authorized: bool,
+) -> dict[str, Any]:
     if isinstance(data, Mapping) and isinstance(data.get("ok"), bool):
         inner_status = "ok" if data["ok"] else BRAIN_STATE_ERROR
     elif isinstance(data, Mapping) and "status" in data:
@@ -210,7 +241,7 @@ def run_tool_spec(
         isinstance(data, Mapping) and data.get("requires_user_takeover") is True
     )
     status = _tool_result_status(inner_status, handoff_required=handoff_required)
-    summary = _derive_toolspec_summary(data, status=status, tool_name=spec.name)
+    summary = _derive_toolspec_summary(data, status=status, tool_name=tool_name)
     result: dict[str, Any] = {
         "status": status,
         "summary": summary,
@@ -230,8 +261,7 @@ def run_tool_spec(
             background_watch_write_authorized=True,
             background_watch_write_tool=tool_name,
         )
-    succeeded = status == BRAIN_ACTION_STATUS_SUCCESS or handoff_required
-    if not succeeded:
+    if status == BRAIN_STATE_ERROR:
         raw_error = data.get("error") if isinstance(data, Mapping) else None
         if isinstance(raw_error, Mapping):
             error: dict[str, Any] = {
@@ -245,15 +275,6 @@ def run_tool_spec(
         else:
             error = {"code": "EXEC_ERROR", "message": summary}
         result["error"] = error
-    event_payload.update(security_receipt_fields(tool_name, result["outputs"]))
-    emit_tool_execution_event(
-        ctx=context,
-        event_type=(
-            "tool.execution.completed" if succeeded else "tool.execution.failed"
-        ),
-        status="succeeded" if succeeded else "failed",
-        payload=event_payload,
-    )
     return result
 
 
