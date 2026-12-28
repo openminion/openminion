@@ -810,6 +810,7 @@ def test_redaction_preserves_structural_runtime_identity(audit_context):
         lambda p: p.update(summary="x" * 4001),
         lambda p: p.update(extra="not a contract field"),
         lambda p: p.update(finding_reviews=[_decision()] * 201),
+        lambda p: p["finding_reviews"][0].update(proof="reproduced"),
         lambda p: p["finding_reviews"][0].update(verification_criteria=[]),
         lambda p: p["finding_reviews"][0].update(evidence_requests=["not allowed"]),
         lambda p: p["finding_reviews"][0].update(rationale="x" * 3001),
