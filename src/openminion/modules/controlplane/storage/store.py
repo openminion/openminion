@@ -639,6 +639,14 @@ class _ControlPlaneStoreMixin(PairTokenStoreMixin, ControlplaneStore):
     def mark_outbox_sent(self, outbox_id: str) -> None:
         self._inbox_outbox.mark_outbox_sent(outbox_id)
 
+    def mark_outbox_unknown(
+        self, outbox_id: str, *, error: str = "delivery_unknown"
+    ) -> None:
+        self._inbox_outbox.mark_outbox_unknown(outbox_id, error=error)
+
+    def mark_outbox_dead(self, outbox_id: str, *, error: str) -> None:
+        self._inbox_outbox.mark_outbox_dead(outbox_id, error=error)
+
     def mark_outbox_retry(
         self,
         outbox_id: str,

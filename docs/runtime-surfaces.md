@@ -266,6 +266,27 @@ as `["time.*"]` to publish only selected tools. `exclude_tools` is applied after
 the lists contain. Tools that require a policy-service confirmation are never
 published, and published calls keep the runtime's normal tool policy.
 
+## Discord channel
+
+The official Discord channel adapter uses the Gateway through the optional
+`openminion[discord]` extra. This first surface is text-only: it reads
+`channels.discord` configuration, keeps the bot token only as a secret
+reference and refuses raw tokens. A bot without the Message Content Intent
+fails at startup with an explicit message instead of connecting silently.
+Access requires a configured nonempty guild allowlist, plus the optional
+channel allowlist and `mention_only`; a paired user cannot dispatch from an
+unlisted guild. Pairing uses the shared controlplane pairing owner and
+`channel discord pair` issues its one-time token; thread messages continue the
+same session. The runner is registered with the channel supervisor, so inbound
+receipts are enqueued through the existing controlplane inbox/outbox owner and
+processed by its workers; there is no second receipt table in the adapter.
+Outbound text is split and mention-safe; unknown sends are persisted and never
+retried automatically on 5xx. A guild-scoped `/openminion` command group maps
+`pair`, `status`, `new`, `stop` and `help` interactions to the existing
+controlplane command/inbox path; the interaction is deferred before enqueue.
+Media downloads, reactions, approvals, voice, stage/forum channels, sharding,
+HTTP interactions and multi-tenant operation are later slices.
+
 ## Example surfaces
 
 The package-owned `examples/` tree is part of the public teaching surface:
