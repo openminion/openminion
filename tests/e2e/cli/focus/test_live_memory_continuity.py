@@ -199,6 +199,17 @@ def test_live_focus_memory_campaign(request: pytest.FixtureRequest) -> None:
                             shutil.rmtree(arm_root)
 
 
+def _continuity_fact_ids(records, target):
+    return [
+        row["id"]
+        for row in records
+        if row["active"]
+        and row["type"] == "fact"
+        and row["continuity_key"]
+        and target in row["matches"]
+    ]
+
+
 def _phase_outcomes(
     case,
     phase,
@@ -213,11 +224,7 @@ def _phase_outcomes(
 ):
     active = [row for row in state["records"] if row["active"]]
     target = "new" if case == "correction" and phase != "teach" else "old"
-    covered = [
-        row["id"]
-        for row in active
-        if row["continuity_key"] and target in row["matches"]
-    ]
+    covered = _continuity_fact_ids(state["records"], target)
     sent = [row for row in requests if row.get("event") == "request"]
     outcomes = {
         "response_present": bool(state["response_ids"]),
@@ -303,21 +310,27 @@ def _phase_outcomes(
             for row in manifests
         )
         if wants_value:
-            outcomes["target_context_join"] = any(
-                row["canonical"].get("llm_call_id") == context["llm_call_id"]
-                and target in row["target_matches"]
+            producer_ids = _continuity_fact_ids(
+                producer_states[-1]["records"] if producer_states else [], target
+            )
+            outcomes["target_context_join"] = (
+                len(producer_ids) == 1
+                and producer_ids == covered
                 and any(
-                    record_id in (context[field] or [])
-                    for record_id in covered
-                    for field in (
-                        "recalled_memory",
-                        "facts",
-                        "memory",
-                        "recent_session_artifacts",
+                    row["canonical"].get("llm_call_id") == context["llm_call_id"]
+                    and target in row["target_matches"]
+                    and any(
+                        producer_ids[0] in (context[field] or [])
+                        for field in (
+                            "recalled_memory",
+                            "facts",
+                            "memory",
+                            "recent_session_artifacts",
+                        )
                     )
+                    for row in sent
+                    for context in manifests
                 )
-                for row in sent
-                for context in manifests
             )
         if case in {"correction", "forget"}:
             outcomes["old_record_not_recalled"] = all(

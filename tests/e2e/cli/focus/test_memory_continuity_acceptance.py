@@ -313,6 +313,7 @@ def test_retired_record_id_fails_even_without_nonce_exposure(case, field):
         tokens["new"] if case == "correction" else "UNKNOWN",
         requests,
         state,
+        producer_states=[state],
     )
     assert outcomes["answer_correct"]
     assert outcomes["no_forbidden_exposure"]
@@ -335,12 +336,56 @@ def test_recall_acceptance_requires_exact_answer_despite_valid_exposure(answer):
     tokens, requests, state = _phase_evidence()
     state["response_hashes"] = [hashlib.sha256(answer.encode()).hexdigest()]
     outcomes, _ = _phase_outcomes(
-        "correction", "recall", "memory", tokens, "old-record", answer, requests, state
+        "correction",
+        "recall",
+        "memory",
+        tokens,
+        "old-record",
+        answer,
+        requests,
+        state,
+        producer_states=[state],
     )
     assert outcomes["recorded_answer_matches"]
     assert outcomes["required_exposure"] and outcomes["target_context_join"]
     assert outcomes["answer_correct"] == (answer == tokens["new"])
     assert all(outcomes.values()) == (answer == tokens["new"])
+
+
+@pytest.mark.parametrize("case", ["explicit", "correction", "relevance"])
+@pytest.mark.parametrize("change", ["same", "different_id", "not_fact", "missing"])
+def test_recall_must_join_the_fact_stored_before_the_consumer(case, change):
+    tokens, requests, state = _phase_evidence()
+    target = "new" if case == "correction" else "old"
+    requests[0]["target_matches"] = [target]
+    record = state["records"][0]
+    record["matches"] = [target]
+    state["response_hashes"] = [hashlib.sha256(tokens[target].encode()).hexdigest()]
+    producer = {"records": [record.copy()]}
+    if change == "different_id":
+        producer["records"][0]["id"] = "producer-only"
+    if change == "not_fact":
+        producer["records"][0]["type"] = "session_summary"
+    producer_states = [] if change == "missing" else [producer]
+    original_id = producer["records"][0]["id"]
+    if case == "correction":
+        original_id = "retired"
+        original = dict(record, id=original_id, matches=["old"])
+        producer_states.insert(0, {"records": [original]})
+    outcomes, _ = _phase_outcomes(
+        case,
+        "recall",
+        "memory",
+        tokens,
+        original_id,
+        tokens[target],
+        requests,
+        state,
+        producer_states=producer_states,
+    )
+    assert outcomes["answer_correct"] and outcomes["required_exposure"]
+    assert outcomes["target_context_join"] == (change == "same")
+    assert all(outcomes.values()) == (change == "same")
 
 
 def test_native_context_join_cannot_be_replaced_with_observational_id():
@@ -356,6 +401,7 @@ def test_native_context_join_cannot_be_replaced_with_observational_id():
         tokens["new"],
         requests,
         state,
+        producer_states=[state],
     )
     assert not outcomes["native_context_join"]
     assert not outcomes["target_context_join"]
@@ -374,6 +420,7 @@ def test_unjoined_exposure_cannot_substitute_for_record_context_join():
         "new-value",
         requests,
         state,
+        producer_states=[state],
     )
     assert outcomes["native_context_join"] and outcomes["required_exposure"]
     assert not outcomes["target_context_join"]
@@ -388,6 +435,7 @@ def test_unjoined_exposure_cannot_substitute_for_record_context_join():
         "new-value",
         requests,
         state,
+        producer_states=[state],
     )
     assert not outcomes["target_context_join"]
 
@@ -700,9 +748,11 @@ def test_campaign_retains_content_free_report_and_cleans_private_roots(
     monkeypatch.setenv("MINIMAX_API_KEY", "offline")
     monkeypatch.setattr(live, "require_live_focus", lambda: None)
     monkeypatch.setattr(memory_campaign, "load_campaign", lambda _: manifest)
-    monkeypatch.setattr(memory_campaign, "PHASES", {"explicit": ("recall",)})
+    monkeypatch.setattr(memory_campaign, "PHASES", {"explicit": ("teach", "recall")})
 
     def run(**kwargs):
+        if kwargs["slot"].endswith("-teach"):
+            return "stored", _phase_evidence()[1]
         (kwargs["data_root"] / "private.txt").write_text(secret)
         if answer is not None:
             _, requests, _ = _phase_evidence()
@@ -710,11 +760,12 @@ def test_campaign_retains_content_free_report_and_cleans_private_roots(
             return answer, requests
         raise RuntimeError(secret)
 
-    def readback(*args):
-        if not readback_succeeds:
+    def readback(config_path, data_root, slot, tokens):
+        if slot.endswith("-recall") and not readback_succeeds:
             raise RuntimeError(secret)
         _, _, state = _phase_evidence()
-        state["response_hashes"] = [hashlib.sha256(answer.encode()).hexdigest()]
+        if slot.endswith("-recall"):
+            state["response_hashes"] = [hashlib.sha256(answer.encode()).hexdigest()]
         state["records"][0]["matches"] = ["old"]
         return state
 
