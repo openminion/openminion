@@ -139,8 +139,8 @@ def test_review_failure_and_cancellation_keep_diagnostics_private(
         assert canary not in contents and canary not in str(rows)
 
 
-@pytest.fixture
-def review_cycle(audit_context, tmp_path):
+@pytest.fixture(params=["autonomy", "focus"])
+def review_cycle(audit_context, tmp_path, request):
     ctx, revision = audit_context
     source = _source(ctx, revision)
     config = OpenMinionConfig()
@@ -151,9 +151,15 @@ def review_cycle(audit_context, tmp_path):
     export = ["--config", path, "export", "security-review", "--review-ref"]
     store = AutonomyRunStore(root=tmp_path / "autonomy")
     commands = ("git diff --exit-code HEAD -- app.py",)
-    request = build_project_launch_request(
+    target = request.param
+    session = "review-session"
+    reviewer_session = (
+        "review-session::conv:focus-review-session" if target == "focus" else session
+    )
+    launch = build_project_launch_request(
         goal="Check the reviewed fixture at the approved revision",
-        session_id="review-session",
+        session_id=session,
+        turn_target=target,
         agent_id="reviewer",
         workspace_boundary=tmp_path,
         repository=ctx.workspace,
@@ -164,7 +170,7 @@ def review_cycle(audit_context, tmp_path):
     )
     db = tmp_path / "cas" / DEFAULT_INTEGRATED_SQLITE_SUBPATH
     with closing(TaskManager.for_lifecycle_db(db_path=db)) as manager:
-        run = launch_project(request, store=store, manager=manager)
+        run = launch_project(launch, store=store, manager=manager)
         adapter = ToolAdapter(
             workspace_root=ctx.workspace,
             artifactctl=ctx.artifactctl,
@@ -183,7 +189,7 @@ def review_cycle(audit_context, tmp_path):
                     "inputs": {"permission_mode": "readonly"},
                     "meta": {"orchestration": {"project_task_id": project.task_id}},
                 },
-                session_id=project.session_id,
+                session_id=reviewer_session,
                 trace_id="review-trace",
             )
             assert result["status"] == "success", result
@@ -275,6 +281,12 @@ def test_project_review_rejects_mismatched_evidence(review_cycle, audit_context)
             render_security_review(ctx.artifactctl, args.review_ref, project=changed)
     for change in (
         {"session_id": "other"},
+        {"session_id": "review-session::conv:another"},
+        {
+            "execution_selectors": run.execution_selectors.model_copy(
+                update={"agent_id": "other"}
+            )
+        },
         {"verifier_refs": ()},
         {"status": AutonomyRunStatus.CANCELLED},
         {"verification_state": ProjectVerificationState.WAIVED},

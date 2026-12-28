@@ -14,6 +14,7 @@ from openminion.base.time import utc_now_iso
 from openminion.modules.artifact.control import ArtifactCtl
 from openminion.modules.artifact.errors import ArtifactCtlError
 from openminion.modules.artifact.models import ArtifactMeta
+from openminion.modules.telemetry.usage import usage_event_session_id
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool import RuntimeContext
 from openminion.modules.task import TaskLifecycleRecord, TaskLifecycleState, TaskManager
@@ -368,11 +369,14 @@ def _project_verification(
     run = checkpoint.project_run
     selectors = run.execution_selectors
     reviews = checkpoint.payload.get("security_reviews")
+    session = usage_event_session_id(
+        {"session_id": run.session_id, "target": selectors.turn_target}
+    )
     if (
         not isinstance(reviews, dict)
         or reviews.get(review_ref) != review.source_report_ref
         or selectors.agent_id != review.reviewer_agent_id
-        or run.session_id != review.reviewer_session_id
+        or session != review.reviewer_session_id
         or review.review_kind != "initial"
         or review.scope.target != "."
         or not repository_project_launch_approved(checkpoint)
