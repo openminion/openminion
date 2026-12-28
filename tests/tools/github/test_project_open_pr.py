@@ -22,6 +22,7 @@ from openminion.modules.task import (
 from openminion.modules.task.project.effects import (
     ProjectEffectStatus,
     load_project_effect_record,
+    load_project_effect_receipt,
 )
 from openminion.modules.task.project.policy import (
     issue_project_permission_grant,
@@ -109,7 +110,10 @@ class _ProjectGithubProvider:
                     "details": {"reason_code": "github_api_unreachable"},
                 },
             }
-        return _open_pr_result()
+        result = _open_pr_result()
+        if args.get("draft"):
+            result["data"].update(draft=True, title=args["title"], body=args["body"])
+        return result
 
 
 @pytest.fixture(autouse=True)
@@ -190,6 +194,7 @@ def _issue_grant(
     manager: TaskManager,
     *,
     grant_id: str = "grant-1",
+    scope: str | None = None,
     issued_at_ms: int | None = None,
     expires_at_ms: int | None = None,
 ) -> None:
@@ -199,7 +204,7 @@ def _issue_grant(
         task_id="task-1",
         grant_id=grant_id,
         tool_name="github.open_pr",
-        scope=_scope(),
+        scope=scope or _scope(),
         issued_at_ms=issued,
         expires_at_ms=expires_at_ms or issued + 60_000,
         max_uses=1,
@@ -233,6 +238,72 @@ def _command(*, idempotency_key: str = "open-pr-1") -> dict[str, Any]:
     if idempotency_key:
         command["idempotency_key"] = idempotency_key
     return command
+
+
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_draft_handoff_requires_exact_grant_and_receipt(tmp_path, uncertain):
+    manager = _project_manager(tmp_path)
+    provider = _ProjectGithubProvider()
+    provider.return_uncertain = uncertain
+    register_provider(provider)
+    args = dict(
+        _ARGS, draft=True, body="Reviewed candidate artifact://sha256/" + "a" * 64
+    )
+    scope = github_open_pr_action_scope(**args, head_sha=_HEAD_SHA)
+    _issue_grant(manager, scope=scope)
+    effect_id = f"effect:github.open_pr:{scope}"
+
+    def send(key, **changes):
+        command = _command(idempotency_key=key)
+        command["args"] = {**args, **changes}
+        return _adapter(tmp_path, manager).execute(
+            command=command, session_id="session-1", trace_id=key
+        )
+
+    try:
+        for key, value in [
+            ("draft", False),
+            ("title", "Other"),
+            ("body", "Other"),
+            ("repo", "other"),
+        ]:
+            assert send(key, **{key: value})["error"]["code"] == "POLICY_DENIED"
+        assert provider.mutation_calls == 0
+        first = send("approved")
+        if uncertain:
+            assert first["error"]["code"] == "UPSTREAM_ERROR"
+            assert (
+                send("unavailable")["error"]["details"]["reason_code"]
+                == "github_open_pr_readback_not_found"
+            )
+            provider.readback = _open_pr_result()
+            provider.readback["data"].update(
+                draft=True, title=args["title"], body="Other"
+            )
+            assert send("wrong")["error"]["code"] == "INVALID_RESPONSE"
+            provider.readback["data"]["body"] = args["body"]
+            del provider.readback["data"]["head_sha"]
+            assert send("missing-sha")["error"]["code"] == "INVALID_RESPONSE"
+            assert (
+                load_project_effect_receipt(
+                    manager, task_id="task-1", effect_id=effect_id
+                )
+                is None
+            )
+            provider.readback["data"]["head_sha"] = _HEAD_SHA
+        else:
+            assert first["status"] == "success"
+        replay = send("replay")
+        assert replay["status"] == "success"
+        assert replay["outputs"]["data"]["reconciled"] is True
+        receipt = load_project_effect_receipt(
+            manager, task_id="task-1", effect_id=effect_id
+        )
+        assert all(receipt[key] == value for key, value in args.items())
+        assert receipt["number"] == 17 and receipt["head_sha"] == _HEAD_SHA
+        assert provider.mutation_calls == 1
+    finally:
+        manager.close()
 
 
 def test_project_open_pr_consumes_grant_and_persists_receipt(

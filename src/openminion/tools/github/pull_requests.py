@@ -55,6 +55,7 @@ def normalize_comments(raw: Any, *, kind: str) -> list[dict[str, Any]]:
 def open_pr_result(
     row: Mapping[str, Any],
     *,
+    draft: bool,
     owner: str,
     repo: str,
     head: str,
@@ -73,6 +74,17 @@ def open_pr_result(
     }
     if head_sha:
         data["head_sha"] = head_sha
+    if draft:
+        observed_head = _pr_mapping(row.get("head"))
+        observed_base = _pr_mapping(row.get("base"))
+        if (
+            row.get("draft") is not True
+            or observed_head.get("ref") != head
+            or observed_base.get("ref") != base
+            or (head_sha and observed_head.get("sha") != head_sha)
+        ):
+            raise ToolRuntimeError("INVALID_RESPONSE", "Unexpected draft pull request.")
+        data.update(draft=True, title=row.get("title"), body=row.get("body"))
     return {
         "ok": True,
         "data": data,

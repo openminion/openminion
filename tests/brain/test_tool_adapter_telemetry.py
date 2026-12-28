@@ -95,6 +95,83 @@ def test_tool_adapter_emits_one_generic_lifecycle_per_handler_call(
     ]
 
 
+def test_tool_events_use_bound_turn_without_changing_artifact_trace(tmp_path):
+    from types import SimpleNamespace
+
+    from openminion.modules.telemetry.invocation_inspection import (
+        read_safe_invocation_event_rows,
+    )
+    from openminion.modules.telemetry.service import TelemetryCtl, TelemetryService
+    from openminion.services.brain.post_execution.mixin import BrainBridgeTurnMixin
+
+    service = TelemetryService(str(tmp_path / ".openminion" / "telemetry.db"))
+    ctl = TelemetryCtl(service)
+    ctl.bind_execution(
+        "session",
+        "turn",
+        invocation_id="invocation",
+        execution_id="execution",
+        agent_id="reviewer",
+    )
+    registry = ToolRegistry()
+    traces = []
+
+    def handler(args, ctx):
+        traces.append((ctx.trace_id, ctx.telemetry_turn_id))
+        return {"ok": True}
+
+    registry.register(
+        ToolSpec(
+            name="blockchain.debug",
+            args_model=_Args,
+            min_scope="READ_ONLY",
+            handler=handler,
+        )
+    )
+    adapter = ToolAdapter(
+        workspace_root=tmp_path, runtime_registry=registry, telemetryctl=ctl
+    )
+    bridge = SimpleNamespace(
+        _apply_runtime_system_prompt_override=lambda **kwargs: None
+    )
+    BrainBridgeTurnMixin._bind_turn_runtime_context(
+        bridge,
+        runner=SimpleNamespace(tool_api=adapter),
+        session_id="session",
+        turn_id="turn",
+        system_prompt="",
+    )
+    try:
+        for session in ("session", "other"):
+            adapter.execute(
+                command={
+                    "tool_name": "blockchain.debug",
+                    "args": {"outcome": "success"},
+                    "command_id": session,
+                },
+                session_id=session,
+                trace_id="artifact-trace",
+            )
+        events = read_safe_invocation_event_rows(service, "invocation")
+        assert traces == [
+            ("artifact-trace", "turn"),
+            ("artifact-trace", "artifact-trace"),
+        ]
+        calls = [
+            row for row in events if row["event_type"].startswith("tool.execution.")
+        ]
+        assert [row["event_type"] for row in calls] == [
+            "tool.execution.started",
+            "tool.execution.completed",
+        ]
+        assert all(
+            row["execution_id"] == "execution" and row["tool_call_id"] == "session"
+            for row in calls
+        )
+    finally:
+        service.close_sync()
+
+
 def test_tool_adapter_closes_raised_handler_lifecycle_without_exposing_text(
     tmp_path,
 ) -> None:

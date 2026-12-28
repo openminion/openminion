@@ -131,6 +131,17 @@ has expired, the export marks it unavailable and keeps the saved decisions.
 Neither export runs checks, approves repairs or publishes data. Treat copies
 as private project data.
 
+Manual evidence, review rationale, fix objectives and individual test or
+evidence requests must contain nonblank text. A previously saved report
+with blank manual evidence fails validation when reopened.
+
+To share an accepted candidate separately, request a draft using
+`github.open_pr` with `draft=true`. The project grant binds the repository,
+branches, head commit and normalized title and body. Include the review and
+candidate references in the approved text. An uncertain response requires
+matching readback before the project records success. If delivery is denied
+or unavailable, retain the local review and patch. The reviewer cannot publish.
+
 Follow the [review and repair procedure](../examples/security-reviewer-readonly/README.md)
 for complete evidence loading, one accepted finding per approved project,
 failing-before verification, isolated delegated repair, independent child

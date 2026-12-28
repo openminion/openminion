@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Reject blank manual evidence and reviewer guidance. Keep the latest execution
+  status in inspection and exclude private artifact paths from debug exports.
+- Support separately approved draft pull requests with revision and content
+  checks on creation and replay.
+
 - Show unfinished prerequisites for project steps in session-scoped task
   views. Project reports distinguish confirmed Git pushes and tags from
   uncertain writes. Interrupted cycles retain effects

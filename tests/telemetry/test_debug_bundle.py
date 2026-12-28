@@ -73,7 +73,10 @@ def _seed(data_root: Path, invocation_id: str = "invocation-1") -> Path:
                     "candidate_count": 1,
                     "rejected_count": 0,
                     "artifact_count": 1,
-                    "artifact_refs": ["artifact://sha256/" + ("a" * 64)],
+                    "artifact_refs": [
+                        "/private/report",
+                        "artifact://sha256/" + ("a" * 64),
+                    ],
                     "report_body": "private report prose",
                     "source_body": "private source body",
                     "scanner_output": "private scanner output",
@@ -102,7 +105,10 @@ def _seed(data_root: Path, invocation_id: str = "invocation-1") -> Path:
                                 "assessment_id": "b" * 32,
                                 "result_status": "partial",
                                 "finding_count": 1,
-                                "artifact_refs": ["artifact://sha256/" + ("c" * 64)],
+                                "artifact_refs": [
+                                    "artifact://sha256/" + ("c" * 64),
+                                    "/private/evidence",
+                                ],
                                 "source_body": "private nested source body",
                             },
                             "source": "adaptive",
@@ -172,6 +178,8 @@ def test_bundle_cli_writes_private_atomic_sanitized_artifact(
         if path.is_file()
     )
     for excluded in (
+        "/private/report",
+        "/private/evidence",
         "private-tool-call",
         "private-session",
         "private-turn",

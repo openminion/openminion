@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -66,8 +68,15 @@ def github_open_pr_action_scope(
     head: str,
     base: str,
     head_sha: str,
+    draft: bool = False,
+    title: str = "",
+    body: str = "",
 ) -> str:
-    return f"repository={owner}/{repo};head={head};base={base};head_sha={head_sha}"
+    scope = f"repository={owner}/{repo};head={head};base={base};head_sha={head_sha}"
+    if not draft:
+        return scope
+    digest = hashlib.sha256(json.dumps([title, body]).encode()).hexdigest()
+    return f"{scope};draft_sha256={digest}"
 
 
 def _require_project_checkpoint(task_manager: Any, task_id: str) -> ProjectCheckpoint:
@@ -127,14 +136,18 @@ def _open_pr_effect_identity(
     head = str(args.get("head") or "")
     base = str(args.get("base") or "")
     head_sha = resolve_open_pr_head_sha(args, ctx)
+    draft = bool(args.get("draft"))
     scope = github_open_pr_action_scope(
         owner=owner,
         repo=repo,
         head=head,
         base=base,
         head_sha=head_sha,
+        draft=draft,
+        title=args["title"],
+        body=args["body"],
     )
-    action_key = idempotency_key.strip() or scope
+    action_key = scope if draft else idempotency_key.strip() or scope
     return (
         head_sha,
         scope,
@@ -144,6 +157,7 @@ def _open_pr_effect_identity(
             f"github:repository:{owner}/{repo}",
             f"github:head:{head}@{head_sha}",
             f"github:base:{base}",
+            *((scope,) if draft else ()),
         ),
     )
 
@@ -253,7 +267,7 @@ def complete_github_open_pr_project_effect(
     result: Mapping[str, Any],
     ctx: Any,
 ) -> dict[str, Any]:
-    receipt = _open_pr_receipt(result, head_sha=started.head_sha)
+    receipt = _open_pr_receipt(result, head_sha=started.head_sha, scope=started.scope)
     terminal = started.effect.model_copy(
         update={
             "status": ProjectEffectStatus.SUCCEEDED,
@@ -442,7 +456,7 @@ def _reuse_or_reconcile_open_pr_effect(
                     "repository_action_scope": scope,
                 },
             )
-        receipt = _open_pr_receipt(result, head_sha=head_sha)
+        receipt = _open_pr_receipt(result, head_sha=head_sha, scope=scope)
         existing = existing.model_copy(
             update={
                 "status": ProjectEffectStatus.SUCCEEDED,
@@ -484,6 +498,7 @@ def _open_pr_receipt(
     result: Mapping[str, Any],
     *,
     head_sha: str,
+    scope: str,
 ) -> dict[str, Any]:
     raw_data = result.get("data")
     data: Mapping[str, Any] = raw_data if isinstance(raw_data, Mapping) else {}
@@ -491,17 +506,39 @@ def _open_pr_receipt(
     repo = str(data.get("repo") or "")
     raw_source = result.get("source")
     source: Mapping[str, Any] = raw_source if isinstance(raw_source, Mapping) else {}
-    return {
+    draft = data.get("draft") is True
+    receipt: dict[str, Any] = {
         "owner": owner,
         "repo": repo,
         "number": int(data.get("number") or 0),
         "html_url": str(data.get("html_url") or ""),
         "head": str(data.get("head") or ""),
         "base": str(data.get("base") or ""),
-        "head_sha": str(data.get("head_sha") or head_sha),
+        "head_sha": str(data.get("head_sha") or ("" if draft else head_sha)),
         "state": str(data.get("state") or ""),
         "provider_id": str(source.get("provider_id") or ""),
     }
+    observed = github_open_pr_action_scope(
+        owner=owner,
+        repo=repo,
+        head=receipt["head"],
+        base=receipt["base"],
+        head_sha=receipt["head_sha"],
+        draft=draft,
+        title=data.get("title", ""),
+        body=data.get("body", ""),
+    )
+    if (
+        observed != scope
+        or receipt["number"] <= 0
+        or (draft and receipt["state"] != "open")
+    ):
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE", "Pull request does not match the approved scope."
+        )
+    if draft:
+        receipt.update(draft=True, title=data["title"], body=data["body"])
+    return receipt
 
 
 def _result_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
@@ -516,6 +553,11 @@ def _result_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
             "base": str(receipt.get("base") or ""),
             "head_sha": str(receipt.get("head_sha") or ""),
             "state": str(receipt.get("state") or ""),
+            **{
+                key: receipt[key]
+                for key in ("draft", "title", "body")
+                if key in receipt
+            },
             "reconciled": True,
         },
         "source": {"provider_id": str(receipt.get("provider_id") or "")},

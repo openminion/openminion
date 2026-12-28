@@ -185,6 +185,9 @@ class ToolAdapter:
         self.task_manager = task_manager
         self.scheduler_readiness = scheduler_readiness
         self.telemetryctl = telemetryctl
+        self._telemetry_turn: ContextVar[dict[str, str]] = ContextVar(
+            "tool_telemetry_turn"
+        )
         self.retrieve_ctl = retrieve_ctl
         self.sandbox_runner = sandbox_runner
         self.security_lab_runner = security_lab_runner
@@ -260,6 +263,9 @@ class ToolAdapter:
             artifactctl = self.artifactctl
             self.artifactctl = None
             artifactctl.close()
+
+    def set_telemetry_context(self, *, session_id: str, turn_id: str) -> None:
+        self._telemetry_turn.set({session_id: turn_id})
 
     @contextmanager
     def restrict_tools(self, allowed_tools: tuple[str, ...]) -> Iterator[None]:
@@ -611,7 +617,7 @@ class ToolAdapter:
             a2a_delegate_api=self.a2a_delegate_api,
             agent_query=self.agent_query,
             telemetry_session_id=session_id,
-            telemetry_turn_id=trace_id,
+            telemetry_turn_id=self._telemetry_turn.get({}).get(session_id, trace_id),
             **_runtime_permissions_from_command(command, permission_mode),
             agent_profile=self.agent_profile,
             tool_registry=self.registry,

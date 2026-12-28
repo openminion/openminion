@@ -336,16 +336,7 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
         }
 
     def open_pr(self, *, args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
-        owner, repo = _owner_repo(args)
-        head = str(args.get("head") or "").strip()
-        base = str(args.get("base") or "").strip()
-        self._ensure_open_pr_allowed(
-            ctx=ctx,
-            owner=owner,
-            repo=repo,
-            head=head,
-            base=base,
-        )
+        owner, repo, head, base = self._open_pr_target(args, ctx)
 
         reconciled = getattr(ctx, "github_open_pr_reconciled_result", None)
         if isinstance(reconciled, Mapping):
@@ -360,12 +351,14 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
                 "body": str(args.get("body") or ""),
                 "head": head,
                 "base": base,
+                **({"draft": True} if args.get("draft") else {}),
             },
         )
         if not isinstance(row, Mapping):
             raise _protocol_error("github.open_pr expected an object response")
         return open_pr_result(
             row,
+            draft=bool(args.get("draft")),
             owner=owner,
             repo=repo,
             head=head,
@@ -375,16 +368,7 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
         )
 
     def resolve_open_pr_head_sha(self, *, args: Mapping[str, Any], ctx: Any) -> str:
-        owner, repo = _owner_repo(args)
-        head = str(args.get("head") or "").strip()
-        base = str(args.get("base") or "").strip()
-        self._ensure_open_pr_allowed(
-            ctx=ctx,
-            owner=owner,
-            repo=repo,
-            head=head,
-            base=base,
-        )
+        owner, repo, head, _ = self._open_pr_target(args, ctx)
         return self._resolve_branch_head_sha(
             ctx=ctx,
             owner=owner,
@@ -399,16 +383,7 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
         ctx: Any,
         head_sha: str,
     ) -> dict[str, Any] | None:
-        owner, repo = _owner_repo(args)
-        head = str(args.get("head") or "").strip()
-        base = str(args.get("base") or "").strip()
-        self._ensure_open_pr_allowed(
-            ctx=ctx,
-            owner=owner,
-            repo=repo,
-            head=head,
-            base=base,
-        )
+        owner, repo, head, base = self._open_pr_target(args, ctx)
         rows = self._request_json(
             ctx=ctx,
             path=f"/repos/{owner}/{repo}/pulls",
@@ -437,6 +412,7 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
             ):
                 return open_pr_result(
                     row,
+                    draft=bool(args.get("draft")),
                     owner=owner,
                     repo=repo,
                     head=head,
@@ -607,18 +583,15 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
         )
 
     @staticmethod
-    def _ensure_open_pr_allowed(
-        *,
-        ctx: Any,
-        owner: str,
-        repo: str,
-        head: str,
-        base: str,
-    ) -> None:
+    def _open_pr_target(args: Mapping[str, Any], ctx: Any) -> tuple[str, str, str, str]:
+        owner, repo = _owner_repo(args)
+        head = str(args.get("head") or "").strip()
+        base = str(args.get("base") or "").strip()
         policy = profile_config_from_context(ctx)
         ensure_repository_allowed(owner=owner, repo=repo, config=policy)
         ensure_branch_allowed(branch=head, base_branch=base, config=policy)
         ensure_base_branch_allowed(base_branch=base, config=policy)
+        return owner, repo, head, base
 
     def post_pr_review(self, *, args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
         owner, repo = _owner_repo(args)
