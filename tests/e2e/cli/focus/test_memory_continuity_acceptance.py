@@ -607,7 +607,7 @@ def test_forget_qualification_requires_clean_preconsumer_inventory(arm, copy):
     assert all(outcomes.values()) == (copy == "none")
 
 
-def test_read_state_exports_only_memory_write_event_facts(tmp_path, monkeypatch):
+def test_read_state_exports_only_write_and_extraction_facts(tmp_path, monkeypatch):
     from tests.e2e.cli.focus.harness import assertions, memory_campaign
 
     events = [
@@ -631,6 +631,12 @@ def test_read_state_exports_only_memory_write_event_facts(tmp_path, monkeypatch)
             ]
         )
     ]
+    events.append(
+        SimpleNamespace(
+            event_type="brain.auto_fact_extraction.skipped",
+            data={"reason": "extraction_failed", "error": "private-target"},
+        )
+    )
     monkeypatch.setattr(
         assertions, "read_focus_evidence", lambda *a: (events, [], "brain")
     )
@@ -638,6 +644,7 @@ def test_read_state_exports_only_memory_write_event_facts(tmp_path, monkeypatch)
     state = read_state(
         _echo_config(tmp_path), tmp_path / "data", "producer", {"old": "private-target"}
     )
+    assert state["extraction"] == [{"event": "skipped", "extracted_items": None}]
     assert state["memory_write_events"] == [
         {
             "event_id": event.event_id,
