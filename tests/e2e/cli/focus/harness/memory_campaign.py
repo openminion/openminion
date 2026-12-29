@@ -213,7 +213,8 @@ def read_state(
                         "extracted_items": event.data.get("extracted_items"),
                     }
                     for event in events
-                    if event.event_type in {
+                    if event.event_type
+                    in {
                         "brain.auto_fact_extraction.completed",
                         "brain.auto_fact_extraction.skipped",
                     }

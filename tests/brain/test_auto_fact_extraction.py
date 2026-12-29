@@ -333,8 +333,12 @@ def test_afe_graceful_degradation_on_llm_failure() -> None:
     [
         {},
         {"items": "not a list"},
-        {"items": [{"kind": "fact", "normalized_key": "fact:x", "title": " ", "content": "x"}]},
-        {"items": [{"kind": "fact", "normalized_key": "fact:x", "title": "X", "content": "\t"}]},
+        {"items": [dict(kind="fact", normalized_key="fact:x", title=" ", content="x")]},
+        {
+            "items": [
+                dict(kind="fact", normalized_key="fact:x", title="X", content="\t")
+            ]
+        },
     ],
 )
 def test_malformed_capture_is_not_completed_as_empty(tmp_path, report) -> None:

@@ -108,7 +108,9 @@ finally:
 
 
 @pytest.mark.parametrize(
-    "interrupt_capture", [None, "timeout", "echo"], ids=["terminal", "recovery", "plaintext"]
+    "interrupt_capture",
+    [None, "timeout", "echo"],
+    ids=["terminal", "recovery", "plaintext"],
 )
 def test_automatic_capture_stays_proposed_across_fresh_process(
     tmp_path, monkeypatch, interrupt_capture
@@ -357,7 +359,9 @@ def test_fresh_process_recall_obeys_project_and_private_scope(
     assert all(token not in requests for token in (shared, foreign, unrelated))
 
 
-def test_terminal_capture_uses_shared_runtime_and_releases_hold(tmp_path, monkeypatch) -> None:
+def test_terminal_capture_uses_shared_runtime_and_releases_hold(
+    tmp_path, monkeypatch
+) -> None:
     config_path = _echo_config(tmp_path)
     runtime = APIRuntime.from_config_path(str(config_path))
     try:
