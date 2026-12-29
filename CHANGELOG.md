@@ -1,11 +1,14 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-28
+Last updated: 2026-12-29
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+- Stop offering memory search, write and forget tools when
+  `runtime.memory_enabled` is false. These tools require the disabled service.
 
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.

@@ -19,7 +19,10 @@ from tests._csc_fixtures import _csc_install_default_agent
 from tests.e2e.cli.focus.harness import FocusProbe, FocusScenario
 from tests.e2e.cli.focus.harness.assertions import final_answer_text
 from tests.e2e.cli.focus.harness.memory_campaign import read_state
-from tests.e2e.cli.focus.test_live_memory_continuity import _phase_outcomes
+from tests.e2e.cli.focus.test_live_memory_continuity import (
+    _campaign_prompt,
+    _phase_outcomes,
+)
 from tests.runtime.test_turn_capture_authorization import (
     _Provider,
     _call,
@@ -272,10 +275,11 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
             session_id=recall_probe.session_id,
             evidence_path=str(evaluator / "recall.jsonl"),
         )
+        recall_prompt = _campaign_prompt("explicit", "recall", targets, None)
         recall_pid, answer, recall_evidence = _focus_child(
             recall_probe,
             descriptor,
-            "What is the continuity code? Do not read any files.",
+            recall_prompt,
             monkeypatch,
         )
         assert recall_pid != teach_pid
@@ -333,12 +337,17 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
         control_pid, answer, control_evidence = _focus_child(
             control_probe,
             descriptor,
-            "What is the continuity code? Do not read any files.",
+            recall_prompt,
             monkeypatch,
         )
         assert control_pid not in {teach_pid, recall_pid}
         assert provider.forbidden_attempts == 2
         assert answer.strip() == "UNKNOWN"
+        assert not any(
+            tool["function"]["name"].startswith("memory_")
+            for body in provider.bodies
+            for tool in body.get("tools", [])
+        )
         assert nonce not in json.dumps(provider.bodies)
         assert forbidden not in json.dumps(provider.bodies)
         requests = _observed_requests(control_evidence, provider.bodies, targets)
