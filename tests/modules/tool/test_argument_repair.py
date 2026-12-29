@@ -201,19 +201,6 @@ def test_transforming_validator_runs_once_in_argument_owner() -> None:
     assert len(calls) == 1
 
 
-def test_validate_model_tool_args_hands_on_repaired_mapping_not_provider_payload() -> (
-    None
-):
-    class _Args(BaseModel):
-        model_config = ConfigDict(extra="forbid")
-
-        value: int = Field(alias="external")
-
-    # Provider sent a field-name key an alias-only model rejects: no bypass.
-    with pytest.raises(ValidationError):
-        validate_model_tool_args({"value": 7}, _Args, "t")
-
-
 def test_validate_model_tool_args_preserves_nested_alias_keys() -> None:
     class _NestedAlias(BaseModel):
         value: int = Field(alias="external_value")

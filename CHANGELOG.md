@@ -11,7 +11,8 @@ This file tracks package-facing release notes for `openminion`.
   sanitizing and execution. Alias-only inputs remain usable; recursive checks
   follow only fields and nested values present in the actual `model_dump()`
   output, so excluded fields do not discard unrelated transformed values.
-  Transformed values are retained without an extra validation pass.
+  When canonical dumps remain valid inputs, transformed values are retained
+  without an extra validation pass.
   Credit to @Afar88. Refs #454, #1324.
 
 - Invoke ambiguous tool handlers once with arguments first, preserving their
