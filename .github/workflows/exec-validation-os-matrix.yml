@@ -85,7 +85,7 @@ jobs:
           assert not installed.is_relative_to(Path("src").resolve()), installed
           assert version("openminion") == os.environ["PACKAGE_VERSION"]
           report = json.loads(
-              (Path(os.environ["RUNNER_TEMP"]) / "installed-exec.json").read_text()
+              (Path(os.environ["RUNNER_TEMP"]) / "installed-exec.json").read_text(encoding="utf-8")
           )
           package = next(
               row for row in report["install"] if row["metadata"]["name"] == "openminion"
