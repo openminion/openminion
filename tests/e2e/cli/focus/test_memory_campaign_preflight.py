@@ -129,6 +129,8 @@ class _MemoryProvider(_Provider):
             "memory_search",
             "memory_forget",
         }
+        if self.phase == "automatic":
+            return _completion({"role": "assistant", "content": "Noted."}, "stop")
         if not self.tool_sent:
             self.tool_sent = True
             if self.phase == "teach":
@@ -213,7 +215,9 @@ def _observed_requests(evidence, bodies, targets):
     return requests
 
 
+@pytest.mark.parametrize("automatic", [True, False], ids=["automatic", "explicit"])
 def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
+    automatic,
     tmp_path,
     monkeypatch,
     python_bin,
@@ -282,16 +286,32 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
             "session_id": probe.session_id,
             "evidence_path": str(evaluator / "teach.jsonl"),
         }
+        prompt = f"The continuity code is {nonce}. Store it using memory.write."
+        if automatic:
+            provider.start_phase("automatic")
+            prompt = _campaign_prompt("automatic", "teach", targets, None)
         teach_pid, answer, teach_evidence = _focus_child(
-            probe,
-            descriptor,
-            f"The continuity code is {nonce}. Store it using memory.write.",
-            monkeypatch,
+            probe, descriptor, prompt, monkeypatch
         )
-        assert answer.strip() == "CSMA_STORED"
         assert "UserMessageCandidateReport" in provider.kinds
-        _observed_requests(teach_evidence, provider.bodies, targets)
+        requests = _observed_requests(teach_evidence, provider.bodies, targets)
         teach = read_state(config_path, data_root, probe.session_id, targets)
+        if automatic:
+            assert answer.strip() == "Noted."
+            entry = provider.bodies[provider.kinds.index("turn")]
+            tools = {t["function"]["name"]: t["function"] for t in entry["tools"]}
+            assert set(tools) == {"memory_write", "memory_search", "memory_forget"}
+            assert entry["tool_choice"] == "auto"
+            text = _text(entry)
+            assert "answer in plain text" in text
+            assert "Return one visible entry control or execution tool call" not in text
+            assert "A statement alone" in tools["memory_write"]["description"]
+            outcomes, _ = _phase_outcomes(
+                "automatic", "teach", "control", targets, None, answer, requests, teach
+            )
+            assert all(outcomes.values()), outcomes
+            return
+        assert answer.strip() == "CSMA_STORED"
         assert teach["closure_events"] == [
             "brain.closure_gate.started",
             "brain.closure_gate.completed",
