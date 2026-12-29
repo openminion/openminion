@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -9,6 +10,7 @@ from openminion.modules.tool.registry import ToolRegistry, ToolSpec
 from openminion.services.runtime.routine_context import (
     ToolRegistryPreTurnContext,
 )
+from openminion.tools.exec.plugin import register as register_exec
 from openminion.tools.github.interfaces import TOOL_GITHUB_LIST_PRS
 from openminion.tools.github.plugin import register as register_github_tools
 from openminion.tools.github.providers import (
@@ -226,3 +228,25 @@ def test_routine_handler_failure_does_not_repeat_effect(
     else:
         assert result["error"]["code"] == "POLICY_DENIED"
         assert not effect.exists()
+
+
+def test_routine_exec_allowlist_does_not_supply_confirmation(tmp_path):
+    registry = ToolRegistry()
+    register_exec(registry)
+    handler = Mock(return_value={"status": "ok"})
+    registry.get("exec.run").handler = handler
+    context = ToolRegistryPreTurnContext(
+        registry=registry,
+        routine_id="permission",
+        session_id="permission",
+        allowed_tools=("exec.run",),
+        metadata={"workspace_root": str(tmp_path)},
+    )
+
+    result = context.invoke_tool(
+        name="exec.run", args={"command": "python3.11 -c 'print(1)'"}
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "CONFIRM_REQUIRED"
+    handler.assert_not_called()

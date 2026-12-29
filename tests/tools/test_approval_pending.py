@@ -1,6 +1,13 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
+
+from openminion.base.runtime.sandbox import ExecResult
+from openminion.modules.tool.runtime.policy import DEFAULT_POLICY, Policy
 
 from openminion.modules.brain.loop.tools.confirmation import (
     confirmation_required_user_message,
@@ -421,3 +428,60 @@ def test_tool_result_inline_approval_carries_typed_facts(tmp_path: Path) -> None
     assert facts[0]["canonical_tool"] == "browser"
     assert facts[0]["reason_code"] == "CONFIRM_REQUIRED"
     assert facts[0]["duration_options"] == ["allow_once", "deny"]
+
+
+@pytest.mark.parametrize(
+    "decision,denied,status,error_code",
+    [
+        (None, False, "needs_user", "CONFIRM_REQUIRED"),
+        (False, False, "error", "POLICY_DENIED"),
+        (True, False, "success", None),
+        (True, True, "error", "POLICY_DENIED"),
+    ],
+)
+def test_registered_exec_adapter_preserves_consent_and_denial(
+    tmp_path, decision, denied, status, error_code
+):
+    policy = Policy(raw=deepcopy(DEFAULT_POLICY))
+    policy.raw["workspace_root"] = str(tmp_path)
+    policy.raw["exec"]["allowlist"] = ["python3.11"]
+    policy.raw["commands"]["deny_exact"] = ["python3.11"] if denied else []
+    runner = Mock(spec=["run_exec"])
+    runner.run_exec.return_value = ExecResult(
+        returncode=0, stdout="permission", stderr=""
+    )
+    callback = Mock(return_value=decision)
+    adapter = ToolAdapter(workspace_root=tmp_path, policy=policy, sandbox_runner=runner)
+    if decision is not None:
+        adapter.set_approval_callback(callback)
+    try:
+        result = adapter.execute(
+            command={
+                "tool_name": "exec.run",
+                "args": {"command": "python3.11 -c 'print(1)'"},
+                "inputs": {"permission_mode": "ask"},
+            },
+            session_id="permission",
+            trace_id="permission",
+        )
+    finally:
+        adapter.close()
+
+    assert result["status"] == status, result
+    if error_code:
+        assert result["error"]["code"] == error_code
+        runner.run_exec.assert_not_called()
+    else:
+        runner.run_exec.assert_called_once()
+        execution, sandbox = runner.run_exec.call_args.args
+        assert execution.cmd[-1] == "python3.11 -c 'print(1)'"
+        assert execution.cwd == str(tmp_path)
+        assert sandbox.workspace_root == str(tmp_path)
+    if decision is None or denied:
+        callback.assert_not_called()
+    else:
+        callback.assert_called_once()
+        name, arguments, approval_id, _facts = callback.call_args.args
+        assert name == "exec.run"
+        assert arguments["command"] == "python3.11 -c 'print(1)'"
+        assert approval_id
