@@ -111,7 +111,7 @@ repository currently requires that check for merge.
 ## Published exec validation
 
 To check a released wheel, manually run **Exec Validation OS Matrix** with its
-`version` input set to the exact published version, such as `0.1.28`. It installs
+`version` input set to the exact published version to verify. It installs
 that version from PyPI and runs the existing exec test list on Linux, macOS and
 Windows. The logs record the artifact URL and digest, installed version and import
 location; source imports and test failures fail the job. This does not publish a
