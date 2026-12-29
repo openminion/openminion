@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Preserve accepted Pydantic argument contracts through SDK tool
+  sanitizing and execution. Alias-only inputs remain usable; recursive checks
+  follow only fields and nested values present in the actual `model_dump()`
+  output, so excluded fields do not discard unrelated transformed values.
+  Transformed values are retained without an extra validation pass.
+  Credit to @Afar88. Refs #454, #1324.
+
 - Invoke ambiguous tool handlers once with arguments first, preserving their
   failure instead of retrying with swapped arguments and repeating effects.
   Named context-first handlers retain their order; ambiguous external
