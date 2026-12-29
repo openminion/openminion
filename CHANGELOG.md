@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Invoke ambiguous tool handlers once with arguments first, preserving their
+  failure instead of retrying with swapped arguments and repeating effects.
+  Named context-first handlers retain their order; ambiguous external
+  context-first handlers must use arguments-first order or name their context
+  parameter `ctx`. Credit to @Tharun2075 for the report, proposal and controls.
+  Refs #1331, #1150.
+
 - Stop offering memory search, write and forget tools when
   `runtime.memory_enabled` is false. These tools require the disabled service.
 

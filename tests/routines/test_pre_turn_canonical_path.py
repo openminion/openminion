@@ -194,3 +194,35 @@ def test_routine_provider_check_requires_exact_no_fallback_configuration(
     assert (
         fallback.exact_provider_enabled(family="search", provider_id="brave") is False
     )
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_routine_handler_failure_does_not_repeat_effect(
+    tmp_path, allowed: bool
+) -> None:
+    effect = tmp_path / "effect.txt"
+
+    def handler(arguments, runtime):
+        with effect.open("a", encoding="utf-8") as stream:
+            stream.write("effect\n")
+        raise ValueError("routine handler failed")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="test.effect", args_model=dict, min_scope="READ_ONLY", handler=handler
+        )
+    )
+    ctx = ToolRegistryPreTurnContext(
+        registry=registry, allowed_tools=("test.effect",) if allowed else ()
+    )
+    result = ctx.invoke_tool(name="test.effect", args={})
+
+    assert not result["ok"]
+    if allowed:
+        assert effect.read_text(encoding="utf-8") == "effect\n"
+        assert result["error"]["code"] == "TOOL_EXEC_FAILED"
+        assert result["error"]["message"] == "ValueError: routine handler failed"
+    else:
+        assert result["error"]["code"] == "POLICY_DENIED"
+        assert not effect.exists()
