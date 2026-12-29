@@ -23,6 +23,10 @@ This file tracks package-facing release notes for `openminion`.
   permissions and target selection are unchanged. Credit @0xNexuz for the
   original report and policy evidence. Refs #1352, #1086.
 
+- Leave malformed automatic memory extractions pending for authorized
+  recovery instead of recording them as successful empty captures. An
+  explicit empty list still completes without storing a candidate.
+
 - Stop offering memory search, write and forget tools when
   `runtime.memory_enabled` is false. These tools require the disabled service.
 

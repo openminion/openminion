@@ -328,6 +328,33 @@ def test_afe_graceful_degradation_on_llm_failure() -> None:
         assert _candidate_payloads(tmp) == []
 
 
+@pytest.mark.parametrize(
+    "report",
+    [
+        {},
+        {"items": "not a list"},
+        {"items": [dict(kind="fact", normalized_key="fact:x", title=" ", content="x")]},
+        {
+            "items": [
+                dict(kind="fact", normalized_key="fact:x", title="X", content="\t")
+            ]
+        },
+    ],
+)
+def test_malformed_capture_is_not_completed_as_empty(tmp_path, report) -> None:
+    runner = _runner(tmp_path, llm_api=_MockLLM(report=report))
+    logger = _Logger()
+    state = _state()
+    result = extract_user_message_candidates(
+        runner, state=state, user_message="My code is abc.", logger=logger
+    )
+    assert result == {"items": [], "error_code": "extraction_failed"}
+    assert state.llm_calls_used == 1
+    assert not any(
+        kind == "brain.auto_fact_extraction.completed" for kind, _, _ in logger.events
+    )
+
+
 def test_afe_caps_items_per_turn() -> None:
     report = {
         "session_id": "afe-session",
@@ -343,6 +370,8 @@ def test_afe_caps_items_per_turn() -> None:
             for idx in range(12)
         ],
     }
+
+    report["items"][0]["title"] = " "
 
     class _CapConfig:
         enabled = True
@@ -366,6 +395,7 @@ def test_afe_caps_items_per_turn() -> None:
         )
 
         assert len(envelope["items"]) == 3
+        assert envelope["items"][1]["title"] == "item 1"
         completed = [
             payload
             for event_type, payload, _kw in logger.events
@@ -572,9 +602,13 @@ def test_afe_charges_returned_usage_before_report_validation(
         state=state, response=response, logger=logger
     )
     state = _state()
-    extract_user_message_candidates(
+    report = extract_user_message_candidates(
         runner, state=state, user_message="Repair the local adapter.", logger=_Logger()
     )
+    if outcome == "missing_usage":
+        assert report == {"items": []}
+    else:
+        assert report == {"items": [], "error_code": "extraction_failed"}
     assert call.call_count == 1
     assert state.budgets_remaining.tokens == 5000 - charged
     assert state.llm_calls_used == calls_used
