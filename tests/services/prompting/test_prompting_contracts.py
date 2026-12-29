@@ -229,6 +229,11 @@ def test_decision_prompt_fragments_preserve_current_contract() -> None:
     )
     assert "entry_response_rule" in DECIDE_STYLE_OVERRIDES
     entry_rule = DECIDE_STYLE_OVERRIDES["entry_response_rule"]
+    direct = DECIDE_STYLE_OVERRIDES["entry_text_answer_rule"]
+    assert "call respond with the complete answer and typed freshness" in direct
+    assert "when available; otherwise answer in plain text" in direct
+    assert "choose exactly one visible entry control or execution tool" in entry_rule
+    assert "authorized and needed" in DECIDE_STYLE_OVERRIDES["entry_tool_rule"]
     assert "Default to the current foreground loop" in entry_rule
     assert "ordinary word project" in entry_rule
     assert "only when the user explicitly requests durable" in entry_rule
