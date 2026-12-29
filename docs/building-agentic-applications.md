@@ -209,6 +209,15 @@ not installed. Tool dependencies use `ToolDependencyDecl` and appear in
 readiness reports. Enabling a plugin does not bypass tool exposure, policy,
 scope, or approval.
 
+`ToolDecl` handlers take `(arguments, ctx)`. The same calling contract applies
+to legacy `ToolSpec` handlers. A context-first handler retains that order when
+only its first parameter name contains `ctx` or `context`; otherwise the
+arguments are passed first. Each handler is invoked once. If it raises, its
+failure is reported without retrying with swapped arguments. External
+context-first handlers with ambiguous names such as `(runtime, payload)` must
+switch to arguments-first order or rename the context parameter to `ctx`.
+This does not change the parameters of functions wrapped with `@openminion.tool`.
+
 The entry-point registrar loader in
 `openminion.modules.tool.runtime.plugins` remains compatibility-only. The
 family framework, registrar protocol, tool plugin API, method-plugin runtime,
