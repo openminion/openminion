@@ -30,6 +30,12 @@ This file tracks package-facing release notes for `openminion`.
 - Stop offering memory search, write and forget tools when
   `runtime.memory_enabled` is false. These tools require the disabled service.
 
+- Preserve every segment of relative file-tool and Git paths, preventing a
+  workspace-named child from being mistaken for its parent. Callers relying on
+  the old stripped workspace prefix must use the unprefixed relative path or
+  an allowed absolute path. Permission and containment rules remain unchanged.
+  Credit to @cipoklean for the report and proposal. Refs #1328, #1196.
+
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.
 
