@@ -240,9 +240,6 @@ class ContextCtlService:
         self._retrieved_materials = RetrievedContextMaterialsCollector(self)
         self._validate_client_contracts()
 
-    def _retrieved_materials_helper(self) -> RetrievedContextMaterialsCollector:
-        return self._retrieved_materials
-
     def _validate_client_contracts(self) -> None:
         strict = str(
             resolve_environment_config().get(
@@ -313,7 +310,7 @@ class ContextCtlService:
             artifact_digests=materials.artifact_digests,
         )
         _inject_memory_block_segments_impl(
-            enabled=self._memory_blocks_enabled,
+            enabled=self._memory_blocks_enabled and not request.user_message_only,
             memory_block_store=self._memory_block_store,
             memory_client=self._memctl,
             request=request,
@@ -383,15 +380,22 @@ class ContextCtlService:
     ) -> _BuildPackRuntimeState:
         llm_call_id = request.llm_call_id or uuid4().hex
         constraints = request.constraints or BuildConstraints()
-        session_slice = self._sessctl.get_slice(
-            session_id=request.session_id,
-            purpose=request.purpose,
-            limits={"max_turns": 12, "max_tool_events": 3},
-        )
-        session_slice = _apply_live_state_overlay_impl(
-            session_slice=session_slice,
-            live_state_overlay=request.live_state_overlay,
-        )
+        if request.user_message_only:
+            session_slice = SessionSlice(
+                session_id=request.session_id,
+                slice_version="user_message",
+                summary_short="",
+            )
+        else:
+            session_slice = self._sessctl.get_slice(
+                session_id=request.session_id,
+                purpose=request.purpose,
+                limits={"max_turns": 12, "max_tool_events": 3},
+            )
+            session_slice = _apply_live_state_overlay_impl(
+                session_slice=session_slice,
+                live_state_overlay=request.live_state_overlay,
+            )
         session_turn_count = int(
             session_slice.total_turn_count or len(session_slice.recent_turns)
         )
@@ -429,7 +433,10 @@ class ContextCtlService:
             budgets=budgets,
             prompt_tool_schemas=prompt_tool_schemas,
             bucket_caps=bucket_caps,
-            cache_allowed=not bool(request.live_state_overlay),
+            # Capture and closure bind evidence to this call, not a cached one.
+            cache_allowed=not request.live_state_overlay
+            and not request.user_message_only
+            and "available_memory_refs" not in request.phase_hints,
             identity=identity,
             identity_budget=identity_budget,
             cache_key=_build_runtime_cache_lookup_key_impl(
@@ -525,7 +532,21 @@ class ContextCtlService:
         budgets: ContextBudgets,
         session_slice: SessionSlice,
     ) -> _RetrievedContextMaterials:
-        return self._retrieved_materials_helper().collect_retrieved_context_materials(
+        if request.user_message_only:
+            return _RetrievedContextMaterials(
+                fact_records=[],
+                memory_cards=[],
+                prior_manifest=None,
+                mid_session_recall_state=MidSessionRecallSnapshot(),
+                session_start_recalled_memory_cards=[],
+                recent_session_artifact_refs=[],
+                mid_session_recalled_memory_cards=[],
+                procedure=None,
+                skill_snippet_text=None,
+                skill_segment_id=None,
+                artifact_digests=[],
+            )
+        return self._retrieved_materials.collect_retrieved_context_materials(
             request=request,
             constraints=constraints,
             budgets=budgets,
@@ -554,7 +575,9 @@ class ContextCtlService:
                 self._manifest_index.pop(superseded_pack.pack_version, None)
         if runtime_state.cache_allowed:
             self._cache[runtime_state.cache_key] = pack
-        self._record_latest_manifest(request.session_id, pack)
+        # Extraction is not a new recall baseline for the next decision.
+        if not request.user_message_only:
+            self._record_latest_manifest(request.session_id, pack)
         self._telemetry.emit_identity_audit_events(
             session_id=request.session_id,
             agent_id=request.agent_id,
@@ -639,67 +662,6 @@ class ContextCtlService:
         except Exception:  # noqa: BLE001
             return
 
-    def _recall_session_start_memory(
-        self,
-        *,
-        request: BuildPackRequest,
-        turn_index: int,
-    ) -> list[MemoryCard]:
-        return self._retrieved_materials_helper().recall_session_start_memory(
-            request=request,
-            turn_index=turn_index,
-        )
-
-    def _build_mid_session_recall_state(
-        self,
-        *,
-        session_slice: SessionSlice,
-        turn_index: int,
-    ) -> MidSessionRecallSnapshot:
-        return self._retrieved_materials_helper().build_mid_session_recall_state(
-            session_slice=session_slice,
-            turn_index=turn_index,
-        )
-
-    def _recall_recent_session_artifacts(
-        self,
-        *,
-        request: BuildPackRequest,
-        turn_index: int,
-    ) -> list[RecentSessionArtifactRef]:
-        return self._retrieved_materials_helper().recall_recent_session_artifacts(
-            request=request,
-            turn_index=turn_index,
-        )
-
-    def _should_recall_mid_session_memory(
-        self,
-        *,
-        session_slice: SessionSlice,
-        recall_state: MidSessionRecallSnapshot,
-        prior_manifest: ContextManifest | None,
-    ) -> bool:
-        return self._retrieved_materials_helper()._should_recall_mid_session_memory(
-            session_slice=session_slice,
-            recall_state=recall_state,
-            prior_manifest=prior_manifest,
-        )
-
-    def _recall_mid_session_memory(
-        self,
-        *,
-        request: BuildPackRequest,
-        session_slice: SessionSlice,
-        recall_state: MidSessionRecallSnapshot,
-        prior_manifest: ContextManifest | None,
-    ) -> list[MemoryCard]:
-        return self._retrieved_materials_helper().recall_mid_session_memory(
-            request=request,
-            session_slice=session_slice,
-            recall_state=recall_state,
-            prior_manifest=prior_manifest,
-        )
-
     def record_cache_metrics(
         self,
         *,
@@ -739,6 +701,16 @@ class ContextCtlService:
         artifact_digests: list[ArtifactDigest],
         seed_text: str | None = None,
     ) -> tuple[list[ContextSegment], dict[str, Any], dict[str, int]]:
+        if request.user_message_only:
+            request = request.model_copy(
+                update={
+                    "gateway_system_context": "",
+                    "gateway_memory_spans": [],
+                    "self_awareness": {},
+                    "image_input": None,
+                    "live_state_overlay": {},
+                }
+            )
         try:
             return _assemble_segments_impl(
                 request=request,

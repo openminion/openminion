@@ -17,6 +17,8 @@ _PHASE_PROMPT_HINT_KEYS = {
     "freshness_contract",
     "freshness_obligations",
     "applied_turn_steering",
+    "available_memory_refs",
+    "user_message_only",
     "closure_candidate_reason",
     "closure_action_summary",
     "closure_action_outputs",
