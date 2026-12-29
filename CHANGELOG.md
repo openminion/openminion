@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Allow manual exec-matrix verification of a published wheel, recording its
+  artifact and installed imports while retaining the existing test list and
+  normal source checks. Refs #1334.
+
 - Invoke ambiguous tool handlers once with arguments first, preserving their
   failure instead of retrying with swapped arguments and repeating effects.
   Named context-first handlers retain their order; ambiguous external
