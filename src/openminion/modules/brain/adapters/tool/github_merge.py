@@ -15,6 +15,12 @@ from openminion.modules.task.project.effects import (
     save_project_effect_record,
 )
 from openminion.modules.task.project.models import ProjectCheckpoint
+from openminion.modules.task.project.github import (
+    github_effect_id,
+    merge_pr_preconditions,
+    merge_pr_result_ref,
+    merge_pr_scope,
+)
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
     evaluate_project_permission,
@@ -57,9 +63,8 @@ def github_merge_pr_action_scope(
     checks_sha = hashlib.sha256(
         json.dumps(sorted(expected_checks), separators=(",", ":")).encode()
     ).hexdigest()
-    return (
-        f"repository={owner}/{repo};pr={number};head_sha={expected_head_sha};"
-        f"merge_method={merge_method};checks_sha256={checks_sha}"
+    return merge_pr_scope(
+        owner, repo, number, expected_head_sha, merge_method, checks_sha
     )
 
 
@@ -111,17 +116,11 @@ def _merge_identity(
         merge_method=merge_method,
         expected_checks=expected_checks,
     )
-    checks_hash = scope.rsplit("=", 1)[-1]
     return (
         scope,
         scope,
-        f"effect:github.merge_pr:{hashlib.sha256(scope.encode()).hexdigest()}",
-        (
-            f"github:repository:{owner}/{repo}",
-            f"github:pull:{number}@{head_sha}",
-            f"github:merge_method:{merge_method}",
-            f"github:checks:{checks_hash}",
-        ),
+        github_effect_id(TOOL_GITHUB_MERGE_PR, scope),
+        merge_pr_preconditions(owner, repo, number, head_sha, merge_method, scope),
     )
 
 
@@ -398,7 +397,7 @@ def _resume_github_merge_pr_project_effect(
     else:
         receipt = completed_github_receipt(started.checkpoint, existing)
         _validate_merge_pr_receipt(receipt, started, replay=True)
-        if existing.result_ref != _merge_pr_result_ref(receipt):
+        if existing.result_ref != merge_pr_result_ref(receipt):
             raise github_receipt_mismatch()
     ctx.github_merge_pr_reconciled_result = _merge_pr_result_from_receipt(receipt)
     return started
@@ -467,13 +466,6 @@ def _effect_state(
     )
 
 
-def _merge_pr_result_ref(receipt: Mapping[str, Any]) -> str:
-    return (
-        f"github:pull:{receipt['owner']}/{receipt['repo']}#{receipt['number']}"
-        f"@{receipt['merge_commit_sha']}"
-    )
-
-
 def _succeeded_merge_effect(
     effect: ProjectEffectRecord,
     receipt: Mapping[str, Any],
@@ -483,7 +475,7 @@ def _succeeded_merge_effect(
     return effect.model_copy(
         update={
             "status": ProjectEffectStatus.SUCCEEDED,
-            "result_ref": _merge_pr_result_ref(receipt),
+            "result_ref": merge_pr_result_ref(receipt),
             "verification_refs": (
                 ("github.merge_pr:readback",) if readback else effect.verification_refs
             ),

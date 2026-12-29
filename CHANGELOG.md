@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Reuse verified project Git push and tag receipts without sending the write
+  again. Project reports now distinguish recorded GitHub successes from
+  uncertain writes and hide explicit pull request keys.
+
 - Allow manual exec-matrix verification of a published wheel, recording its
   artifact and installed imports while retaining the existing test list and
   normal source checks. Refs #1334.

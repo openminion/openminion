@@ -33,6 +33,9 @@ profile policy.
 
 For the five project actions above that open, update or merge PRs, dispatch
 workflows or create releases, see [replay and recovery](../../../../docs/long-horizon-project-worker.md#repeating-a-github-action).
+Project status checks saved evidence only. Explicit open-PR keys appear as
+hashed display IDs, not replacement keys. If a receipt is missing or conflicts,
+preserve the checkpoint and verify the destination before taking action.
 
 ## Credentials and endpoint
 
