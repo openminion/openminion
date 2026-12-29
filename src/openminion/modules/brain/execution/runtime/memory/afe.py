@@ -160,7 +160,7 @@ def _afe_hints(
     return {
         "_llm_call_id": llm_call_id,
         "user_input": text,
-        "afe_user_message": text,
+        "user_message_only": True,
         "structured_timeout_seconds": extraction_timeout_seconds,
         "style_overrides": {
             "auto_fact_extraction_contract": (

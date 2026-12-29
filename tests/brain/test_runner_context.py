@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -158,6 +159,27 @@ def test_context_build_preserves_turn_order_and_hints() -> None:
         turns = context.get("turns", [])
         assert [t["content"] for t in turns] == ["first", "second", "third"]
         assert context.get("hints", {}).get("user_input") == "hello"
+
+
+def test_capture_omits_local_history_and_preserves_timeout(tmp_path) -> None:
+    runner, session = _build_runner(tmp_path)
+    session.append_turn("s-capture", "assistant", "stale answer")
+    state = runner._load_or_init_state("s-capture")
+    state.gateway_system_context = "previous fact"
+    context = runner._build_context(
+        state=state,
+        purpose="reflect",
+        budget={"max_tokens": 800},
+        hints={
+            "user_input": "new message",
+            "user_message_only": True,
+            "structured_timeout_seconds": 17,
+        },
+        logger=DummyLogger(),
+    )
+    assert not context["turns"] and not context["events"]
+    assert "gateway_system_context" not in context["hints"]
+    assert context["hints"]["structured_timeout_seconds"] == 17
 
 
 def test_context_build_uses_current_goal_not_stale_plan_or_pending_turn() -> None:
@@ -575,12 +597,13 @@ def test_decide_replan_turn_uses_goal_as_query_fallback() -> None:
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "tool_outputs", "expected_evidence"),
+    ("tool_name", "tool_outputs", "expected_evidence", "memory_refs"),
     [
         (
             "lookup_order",
             {"data": "order A-104: ready for pickup, pickup code ZEBRA-42"},
             ["pickup code ZEBRA-42"],
+            ["order-104"],
         ),
         (
             "security.review_report",
@@ -605,12 +628,16 @@ def test_decide_replan_turn_uses_goal_as_query_fallback() -> None:
                 "artifact://sha256/" + "a" * 64,
                 "Published security review with status=accepted",
             ],
+            [],
         ),
     ],
     ids=["wrapped-string", "review-mapping"],
 )
 def test_closure_judge_request_renders_custom_tool_result_payload(
-    tool_name: str, tool_outputs: dict, expected_evidence: list[str]
+    tool_name: str,
+    tool_outputs: dict,
+    expected_evidence: list[str],
+    memory_refs: list[str],
 ) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -630,6 +657,7 @@ def test_closure_judge_request_renders_custom_tool_result_payload(
         )
         state = runner._load_or_init_state("ctx-closure-tool-evidence")
         state.goal = "Check order A-104"
+        state.decision_memory_refs = memory_refs
         lookup_result = _tool_result_payload_from_action(
             call_id="call-lookup-order",
             tool_name=tool_name,
@@ -669,6 +697,9 @@ def test_closure_judge_request_renders_custom_tool_result_payload(
             for line in message.content.splitlines()
         ]
         assert "action_summary: Looked up order A-104." in rendered_lines
+        call_id = judge_requests[0].metadata["llm_call_id"]
+        assert f"_llm_call_id: {call_id}" in rendered_lines
+        assert f"available_memory_refs: {json.dumps(memory_refs)}" in rendered_lines
         evidence = [
             line
             for line in rendered_lines
