@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Leave malformed automatic memory extractions pending for authorized
+  recovery instead of recording them as successful empty captures. An
+  explicit empty list still completes without storing a candidate.
+
 - Invoke ambiguous tool handlers once with arguments first, preserving their
   failure instead of retrying with swapped arguments and repeating effects.
   Named context-first handlers retain their order; ambiguous external

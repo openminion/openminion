@@ -103,11 +103,7 @@ class LocalLLMAdapter:
             agent_id = _context_id(context, "agent_id", default="local-agent")
             command_ids = _string_list(hints.get("success_memory_command_ids"))
             tool_names = _string_list(hints.get("success_memory_tool_names"))
-            goal = _hint_string(
-                hints,
-                "success_memory_goal",
-                default="completed task",
-            )
+            goal = _hint_string(hints, "success_memory_goal", default="completed task")
             items: list[dict[str, Any]] = [
                 {
                     "kind": "procedure",
@@ -210,6 +206,9 @@ class LocalLLMAdapter:
                     else None
                 ),
             }
+
+        if schema.__name__ == "UserMessageCandidateReport":
+            return {"items": []}
 
         if schema.__name__ == "FeasibilityReport":
             hints = _context_hints(context)

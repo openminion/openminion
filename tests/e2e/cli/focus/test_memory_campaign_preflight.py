@@ -268,6 +268,7 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
         assert "UserMessageCandidateReport" in provider.kinds
         _observed_requests(teach_evidence, provider.bodies, targets)
         teach = read_state(config_path, data_root, probe.session_id, targets)
+        assert teach["extraction"] == [{"event": "completed", "extracted_items": 1}]
         provider.phase, provider.tool_sent = "recall", False
         provider.bodies.clear()
         recall_probe = probe.for_session("csma-offline-recall")

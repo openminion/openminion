@@ -207,6 +207,17 @@ def read_state(
             return {
                 "session_id": slot,
                 "brain_session_id": brain_session,
+                "extraction": [
+                    {
+                        "event": event.event_type.rsplit(".", 1)[-1],
+                        "extracted_items": event.data.get("extracted_items"),
+                    }
+                    for event in events
+                    if event.event_type in {
+                        "brain.auto_fact_extraction.completed",
+                        "brain.auto_fact_extraction.skipped",
+                    }
+                ],
                 "memory_write_events": [
                     {
                         "event_id": event.event_id,

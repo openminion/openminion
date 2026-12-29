@@ -108,7 +108,7 @@ finally:
 
 
 @pytest.mark.parametrize(
-    "interrupt_capture", [False, True], ids=["terminal", "recovery"]
+    "interrupt_capture", [None, "timeout", "echo"], ids=["terminal", "recovery", "plaintext"]
 )
 def test_automatic_capture_stays_proposed_across_fresh_process(
     tmp_path, monkeypatch, interrupt_capture
@@ -123,9 +123,11 @@ def test_automatic_capture_stays_proposed_across_fresh_process(
 
         def model_response(**kwargs):
             if kwargs["schema"].__name__ == "UserMessageCandidateReport":
-                if interrupt_capture:
-                    raise TimeoutError("fixture interrupted extraction")
                 extraction_inputs.append(kwargs["context"])
+                if interrupt_capture == "echo":
+                    return original(**kwargs)
+                if interrupt_capture == "timeout":
+                    raise TimeoutError("fixture interrupted extraction")
                 return {
                     "items": [
                         {
@@ -150,9 +152,10 @@ def test_automatic_capture_stays_proposed_across_fresh_process(
         )
         receipt = json.loads(result["metadata"]["memory_capture_bundle_result"])
         intent = json.loads(result["metadata"]["terminal_capture_intent_receipt"])
+        assert len(extraction_inputs) == 1
         if interrupt_capture:
             assert receipt["disposition"] == "pending"
-            interrupt_capture = False
+            interrupt_capture = None
             assembly = runtime.runtime_memory_assembly
             recovery_args = {
                 "sessions": runtime.sessions,
@@ -162,6 +165,7 @@ def test_automatic_capture_stays_proposed_across_fresh_process(
             }
             assert assembly.recover_pending_captures(**recovery_args).recovered == 1
             assert assembly.recover_pending_captures(**recovery_args).recovered == 0
+            assert len(extraction_inputs) == 2
             recovery_args["authorize"].assert_called_once_with(
                 "csma-auto-teach",
                 intent["root_turn_id"],
@@ -171,8 +175,7 @@ def test_automatic_capture_stays_proposed_across_fresh_process(
             receipt = runtime.sessions.get_event_by_canonical_id(
                 f"memory.capture.result:{intent['capture_id']}"
             ).payload
-        assert len(extraction_inputs) == 1
-        assert token in repr(extraction_inputs[0])
+        assert all(token in repr(context) for context in extraction_inputs)
         assert receipt["disposition"] == "succeeded"
         assert len(receipt["output_ids"]) == 1
         service = runtime.runtime_memory_assembly.service
@@ -354,10 +357,20 @@ def test_fresh_process_recall_obeys_project_and_private_scope(
     assert all(token not in requests for token in (shared, foreign, unrelated))
 
 
-def test_terminal_capture_uses_shared_runtime_and_releases_hold(tmp_path) -> None:
+def test_terminal_capture_uses_shared_runtime_and_releases_hold(tmp_path, monkeypatch) -> None:
     config_path = _echo_config(tmp_path)
     runtime = APIRuntime.from_config_path(str(config_path))
     try:
+        llm = runtime.agent._get_runner().llm_api
+        original = llm.call_structured
+        empty_report = Mock(return_value={"items": []})
+
+        def empty_capture(**kwargs):
+            if kwargs["schema"].__name__ == "UserMessageCandidateReport":
+                return empty_report()
+            return original(**kwargs)
+
+        monkeypatch.setattr(llm, "call_structured", empty_capture)
         result = run_turn(
             str(config_path),
             {
@@ -374,7 +387,9 @@ def test_terminal_capture_uses_shared_runtime_and_releases_hold(tmp_path) -> Non
         capture = json.loads(result["metadata"]["memory_capture_bundle_result"])
         assert intent["state"] == "pending"
         assert capture["capture_id"] == intent["capture_id"]
-        assert capture["disposition"] in {"succeeded", "succeeded_no_output"}
+        empty_report.assert_called_once_with()
+        assert capture["disposition"] == "succeeded_no_output"
+        assert not capture["output_ids"]
         assert result["metadata"]["memory_capture_state"] == capture["disposition"]
 
         persisted_intent = runtime.sessions.get_event_by_canonical_id(
@@ -392,6 +407,15 @@ def test_terminal_capture_uses_shared_runtime_and_releases_hold(tmp_path) -> Non
                 "SELECT COUNT(*) FROM session_retention_holds WHERE released_at IS NULL"
             ).fetchone()[0]
         assert pending_holds == 0
+        extract = Mock()
+        recovery = assembly.recover_pending_captures(
+            sessions=runtime.sessions,
+            agent_id=assembly.gateway._agent_id,
+            extract_candidates=extract,
+            authorize=Mock(return_value=True),
+        )
+        assert recovery.recovered == 0
+        extract.assert_not_called()
 
         service = assembly.service
         assert service is not None
