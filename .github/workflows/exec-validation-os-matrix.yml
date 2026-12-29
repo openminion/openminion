@@ -6,6 +6,12 @@ on:
   pull_request:
     branches: [main, dev]
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Published version to verify; leave empty for source tests"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -33,12 +39,73 @@ jobs:
           cache: "pip"
 
       - name: Install project
+        if: github.event_name != 'workflow_dispatch' || inputs.version == ''
         shell: bash
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
 
       - name: Run exec validation lane
+        if: github.event_name != 'workflow_dispatch' || inputs.version == ''
         shell: bash
         run: |
           python tests/ci/runners/run_exec_validation_matrix_lane.py
+
+      - name: Install published package
+        if: github.event_name == 'workflow_dispatch' && inputs.version != ''
+        shell: bash
+        env:
+          PACKAGE_VERSION: ${{ inputs.version }}
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --index-url https://pypi.org/simple \
+            --only-binary=openminion --report "$RUNNER_TEMP/installed-exec.json" \
+            "openminion[dev]==$PACKAGE_VERSION"
+          python -m pip check
+
+      - name: Verify installed exec behavior
+        if: github.event_name == 'workflow_dispatch' && inputs.version != ''
+        shell: bash
+        env:
+          PACKAGE_VERSION: ${{ inputs.version }}
+          PYTHONPATH: ""
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import sys
+          from importlib.metadata import version
+          from pathlib import Path
+
+          import openminion
+          import pytest
+          from tests.ci.runners.run_exec_validation_matrix_lane import TEST_FILES
+
+          installed = Path(openminion.__file__).resolve().parent
+          assert not installed.is_relative_to(Path("src").resolve()), installed
+          assert version("openminion") == os.environ["PACKAGE_VERSION"]
+          report = json.loads(
+              (Path(os.environ["RUNNER_TEMP"]) / "installed-exec.json").read_text()
+          )
+          package = next(
+              row for row in report["install"] if row["metadata"]["name"] == "openminion"
+          )
+          artifact = package["download_info"]
+          assert artifact["url"].startswith("https://files.pythonhosted.org/"), artifact
+          print(
+              {
+                  "version": version("openminion"),
+                  "installed": str(installed),
+                  "artifact": artifact,
+              },
+              flush=True,
+          )
+
+          result = pytest.main(["-q", *TEST_FILES])
+          for name, module in tuple(sys.modules.items()):
+              if name == "openminion" or name.startswith("openminion."):
+                  filename = getattr(module, "__file__", None)
+                  if filename:
+                      assert Path(filename).resolve().is_relative_to(installed), (name, filename)
+          raise SystemExit(result)
+          PY
