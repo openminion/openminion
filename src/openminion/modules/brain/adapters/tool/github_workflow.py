@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -21,7 +19,7 @@ from openminion.modules.task.project.github import (
     workflow_preconditions,
     workflow_result_ref,
     workflow_run_matches,
-    workflow_scope,
+    github_workflow_action_scope,
 )
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
@@ -57,15 +55,6 @@ from .results import run_tool_spec
 
 
 _WORKFLOW_FIELDS = ("owner", "repo", "workflow", "ref", "request_id", "target")
-
-
-def github_workflow_action_scope(args: Mapping[str, Any]) -> str:
-    inputs_sha = hashlib.sha256(
-        json.dumps(
-            dict(args.get("inputs") or {}), sort_keys=True, separators=(",", ":")
-        ).encode()
-    ).hexdigest()
-    return workflow_scope(args, inputs_sha)
 
 
 @dataclass(frozen=True)

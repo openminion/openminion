@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -19,7 +17,7 @@ from openminion.modules.task.project.github import (
     github_effect_id,
     merge_pr_preconditions,
     merge_pr_result_ref,
-    merge_pr_scope,
+    github_merge_pr_action_scope,
 )
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
@@ -49,23 +47,6 @@ from .project_github import (
     github_replay_result,
 )
 from .results import run_tool_spec
-
-
-def github_merge_pr_action_scope(
-    *,
-    owner: str,
-    repo: str,
-    number: int,
-    expected_head_sha: str,
-    merge_method: str,
-    expected_checks: list[str],
-) -> str:
-    checks_sha = hashlib.sha256(
-        json.dumps(sorted(expected_checks), separators=(",", ":")).encode()
-    ).hexdigest()
-    return merge_pr_scope(
-        owner, repo, number, expected_head_sha, merge_method, checks_sha
-    )
 
 
 @dataclass(frozen=True)

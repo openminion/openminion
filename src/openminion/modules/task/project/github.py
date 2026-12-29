@@ -118,7 +118,24 @@ def update_pr_preconditions(
     )
 
 
-def merge_pr_scope(
+def github_merge_pr_action_scope(
+    *,
+    owner: str,
+    repo: str,
+    number: int,
+    expected_head_sha: str,
+    merge_method: str,
+    expected_checks: list[str],
+) -> str:
+    checks_sha = sha256(
+        json.dumps(sorted(expected_checks), separators=(",", ":")).encode()
+    ).hexdigest()
+    return _merge_pr_scope(
+        owner, repo, number, expected_head_sha, merge_method, checks_sha
+    )
+
+
+def _merge_pr_scope(
     owner: str,
     repo: str,
     number: int,
@@ -147,7 +164,16 @@ def merge_pr_result_ref(receipt: Mapping[str, Any]) -> str:
     return f"{pull_result_ref(receipt)}@{receipt['merge_commit_sha']}"
 
 
-def workflow_scope(args: Mapping[str, Any], inputs_sha: str) -> str:
+def github_workflow_action_scope(args: Mapping[str, Any]) -> str:
+    inputs_sha = sha256(
+        json.dumps(
+            dict(args.get("inputs") or {}), sort_keys=True, separators=(",", ":")
+        ).encode()
+    ).hexdigest()
+    return _workflow_scope(args, inputs_sha)
+
+
+def _workflow_scope(args: Mapping[str, Any], inputs_sha: str) -> str:
     return (
         f"repository={args.get('owner')}/{args.get('repo')};"
         f"workflow={args.get('workflow')};ref={args.get('ref')};"
@@ -253,7 +279,7 @@ def github_effect_confirmed(
             and isinstance(run, Mapping)
             and exact_workflow_run(receipt, run, effect.result_ref)
             and workflow_run_matches(run, receipt)
-            and key == workflow_scope(receipt, inputs_sha)
+            and key == _workflow_scope(receipt, inputs_sha)
             and effect.precondition_refs == workflow_preconditions(receipt, key)
         )
     if tool == TOOL_GITHUB_CREATE_RELEASE:
@@ -289,7 +315,8 @@ def _pull_confirmed(effect: ProjectEffectRecord, receipt: Mapping[str, Any]) -> 
             checks_sha is not None
             and method in GITHUB_MERGE_METHODS
             and receipt.get("merged") is True
-            and key == merge_pr_scope(owner, repo, number, head_sha, method, checks_sha)
+            and key
+            == _merge_pr_scope(owner, repo, number, head_sha, method, checks_sha)
             and effect.precondition_refs
             == merge_pr_preconditions(owner, repo, number, head_sha, method, key)
             and effect.result_ref == merge_pr_result_ref(receipt)
