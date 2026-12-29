@@ -1,8 +1,8 @@
 """Consolidation cron runs recover pending capture intents, then run their turn.
 
 The runtime (echo provider), `CronTurnExecutor`, turn request builder and
-`memory_capture_recovery_allowed` are real; the tests only record the
-extractor's calls and the recovery results. The `_consolidate` tests give the
+`memory_capture_recovery_allowed` are real; only the model's extraction
+response is fixed to an explicit empty list. The `_consolidate` tests give the
 executor a task owner that reports every job as `task.consolidate_memory`. The
 `test_daemon_*` tests use no such stand-in, so the task kind the daemon's own
 `TaskManager` reads is the one the handler stored.
@@ -40,6 +40,7 @@ from openminion.services.runtime.daemon import (
 from openminion.tools.task.constants import CONSOLIDATION_PAYLOAD_KEY
 from openminion.tools.task.plugin import _h_task_consolidate_memory
 from tests._csc_fixtures import _csc_install_default_agent
+from tests.helpers.memory_e2e_helpers import stub_empty_extraction
 
 AGENT_ID = "openminion"
 PROVENANCE_MESSAGE = (
@@ -91,7 +92,11 @@ def _runtime(root: Path, monkeypatch: pytest.MonkeyPatch, *, external: bool) -> 
             },
         }
         manager.register("memory", lambda **_: memory_config)
-    return APIRuntime.from_manager(manager)
+    runtime = APIRuntime.from_manager(manager)
+    stub_empty_extraction(
+        monkeypatch, runtime.resolve_agent_service(AGENT_ID)._get_runner().llm_api
+    )
+    return runtime
 
 
 def _events(runtime: Any, event_type: str) -> list[Any]:
@@ -581,8 +586,7 @@ def test_daemon_runs_a_task_consolidate_memory_job_with_its_persisted_task_kind(
     assert [(r.scanned, r.recovered, r.pending) for r in second.recovery] == [(0, 0, 0)]
     assert second.extractor_calls == []
     assert second.intent_result == first.intent_result
-    # An ordinary turn with the job's id and the consolidation keys is captured
-    # (the echo provider's extraction returns nothing).
+    # An ordinary turn with the job's id and the consolidation keys is captured.
     assert forged["capture_state"] == "pending"
     assert results[str(forged["capture_id"])]["disposition"] == "succeeded_no_output"
 

@@ -35,6 +35,7 @@ from openminion.modules.llm.providers.base import (
     ProviderResponse,
 )
 from tests._csc_fixtures import _csc_install_default_agent
+from tests.helpers.memory_e2e_helpers import stub_empty_extraction
 from sophiagraph.models import MemoryNamespace, MemoryRecord
 
 pytestmark = pytest.mark.e2e
@@ -365,16 +366,9 @@ def test_terminal_capture_uses_shared_runtime_and_releases_hold(
     config_path = _echo_config(tmp_path)
     runtime = APIRuntime.from_config_path(str(config_path))
     try:
-        llm = runtime.agent._get_runner().llm_api
-        original = llm.call_structured
-        empty_report = Mock(return_value={"items": []})
-
-        def empty_capture(**kwargs):
-            if kwargs["schema"].__name__ == "UserMessageCandidateReport":
-                return empty_report()
-            return original(**kwargs)
-
-        monkeypatch.setattr(llm, "call_structured", empty_capture)
+        empty_report = stub_empty_extraction(
+            monkeypatch, runtime.agent._get_runner().llm_api
+        )
         result = run_turn(
             str(config_path),
             {
