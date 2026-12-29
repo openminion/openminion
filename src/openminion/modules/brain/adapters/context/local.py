@@ -21,11 +21,16 @@ class LocalContextAdapter:
         budget: dict[str, Any],
         hints: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        turns = self.session_store.list_turns(session_id)[-10:]
+        normalized_hints = {} if hints is None else dict(hints)
+        message_only = purpose == "reflect" and normalized_hints.get(
+            "user_message_only"
+        )
+        turns = [] if message_only else self.session_store.list_turns(session_id)[-10:]
         for turn in turns:
             turn["image_input"] = turn["meta"].get("image_input")
-        events = self.session_store.list_events(session_id)[-25:]
-        normalized_hints = {} if hints is None else dict(hints)
+        events = (
+            [] if message_only else self.session_store.list_events(session_id)[-25:]
+        )
         context_budget_tier = normalized_hints.get("context_budget_tier")
         context_manifest = (
             {"context_budget_tier": context_budget_tier.strip()}

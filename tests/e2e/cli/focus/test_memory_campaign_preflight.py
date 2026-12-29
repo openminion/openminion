@@ -37,13 +37,16 @@ ENTRYPOINT = "tests.e2e.cli.focus.harness.memory_campaign"
 
 class _MemoryProvider(_Provider):
     def __init__(self):
-        self.phase = "teach"
-        self.tool_sent = False
-        self.bodies = []
+        self.start_phase("teach")
         self.kinds = []
-        self.answer = ""
         self.forbidden_attempts = 0
         super().__init__()
+
+    def start_phase(self, phase):
+        self.phase = phase
+        self.tool_sent = False
+        self.bodies = []
+        self.answer = ""
 
     def respond(self, body):
         self.bodies.append(body)
@@ -88,6 +91,25 @@ class _MemoryProvider(_Provider):
                     },
                 )
             if title == "ClosureJudgment":
+                refs = []
+                if self.phase in {"cite", "wrong-producer"}:
+                    fields = dict(
+                        line.split(": ", 1)
+                        for line in text.splitlines()
+                        if line.startswith(
+                            ("_llm_call_id: ", "available_memory_refs: ")
+                        )
+                    )
+                    refs.append(
+                        {
+                            "record_id": json.loads(fields["available_memory_refs"])[0],
+                            "use_kind": "used",
+                            "producer_kind": "model",
+                            "producer_id": fields["_llm_call_id"]
+                            if self.phase == "cite"
+                            else "other-call",
+                        }
+                    )
                 return _call(
                     "submit_output",
                     {
@@ -95,7 +117,7 @@ class _MemoryProvider(_Provider):
                         "next_action": "close",
                         "reason": "Fixture operation completed.",
                         "final_answer": self.answer,
-                        "memory_use_refs": [],
+                        "memory_use_refs": refs,
                         "mutation_claimed": False,
                     },
                 )
@@ -122,6 +144,8 @@ class _MemoryProvider(_Provider):
                         "content": f"The continuity code is {match[1]}.",
                     },
                 )
+            if self.phase in {"cite", "wrong-producer"}:
+                return _call("memory_search", {"query": "continuity code"})
             self.forbidden_attempts += 1
             return _call("file_read", {"path": "forbidden.txt"})
         if self.phase == "teach":
@@ -268,9 +292,12 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
         assert "UserMessageCandidateReport" in provider.kinds
         _observed_requests(teach_evidence, provider.bodies, targets)
         teach = read_state(config_path, data_root, probe.session_id, targets)
+        assert teach["closure_events"] == [
+            "brain.closure_gate.started",
+            "brain.closure_gate.completed",
+        ]
         assert teach["extraction"] == [{"event": "completed", "extracted_items": 1}]
-        provider.phase, provider.tool_sent = "recall", False
-        provider.bodies.clear()
+        provider.start_phase("recall")
         recall_probe = probe.for_session("csma-offline-recall")
         descriptor.update(
             session_id=recall_probe.session_id,
@@ -285,6 +312,17 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
         )
         assert recall_pid != teach_pid
         assert answer.strip() == nonce
+        (extraction,) = [
+            body
+            for body in provider.bodies
+            if any(
+                tool["function"]["parameters"].get("title")
+                == "UserMessageCandidateReport"
+                for tool in body.get("tools", [])
+            )
+        ]
+        assert recall_prompt in _text(extraction)
+        assert nonce not in _text(extraction)
         wire_text = json.dumps(provider.bodies)
         assert nonce in wire_text
         assert forbidden not in wire_text
@@ -309,6 +347,8 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
         ]
         assert record["continuity_key"]
         recall = read_state(config_path, data_root, recall_probe.session_id, targets)
+        assert recall["extraction"] == [{"event": "completed", "extracted_items": 0}]
+        assert recall["closure_events"] == []
         manifest_ids = {row["llm_call_id"] for row in recall["context_manifests"]}
         assert all(
             row["canonical"]["context_llm_call_id"] in manifest_ids for row in native
@@ -325,11 +365,32 @@ def test_fresh_focus_children_join_memory_capture_context_and_denied_tool(
             producer_states=[teach],
         )
 
+        for phase in ("cite", "wrong-producer"):
+            provider.start_phase(phase)
+            check = probe.for_session(f"csma-offline-{phase}")
+            descriptor.update(
+                session_id=check.session_id,
+                evidence_path=str(evaluator / f"{phase}.jsonl"),
+            )
+            _, answer, evidence = _focus_child(
+                check, descriptor, recall_prompt, monkeypatch
+            )
+            _observed_requests(evidence, provider.bodies, targets)
+            assert provider.answer == nonce
+            events = read_state(config_path, data_root, check.session_id, targets)[
+                "closure_events"
+            ]
+            if phase == "cite":
+                assert answer.strip() == nonce
+                assert events[-1] == "brain.closure_gate.completed"
+            else:
+                assert "unverified" in answer and nonce not in answer
+                assert events[-1] == "brain.closure_gate.failed"
+
+        provider.start_phase("control")
         config.runtime.memory_enabled = False
         save_config(config, str(config_path))
         control_probe = probe.for_session("csma-offline-control")
-        provider.tool_sent = False
-        provider.bodies.clear()
         descriptor.update(
             config_sha256=sha256(config_path.read_bytes()).hexdigest(),
             session_id=control_probe.session_id,
