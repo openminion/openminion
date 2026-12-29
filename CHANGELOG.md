@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Recheck missing SQLite session compatibility columns under the existing write
+  transaction so competing stores do not add the same column twice. Preserve
+  legacy rows, migration history and read-only access when repair is unnecessary.
+  Credit @aimanmalib for the concurrent-startup report and migration work.
+  Refs #1323, #1223, #1271.
+
 - Allow manual exec-matrix verification of a published wheel, recording its
   artifact and installed imports while retaining the existing test list and
   normal source checks. Refs #1334.
