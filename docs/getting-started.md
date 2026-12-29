@@ -367,6 +367,14 @@ in the export; credential values, including authentication headers, do not.
 See [turn budgets and token cost](turn-budgets.md) before changing limits to
 address an early stop or an expensive turn.
 
+File tools and Git path arguments resolve relative paths against the active
+working directory when it is inside the workspace, otherwise against the workspace
+root. Every path segment is retained: in workspace `/work/app`, `app/main.py`
+means `/work/app/app/main.py`. Earlier versions stripped a leading segment equal
+to the workspace directory name. To retain the old target, change that spelling
+to `main.py` or use its explicit absolute path. Absolute paths still require
+permission; relative paths cannot escape the workspace, including through symlinks.
+
 A `file.read` includes `content_sha256` for the full UTF-8 text before newline
 conversion or slicing. Local reads retain their existing universal-newline text
 view; the fingerprint distinguishes the original LF, CRLF and CR bytes. In-memory
