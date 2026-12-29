@@ -88,6 +88,21 @@ class AddHandlerTests(unittest.TestCase):
         self.assertIn("a.txt", names)
         self.assertIn("b.txt", names)
 
+    def test_add_preserves_workspace_named_child(self) -> None:
+        child = self.tmp / self.tmp.name
+        child.mkdir()
+        (self.tmp / "note.txt").write_text("root\n", encoding="utf-8")
+        (child / "note.txt").write_text("nested\n", encoding="utf-8")
+
+        result = _h_add({"paths": [f"{self.tmp.name}/note.txt"]}, self.ctx)
+
+        self.assertEqual(
+            result["parsed"]["added_paths"], [str((child / "note.txt").resolve())]
+        )
+        staged = _run([_GIT, "diff", "--cached", "--name-only"], cwd=self.tmp)
+        self.assertEqual(staged.stdout.splitlines(), [f"{self.tmp.name}/note.txt"])
+        self.assertEqual((self.tmp / "note.txt").read_text(encoding="utf-8"), "root\n")
+
     def test_add_with_empty_paths_returns_invalid_argument(self) -> None:
         with self.assertRaises(ToolRuntimeError) as ctx:
             _h_add({"paths": []}, self.ctx)
