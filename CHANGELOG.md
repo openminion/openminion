@@ -7,9 +7,9 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Leave malformed automatic memory extractions pending for authorized
-  recovery instead of recording them as successful empty captures. An
-  explicit empty list still completes without storing a candidate.
+- Allow manual exec-matrix verification of a published wheel, recording its
+  artifact and installed imports while retaining the existing test list and
+  normal source checks. Refs #1334.
 
 - Invoke ambiguous tool handlers once with arguments first, preserving their
   failure instead of retrying with swapped arguments and repeating effects.
@@ -22,6 +22,10 @@ This file tracks package-facing release notes for `openminion`.
   executable allowlists, caller consent and host-isolation limits. Runtime
   permissions and target selection are unchanged. Credit @0xNexuz for the
   original report and policy evidence. Refs #1352, #1086.
+
+- Leave malformed automatic memory extractions pending for authorized
+  recovery instead of recording them as successful empty captures. An
+  explicit empty list still completes without storing a candidate.
 
 - Stop offering memory search, write and forget tools when
   `runtime.memory_enabled` is false. These tools require the disabled service.
