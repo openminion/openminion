@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Explain unresolved coding plan steps and retained verification evidence at
+  budget closeout, keeping the plan resumable without claiming completion or
+  executing more tools. Credit @nooon41 for the report. Refs #1373.
+
 - Explain missing records, collection errors and remaining pages in offline
   AWS assessments. Coverage reflects only the supplied request. Collection
   origin and freshness remain unverified.

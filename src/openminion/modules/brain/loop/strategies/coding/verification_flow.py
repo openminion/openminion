@@ -18,6 +18,7 @@ from openminion.modules.brain.loop.tools import (
     DirectToolTurnContext,
 )
 from openminion.modules.brain.schemas import ActionResult, Goal, ToolCommand
+from openminion.modules.brain.loop.tools.iteration.helpers import _MUTATING_FILE_TOOLS
 from openminion.modules.llm.schemas import Message
 
 from .contracts import (
@@ -465,6 +466,65 @@ class CodingVerificationMixin:
             failure_summary=str(reason or "").strip(),
             allowed_tools=allowed_tools,
         )
+
+    def _incomplete_plan_verification_summary(self: Any, ctx: ExecutionContext) -> str:
+        goal, goal_source = self._resolve_verifier_goal(ctx)
+        if goal is None:
+            self._record_verifier_evaluation(
+                ctx,
+                verdict="verification_unbound",
+                result_count=0,
+                verifier_goal_id="",
+                goal_source=goal_source,
+            )
+            return "Verification unavailable: no typed goal is bound."
+        scratchpad = self._loop_state.scratchpad
+        call_ids = set()
+        for result in reversed(scratchpad.get("adaptive.tool_results", [])):
+            call_ids.add(result.get("call_id"))
+            if result.get("ok") and result.get("tool_name") in _MUTATING_FILE_TOOLS:
+                break
+        candidates = tuple(
+            (command, result)
+            for command, result in self._bound_verifier_candidates()
+            if command.command_id in call_ids
+        )
+        pending = scratchpad.get("coding.pending_verifier_sessions")
+        evaluation = evaluate_coding_verifier(
+            goal=goal,
+            candidates=() if pending else self._with_mutation_artifacts(candidates),
+            state=ctx.state,
+            logger=ctx.logger,
+            blocked=True,
+        )
+        # Unresolved plans must not publish completion evidence to child consumers.
+        self._record_verifier_evaluation(
+            ctx,
+            verdict=evaluation.verdict,
+            result_count=len(evaluation.results),
+            verifier_goal_id=goal.goal_id,
+            goal_source=goal_source,
+        )
+        details = []
+        if pending:
+            details.append("Verification is still running.")
+        if scratchpad.get("coding.unresolved_verifier_failure"):
+            details.append("An earlier verification failure remains unresolved.")
+        passed = [result.target_id for result in evaluation.results if result.passed]
+        failed = [
+            result.target_id for result in evaluation.results if not result.passed
+        ]
+        if passed:
+            details.append(f"Recorded verification passed for: {', '.join(passed)}.")
+        if failed:
+            details.append(f"Verification failed for: {', '.join(failed)}.")
+        if evaluation.missing_targets:
+            details.append(
+                "Missing current verification evidence for: "
+                + ", ".join(evaluation.missing_targets)
+                + "."
+            )
+        return " ".join(details)
 
     def _maybe_finalize_verify_phase_with_verifier(
         self: Any,
