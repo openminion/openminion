@@ -8,7 +8,12 @@ import hashlib
 import pytest
 from pydantic import ValidationError
 from web3 import Web3
-from web3.exceptions import ContractLogicError, TransactionNotFound, Web3Exception
+from web3.exceptions import (
+    ContractLogicError,
+    TransactionNotFound,
+    Web3Exception,
+    Web3RPCError,
+)
 
 from openminion.base.config.runtime.tools import (
     BlockchainToolRuntimeConfig,
@@ -356,6 +361,72 @@ def test_debug_separates_transport_failure_from_revert() -> None:
     assert "private provider text" not in str(result)
 
 
+def _node_error(code: Any) -> Web3RPCError:
+    return Web3RPCError(
+        "private provider text",
+        rpc_response={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "error": {"code": code, "message": "private provider text"},
+        },
+    )
+
+
+@pytest.mark.parametrize("code", [-(2**31), -32000, 0, 2**31 - 1])
+def test_debug_preserves_node_error_code_without_provider_text(code: int) -> None:
+    client = _Web3()
+    client.eth.call_error = _node_error(code)
+
+    result = debug_blockchain(
+        {
+            "action": "simulate_call",
+            "from_address": ADDRESS,
+            "to_address": OTHER,
+            "data": "0x",
+            "block_identifier": "7",
+        },
+        _context(),
+        web3=client,
+    )
+
+    assert result["error"]["code"] == "RPC_UNAVAILABLE"
+    assert result["error"]["details"] == {
+        "operation": "simulate",
+        "rpc_error_code": code,
+    }
+    assert "private provider text" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "call_error",
+    [
+        Web3RPCError("private provider text"),
+        _node_error("-32000"),
+        _node_error(True),
+        _node_error(-(2**31) - 1),
+        _node_error(2**31),
+    ],
+)
+def test_debug_omits_unusable_node_error_code(call_error: Web3RPCError) -> None:
+    client = _Web3()
+    client.eth.call_error = call_error
+
+    result = debug_blockchain(
+        {
+            "action": "simulate_call",
+            "from_address": ADDRESS,
+            "to_address": OTHER,
+            "data": "0x",
+        },
+        _context(),
+        web3=client,
+    )
+
+    assert result["error"]["code"] == "RPC_UNAVAILABLE"
+    assert result["error"]["details"] == {"operation": "simulate"}
+    assert "private provider text" not in str(result)
+
+
 def test_transaction_events_distinguishes_unknown_pending_and_decodes_receipt() -> None:
     client = _Web3()
     event_abi = _event()
@@ -464,6 +535,19 @@ def test_debug_result_contract_rejects_unknown_fields_and_mismatched_errors() ->
                     "message": "Blockchain RPC operation failed.",
                     "retryable": False,
                     "details": {"operation": "decode_revert"},
+                },
+            }
+        )
+    with pytest.raises(ValidationError):
+        DEBUG_RESULT_ADAPTER.validate_python(
+            {
+                "ok": False,
+                "state": "failed",
+                "error": {
+                    "code": "RPC_UNAVAILABLE",
+                    "message": "Blockchain RPC operation failed.",
+                    "retryable": False,
+                    "details": {"operation": "receipt", "rpc_error_code": -32000},
                 },
             }
         )

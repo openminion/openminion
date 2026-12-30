@@ -99,7 +99,7 @@ def _debug_block_identity(
 
 def _simulate(request: Any, client: Any, chain_id: int) -> dict[str, Any]:
     from eth_abi.exceptions import DecodingError
-    from web3.exceptions import ContractLogicError, Web3Exception
+    from web3.exceptions import ContractLogicError, Web3Exception, Web3RPCError
 
     data = request.data.lower()
     if request.function_abi is not None:
@@ -142,6 +142,14 @@ def _simulate(request: Any, client: Any, chain_id: int) -> dict[str, Any]:
                 "broadcast_attempted": False,
             },
         )
+    except Web3RPCError as exc:
+        details: dict[str, Any] = {"operation": "simulate"}
+        response = exc.rpc_response
+        error = response.get("error") if isinstance(response, Mapping) else None
+        code = error.get("code") if isinstance(error, Mapping) else None
+        if type(code) is int and -(2**31) <= code < 2**31:
+            details["rpc_error_code"] = code
+        return _error("RPC_UNAVAILABLE", "Blockchain RPC operation failed.", details)
     except (OSError, ValueError, Web3Exception):
         return _error(
             "RPC_UNAVAILABLE",
