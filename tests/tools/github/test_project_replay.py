@@ -1,3 +1,5 @@
+from contextlib import closing
+from hashlib import sha256
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -5,10 +7,13 @@ from unittest.mock import Mock, patch
 import pytest
 
 from openminion.modules.task import TaskManager
+from openminion.modules.task.project.effects import ProjectEffectRecord
+from openminion.modules.task.project.github import github_effect_confirmed
 from openminion.modules.task.project.policy import (
     issue_project_permission_grant,
     load_project_policy_state,
 )
+from openminion.modules.task.project.reports import build_project_report_from_task
 from openminion.tools.github.providers import provider_registry, register_provider
 
 from . import test_project_merge_pr as merge
@@ -17,12 +22,24 @@ from . import test_project_release_actions as release
 from . import test_project_update_pr as update
 
 
-@pytest.fixture(
-    params=["open_pr", "update_pr", "merge_pr", "dispatch_workflow", "create_release"]
-)
+_ACTIONS = ("open_pr", "update_pr", "merge_pr", "dispatch_workflow", "create_release")
+
+
+def _assert_execution_events(telemetry, dispatch):
+    calls = telemetry.emit_canonical_event.call_args_list
+    events = [call.args[2] for call in calls]
+    assert events.count("tool.execution.started") == dispatch
+    assert events.count("tool.execution.completed") == dispatch
+    assert events.count("tool.execution.failed") == 0
+    assert "private-" not in str(calls)
+
+
+@pytest.fixture(params=_ACTIONS)
 def replay(request, tmp_path, monkeypatch):
     monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
-    action = request.param
+    action, variant = (
+        request.param if isinstance(request.param, tuple) else (request.param, None)
+    )
     tool = f"github.{action}"
     provider_registry().reset()
     if action in {"dispatch_workflow", "create_release"}:
@@ -43,17 +60,39 @@ def replay(request, tmp_path, monkeypatch):
     else:
         case = {"open_pr": opening, "update_pr": update, "merge_pr": merge}[action]
         manager = case._project_manager(tmp_path)
-        case._issue_grant(manager)
         provider = case._ProjectGithubProvider()
-        command = case._command()
+        if action == "open_pr":
+            command = opening._command(
+                idempotency_key="" if variant == "derived" else "private-pr-key"
+            )
+        else:
+            command = case._command()
+        args = command["args"]
+        scope = None
+        if variant == "draft":
+            args["draft"] = True
+            scope = opening.github_open_pr_action_scope(
+                **args, head_sha=opening._HEAD_SHA
+            )
+        elif variant in ("body", "both"):
+            args["body"] = "Updated body"
+            if variant == "body":
+                args["title"] = None
+            scope = update.github_update_pr_action_scope(
+                **args, head_sha=update._HEAD_SHA
+            )
+        case._issue_grant(manager, scope=scope)
         adapter = case._adapter
         counter = "mutation_calls"
     register_provider(provider)
     try:
-        first = adapter(tmp_path, manager).execute(
+        telemetry = opening._Telemetry()
+        telemetry.emit_canonical_event = Mock()
+        first = adapter(tmp_path, manager, telemetry=telemetry).execute(
             command=command, session_id="session-1", trace_id="turn-1"
         )
         assert first["status"] == "success", first
+        _assert_execution_events(telemetry, dispatch=1)
         assert getattr(provider, counter) == 1
         if action == "open_pr":
             provider.readback = opening._open_pr_result()
@@ -71,12 +110,46 @@ def replay(request, tmp_path, monkeypatch):
         cid, checkpoint = manager.get_latest_checkpoint("task-1")
         payload = checkpoint["payload"]
         (key,) = payload["project_effects"]
+        if action == "open_pr" and not variant:
+            assert key == f"effect:github.open_pr:{command['idempotency_key']}"
 
-        def repeat(*, saves: int = 0, policy=None) -> dict[str, Any]:
+        def reopen():
             manager.save_checkpoint("task-1", cid, checkpoint)
             manager.close()
-            db = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
-            try:
+            return closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db"))
+
+        def check_report(db, confirmed):
+            with (
+                patch.object(provider_registry(), "default") as resolve,
+                patch.object(opening.ToolAdapter, "execute") as dispatch,
+                patch.object(db, "save_checkpoint") as save,
+            ):
+                report = build_project_report_from_task(db, task_id="task-1")
+            resolve.assert_not_called()
+            dispatch.assert_not_called()
+            save.assert_not_called()
+            assert getattr(provider, counter) == 1
+            grants = load_project_policy_state(db, task_id="task-1").grants
+            assert [g.uses for g in grants] == [1, 0]
+            assert db.get_latest_checkpoint("task-1") == (cid, checkpoint)
+            display = key
+            if action == "open_pr" and (not variant or not confirmed):
+                raw = key.removeprefix("effect:github.open_pr:")
+                digest = sha256(raw.encode()).hexdigest()
+                display = f"effect:github.open_pr:sha256:{digest}"
+                assert raw not in report.model_dump_json()
+            assert report.project_run.effect_refs == (display,)
+            assert report.completed_effect_refs == ((display,) if confirmed else ())
+            assert report.uncertain_effect_refs == (() if confirmed else (display,))
+
+        def inspect(confirmed):
+            with reopen() as db:
+                check_report(db, confirmed)
+
+        def repeat(*, saves: int = 0, policy=None, uncertain=False) -> dict[str, Any]:
+            with reopen() as db:
+                if uncertain:
+                    check_report(db, False)
                 telemetry = opening._Telemetry()
                 telemetry.emit_canonical_event = Mock()
                 with (
@@ -102,11 +175,7 @@ def replay(request, tmp_path, monkeypatch):
                     getattr(provider, counter),
                     save.call_count,
                 ) == (0, 1, saves)
-                events = [
-                    call.args[2]
-                    for call in telemetry.emit_canonical_event.call_args_list
-                ]
-                assert "tool.execution.started" not in events
+                _assert_execution_events(telemetry, dispatch=0)
                 grants = load_project_policy_state(db, task_id="task-1").grants
                 assert [g.uses for g in grants] == [1, 0]
                 _, after = db.get_latest_checkpoint("task-1")
@@ -145,17 +214,91 @@ def replay(request, tmp_path, monkeypatch):
                 else:
                     assert not completed
                 return result
-            finally:
-                db.close()
 
-        yield payload, key, provider, repeat
+        yield payload, key, provider, repeat, inspect
     finally:
         provider_registry().reset()
 
 
+@pytest.mark.parametrize(
+    "replay,case",
+    [
+        pytest.param(action, case, id=f"{action}-{case}")
+        for action in _ACTIONS
+        for case in ("confirmed", "conflict")
+    ],
+    indirect=["replay"],
+)
+def test_publication_inspection(replay, case):
+    payload, key, _, _, inspect = replay
+    if case == "conflict":
+        payload["project_effects"][key]["result_ref"] += "0"
+    inspect(case == "confirmed")
+
+
+@pytest.mark.parametrize(
+    "replay,changes,confirmed",
+    [
+        (("open_pr", "derived"), {}, True),
+        (("open_pr", "draft"), {}, True),
+        (("open_pr", "draft"), {"body": "Other"}, False),
+        (("open_pr", "draft"), {"draft": False}, False),
+        (("open_pr", "draft"), {"state": "closed"}, False),
+        ("update_pr", {"body": "Unrequested"}, True),
+        ("update_pr", {"html_url": ""}, False),
+        (("update_pr", "body"), {}, True),
+        (("update_pr", "body"), {"title": "Unrequested"}, True),
+        (("update_pr", "body"), {"title": ""}, False),
+        (("update_pr", "body"), {"body": "Other"}, False),
+        (("update_pr", "both"), {}, True),
+        (("update_pr", "both"), {"title": "Other"}, False),
+        (("update_pr", "both"), {"body": "Other"}, False),
+        ("merge_pr", {"head_sha": "def5678"}, False),
+        ("create_release", {"notes": "Other"}, False),
+    ],
+    indirect=["replay"],
+)
+def test_inspection_binds_approved_content(replay, changes, confirmed):
+    payload, key, _, _, inspect = replay
+    payload["project_effect_receipts"][key].update(changes)
+    inspect(confirmed)
+
+
+@pytest.mark.parametrize("replay", ["dispatch_workflow"], indirect=True)
+@pytest.mark.parametrize("missing", ["run_id", "workflow_id"])
+def test_inspection_only_requires_run_id(replay, missing):
+    payload, key, _, _, inspect = replay
+    del payload["project_effect_receipts"][key]["run"][missing]
+    inspect(missing == "workflow_id")
+
+
+@pytest.mark.parametrize("replay", ["merge_pr"], indirect=True)
+def test_inspection_rejects_unsupported_merge_even_when_bindings_agree(replay):
+    payload, key, _, _, _ = replay
+    record = payload["project_effects"][key]
+    receipt = payload["project_effect_receipts"][key]
+    assert github_effect_confirmed(ProjectEffectRecord.model_validate(record), receipt)
+    receipt["merge_method"] = "unsupported"
+    scope = record["idempotency_key"].replace("squash", "unsupported")
+    record["idempotency_key"] = scope
+    record["effect_id"] = f"effect:github.merge_pr:{sha256(scope.encode()).hexdigest()}"
+    record["precondition_refs"][2] = "github:merge_method:unsupported"
+    assert not github_effect_confirmed(
+        ProjectEffectRecord.model_validate(record), receipt
+    )
+
+
+@pytest.mark.parametrize("replay", ["merge_pr", "dispatch_workflow"], indirect=True)
+def test_inspection_binds_checks_and_inputs(replay):
+    payload, key, _, _, inspect = replay
+    refs = payload["project_effects"][key]["precondition_refs"]
+    refs[3] = refs[3].rsplit(":", 1)[0] + ":" + "0" * 64
+    inspect(False)
+
+
 @pytest.mark.parametrize("state", ["completed", "recoverable", "unresolved"])
 def test_replay_never_enters_the_provider_write(replay, state):
-    payload, key, provider, repeat = replay
+    payload, key, provider, repeat, _ = replay
     if state != "completed":
         payload["project_effects"][key].update(
             status="started",
@@ -196,7 +339,7 @@ def test_replay_never_enters_the_provider_write(replay, state):
     ],
 )
 def test_wrong_slot_cannot_consume_a_spare_grant(replay, field):
-    payload, key, provider, repeat = replay
+    payload, key, provider, repeat, _ = replay
     effects = payload["project_effects"]
     if field in {"missing", "orphan"}:
         del effects[key]
@@ -214,7 +357,7 @@ def test_wrong_slot_cannot_consume_a_spare_grant(replay, field):
         if isinstance(provider, merge._ProjectGithubProvider):
             provider.merged = False
             provider.merge_commit_sha = ""
-    result = repeat()
+    result = repeat(uncertain=field != "actor_ref")
     assert (
         result["error"]["details"]["reason_code"] == "project_effect_identity_mismatch"
     )
@@ -225,7 +368,7 @@ def test_wrong_slot_cannot_consume_a_spare_grant(replay, field):
     "status", ["failed", "started", "non_reversible", "rolled_back"]
 )
 def test_contradictory_or_unsupported_status_is_not_replayed(replay, status):
-    payload, key, _, repeat = replay
+    payload, key, _, repeat, _ = replay
     effect = payload["project_effects"][key]
     effect["status"] = status
     if status == "rolled_back":
@@ -234,14 +377,14 @@ def test_contradictory_or_unsupported_status_is_not_replayed(replay, status):
         effect["result_ref"] = None
     elif status == "started":
         del payload["project_effect_receipts"][key]
+    result = repeat(uncertain=status in ("started", "non_reversible"))
     assert (
-        repeat()["error"]["details"]["reason_code"]
-        == "project_effect_status_unsupported"
+        result["error"]["details"]["reason_code"] == "project_effect_status_unsupported"
     )
 
 
 def test_invalid_receipt_is_not_an_absent_receipt(replay):
-    payload, key, _, repeat = replay
+    payload, key, _, repeat, _ = replay
     payload["project_effects"][key].update(
         status="failed", result_ref=None, non_reversible_reason=None
     )
@@ -253,7 +396,7 @@ def test_invalid_receipt_is_not_an_absent_receipt(replay):
 
 
 def test_replay_enforces_current_profile_even_with_a_custom_provider(replay):
-    _, key, _, repeat = replay
+    _, key, _, repeat, _ = replay
     policy = {"allowed_repositories": ["other/repo"]}
     if key.startswith("effect:github.merge_pr:"):
         policy = {"allow_merge": False}
@@ -271,7 +414,7 @@ def test_replay_enforces_current_profile_even_with_a_custom_provider(replay):
     indirect=["replay"],
 )
 def test_failed_readback_cannot_confirm_a_write(replay, method, args):
-    payload, key, provider, repeat = replay
+    payload, key, provider, repeat, _ = replay
     payload["project_effects"][key].update(
         status="started", result_ref=None, non_reversible_reason=None
     )
@@ -282,6 +425,7 @@ def test_failed_readback_cannot_confirm_a_write(replay, method, args):
 
 
 _RECEIPT_MISMATCH = "project_effect_receipt_mismatch"
+_WORKFLOW_MISMATCH = "github_workflow_result_mismatch"
 
 
 @pytest.mark.parametrize(
@@ -313,6 +457,8 @@ _RECEIPT_MISMATCH = "project_effect_receipt_mismatch"
         ("dispatch_workflow", {"run_id": 11}, _RECEIPT_MISMATCH),
         ("dispatch_workflow", {"run": {"run_id": 11}}, _RECEIPT_MISMATCH),
         ("dispatch_workflow", {"run": {"workflow_id": False}}, _RECEIPT_MISMATCH),
+        ("dispatch_workflow", {"run": {"workflow_id": 0}}, _RECEIPT_MISMATCH),
+        ("dispatch_workflow", {"run": {"workflow_id": "7"}}, _RECEIPT_MISMATCH),
         (
             "dispatch_workflow",
             {"run_id": 11, "run": {"run_id": 11}},
@@ -320,11 +466,10 @@ _RECEIPT_MISMATCH = "project_effect_receipt_mismatch"
         ),
         ("dispatch_workflow", {"truncated": True}, _RECEIPT_MISMATCH),
         ("dispatch_workflow", {"match": "ambiguous"}, _RECEIPT_MISMATCH),
-        (
-            "dispatch_workflow",
-            {"request_id": "other"},
-            "github_workflow_result_mismatch",
-        ),
+        ("dispatch_workflow", {"run": {"event": "push"}}, _WORKFLOW_MISMATCH),
+        ("dispatch_workflow", {"run": {"head_branch": "other"}}, _WORKFLOW_MISMATCH),
+        ("dispatch_workflow", {"run": {"request_id": "other"}}, _WORKFLOW_MISMATCH),
+        ("dispatch_workflow", {"request_id": "other"}, _WORKFLOW_MISMATCH),
         ("create_release", {"release_id": 18}, _RECEIPT_MISMATCH),
         ("create_release", {"release_id": 0}, _RECEIPT_MISMATCH),
         ("create_release", {"release_id": True}, _RECEIPT_MISMATCH),
@@ -340,7 +485,7 @@ _RECEIPT_MISMATCH = "project_effect_receipt_mismatch"
     indirect=["replay"],
 )
 def test_rejects_inconsistent_receipt(replay, changes, reason):
-    payload, key, _, repeat = replay
+    payload, key, _, repeat, _ = replay
     receipt = payload["project_effect_receipts"][key]
     if not changes:
         receipt.clear()
@@ -350,7 +495,7 @@ def test_rejects_inconsistent_receipt(replay, changes, reason):
         else:
             receipt[field] = value
 
-    result = repeat()
+    result = repeat(uncertain=True)
     assert result["status"] == "error"
     assert result["error"]["code"] == (
         "INTERNAL_ERROR" if reason == _RECEIPT_MISMATCH else "INVALID_RESPONSE"
@@ -360,7 +505,7 @@ def test_rejects_inconsistent_receipt(replay, changes, reason):
 
 @pytest.mark.parametrize("conflict", ["missing", "result_ref", "provider_id"])
 def test_completed_evidence_is_not_repaired(replay, conflict):
-    payload, key, _, repeat = replay
+    payload, key, _, repeat, _ = replay
     receipts = payload["project_effect_receipts"]
     if conflict == "missing":
         del receipts[key]
@@ -370,6 +515,6 @@ def test_completed_evidence_is_not_repaired(replay, conflict):
         receipts[key]["provider_id"] = "foreign"
     expected = "missing" if conflict == "missing" else "mismatch"
     assert (
-        repeat()["error"]["details"]["reason_code"]
+        repeat(uncertain=True)["error"]["details"]["reason_code"]
         == f"project_effect_receipt_{expected}"
     )

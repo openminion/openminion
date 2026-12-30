@@ -315,6 +315,14 @@ def issue_project_permission_grant(
     )
 
 
+def project_tool_denied(state: ProjectPolicyState | None, tool_name: str) -> bool:
+    if state is None:
+        return False
+    return _normalize_project_tool_name(tool_name) in {
+        _normalize_project_tool_name(name) for name in state.denied_tool_names
+    }
+
+
 def evaluate_project_permission(
     task_manager: TaskManager,
     *,
@@ -336,8 +344,7 @@ def evaluate_project_permission(
             scope=normalized_scope,
             reason="project policy state is not configured",
         )
-    denied = {_normalize_project_tool_name(name) for name in state.denied_tool_names}
-    if normalized_tool in denied:
+    if project_tool_denied(state, normalized_tool):
         return ProjectPermissionCheckResult(
             decision=ProjectPermissionDecision.DENIED,
             tool_name=normalized_tool,
@@ -436,6 +443,7 @@ __all__ = [
     "evaluate_project_permission",
     "issue_project_permission_grant",
     "load_project_policy_state",
+    "project_tool_denied",
     "repository_project_launch_approved",
     "repository_release_tools_approved",
     "save_project_policy_state",

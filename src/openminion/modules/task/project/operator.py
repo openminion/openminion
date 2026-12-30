@@ -11,11 +11,15 @@ from openminion.modules.task.runtime.lifecycle import (
     TaskLifecycleState,
 )
 
+from openminion.tools.github.interfaces import TOOL_GITHUB_OPEN_PR
+
 from .effects import (
     ProjectEffectStatus,
     checkpoint_effect_confirmed,
+    checkpoint_effect_receipt,
     checkpoint_effect_record,
 )
+from .github import open_pr_display_id, open_pr_receipt_scope
 from .models import ProjectCheckpoint, ProjectRun
 
 
@@ -80,7 +84,7 @@ class ProjectOperatorInboxItem(BaseModel):
 def inspect_project_checkpoint(
     checkpoint: ProjectCheckpoint,
     record: TaskLifecycleRecord,
-) -> tuple[tuple[str, ...], tuple[str, ...]]:
+) -> tuple[ProjectRun, tuple[str, ...], tuple[str, ...]]:
     run = checkpoint.project_run
     session_id = record.metadata.get("parent_session_id") or record.metadata.get(
         "session_id"
@@ -94,6 +98,7 @@ def inspect_project_checkpoint(
     ):
         raise ValueError("Project checkpoint belongs to another run.")
 
+    display_refs = []
     completed = []
     uncertain = []
     for ref in run.effect_refs:
@@ -101,22 +106,32 @@ def inspect_project_checkpoint(
             effect = checkpoint_effect_record(checkpoint, ref)
         except ValidationError:
             effect = None
-        if (
-            effect is None
-            or effect.task_id != run.task_id
-            or effect.effect_id != ref
-            or effect.status == ProjectEffectStatus.STARTED
+        if effect is not None and (
+            effect.task_id != run.task_id or effect.effect_id != ref
         ):
-            uncertain.append(ref)
-        elif effect.status in (
-            ProjectEffectStatus.SUCCEEDED,
-            ProjectEffectStatus.NON_REVERSIBLE,
+            effect = None
+        receipt = checkpoint_effect_receipt(checkpoint, ref)
+        scope = None
+        confirmed = False
+        if effect is not None and receipt is not None:
+            confirmed = checkpoint_effect_confirmed(checkpoint, effect, receipt)
+            if confirmed and effect.capability_ref == TOOL_GITHUB_OPEN_PR:
+                scope = (
+                    effect.idempotency_key
+                    if receipt.get("draft")
+                    else open_pr_receipt_scope(receipt)
+                )
+        display = open_pr_display_id(ref, scope)
+        display_refs.append(display)
+        if confirmed:
+            completed.append(display)
+        elif effect is None or effect.status not in (
+            ProjectEffectStatus.FAILED,
+            ProjectEffectStatus.ROLLED_BACK,
         ):
-            if checkpoint_effect_confirmed(checkpoint, effect):
-                completed.append(ref)
-            else:
-                uncertain.append(ref)
-    return tuple(completed), tuple(uncertain)
+            uncertain.append(display)
+    projected = run.model_copy(update={"effect_refs": tuple(display_refs)})
+    return projected, tuple(completed), tuple(uncertain)
 
 
 def build_project_operator_inbox_item(

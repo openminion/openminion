@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-29
+Last updated: 2026-12-30
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -15,11 +15,27 @@ This file tracks package-facing release notes for `openminion`.
   Credit @bilal-feroz for the report, proposal and regression scenarios.
   Refs #1322, #1098.
 
+- Explain unresolved coding plan steps and retained verification evidence at
+  budget closeout, keeping the plan resumable without claiming completion or
+  executing more tools. Credit @nooon41 for the report. Refs #1373.
+
+- Explain missing records, collection errors and remaining pages in offline
+  AWS assessments. Coverage reflects only the supplied request. Collection
+  origin and freshness remain unverified.
+
+- Add `--summary` to `export security-report` and `export security-review`
+  for local coverage and decision counts without private prose or identifiers.
+  Full exports remain the default.
+
 - Recheck missing SQLite session compatibility columns under the existing write
   transaction so competing stores do not add the same column twice. Preserve
   legacy rows, migration history and read-only access when repair is unnecessary.
   Credit @aimanmalib for the concurrent-startup report and migration work.
   Refs #1323, #1223, #1271.
+
+- Reuse verified project Git push and tag receipts without sending the write
+  again. Project reports now distinguish recorded GitHub successes from
+  uncertain writes and hide explicit pull request keys.
 
 - Allow manual exec-matrix verification of a published wheel, recording its
   artifact and installed imports while retaining the existing test list and
@@ -49,6 +65,11 @@ This file tracks package-facing release notes for `openminion`.
   the old stripped workspace prefix must use the unprefixed relative path or
   an allowed absolute path. Permission and containment rules remain unchanged.
   Credit to @cipoklean for the report and proposal. Refs #1328, #1196.
+
+- Stop automatic retries of configured EVM submissions and reject mismatched
+  transaction and receipt evidence. Check simulation observations for drift
+  and allow local calldata and revert decoding without an RPC configuration.
+  Add offline blockchain development guidance without adding wallet authority.
 
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.

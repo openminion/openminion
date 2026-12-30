@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -15,6 +13,14 @@ from openminion.modules.task.project.effects import (
     save_project_effect_record,
 )
 from openminion.modules.task.project.models import ProjectCheckpoint
+from openminion.modules.task.project.github import (
+    exact_workflow_run,
+    github_effect_id,
+    workflow_preconditions,
+    workflow_result_ref,
+    workflow_run_matches,
+    github_workflow_action_scope,
+)
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
     evaluate_project_permission,
@@ -49,20 +55,6 @@ from .results import run_tool_spec
 
 
 _WORKFLOW_FIELDS = ("owner", "repo", "workflow", "ref", "request_id", "target")
-
-
-def github_workflow_action_scope(args: Mapping[str, Any]) -> str:
-    inputs_sha = hashlib.sha256(
-        json.dumps(
-            dict(args.get("inputs") or {}), sort_keys=True, separators=(",", ":")
-        ).encode()
-    ).hexdigest()
-    return (
-        f"repository={args.get('owner')}/{args.get('repo')};"
-        f"workflow={args.get('workflow')};ref={args.get('ref')};"
-        f"request={args.get('request_id')};target={args.get('target')};"
-        f"inputs_sha256={inputs_sha}"
-    )
 
 
 @dataclass(frozen=True)
@@ -159,10 +151,8 @@ def _begin_workflow_effect(
     checkpoint = _require_project_checkpoint(task_manager, task_id)
     validate_workflow_dispatch(args, ctx)
     scope = github_workflow_action_scope(args)
-    effect_id = (
-        f"effect:github.dispatch_workflow:{hashlib.sha256(scope.encode()).hexdigest()}"
-    )
-    preconditions = _workflow_preconditions(args)
+    effect_id = github_effect_id(TOOL_GITHUB_DISPATCH_WORKFLOW, scope)
+    preconditions = workflow_preconditions(args, scope)
     existing = github_replay_effect(
         checkpoint,
         task_id=task_id,
@@ -245,23 +235,6 @@ def _workflow_state(
     )
 
 
-def _workflow_preconditions(args: Mapping[str, Any]) -> tuple[str, ...]:
-    scope = github_workflow_action_scope(args)
-    refs = [
-        f"github:repository:{args.get('owner')}/{args.get('repo')}",
-        f"github:workflow:{args.get('workflow')}@{args.get('ref')}",
-        f"github:workflow_request:{args.get('request_id')}",
-        f"github:workflow_inputs:{scope.rsplit('=', 1)[-1]}",
-    ]
-    if args.get("target") == "pypi":
-        refs.append("github:final_release_approval:pypi")
-    return tuple(refs)
-
-
-def _workflow_result_ref(run_id: int) -> str:
-    return f"github:workflow_run:{run_id}"
-
-
 def _resume_workflow_effect(
     task_manager: Any,
     *,
@@ -298,7 +271,7 @@ def _resume_workflow_effect(
         existing = existing.model_copy(
             update={
                 "status": ProjectEffectStatus.SUCCEEDED,
-                "result_ref": _workflow_result_ref(receipt["run_id"]),
+                "result_ref": workflow_result_ref(receipt["run_id"]),
                 "verification_refs": ("github.dispatch_workflow:readback",),
                 "non_reversible_reason": "OpenMinion does not cancel a dispatched workflow automatically.",
             }
@@ -308,15 +281,8 @@ def _resume_workflow_effect(
         resolve_github_provider()
         receipt = completed_github_receipt(checkpoint, existing)
         run = receipt.get("run")
-        run_id = receipt.get("run_id")
-        if (
-            receipt.get("match") != "exact"
-            or receipt.get("truncated") is not False
-            or type(run_id) is not int
-            or not isinstance(run, Mapping)
-            or not valid_workflow_run_ids(run)
-            or run.get("run_id") != run_id
-            or existing.result_ref != _workflow_result_ref(run_id)
+        if not isinstance(run, Mapping) or not exact_workflow_run(
+            receipt, run, existing.result_ref
         ):
             raise github_receipt_mismatch()
         _validate_workflow_request(receipt, run, args)
@@ -354,7 +320,7 @@ def _finalize_workflow_result(
             effect = effect.model_copy(
                 update={
                     "status": ProjectEffectStatus.SUCCEEDED,
-                    "result_ref": _workflow_result_ref(receipt["run_id"]),
+                    "result_ref": workflow_result_ref(receipt["run_id"]),
                     "non_reversible_reason": "OpenMinion does not cancel a dispatched workflow automatically.",
                 }
             )
@@ -489,11 +455,7 @@ def _validate_workflow_request(
             "GitHub workflow result does not match the approved request.",
             {"reason_code": "github_workflow_result_mismatch"},
         )
-    if run and (
-        run.get("request_id") != args["request_id"]
-        or run.get("head_branch") != args["ref"]
-        or run.get("event") != "workflow_dispatch"
-    ):
+    if run and not workflow_run_matches(run, args):
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub workflow run does not match the approved request.",
