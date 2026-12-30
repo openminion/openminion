@@ -258,30 +258,49 @@ def _bound_digest(effect: ProjectEffectRecord) -> str | None:
     return digest if re.fullmatch("[0-9a-f]{64}", digest) else None
 
 
+def workflow_request_bound(
+    effect: ProjectEffectRecord, receipt: Mapping[str, Any]
+) -> bool:
+    inputs_sha = _bound_digest(effect)
+    return (
+        inputs_sha is not None
+        and _has_text(
+            receipt, "owner", "repo", "workflow", "ref", "request_id", "target"
+        )
+        and effect.idempotency_key == _workflow_scope(receipt, inputs_sha)
+        and effect.precondition_refs
+        == workflow_preconditions(receipt, effect.idempotency_key)
+    )
+
+
+def github_success_consistent(effect: ProjectEffectRecord) -> bool:
+    return effect.rollback_ref is None and effect.verification_refs in (
+        (),
+        (f"{effect.capability_ref}:readback",),
+    )
+
+
 def github_effect_confirmed(
     effect: ProjectEffectRecord, receipt: Mapping[str, Any]
 ) -> bool:
     tool = effect.capability_ref
     key = effect.idempotency_key
     if (
-        effect.rollback_ref is not None
+        not github_success_consistent(effect)
         or receipt.get("provider_id") != DEFAULT_GITHUB_PROVIDER_ID
-        or not _has_text(receipt, "owner", "repo")
         or effect.effect_id != github_effect_id(tool, key)
     ):
         return False
     if tool == TOOL_GITHUB_DISPATCH_WORKFLOW:
         run = receipt.get("run")
-        inputs_sha = _bound_digest(effect)
         return (
-            inputs_sha is not None
-            and _has_text(receipt, "workflow", "ref", "request_id", "target")
+            workflow_request_bound(effect, receipt)
             and isinstance(run, Mapping)
             and exact_workflow_run(receipt, run, effect.result_ref)
             and workflow_run_matches(run, receipt)
-            and key == _workflow_scope(receipt, inputs_sha)
-            and effect.precondition_refs == workflow_preconditions(receipt, key)
         )
+    if not _has_text(receipt, "owner", "repo"):
+        return False
     if tool == TOOL_GITHUB_CREATE_RELEASE:
         if (
             not _has_text(receipt, "tag", "tag_sha", "title", "notes")

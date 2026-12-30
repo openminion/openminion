@@ -5,9 +5,11 @@ from threading import Event
 
 import pytest
 
+from openminion.cli.commands.autonomy_project import resume_project_run
 from openminion.modules.task import (
     AutonomyRunPhase,
     AutonomyRunStatus,
+    AutonomyRunStore,
     DOMAIN_WORKFLOW_REF,
     GAP_ASSESSMENT_REF,
     ProjectBudgetPolicy,
@@ -48,6 +50,7 @@ from openminion.modules.task import (
     save_project_policy_state,
     save_project_run_checkpoint,
 )
+from openminion.modules.task.autonomy import VerificationWaiver, now_ms
 from openminion.modules.task.plan import (
     TaskPlan,
     TaskPlanRevision,
@@ -57,8 +60,21 @@ from openminion.modules.task.plan import (
     apply_task_plan_signals,
 )
 from openminion.modules.task.project import checkpoints as project_checkpoints
+from openminion.modules.task.project.effects import (
+    ProjectEffectRecord,
+    ProjectEffectStatus,
+    checkpoint_effect_receipt,
+    checkpoint_effect_record,
+    save_project_effect_record,
+)
+from openminion.modules.task.project.progress import (
+    block_terminal_proof_recovery,
+    record_project_cycle_interruption,
+)
 from openminion.modules.task.project.turn import ProjectTurnResult
 from openminion.modules.task.project.turn import project_checkpoint_guidance
+from openminion.modules.task.runtime.lifecycle import StaleProjectCycleClaim
+from openminion.modules.task.runtime.lifecycle_models import project_cycle_scope
 
 
 def _autonomy_run():
@@ -94,7 +110,7 @@ def _task_record(task_id: str = "task-1") -> TaskLifecycleRecord:
     )
 
 
-def _create_project_task(tmp_path) -> tuple[TaskManager, object]:
+def _create_project_task(tmp_path, run=None) -> tuple[TaskManager, object]:
     manager = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
     manager.create_task(
         session_id="session-1",
@@ -104,7 +120,7 @@ def _create_project_task(tmp_path) -> tuple[TaskManager, object]:
         task_id="task-1",
     )
     project_run = build_project_run_projection(
-        _autonomy_run(),
+        run or _autonomy_run(),
         objective_ledger_ref="artifact:objective.json",
         evidence_ledger_ref="artifact:evidence.jsonl",
         resume_packet_ref="artifact:resume.json",
@@ -114,6 +130,253 @@ def _create_project_task(tmp_path) -> tuple[TaskManager, object]:
     )
     save_project_run_checkpoint(manager, project_run, checkpoint_id="checkpoint-1")
     return manager, project_run
+
+
+def _admit_project_effect(manager):
+    issue_project_permission_grant(
+        manager,
+        task_id="task-1",
+        grant_id="open-pr",
+        tool_name="github.open_pr",
+        scope="org/repo",
+        expires_at_ms=now_ms() + 60_000,
+        max_uses=1,
+    )
+    permission = evaluate_project_permission(
+        manager, task_id="task-1", tool_name="github.open_pr", scope="org/repo"
+    )
+    return save_project_effect_record(
+        manager,
+        ProjectEffectRecord(
+            task_id="task-1",
+            effect_id="effect:github.open_pr:1",
+            actor_ref="agent:agent-1",
+            capability_ref="github.open_pr",
+            idempotency_key="open-pr-1",
+            precondition_refs=("github:head:" + "a" * 40,),
+            approval_ref=permission.grant_id,
+        ),
+        permission=permission,
+        preflight=load_project_policy_state(manager, task_id="task-1"),
+    )
+
+
+@pytest.mark.parametrize("operation", ["link", "resume", "checkpoint", "progress"])
+def test_project_metadata_preserves_debit_and_redirect(
+    tmp_path, monkeypatch, operation
+) -> None:
+    manager, project = _create_project_task(tmp_path)
+    other = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    mutate = manager.mutate_task_metadata
+
+    def before_write(**kwargs):
+        _admit_project_effect(other)
+        other.transition_task(task_id="task-1", to_state=TaskLifecycleState.PAUSED)
+        apply_project_control(
+            other,
+            task_id="task-1",
+            action=ProjectControlAction.REDIRECT,
+            direction="review the diff",
+        )
+        return mutate(**kwargs)
+
+    monkeypatch.setattr(manager, "mutate_task_metadata", before_write)
+    if operation == "link":
+        project_checkpoints.link_project_run_to_task(manager, project)
+    elif operation == "resume":
+        resume_project_run_from_latest_checkpoint(manager, task_id="task-1")
+    elif operation == "checkpoint":
+        checkpoint = load_latest_project_checkpoint(manager, task_id="task-1")
+        manager.save_checkpoint(
+            "task-1", checkpoint.checkpoint_id, checkpoint.model_dump(mode="json")
+        )
+    else:
+        manager.update_progress("task-1", {"step": 2})
+    other.close()
+    manager.close()
+    reopened = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    assert load_project_policy_state(reopened, task_id="task-1").grants[0].uses == 1
+    current = load_latest_project_checkpoint(reopened, task_id="task-1")
+    assert current.project_run.effect_refs == ("effect:github.open_pr:1",)
+    assert (
+        reopened.get_task("task-1").metadata["operator_direction"] == "review the diff"
+    )
+    reopened.close()
+
+
+def test_terminal_cleanup_preserves_replaced_wake_and_progress(tmp_path, monkeypatch):
+    manager, project = _create_project_task(tmp_path)
+    other = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    project_checkpoints.link_project_wake(
+        manager, project, previous_job_id=None, job_id="original"
+    )
+
+    def delete_job(job_id):
+        assert job_id == "original"
+        other.update_progress(project.task_id, {"step": 2})
+        other.mutate_task_metadata(
+            task_id=project.task_id,
+            mutate=lambda metadata: {**metadata, "linked_cron_job_id": "replacement"},
+        )
+
+    monkeypatch.setattr(manager, "delete_scheduled_job", delete_job)
+    manager.transition_task(
+        task_id=project.task_id, to_state=TaskLifecycleState.CANCELLED
+    )
+    other.close()
+    manager.close()
+    reopened = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    task = reopened.get_task(project.task_id)
+    reopened.close()
+    assert task.state == TaskLifecycleState.CANCELLED
+    assert task.metadata.get("linked_cron_job_id") == "replacement"
+    assert task.metadata["progress"] == {"step": 2}
+
+
+@pytest.mark.parametrize("advance", ["cycle", "interrupt", "block", "resume"])
+@pytest.mark.parametrize("late", [False, True])
+def test_project_advancement_carries_locked_receipt(
+    tmp_path, monkeypatch, advance, late
+):
+    run = _autonomy_run().model_copy(update={"workspace_ref": f"local:{tmp_path}"})
+    manager, _ = _create_project_task(tmp_path, run)
+    other = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    store = AutonomyRunStore(root=tmp_path)
+    store.create(run)
+    started = _admit_project_effect(manager)
+    sibling = started.model_copy(
+        update={"effect_id": "effect:github.open_pr:2", "idempotency_key": "open-pr-2"}
+    )
+    saved = started.model_copy(
+        update={
+            "status": ProjectEffectStatus.SUCCEEDED,
+            "result_ref": "github:pull:org/repo#17",
+            "non_reversible_reason": "PR remains open",
+        }
+    )
+    receipt = {"owner": "org", "repo": "repo", "number": 17, "head_sha": "a" * 40}
+    prepared = load_latest_project_checkpoint(manager, task_id="task-1")
+
+    def finalize():
+        save_project_effect_record(
+            other, saved, checkpoint=prepared, started=started, receipt=receipt
+        )
+
+    def before_advance():
+        save_project_effect_record(other, sibling)
+        if not late:
+            finalize()
+
+    if advance == "resume":
+        blocked, prepared = block_terminal_proof_recovery(
+            task_manager=manager,
+            autonomy_store=store,
+            run=run,
+            checkpoint=prepared,
+            error=OSError("proof unavailable"),
+        )
+
+        def read_before_receipt(*args, **kwargs):
+            current = load_latest_project_checkpoint(*args, **kwargs)
+            before_advance()
+            return current
+
+        monkeypatch.setattr(
+            project_checkpoints, "load_latest_project_checkpoint", read_before_receipt
+        )
+        resumed = resume_project_run(
+            manager,
+            store,
+            blocked,
+            workspace=tmp_path,
+            waiver=VerificationWaiver(reason="offline", recorded_at_ms=1),
+        )
+        committed = load_latest_project_checkpoint(manager, task_id="task-1")
+        assert resumed.checkpoint_id == committed.checkpoint_id
+        assert "proof_recovery_failed" not in committed.payload
+    elif advance == "block":
+        before_advance()
+        _, committed = block_terminal_proof_recovery(
+            task_manager=manager,
+            autonomy_store=store,
+            run=run,
+            checkpoint=prepared,
+            error=OSError("proof unavailable"),
+        )
+        assert committed.payload["proof_recovery_failed"]
+    else:
+        claim = manager.lifecycle_repository.acquire_project_cycle_claim(
+            task_id="task-1",
+            owner_id="worker",
+            expected_checkpoint_id=prepared.checkpoint_id,
+        )
+        with project_cycle_scope(claim):
+            before_advance()
+        if advance == "interrupt":
+            record_project_cycle_interruption(
+                task_manager=manager,
+                autonomy_store=store,
+                run=run,
+                checkpoint=prepared,
+                claim=claim,
+                error=OSError("turn interrupted"),
+                triggering_cron_job_id=None,
+            )
+            committed = load_latest_project_checkpoint(manager, task_id="task-1")
+            assert committed.project_run.status == AutonomyRunStatus.BLOCKED
+        else:
+            committed = project_checkpoints.commit_project_run_checkpoint(
+                manager,
+                prepared.project_run,
+                checkpoint_id="checkpoint-2",
+                claim=claim,
+                payload={**prepared.payload, "summary": "new plan"},
+            )
+            assert committed.payload["summary"] == "new plan"
+        manager.lifecycle_repository.release_project_cycle_claim(claim)
+    if late:
+        with pytest.raises(StaleProjectCycleClaim):
+            finalize()
+    other.close()
+    manager.close()
+    reopened = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    assert committed == load_latest_project_checkpoint(reopened, task_id="task-1")
+    assert committed.checkpoint_id != prepared.checkpoint_id
+    assert committed.project_run.effect_refs == (saved.effect_id, sibling.effect_id)
+    assert checkpoint_effect_record(committed, sibling.effect_id) == sibling
+    assert checkpoint_effect_record(committed, saved.effect_id) == (
+        started if late else saved
+    )
+    assert checkpoint_effect_receipt(committed, saved.effect_id) == (
+        None if late else receipt
+    )
+    assert load_project_policy_state(reopened, task_id="task-1").grants[0].uses == 1
+    reopened.close()
+
+
+def test_stale_proof_block_does_not_pause_successor(tmp_path):
+    run = _autonomy_run()
+    manager, project = _create_project_task(tmp_path, run)
+    prepared = load_latest_project_checkpoint(manager, task_id="task-1")
+    other = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    successor = save_project_run_checkpoint(other, project, checkpoint_id="next")
+    store = AutonomyRunStore(root=tmp_path)
+    store.create(run)
+    with pytest.raises(StaleProjectCycleClaim):
+        project_checkpoints.link_project_run_to_task(manager, prepared.project_run)
+    with pytest.raises(StaleProjectCycleClaim):
+        block_terminal_proof_recovery(
+            task_manager=manager,
+            autonomy_store=store,
+            run=run,
+            checkpoint=prepared,
+            error=OSError("proof unavailable"),
+        )
+    assert load_latest_project_checkpoint(other, task_id="task-1") == successor
+    assert other.get_task("task-1").state == TaskLifecycleState.ACTIVE
+    assert store.require(run.run_id) == run
+    other.close()
+    manager.close()
 
 
 def test_operator_guidance_updates_allocate_distinct_revisions(tmp_path) -> None:

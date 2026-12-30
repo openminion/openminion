@@ -38,6 +38,11 @@ from openminion.modules.task.cron_payloads import (
 )
 from openminion.modules.task.watch_execution import execute_watch_check_turn
 from openminion.modules.task import ProjectCycleDecision, TaskManager
+from openminion.modules.task.project.checkpoints import (
+    link_project_wake,
+    project_wake_link,
+)
+from openminion.modules.task.project import StaleProjectCycleClaim
 from openminion.services.runtime.project_worker import ProjectWorkerResult
 from openminion.services.runtime.project_worker import build_cron_project_worker
 from openminion.tools.task.constants import (
@@ -236,52 +241,51 @@ class CronTurnExecutor:
         payload: dict[str, Any],
         task_manager: TaskManager,
     ) -> str | None:
-        next_job_id = None
-        if result.decision == ProjectCycleDecision.CONTINUE:
-            next_job_id = self._ensure_project_wake(result.project_run, payload=payload)
-            if next_job_id:
-                task = task_manager.get_task(result.project_run.task_id)
-                if task is not None:
-                    metadata = dict(task.metadata)
-                    metadata["linked_cron_job_id"] = next_job_id
-                    task_manager.update_task_metadata(
-                        task_id=result.project_run.task_id,
-                        metadata=metadata,
-                    )
-        return next_job_id
-
-    def _ensure_project_wake(
-        self,
-        project_run: Any,
-        *,
-        payload: dict[str, Any],
-    ) -> str | None:
+        project_run = result.project_run
         job_id = str(project_run.next_wake_job_id or "").strip()
-        if not job_id:
+        if result.decision != ProjectCycleDecision.CONTINUE or not job_id:
             return None
-        if self._cron_store.get_cron_job(job_id) is not None:
-            return job_id
+        try:
+            previous = project_wake_link(task_manager, project_run)
+        except StaleProjectCycleClaim:
+            return None
+        if previous not in {None, project_run.triggering_cron_job_id, job_id}:
+            return None
+        created = self._cron_store.get_cron_job(job_id) is None
+        if created:
+            self._add_project_wake(project_run, job_id, payload)
+        try:
+            link_project_wake(
+                task_manager, project_run, previous_job_id=previous, job_id=job_id
+            )
+        except StaleProjectCycleClaim:
+            if created:
+                self._cron_store.delete_cron_job(job_id)
+            return None
+        return job_id
+
+    def _add_project_wake(
+        self, project_run: Any, job_id: str, payload: dict[str, Any]
+    ) -> None:
         next_payload = dict(payload)
         next_payload["kind"] = "projectCycle"
         cycle_interval_seconds = int(payload.get("cycle_interval_seconds", 1) or 1)
-        return str(
-            self._cron_store.add_cron_job(
-                name=f"Project cycle {project_run.autonomy_run_id}",
-                schedule={
-                    "kind": "at",
-                    "at": (
-                        datetime.now(timezone.utc)
-                        + timedelta(seconds=cycle_interval_seconds)
-                    ).isoformat(),
-                },
-                payload=next_payload,
-                agent_id=project_run.execution_selectors.agent_id,
-                session_target="isolated",
-                delivery={"mode": "none"},
-                delete_after_run=True,
-                max_concurrency=1,
-                job_id=job_id,
-            )
+        self._cron_store.add_cron_job(
+            name=f"Project cycle {project_run.autonomy_run_id}",
+            schedule={
+                "kind": "at",
+                "at": (
+                    datetime.now(timezone.utc)
+                    + timedelta(seconds=cycle_interval_seconds)
+                ).isoformat(),
+            },
+            payload=next_payload,
+            agent_id=project_run.execution_selectors.agent_id,
+            session_target="isolated",
+            delivery={"mode": "none"},
+            delete_after_run=True,
+            max_concurrency=1,
+            job_id=job_id,
         )
 
     def _execute_watch_turn(

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
-from contextlib import closing
+from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -52,7 +54,9 @@ from openminion.modules.task.plan import (
     TaskPlanTerminalSignal,
 )
 from openminion.modules.task.project import checkpoints as project_checkpoints
+from openminion.modules.task.project import verification as project_verification
 from openminion.modules.task.project.checkpoints import plan_checkpoint_payload
+from openminion.modules.task.project.policy import load_project_policy_state
 from openminion.modules.task.project.turn import project_turn_result_from_response
 from openminion.modules.task.project.verification import (
     evaluate_project_turn_verification,
@@ -64,12 +68,18 @@ from openminion.modules.task.project.effects import (
     load_project_effect_record,
     save_project_effect_record,
 )
+from openminion.modules.task.runtime.lifecycle import (
+    ProjectCycleClaimUnavailable,
+    StaleProjectCycleClaim,
+)
 from openminion.services.runtime.project_worker import (
     ProjectTurnRequest,
     ProjectTurnResult,
     ProjectWorker,
     project_cycle_claim_ttl_seconds,
 )
+from tests.task.test_project_cycle_claim import _overlap
+from tests.tools.github import test_project_open_pr as github
 
 
 def _evidence(status: _TestEvidenceStatus) -> _TestEvidence:
@@ -728,6 +738,333 @@ def test_paused_redirect_reaches_the_next_project_cycle(tmp_path) -> None:
     assert result.run.status == AutonomyRunStatus.COMPLETED
     assert len(requests) == 1
     assert '"direction": "prepare the report before packaging"' in requests[0].prompt
+
+
+_OPEN_PR_EFFECT_ID = "effect:github.open_pr:private-open-pr"
+
+
+@contextmanager
+def _project_publication(tmp_path):
+    store, manager, run = _project(tmp_path, launch_approved=True)
+    provider = github._ProjectGithubProvider()
+    telemetry = github._Telemetry()
+    telemetry.emit_canonical_event = Mock()
+    github.register_provider(provider)
+    try:
+        with (
+            closing(manager),
+            closing(
+                TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+            ) as peer,
+        ):
+            github._issue_grant(manager)
+            yield store, manager, peer, run, provider, telemetry
+            assert "private-" not in str(telemetry.operations)
+    finally:
+        github.provider_registry().reset()
+
+
+def _open_pr(tmp_path, manager, telemetry, request, call_id="publish"):
+    command = github._command(idempotency_key="private-open-pr")
+    command["command_id"] = call_id
+    command["args"]["body"] = "private-body"
+    return github._adapter(tmp_path, manager, telemetry=telemetry).execute(
+        command=command, session_id=request.session_id, trace_id=request.cycle_id
+    )
+
+
+def _assert_publication(
+    tmp_path, provider, telemetry, *, calls=1, terminal="completed"
+):
+    assert provider.mutation_calls == 1
+    events = telemetry.emit_canonical_event.call_args_list
+    payload = {"tool_call_id": "publish", "tool_name": "github.open_pr"}
+    assert [call.args[2:] for call in events] == [
+        ("tool.execution.started", payload),
+        (f"tool.execution.{terminal}", payload),
+    ]
+    assert "private-" not in str(events)
+    operations = [event["operation"] for event in telemetry.operations]
+    assert operations.count("invoke") == operations.count("completed") == calls
+    with closing(
+        TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    ) as reopened:
+        policy = load_project_policy_state(reopened, task_id="task-1")
+        assert [grant.uses for grant in policy.grants] == [1]
+        key = {"task_id": "task-1", "effect_id": _OPEN_PR_EFFECT_ID}
+        effect = load_project_effect_record(reopened, **key)
+        assert effect.status == ProjectEffectStatus.SUCCEEDED
+        assert effect.approval_ref == policy.grants[0].grant_id
+        assert load_project_effect_receipt(reopened, **key)["number"] == 17
+        report = build_project_report_from_task(reopened, task_id="task-1")
+        assert len(report.completed_effect_refs) == 1
+        assert not report.uncertain_effect_refs
+        assert "private-" not in report.model_dump_json()
+        return report
+
+
+def test_competing_project_writes(tmp_path):
+    turns = []
+
+    def compete(manager, owner):
+        def turn(request):
+            turns.append(owner)
+            response = _open_pr(tmp_path, manager, telemetry, request)
+            assert response["status"] == "success", response
+            return ProjectTurnResult(summary="published")
+
+        return ProjectWorker(
+            task_manager=manager,
+            autonomy_store=store,
+            turn=turn,
+            verify=lambda: (_evidence(_TestEvidenceStatus.FAILED),),
+            owner_id=owner,
+        ).run_cycle(run.run_id)
+
+    with _project_publication(tmp_path) as publication:
+        store, manager, peer, run, provider, telemetry = publication
+        with _overlap(
+            manager.lifecycle_repository,
+            peer.lifecycle_repository,
+            lambda: compete(manager, "first"),
+        ) as (winner, _):
+            with pytest.raises((ProjectCycleClaimUnavailable, StaleProjectCycleClaim)):
+                compete(peer, "second")
+
+    assert turns == ["first"]
+    assert winner.result().project_run.effect_refs == (_OPEN_PR_EFFECT_ID,)
+    report = _assert_publication(tmp_path, provider, telemetry)
+    assert report.cycle_claim.owner_id == "first"
+    assert report.cycle_claim.fence_token == 1
+    assert datetime.fromisoformat(report.cycle_claim.expires_at) <= datetime.now(
+        timezone.utc
+    )
+    project = report.project_run
+    assert project.committed_cycle_count == 1
+    assert project.last_checkpoint_id == f"{project.project_run_id}:cycle:1"
+    assert project.next_wake_job_id == f"{project.project_run_id}:wake:1"
+
+
+def _take_over(peer, task_id):
+    repository = peer.lifecycle_repository
+    current = repository.get_project_cycle_claim(task_id)
+    assert current.owner_id == "original" and current.fence_token == 1
+    return repository.acquire_project_cycle_claim(
+        task_id=task_id,
+        owner_id="successor",
+        expected_checkpoint_id="initial",
+        now=datetime.fromisoformat(current.expires_at),
+    )
+
+
+def _assert_no_publication(tmp_path, provider, telemetry, response, verify):
+    assert provider.mutation_calls == 0
+    assert response["error"]["code"] == "POLICY_DENIED"
+    verify.assert_not_called()
+    telemetry.emit_canonical_event.assert_not_called()
+    assert "private-" not in str(response)
+    with closing(
+        TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    ) as reopened:
+        policy = load_project_policy_state(reopened, task_id="task-1")
+        assert [grant.uses for grant in policy.grants] == [0]
+        checkpoint = load_latest_project_checkpoint(reopened, task_id="task-1")
+        assert checkpoint.checkpoint_id == "initial"
+        assert checkpoint.project_run.committed_cycle_count == 0
+        assert not checkpoint.project_run.effect_refs
+        assert not checkpoint.payload.get("project_effects")
+        assert not checkpoint.payload.get("project_effect_receipts")
+        assert checkpoint.project_run.next_wake_job_id is None
+        return build_project_report_from_task(reopened, task_id="task-1")
+
+
+def test_superseded_project_write(tmp_path):
+    response = {}
+    verify = Mock(return_value=())
+    successor = None
+
+    def turn(request):
+        nonlocal successor
+        successor = _take_over(peer, request.task_id)
+        response.update(_open_pr(tmp_path, manager, telemetry, request))
+        return ProjectTurnResult(summary="lost ownership")
+
+    with _project_publication(tmp_path) as publication:
+        store, manager, peer, run, provider, telemetry = publication
+        worker = ProjectWorker(
+            task_manager=manager,
+            autonomy_store=store,
+            turn=turn,
+            verify=verify,
+            owner_id="original",
+        )
+        with pytest.raises(StaleProjectCycleClaim):
+            worker.run_cycle(run.run_id)
+    report = _assert_no_publication(tmp_path, provider, telemetry, response, verify)
+    assert report.cycle_claim == successor
+    assert successor.fence_token == 2
+    assert report.project_run.task_state == TaskLifecycleState.ACTIVE
+    assert store.require(run.run_id).status == AutonomyRunStatus.RUNNING
+
+
+def test_stale_release_preserves_original_turn_failure(tmp_path):
+    store, manager, run = _project(tmp_path)
+    successor = None
+
+    def turn(request):
+        nonlocal successor
+        successor = _take_over(peer, request.task_id)
+        raise RuntimeError("original turn failed")
+
+    with (
+        closing(manager),
+        closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as peer,
+    ):
+        worker = ProjectWorker(
+            task_manager=manager,
+            autonomy_store=store,
+            turn=turn,
+            verify=lambda: pytest.fail("unexpected verification"),
+            owner_id="original",
+        )
+        with pytest.raises(RuntimeError, match="original turn failed"):
+            worker.run_cycle(run.run_id)
+        claim = peer.lifecycle_repository.get_project_cycle_claim(run.task_id)
+        assert claim == successor
+        assert peer.get_latest_checkpoint(run.task_id)[0] == "initial"
+        assert store.require(run.run_id).status == AutonomyRunStatus.RUNNING
+
+
+def _cancel_project_write(tmp_path, *, during_preflight):
+    response = {}
+    verify = Mock(return_value=())
+
+    def cancel(**kwargs):
+        apply_project_control(
+            peer, task_id=run.task_id, action=ProjectControlAction.CANCEL
+        )
+        return provider.head_sha
+
+    def turn(request):
+        if not during_preflight:
+            cancel()
+        response.update(_open_pr(tmp_path, manager, telemetry, request))
+        return ProjectTurnResult(summary="cancelled")
+
+    with _project_publication(tmp_path) as publication:
+        store, manager, peer, run, provider, telemetry = publication
+        if during_preflight:
+            provider.resolve_open_pr_head_sha = cancel
+        result = ProjectWorker(
+            task_manager=manager,
+            autonomy_store=store,
+            turn=turn,
+            verify=verify,
+        ).run_cycle(run.run_id)
+    report = _assert_no_publication(tmp_path, provider, telemetry, response, verify)
+    assert report.project_run.task_state == TaskLifecycleState.CANCELLED
+    assert result.decision == ProjectCycleDecision.STOP
+    assert store.require(run.run_id).status == AutonomyRunStatus.CANCELLED
+
+
+def test_cancel_before_project_write(tmp_path):
+    _cancel_project_write(tmp_path, during_preflight=False)
+
+
+def test_cancel_during_project_write_preflight(tmp_path):
+    _cancel_project_write(tmp_path, during_preflight=True)
+
+
+def test_cancel_between_project_verification_commands(tmp_path, monkeypatch):
+    commands = []
+
+    def turn(request):
+        response = _open_pr(tmp_path, manager, telemetry, request)
+        assert response["status"] == "success"
+        return ProjectTurnResult(summary="published")
+
+    def verify(command, **kwargs):
+        commands.append(command)
+        apply_project_control(
+            peer, task_id=run.task_id, action=ProjectControlAction.CANCEL
+        )
+        return _evidence(_TestEvidenceStatus.PASSED)
+
+    monkeypatch.setattr(project_verification, "_run_project_verification", verify)
+    with _project_publication(tmp_path) as publication:
+        store, manager, peer, run, provider, telemetry = publication
+        result = ProjectWorker(
+            task_manager=manager,
+            autonomy_store=store,
+            turn=turn,
+            verify=lambda: project_verification.run_project_verification_commands(
+                ("first", "second"), workspace=tmp_path
+            ),
+        ).run_cycle(run.run_id)
+    assert commands == ["first"]
+    assert result.decision == ProjectCycleDecision.STOP
+    assert store.require(run.run_id).status == AutonomyRunStatus.CANCELLED
+    report = _assert_publication(tmp_path, provider, telemetry)
+    assert report.project_run.task_state == TaskLifecycleState.CANCELLED
+    assert report.project_run.last_checkpoint_id == "initial"
+    assert report.project_run.committed_cycle_count == 0
+    assert report.project_run.next_wake_job_id is None
+
+
+def test_pause_inside_project_write_defers_next_turn_until_resume(tmp_path):
+    responses = []
+
+    def turn(request):
+        if not responses:
+            apply_project_control(
+                peer, task_id=request.task_id, action=ProjectControlAction.PAUSE
+            )
+        call_id = "replay" if responses else "publish"
+        responses.append(_open_pr(tmp_path, manager, telemetry, request, call_id))
+        return ProjectTurnResult(summary="published")
+
+    with _project_publication(tmp_path) as publication:
+        store, manager, peer, run, provider, telemetry = publication
+        worker = ProjectWorker(
+            task_manager=manager,
+            autonomy_store=store,
+            turn=turn,
+            verify=lambda: (_evidence(_TestEvidenceStatus.FAILED),),
+        )
+        first = worker.run_cycle(run.run_id)
+        assert responses[0]["status"] == "success"
+        assert first.project_run.committed_cycle_count == 1
+        assert peer.get_task(run.task_id).state == TaskLifecycleState.PAUSED
+        assert worker.run_cycle(run.run_id).decision == ProjectCycleDecision.NEEDS_INPUT
+        assert len(responses) == 1
+        apply_project_control(
+            peer, task_id=run.task_id, action=ProjectControlAction.RESUME
+        )
+        worker.run_cycle(run.run_id)
+        assert responses[1]["outputs"]["data"]["reconciled"] is True
+    report = _assert_publication(tmp_path, provider, telemetry, calls=2)
+    assert report.project_run.committed_cycle_count == 2
+
+
+def test_project_write_failure_and_readback_count_one_physical_call(tmp_path):
+    def turn(request):
+        provider.return_uncertain = True
+        failed = _open_pr(tmp_path, manager, telemetry, request)
+        assert failed["error"]["details"]["project_effect_uncertain"] is True
+        provider.readback = github._open_pr_result()
+        recovered = _open_pr(tmp_path, manager, telemetry, request, "readback")
+        assert recovered["outputs"]["data"]["reconciled"] is True
+        return ProjectTurnResult(summary="recovered")
+
+    with _project_publication(tmp_path) as publication:
+        store, manager, _, run, provider, telemetry = publication
+        ProjectWorker(
+            task_manager=manager,
+            autonomy_store=store,
+            turn=turn,
+            verify=lambda: (_evidence(_TestEvidenceStatus.FAILED),),
+        ).run_cycle(run.run_id)
+    _assert_publication(tmp_path, provider, telemetry, calls=2, terminal="failed")
 
 
 def test_pause_racing_with_cycle_claim_stops_before_turn(tmp_path, monkeypatch) -> None:
@@ -1658,8 +1995,10 @@ def test_repository_check_duration_uses_persisted_observation_start(
     )
 
 
+@pytest.mark.parametrize("during_poll", [False, True])
 def test_cancelled_project_does_not_recheck_or_repeat_repository_effect(
     tmp_path,
+    during_poll,
 ) -> None:
     store, manager, run = _project(
         tmp_path,
@@ -1693,18 +2032,38 @@ def test_cancelled_project_does_not_recheck_or_repeat_repository_effect(
         )
         return ProjectTurnResult(summary="opened")
 
+    polls = []
+
+    def cancel():
+        with closing(
+            TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+        ) as other:
+            other.transition_task(
+                task_id="task-1", to_state=TaskLifecycleState.CANCELLED
+            )
+
+    def fetch(request):
+        polls.append(request)
+        assert during_poll and len(polls) == 1
+        cancel()
+        return {
+            "head_sha": request["head_sha"],
+            "overall_result": "pending",
+            "expected_checks": ["lint"],
+            "missing_expected_checks": ["lint"],
+            "failure_facts": [],
+        }
+
     worker = ProjectWorker(
         task_manager=manager,
         autonomy_store=store,
         turn=open_pull_request,
         verify=lambda: (_evidence(_TestEvidenceStatus.PASSED),),
-        fetch_checks=lambda _args: pytest.fail("cancelled project rechecked CI"),
+        fetch_checks=fetch,
     )
     opened = worker.run_cycle(run.run_id, triggering_cron_job_id="wake:0")
-    manager.transition_task(
-        task_id="task-1",
-        to_state=TaskLifecycleState.CANCELLED,
-    )
+    if not during_poll:
+        cancel()
     cancelled = worker.run_cycle(
         run.run_id,
         triggering_cron_job_id=opened.project_run.next_wake_job_id,
@@ -1722,13 +2081,17 @@ def test_cancelled_project_does_not_recheck_or_repeat_repository_effect(
         triggering_cron_job_id=opened.project_run.next_wake_job_id,
     )
 
+    assert len(polls) == int(during_poll)
     assert cancelled.run.status == AutonomyRunStatus.CANCELLED
+    assert cancelled.decision == ProjectCycleDecision.STOP
     assert cancelled.check_events[-1]["overall_result"] == "cancelled"
     assert cancelled.project_run.next_wake_job_id is None
     assert replay.reconciled_only is True
     assert replay.check_events == ()
     checkpoint = load_latest_project_checkpoint(restarted, task_id="task-1")
     assert checkpoint is not None
+    assert checkpoint.payload["decision_reason"] == "repository_checks_cancelled"
+    assert checkpoint.expected_checkpoint_id == opened.project_run.last_checkpoint_id
     assert checkpoint.project_run.effect_refs == (
         "effect:git.push:cancel",
         "effect:github.open_pr:cancel",
@@ -2661,7 +3024,9 @@ def test_project_worker_reconciles_duplicate_cron_delivery_without_turn(
     def turn(_request: ProjectTurnRequest) -> ProjectTurnResult:
         nonlocal turn_count
         turn_count += 1
-        return ProjectTurnResult(summary="not verified")
+        return ProjectTurnResult(
+            summary="not verified", evidence_refs=(f"artifact:{turn_count}",)
+        )
 
     worker = ProjectWorker(
         task_manager=manager,
@@ -2677,6 +3042,17 @@ def test_project_worker_reconciles_duplicate_cron_delivery_without_turn(
     assert replay.reconciled_only is True
     assert replay.decision == ProjectCycleDecision.CONTINUE
     assert turn_count == 1
+
+    second = worker.run_cycle(
+        run.run_id, triggering_cron_job_id=first.project_run.next_wake_job_id
+    )
+    assert second.decision == ProjectCycleDecision.CONTINUE
+    stale = worker.run_cycle(run.run_id, triggering_cron_job_id="cron-1")
+    assert stale.reconciled_only and stale.project_run == second.project_run
+    assert turn_count == 2
+    foreground = worker.run_cycle(run.run_id)
+    assert not foreground.reconciled_only
+    assert turn_count == 3
 
 
 def test_project_worker_service_has_no_api_or_cli_import() -> None:

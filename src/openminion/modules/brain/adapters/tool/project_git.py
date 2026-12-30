@@ -19,10 +19,10 @@ from openminion.modules.task.project.effects import (
 )
 from openminion.modules.task.project.models import (
     ProjectCheckpoint,
+    ProjectPolicyState,
     ProjectPermissionCheckResult,
 )
 from openminion.modules.task.project.policy import (
-    consume_project_permission_grant,
     evaluate_project_permission,
     load_project_policy_state,
     project_tool_denied,
@@ -49,14 +49,14 @@ from .results import tool_result_envelope
 @dataclass(frozen=True)
 class GitRemoteProjectEffect:
     task_id: str
-    project_run_id: str
+    checkpoint: ProjectCheckpoint
     action: GitRemoteProjectAction
     effect: ProjectEffectRecord
 
     def facts(self) -> dict[str, Any]:
         return {
             "project_task_id": self.task_id,
-            "project_run_id": self.project_run_id,
+            "project_run_id": self.checkpoint.project_run.project_run_id,
             "project_permission_grant_id": self.effect.approval_ref,
             "project_effect_id": self.effect.effect_id,
             "project_effect_status": self.effect.status.value,
@@ -136,7 +136,7 @@ def _project_action(
 
 def _require_git_project_access(
     task_manager: Any, task_id: str, tool_name: str, ctx: Any
-) -> ProjectCheckpoint:
+) -> tuple[ProjectCheckpoint, ProjectPolicyState | None]:
     checkpoint = load_latest_project_checkpoint(task_manager, task_id=task_id)
     if checkpoint is None:
         raise ToolRuntimeError(
@@ -161,7 +161,7 @@ def _require_git_project_access(
             "Tool is denied by project policy.",
             {"reason_code": "denied"},
         )
-    return checkpoint
+    return checkpoint, policy
 
 
 def _require_project_repository(
@@ -222,7 +222,9 @@ def begin_git_remote_project_effect(
     args: Mapping[str, Any],
     ctx: Any,
 ) -> GitRemoteProjectEffect:
-    checkpoint = _require_git_project_access(task_manager, task_id, tool_name, ctx)
+    checkpoint, policy = _require_git_project_access(
+        task_manager, task_id, tool_name, ctx
+    )
     action = _project_action(tool_name, args, ctx)
     action_key = action.scope
     effect_id = f"effect:{action.tool_name}:{action_key}"
@@ -248,10 +250,10 @@ def begin_git_remote_project_effect(
         action = _check_saved_publication(existing, action, receipt)
         if existing.status != ProjectEffectStatus.FAILED:
             if existing.status == ProjectEffectStatus.STARTED:
-                existing = _reconcile_git_effect(task_manager, existing, action)
-            return GitRemoteProjectEffect(
-                task_id, checkpoint.project_run.project_run_id, action, existing
-            )
+                existing = _reconcile_git_effect(
+                    task_manager, checkpoint, existing, action
+                )
+            return GitRemoteProjectEffect(task_id, checkpoint, action, existing)
 
     permission = evaluate_project_permission(
         task_manager,
@@ -277,15 +279,16 @@ def begin_git_remote_project_effect(
         precondition_refs=action.precondition_refs,
         approval_ref=permission.grant_id,
     )
-    save_project_effect_record(task_manager, effect)
-    consume_project_permission_grant(
+    save_project_effect_record(
         task_manager,
-        task_id=task_id,
-        grant_id=str(permission.grant_id or ""),
+        effect,
+        checkpoint=checkpoint,
+        permission=permission,
+        preflight=policy,
     )
     started = GitRemoteProjectEffect(
         task_id=task_id,
-        project_run_id=checkpoint.project_run.project_run_id,
+        checkpoint=checkpoint,
         action=action,
         effect=effect,
     )
@@ -458,7 +461,13 @@ def _complete_git_project_effect(
             ),
         }
     )
-    save_project_effect_record(task_manager, terminal, receipt=receipt)
+    save_project_effect_record(
+        task_manager,
+        terminal,
+        checkpoint=started.checkpoint,
+        started=started.effect,
+        receipt=receipt,
+    )
     return _git_completion(replace(started, effect=terminal), result, ctx)
 
 
@@ -492,7 +501,9 @@ def _fail_git_project_effect(
     effect = started.effect
     if not uncertain:
         effect = effect.model_copy(update={"status": ProjectEffectStatus.FAILED})
-        save_project_effect_record(task_manager, effect)
+        save_project_effect_record(
+            task_manager, effect, checkpoint=started.checkpoint, started=started.effect
+        )
     facts = {
         **replace(started, effect=effect).facts(),
         "project_effect_uncertain": uncertain,
@@ -509,7 +520,10 @@ def _fail_git_project_effect(
 
 
 def _reconcile_git_effect(
-    task_manager: Any, existing: ProjectEffectRecord, action: GitRemoteProjectAction
+    task_manager: Any,
+    checkpoint: ProjectCheckpoint,
+    existing: ProjectEffectRecord,
+    action: GitRemoteProjectAction,
 ) -> ProjectEffectRecord:
     observed_oid = resolve_git_remote_ref_oid(
         action.repository,
@@ -552,7 +566,9 @@ def _reconcile_git_effect(
             ),
         }
     )
-    return save_project_effect_record(task_manager, existing, receipt=receipt)
+    return save_project_effect_record(
+        task_manager, existing, checkpoint=checkpoint, receipt=receipt
+    )
 
 
 def _git_receipt(

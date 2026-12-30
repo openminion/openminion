@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import multiprocessing as mp
+import os
+from contextlib import closing
 from dataclasses import dataclass, field
 from collections.abc import Callable
 from hashlib import sha256
@@ -9,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from openminion.modules.brain.adapters.tool import ToolAdapter
+from openminion.modules.brain.adapters.tool import ToolAdapter, project_github
 from openminion.modules.brain.adapters.tool.project_github import (
     github_open_pr_action_scope,
 )
@@ -26,12 +29,20 @@ from openminion.modules.task.project.effects import (
     ProjectEffectStatus,
     load_project_effect_record,
     load_project_effect_receipt,
+    save_project_effect_record,
 )
 from openminion.modules.task.project.policy import (
+    save_project_policy_state,
     issue_project_permission_grant,
     load_project_policy_state,
 )
 from openminion.modules.task.autonomy import now_ms
+from openminion.modules.task.project.checkpoints import commit_project_run_checkpoint
+from openminion.modules.task.runtime.lifecycle_models import (
+    StaleProjectCycleClaim,
+    TaskLifecycleState,
+    project_cycle_scope,
+)
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool.registry import ToolRegistry
 from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
@@ -120,6 +131,7 @@ class _ProjectGithubProvider:
                 },
             }
         result = _open_pr_result()
+        result["data"]["head_sha"] = self.head_sha
         if args.get("draft"):
             result["data"].update(draft=True, title=args["title"], body=args["body"])
         return result
@@ -189,13 +201,13 @@ def _project_manager(tmp_path: Any) -> TaskManager:
     return manager
 
 
-def _scope() -> str:
+def _scope(head_sha=_HEAD_SHA) -> str:
     return github_open_pr_action_scope(
         owner=str(_ARGS["owner"]),
         repo=str(_ARGS["repo"]),
         head=str(_ARGS["head"]),
         base=str(_ARGS["base"]),
-        head_sha=_HEAD_SHA,
+        head_sha=head_sha,
     )
 
 
@@ -323,6 +335,302 @@ def test_draft_handoff_requires_exact_grant_and_receipt(tmp_path, uncertain):
         assert provider.mutation_calls == 1
     finally:
         manager.close()
+
+
+def _publish(tmp_path, manager, key="open-pr-1"):
+    return _adapter(tmp_path, manager).execute(
+        command=_command(idempotency_key=key), session_id="session-1", trace_id=key
+    )
+
+
+@pytest.mark.parametrize(
+    "other_key,spare", [("open-pr-1", False), ("open-pr-1", True), ("second", True)]
+)
+def test_interleaved_project_reservations(tmp_path, other_key, spare):
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    with (
+        closing(_project_manager(tmp_path)) as manager,
+        closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as peer,
+    ):
+        _issue_grant(manager)
+        if spare:
+            other_sha = "def5678" if other_key == "second" else _HEAD_SHA
+            _issue_grant(manager, grant_id="second-grant", scope=_scope(other_sha))
+        before = load_project_policy_state(manager, task_id="task-1")
+        winner = []
+
+        def compete(*, args, ctx):
+            provider.resolve_open_pr_head_sha = resolve
+            if other_key == "second":
+                provider.head_sha = other_sha
+            winner.append(_publish(tmp_path, peer, other_key))
+            provider.head_sha = _HEAD_SHA
+            return _HEAD_SHA
+
+        resolve = provider.resolve_open_pr_head_sha
+        provider.resolve_open_pr_head_sha = compete
+        result = _publish(tmp_path, manager)
+        assert winner[0]["status"] == "success"
+        if other_key == "second":
+            assert result["status"] == "success"
+        else:
+            assert result["error"]["code"] == "POLICY_DENIED"
+        with pytest.raises(ValueError, match="policy changed"):
+            save_project_policy_state(peer, before)
+        expected = len({other_key, "open-pr-1"})
+        policy = load_project_policy_state(peer, task_id="task-1")
+        assert sum(g.uses for g in policy.grants) == provider.mutation_calls == expected
+        checkpoint = load_latest_project_checkpoint(peer, task_id="task-1")
+        assert len(checkpoint.project_run.effect_refs) == expected
+        assert len(checkpoint.payload["project_effect_receipts"]) == expected
+
+
+def test_session_rebound_during_project_publication(tmp_path):
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    with closing(_project_manager(tmp_path)) as manager:
+        _issue_grant(manager)
+        claim = manager.lifecycle_repository.acquire_project_cycle_claim(
+            task_id="task-1", owner_id="worker", expected_checkpoint_id="checkpoint-1"
+        )
+
+        def rebind(**kwargs):
+            manager.mutate_task_metadata(
+                task_id="task-1",
+                mutate=lambda data: {**data, "parent_session_id": "other"},
+            )
+            return _HEAD_SHA
+
+        provider.resolve_open_pr_head_sha = rebind
+        with project_cycle_scope(claim):
+            assert _publish(tmp_path, manager)["error"]["code"] == "POLICY_DENIED"
+        assert provider.mutation_calls == 0
+        assert load_project_policy_state(manager, task_id="task-1").grants[0].uses == 0
+
+
+@pytest.mark.parametrize("change", ["revoke", "replace", "expire"])
+def test_permission_change_during_preflight(tmp_path, change):
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    with closing(_project_manager(tmp_path)) as manager:
+        _issue_grant(manager)
+        initial = manager.get_latest_checkpoint("task-1")
+
+        def change_grant(**kwargs):
+            policy = load_project_policy_state(manager, task_id="task-1")
+            if change == "revoke":
+                save_project_policy_state(
+                    manager, policy.model_copy(update={"grants": ()})
+                )
+            elif change == "replace":
+                _issue_grant(manager, grant_id="replacement")
+            else:
+                _issue_grant(manager, issued_at_ms=1, expires_at_ms=2)
+            return _HEAD_SHA
+
+        provider.resolve_open_pr_head_sha = change_grant
+        result = _publish(tmp_path, manager)
+        assert result["error"]["code"] == "POLICY_DENIED"
+        assert manager.get_latest_checkpoint("task-1") == initial
+        assert provider.mutation_calls == 0
+        assert not any(
+            g.uses for g in load_project_policy_state(manager, task_id="task-1").grants
+        )
+
+
+@pytest.mark.parametrize("table", ["task_checkpoints", "scheduled_tasks"])
+def test_failed_reservation_rolls_back_both_writes(tmp_path, table):
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    with closing(_project_manager(tmp_path)) as manager:
+        _issue_grant(manager)
+        initial = manager.get_latest_checkpoint("task-1")
+        manager.lifecycle_repository._conn.execute(
+            f"CREATE TEMP TRIGGER fail_write AFTER UPDATE ON {table} "
+            "BEGIN SELECT RAISE(ABORT, 'write failed'); END"
+        )
+        assert _publish(tmp_path, manager)["status"] == "error"
+        assert provider.mutation_calls == 0
+    with closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as reader:
+        assert reader.get_latest_checkpoint("task-1") == initial
+        assert load_project_policy_state(reader, task_id="task-1").grants[0].uses == 0
+
+
+@pytest.mark.parametrize("interrupt", ["cancel", "advance"])
+def test_in_flight_publication_retains_only_bound_result(tmp_path, interrupt):
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    with (
+        closing(_project_manager(tmp_path)) as manager,
+        closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as peer,
+    ):
+        _issue_grant(manager)
+
+        def interrupt_send():
+            if interrupt == "cancel":
+                peer.transition_task(
+                    task_id="task-1", to_state=TaskLifecycleState.CANCELLED
+                )
+                return
+            checkpoint = load_latest_project_checkpoint(peer, task_id="task-1")
+            claim = peer.lifecycle_repository.acquire_project_cycle_claim(
+                task_id="task-1",
+                owner_id="successor",
+                expected_checkpoint_id=checkpoint.checkpoint_id,
+            )
+            commit_project_run_checkpoint(
+                peer,
+                checkpoint.project_run,
+                claim=claim,
+                checkpoint_id="next",
+                payload={},
+            )
+            peer.lifecycle_repository.release_project_cycle_claim(claim)
+
+        provider.on_open_pr = interrupt_send
+        result = _publish(tmp_path, manager)
+        checkpoint = load_latest_project_checkpoint(peer, task_id="task-1")
+        if interrupt == "cancel":
+            assert result["status"] == "success"
+            assert peer.get_task("task-1").state == TaskLifecycleState.CANCELLED
+            _issue_grant(manager, grant_id="spare")
+            assert (
+                _publish(tmp_path, manager, "second")["error"]["code"]
+                == "POLICY_DENIED"
+            )
+        else:
+            assert result["error"]["code"] == "POLICY_DENIED"
+            assert checkpoint.checkpoint_id == "next"
+            assert not checkpoint.payload.get("project_effect_receipts")
+            provider.readback = _open_pr_result()
+            assert _publish(tmp_path, manager)["outputs"]["data"]["reconciled"] is True
+        final = load_latest_project_checkpoint(peer, task_id="task-1")
+        assert (
+            len(final.payload["project_effect_receipts"])
+            == provider.mutation_calls
+            == 1
+        )
+        assert (
+            sum(
+                g.uses for g in load_project_policy_state(peer, task_id="task-1").grants
+            )
+            == 1
+        )
+
+
+def test_late_refusal_cannot_overwrite_reissued_approval(tmp_path):
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    with closing(_project_manager(tmp_path)) as manager:
+        attempts = []
+
+        def refuse(*args, **kwargs):
+            if "started" in kwargs:
+                attempts.append(kwargs["started"].model_copy())
+            return save_project_effect_record(*args, **kwargs)
+
+        with (
+            patch.object(
+                provider,
+                "open_pr",
+                side_effect=ToolRuntimeError(
+                    "UPSTREAM_ERROR",
+                    "refused",
+                    {"reason_code": "github_api_error", "status_code": 422},
+                ),
+            ),
+            patch.object(
+                project_github, "save_project_effect_record", side_effect=refuse
+            ),
+        ):
+            for grant in ("first", "second"):
+                _issue_grant(manager, grant_id=grant)
+                assert _publish(tmp_path, manager)["status"] == "error"
+
+        checkpoint = load_latest_project_checkpoint(manager, task_id="task-1")
+        old = attempts[0]
+        failed = old.model_copy(update={"status": ProjectEffectStatus.FAILED})
+        _issue_grant(manager, grant_id="first", expires_at_ms=now_ms() + 120000)
+
+        def delayed():
+            with pytest.raises(StaleProjectCycleClaim):
+                save_project_effect_record(
+                    manager, failed, checkpoint=checkpoint, started=old
+                )
+
+        provider.on_open_pr = delayed
+        assert _publish(tmp_path, manager)["status"] == "success"
+        assert provider.mutation_calls == 1
+
+
+def _stop_publication(tmp_path, phase):
+    manager = _project_manager(tmp_path)
+    _issue_grant(manager)
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+
+    def stop(**kwargs):
+        os._exit(73)
+
+    def sent():
+        (tmp_path / "sent").write_text("one")
+        stop()
+
+    provider.on_open_pr = sent
+    if phase == "before-commit":
+        manager.lifecycle_repository._conn.set_trace_callback(
+            lambda sql: (
+                stop()
+                if sql.startswith("UPDATE scheduled_tasks SET metadata")
+                else None
+            )
+        )
+    elif phase == "before-send":
+        project_github.run_tool_spec = stop
+    _publish(tmp_path, manager)
+
+
+@pytest.mark.parametrize("phase", ["before-commit", "before-send", "after-send"])
+def test_publication_process_loss(tmp_path, phase):
+    writer = mp.get_context("spawn").Process(
+        target=_stop_publication, args=(tmp_path, phase)
+    )
+    writer.start()
+    writer.join(30)
+    if writer.is_alive():
+        writer.terminate()
+        writer.join(10)
+    assert writer.exitcode == 73
+    assert (tmp_path / "sent").exists() == (phase == "after-send")
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    with closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as reader:
+        admitted = phase != "before-commit"
+        policy = load_project_policy_state(reader, task_id="task-1")
+        assert policy.grants[0].uses == admitted
+        checkpoint = load_latest_project_checkpoint(reader, task_id="task-1")
+        assert len(checkpoint.project_run.effect_refs) == admitted
+        if admitted:
+            assert (
+                checkpoint.payload["project_effects"][
+                    "effect:github.open_pr:open-pr-1"
+                ]["status"]
+                == "started"
+            )
+            _issue_grant(reader, grant_id="spare")
+            assert _publish(tmp_path, reader)["status"] == "error"
+            assert provider.mutation_calls == 0
+            if phase == "after-send":
+                provider.readback = _open_pr_result()
+                assert _publish(tmp_path, reader)["status"] == "success"
+                assert provider.mutation_calls == 0
+            assert (
+                load_project_policy_state(reader, task_id="task-1").grants[-1].uses == 0
+            )
+        else:
+            assert _publish(tmp_path, reader)["status"] == "success"
+            assert provider.mutation_calls == 1
 
 
 def test_project_open_pr_consumes_grant_and_persists_receipt(

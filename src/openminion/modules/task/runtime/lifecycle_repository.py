@@ -288,8 +288,8 @@ class TaskLifecycleRepository(
             failed_at = now
             persisted_reason = str(failure_reason or "").strip() or "failed"
 
-        with self._lock:
-            self._conn.execute(
+        with self._lock, self._conn:
+            transition = self._conn.execute(
                 """
                 UPDATE scheduled_tasks
                 SET state = ?,
@@ -298,7 +298,7 @@ class TaskLifecycleRepository(
                     completed_at = ?,
                     failed_at = ?,
                     failure_reason = ?
-                WHERE task_id = ?
+                WHERE task_id = ? AND state = ?
                 """,
                 (
                     normalized_to_state.value,
@@ -308,8 +308,11 @@ class TaskLifecycleRepository(
                     failed_at,
                     persisted_reason,
                     record.task_id,
+                    record.state.value,
                 ),
             )
+            if not transition.rowcount:
+                raise ValueError("task state changed during transition")
             if normalized_to_state in _TERMINAL_TASK_STATES and record.metadata.get(
                 "project_run_id"
             ):
@@ -324,7 +327,6 @@ class TaskLifecycleRepository(
                     """,
                     (now, now, record.task_id),
                 )
-            self._conn.commit()
         return _require_task_record(self.get(record.task_id), task_id=record.task_id)
 
     def record_scheduled_outcome(

@@ -73,6 +73,18 @@ def test_async_handler_runs_once_inside_a_running_loop(monkeypatch) -> None:
     assert result["status"] == "success"
 
 
+def test_cancel_before_entry_emits_no_handler_events(monkeypatch):
+    events = _events(monkeypatch)
+    cancel = threading.Event()
+    cancel.set()
+    with (
+        sync_module.turn_cancellation_scope(cancel),
+        pytest.raises(asyncio.CancelledError),
+    ):
+        _run(lambda *_: pytest.fail("cancelled handler ran"))
+    assert events == []
+
+
 def test_turn_cancellation_interrupts_the_await_and_runs_cleanup(monkeypatch) -> None:
     events = _events(monkeypatch)
     cleanup: list[str] = []

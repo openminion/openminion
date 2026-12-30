@@ -7,15 +7,33 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from openminion.cli.commands import autonomy_project
 from openminion.modules.runtime.contracts import TurnError, TurnResponse
+from openminion.modules.task import (
+    AutonomyRunStore,
+    ProjectCycleDecision,
+    TaskLifecycleState,
+    TaskManager,
+    load_latest_project_checkpoint,
+    load_project_policy_state,
+    save_project_run_checkpoint,
+)
 from openminion.modules.task.scheduling import CronError
+from openminion.modules.task.runtime.lifecycle import StaleProjectCycleClaim
 from openminion.services.runtime.cron.delivery import CronDeliveryBridge
 from openminion.services.runtime.cron.executor import CronTurnExecutor
+from openminion.services.runtime.project_worker import ProjectWorkerResult
 from openminion.modules.tool import build_default_tool_registry
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool.exposure import ToolExposureProfile
 from openminion.modules.tool import enforce_watch_target_binding
 from openminion.tools.ops.service import OpsService, local_ops_service
+from tests.runtime.test_cron_project_cycle import _CronStore
+from tests.task.test_project_run import (
+    _admit_project_effect,
+    _autonomy_run,
+    _create_project_task,
+)
 
 
 class _FakeHandle:
@@ -208,6 +226,161 @@ def _task_manager(kind: str = "memory_consolidation") -> object:
     return SimpleNamespace(
         get_task_by_job=lambda _job_id: SimpleNamespace(metadata={"kind": kind})
     )
+
+
+@pytest.fixture
+def project_wake(tmp_path):
+    run = _autonomy_run()
+    manager, project = _create_project_task(tmp_path, run)
+    other = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    cron = _CronStore()
+    store = AutonomyRunStore(root=tmp_path)
+    store.create(run)
+    project = project.model_copy(update={"next_wake_job_id": "wake-1"})
+    save_project_run_checkpoint(manager, project, checkpoint_id="checkpoint-1")
+    yield manager, other, run, project, cron, store
+    manager.close()
+    other.close()
+
+
+def _record_wake(manager, run, project, cron):
+    executor = CronTurnExecutor(
+        runtime=None, cron_store=cron, request_builder=_request_builder, timeout_s=10
+    )
+    return executor._record_project_wake(
+        ProjectWorkerResult(run, project, ProjectCycleDecision.CONTINUE, ()),
+        payload={"run_id": run.run_id, "task_id": run.task_id},
+        task_manager=manager,
+    )
+
+
+@pytest.mark.parametrize("operation", ["cron", "foreground", "rollback", "cancel"])
+def test_project_wake_preserves_concurrent_metadata(
+    project_wake, monkeypatch, operation
+):
+    manager, other, run, project, cron, store = project_wake
+
+    def replace_link(*_args):
+        other.mutate_task_metadata(
+            task_id=run.task_id,
+            mutate=lambda metadata: {**metadata, "linked_cron_job_id": "replacement"},
+        )
+
+    def schedule():
+        autonomy_project.schedule_project_wake(
+            cron_store=cron, store=store, manager=manager, run=run
+        )
+
+    if operation == "cancel":
+        schedule()
+        monkeypatch.setattr(
+            autonomy_project, "configured_cron_store", lambda *_a, **_kw: cron
+        )
+        monkeypatch.setattr(cron, "close", replace_link)
+
+    if operation == "rollback":
+
+        def fail_save(_run):
+            _admit_project_effect(other)
+            replace_link()
+            raise OSError("projection failed")
+
+        monkeypatch.setattr(store, "save", fail_save)
+        with pytest.raises(OSError, match="projection failed"):
+            schedule()
+    else:
+        repo = manager.lifecycle_repository
+        original_get = repo.get
+
+        def read_then_debit(task_id):
+            task = original_get(task_id)
+            monkeypatch.setattr(repo, "get", original_get)
+            _admit_project_effect(other)
+            return task
+
+        monkeypatch.setattr(repo, "get", read_then_debit)
+        if operation == "cancel":
+            autonomy_project.cancel_project_task_wake(None, run, manager)
+            assert other.get_task(run.task_id).state == TaskLifecycleState.CANCELLED
+        elif operation == "cron":
+            assert _record_wake(manager, run, project, cron) == "wake-1"
+        else:
+            schedule()
+
+    assert load_project_policy_state(other, task_id=run.task_id).grants[0].uses == 1
+    current = load_latest_project_checkpoint(other, task_id=run.task_id)
+    assert current.project_run.effect_refs == ("effect:github.open_pr:1",)
+    linked = other.get_task(run.task_id).metadata["linked_cron_job_id"]
+    if operation in {"cancel", "rollback"}:
+        assert linked == "replacement"
+        assert not cron.jobs
+    else:
+        assert linked == "wake-1"
+        assert list(cron.jobs) == ["wake-1"]
+
+
+def test_project_wake_rollback_restores_only_prior_link(project_wake, monkeypatch):
+    manager, other, run, _project, cron, store = project_wake
+    manager.mutate_task_metadata(
+        task_id=run.task_id,
+        mutate=lambda metadata: {**metadata, "linked_cron_job_id": "old"},
+    )
+
+    def fail_save(_run):
+        _admit_project_effect(other)
+        raise OSError("projection failed")
+
+    monkeypatch.setattr(store, "save", fail_save)
+    with pytest.raises(OSError, match="projection failed"):
+        autonomy_project.schedule_project_wake(
+            cron_store=cron, store=store, manager=manager, run=run
+        )
+    assert not cron.jobs
+    assert other.get_task(run.task_id).metadata["linked_cron_job_id"] == "old"
+    assert load_project_policy_state(other, task_id=run.task_id).grants[0].uses == 1
+
+
+@pytest.mark.parametrize("route", ["foreground", "cron"])
+@pytest.mark.parametrize("stop", ["cancel", "advance", "claim"])
+@pytest.mark.parametrize("during_add", [False, True])
+def test_project_wake_stops_on_ownership_loss(
+    project_wake, monkeypatch, route, stop, during_add
+):
+    manager, other, run, project, cron, store = project_wake
+    add = cron.add_cron_job
+
+    def lose_ownership():
+        if stop == "cancel":
+            other.transition_task(
+                task_id=run.task_id, to_state=TaskLifecycleState.CANCELLED
+            )
+        elif stop == "claim":
+            other.lifecycle_repository.acquire_project_cycle_claim(
+                task_id=run.task_id,
+                owner_id="successor",
+                expected_checkpoint_id=run.checkpoint_id,
+            )
+        else:
+            save_project_run_checkpoint(other, project, checkpoint_id="successor")
+
+    def add_job(**kwargs):
+        assert during_add
+        lose_ownership()
+        return add(**kwargs)
+
+    monkeypatch.setattr(cron, "add_cron_job", add_job)
+    if not during_add:
+        lose_ownership()
+    if route == "cron":
+        assert _record_wake(manager, run, project, cron) is None
+    else:
+        with pytest.raises(StaleProjectCycleClaim):
+            autonomy_project.schedule_project_wake(
+                cron_store=cron, store=store, manager=manager, run=run
+            )
+        assert store.require(run.run_id) == run
+    assert not cron.jobs
+    assert "linked_cron_job_id" not in other.get_task(run.task_id).metadata
 
 
 def test_cron_turn_executor_success_injects_metadata() -> None:

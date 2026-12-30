@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import shlex
 import sys
 from contextlib import closing, nullcontext, redirect_stdout
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from threading import get_ident
 from unittest.mock import patch
 from types import SimpleNamespace
 
 import pytest
 
+from tests._csc_fixtures import _csc_install_default_agent
+from tests.brain.tools.test_readonly_gate import dispatch_project_pr
+from tests.tools.github import test_project_open_pr as opening
+from openminion.base.config import OpenMinionConfig
+from openminion.modules.task.runtime.lifecycle_models import current_project_cycle_claim
 from tests.tools.security.test_audit_report import audit_context as audit_context
 from tests.tools.security.test_repair_preflight import (
     repair_admission as repair_admission,
@@ -170,6 +178,134 @@ def test_autonomy_parser_rejects_unconfigured_project_domains() -> None:
                     domain,
                 ]
             )
+
+
+def test_foreground_project_claim_reaches_gateway_dispatch(tmp_path):
+    config = OpenMinionConfig()
+    _csc_install_default_agent(config, name="agent-1")
+    provider = opening._ProjectGithubProvider()
+    observed = []
+
+    async def run_once(*, session_id, inbound_metadata):
+        task_id = inbound_metadata["linked_task_id"]
+        with closing(
+            TaskManager.for_lifecycle_db(
+                db_path=tmp_path / "data" / DEFAULT_INTEGRATED_SQLITE_SUBPATH
+            )
+        ) as manager:
+            issue_project_permission_grant(
+                manager,
+                task_id=task_id,
+                grant_id="approval",
+                tool_name="github.open_pr",
+                scope=opening._scope(),
+                expires_at_ms=opening.now_ms() + 60_000,
+                max_uses=1,
+            )
+            result = dispatch_project_pr(
+                opening._adapter(tmp_path, manager),
+                task_id=task_id,
+                session_id=session_id,
+                agent_id="agent-1",
+            )
+            observed.append(
+                (get_ident(), current_project_cycle_claim(), result, inbound_metadata)
+            )
+        return SimpleNamespace(body="published", metadata={})
+
+    runtime = SimpleNamespace(
+        config=config,
+        sessions=SimpleNamespace(get_session=lambda _: None),
+        resolve_gateway=lambda agent, overrides: SimpleNamespace(run_once=run_once),
+        close=lambda: None,
+    )
+
+    async def start():
+        return _run_cli(
+            [
+                *_root_args(tmp_path),
+                "autonomy",
+                "start",
+                "--goal",
+                "publish",
+                "--agent",
+                "agent-1",
+                "--workspace",
+                str(tmp_path),
+                "--max-iterations",
+                "1",
+                "--verify-command",
+                "true",
+                "--json",
+            ]
+        )
+
+    opening.register_provider(provider)
+    try:
+        with patch(
+            "openminion.api.turns.APIRuntime.from_config_path", return_value=runtime
+        ):
+            _, output = asyncio.run(start())
+    finally:
+        opening.provider_registry().reset()
+    run = json.loads(output)["run"]
+    assert len(observed) == 1, run
+    thread, claim, result, metadata = observed[0]
+    assert thread != get_ident()
+    assert claim.task_id == run["task_id"]
+    assert claim.owner_id not in str(metadata)
+    assert result.status == "success", result
+    assert provider.mutation_calls == 1
+    assert current_project_cycle_claim() is None
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_foreground_lost_claim_does_not_fail_successor(tmp_path, monkeypatch, failure):
+    db = tmp_path / "data" / DEFAULT_INTEGRATED_SQLITE_SUBPATH
+    successors = []
+
+    def take_over(*args, **kwargs):
+        claim = current_project_cycle_claim()
+        with closing(TaskManager.for_lifecycle_db(db_path=db)) as other:
+            successors.append(
+                other.lifecycle_repository.acquire_project_cycle_claim(
+                    task_id=claim.task_id,
+                    owner_id="successor",
+                    expected_checkpoint_id=claim.expected_checkpoint_id,
+                    now=datetime.fromisoformat(claim.expires_at),
+                )
+            )
+        if failure:
+            raise RuntimeError("turn failed after takeover")
+        return ProjectTurnResult(summary="superseded")
+
+    monkeypatch.setattr("openminion.cli.commands.autonomy.run_project_turn", take_over)
+    _, output = _run_cli(
+        [
+            *_root_args(tmp_path),
+            "autonomy",
+            "start",
+            "--goal",
+            "work",
+            "--workspace",
+            str(tmp_path),
+            "--verify-command",
+            "true",
+            "--json",
+        ]
+    )
+    run = json.loads(output)["run"]
+    assert run["status"] == "running" and not run["proof_packet_ref"]
+    (successor,) = successors
+    with closing(TaskManager.for_lifecycle_db(db_path=db)) as reader:
+        assert (
+            reader.lifecycle_repository.get_project_cycle_claim(run["task_id"])
+            == successor
+        )
+        assert (
+            reader.get_latest_checkpoint(run["task_id"])[0]
+            == successor.expected_checkpoint_id
+        )
 
 
 def test_direct_start_persists_goal_and_success_criteria(tmp_path: Path) -> None:

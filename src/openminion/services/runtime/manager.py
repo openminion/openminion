@@ -5,7 +5,7 @@ import logging
 from queue import Empty, Queue
 from threading import Condition, Event, RLock, Thread
 from time import monotonic
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 from uuid import uuid4
 
 from openminion.modules.brain.diagnostics.status import (
@@ -13,6 +13,11 @@ from openminion.modules.brain.diagnostics.status import (
     phase_status_payload,
 )
 from openminion.modules.runtime import audit as runtime_audit
+from openminion.modules.task.project import (
+    ProjectCycleClaim,
+    current_project_cycle_claim,
+    project_cycle_scope,
+)
 from openminion.base.runtime.constants import (
     RUNTIME_TURN_STATUS_CANCELLED,
     RUNTIME_TURN_STATUS_COMPLETED,
@@ -90,7 +95,10 @@ class _ConcurrencyLimiter:
 class _QueuedTurn:
     request: TurnRequest
     handle: "TurnHandle"
-    enqueued_at_mono: float
+    enqueued_at_mono: float = field(default_factory=monotonic)
+    project_claim: ProjectCycleClaim | None = field(
+        default_factory=current_project_cycle_claim, repr=False
+    )
 
 
 @dataclass
@@ -104,6 +112,15 @@ class _AgentInstance:
     queue: Queue[_QueuedTurn | None] = field(default_factory=Queue)
     stop_event: Event = field(default_factory=Event)
     thread: Thread | None = None
+
+    def drain_queue(self) -> Iterator[_QueuedTurn]:
+        while True:
+            try:
+                queued = self.queue.get_nowait()
+            except Empty:
+                return
+            if queued is not None:
+                yield queued
 
     def status(self) -> AgentStatus:
         return AgentStatus(
@@ -388,9 +405,7 @@ class AgentRuntimeManager:
             session_id=request.session_id,
             request_meta=request.meta,
         )
-        queued = _QueuedTurn(
-            request=request, handle=handle, enqueued_at_mono=monotonic()
-        )
+        queued = _QueuedTurn(request, handle)
         with self._lock:
             if request.trace_id in self._traces:
                 raise ValueError(f"duplicate active trace_id: {request.trace_id}")
@@ -553,16 +568,7 @@ class AgentRuntimeManager:
             if not force and (instance.active_turns > 0 or instance.queue.qsize() > 0):
                 return
             self._instances.pop(agent_id, None)
-        drained: list[_QueuedTurn] = []
-        while True:
-            try:
-                item = instance.queue.get_nowait()
-            except Empty:
-                break
-            if item is None:
-                continue
-            drained.append(item)
-        for queued in drained:
+        for queued in list(instance.drain_queue()):
             queued.handle.cancel_event.set()
             cancelled = TurnResponse(
                 final_text="",
@@ -620,8 +626,7 @@ class AgentRuntimeManager:
             if queued is None:
                 break
 
-            request = queued.request
-            handle = queued.handle
+            request, handle = queued.request, queued.handle
             queue_wait_ms = max(0, int((monotonic() - queued.enqueued_at_mono) * 1000))
             self._emit(
                 "runtime.turn.started",
@@ -677,9 +682,10 @@ class AgentRuntimeManager:
                 instance.active_turns += 1
                 instance.active_trace_id = request.trace_id
             try:
-                response = self._executor(
-                    request, handle._push_chunk, handle.cancel_event
-                )
+                with project_cycle_scope(queued.project_claim):
+                    response = self._executor(
+                        request, handle._push_chunk, handle.cancel_event
+                    )
             except Exception as exc:
                 response = TurnResponse(
                     final_text="",
@@ -718,13 +724,7 @@ class AgentRuntimeManager:
         self._cancel_shutdown_queue(instance)
 
     def _cancel_shutdown_queue(self, instance: _AgentInstance) -> None:
-        while True:
-            try:
-                leftover = instance.queue.get_nowait()
-            except Empty:
-                break
-            if leftover is None:
-                continue
+        for leftover in instance.drain_queue():
             cancelled_response = TurnResponse(
                 final_text="",
                 errors=[

@@ -22,7 +22,6 @@ from openminion.modules.task.project.github import (
     github_workflow_action_scope,
 )
 from openminion.modules.task.project.policy import (
-    consume_project_permission_grant,
     evaluate_project_permission,
 )
 from openminion.modules.tool import RuntimeContext, ToolSpec
@@ -42,6 +41,8 @@ from openminion.tools.github.workflows import (
 )
 
 from .project_github import (
+    _github_failure_details,
+    _github_result_error,
     _is_uncertain_github_error,
     _raise_github_policy_denial,
     _require_project_checkpoint,
@@ -134,10 +135,12 @@ def execute_github_workflow_project_effect(
         )
         return _finalize_workflow_result(task_manager, started, result=result, ctx=ctx)
     except ToolRuntimeError as exc:
-        exc.details.update(
-            _record_workflow_failure(task_manager, started, error=exc, ctx=ctx)
-        )
-        raise
+        facts = _record_workflow_failure(task_manager, started, error=exc, ctx=ctx)
+        raise ToolRuntimeError(
+            exc.code,
+            "GitHub workflow dispatch failed.",
+            {**_github_failure_details(exc), **facts},
+        ) from None
 
 
 def _begin_workflow_effect(
@@ -148,7 +151,7 @@ def _begin_workflow_effect(
     args: Mapping[str, Any],
     ctx: Any,
 ) -> GithubWorkflowProjectEffect:
-    checkpoint = _require_project_checkpoint(task_manager, task_id)
+    checkpoint, policy = _require_project_checkpoint(task_manager, task_id, ctx)
     validate_workflow_dispatch(args, ctx)
     scope = github_workflow_action_scope(args)
     effect_id = github_effect_id(TOOL_GITHUB_DISPATCH_WORKFLOW, scope)
@@ -199,9 +202,12 @@ def _begin_workflow_effect(
             precondition_refs=preconditions,
             approval_ref=permission.grant_id,
         )
-        save_project_effect_record(task_manager, effect)
-        consume_project_permission_grant(
-            task_manager, task_id=task_id, grant_id=str(permission.grant_id or "")
+        save_project_effect_record(
+            task_manager,
+            effect,
+            checkpoint=checkpoint,
+            permission=permission,
+            preflight=policy,
         )
     started = _workflow_state(checkpoint, effect, args, scope, reconciled=reconciled)
     emit_tool_invoke_operation_for_context(
@@ -276,7 +282,9 @@ def _resume_workflow_effect(
                 "non_reversible_reason": "OpenMinion does not cancel a dispatched workflow automatically.",
             }
         )
-        save_project_effect_record(task_manager, existing, receipt=receipt)
+        save_project_effect_record(
+            task_manager, existing, checkpoint=checkpoint, receipt=receipt
+        )
     else:
         resolve_github_provider()
         receipt = completed_github_receipt(checkpoint, existing)
@@ -324,7 +332,13 @@ def _finalize_workflow_result(
                     "non_reversible_reason": "OpenMinion does not cancel a dispatched workflow automatically.",
                 }
             )
-        save_project_effect_record(task_manager, effect, receipt=receipt)
+        save_project_effect_record(
+            task_manager,
+            effect,
+            checkpoint=started.checkpoint,
+            started=started.effect,
+            receipt=receipt,
+        )
         completed = GithubWorkflowProjectEffect(
             **{**started.__dict__, "effect": effect}
         )
@@ -339,45 +353,25 @@ def _finalize_workflow_result(
         )
         result["outputs"] = _with_project_facts(outputs, facts)
         return result
-    failure = ToolRuntimeError(
-        "UPSTREAM_ERROR",
-        str(result.get("summary") or "GitHub workflow dispatch failed"),
-    )
-    facts = _record_workflow_failure(task_manager, started, error=failure, ctx=ctx)
-    raw_error = result.get("error")
-    if isinstance(raw_error, dict):
-        raw_error["code"] = "UPSTREAM_ERROR"
-        raw_error["details"] = {**dict(raw_error.get("details") or {}), **facts}
-    return result
+    raise _github_result_error(result, "GitHub workflow dispatch failed.")
 
 
 def _record_workflow_failure(
     task_manager: Any,
     started: GithubWorkflowProjectEffect,
     *,
-    error: BaseException,
+    error: ToolRuntimeError,
     ctx: Any,
 ) -> dict[str, Any]:
-    status_code = (
-        error.details.get("status_code")
-        if isinstance(error, ToolRuntimeError)
-        else None
-    )
-    uncertain = _is_uncertain_github_error(error) or (
-        isinstance(error, ToolRuntimeError)
-        and (
-            error.code == "INVALID_RESPONSE"
-            or (
-                error.details.get("reason_code") == "github_api_error"
-                and isinstance(status_code, int)
-                and 500 <= status_code < 600
-            )
-        )
+    uncertain = error.details.get("workflow_dispatched") is True or (
+        _is_uncertain_github_error(error)
     )
     effect = started.effect
     if not uncertain:
         effect = effect.model_copy(update={"status": ProjectEffectStatus.FAILED})
-        save_project_effect_record(task_manager, effect)
+        save_project_effect_record(
+            task_manager, effect, checkpoint=started.checkpoint, started=started.effect
+        )
     current = GithubWorkflowProjectEffect(**{**started.__dict__, "effect": effect})
     facts = {**current.facts(), "project_effect_uncertain": uncertain}
     emit_tool_invoke_operation_for_context(
@@ -427,12 +421,12 @@ def _workflow_receipt(
         else {}
     )
     provider_id = source.get("provider_id")
-    if match == "exact" and (
-        not valid_workflow_run_ids(run) or provider_id != DEFAULT_GITHUB_PROVIDER_ID
+    if provider_id != DEFAULT_GITHUB_PROVIDER_ID or (
+        match == "exact" and not valid_workflow_run_ids(run)
     ):
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
-            "GitHub workflow exact match omitted run or provider identity.",
+            "GitHub workflow result has invalid run or provider identity.",
             {"reason_code": "github_workflow_result_incomplete"},
         )
     _validate_workflow_request(data, run, args)

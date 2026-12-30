@@ -3,9 +3,17 @@ from __future__ import annotations
 import json
 import shlex
 import sys
+from contextlib import closing
 from pathlib import Path
+from threading import get_ident
 from types import SimpleNamespace
 
+from tests.brain.tools.test_readonly_gate import dispatch_project_pr
+from tests.tools.github import test_project_open_pr as opening
+from openminion.modules.brain.adapters.tool import ToolAdapter
+from openminion.modules.task.runtime.lifecycle_models import current_project_cycle_claim
+from openminion.services.runtime import AgentRuntimeManager, TurnResponse
+from openminion.services.runtime.ingress.requests import build_manager_turn_request
 from openminion.modules.storage.runtime.sqlite import resolve_database_path
 from openminion.cli.commands.project_launch import parse_focus_project_launch
 from openminion.cli.commands.autonomy_project import (
@@ -19,6 +27,7 @@ from openminion.modules.task import (
     AutonomyRunStore,
     TaskLifecycleRepository,
     TaskManager,
+    TaskLifecycleState,
     build_autonomy_run,
     build_project_run_projection,
     load_latest_project_checkpoint,
@@ -136,6 +145,7 @@ def _seed_project(
     monkeypatch,
     *,
     verifier_passes: bool,
+    verification_commands: tuple[str, ...] = (),
     expected_checks: tuple[str, ...] = (),
 ):
     home = tmp_path / "home"
@@ -159,7 +169,7 @@ def _seed_project(
         max_iterations=3,
         agent_id="agent-main",
         verification_domain="coding",
-        verification_commands=(command,),
+        verification_commands=verification_commands or (command,),
     ).model_copy(
         update={
             "task_id": "task-1",
@@ -296,6 +306,110 @@ def _seed_project(
     return executor, cron_store, runtime_manager, job, runtime
 
 
+def test_cron_project_claim_reaches_queued_dispatch(tmp_path, monkeypatch):
+    _, cron, _, job, runtime = _seed_project(
+        tmp_path, monkeypatch, verifier_passes=True
+    )
+    db = resolve_database_path(
+        DEFAULT_INTEGRATED_SQLITE_SUBPATH, env=runtime.config.runtime.env
+    )
+    with closing(TaskManager.for_lifecycle_db(db_path=db)) as tasks:
+        opening._issue_grant(tasks)
+    provider = opening._ProjectGithubProvider()
+    github_plugin.register(runtime.tools)
+    observed = []
+
+    def execute(request, _emit, _cancel):
+        with closing(TaskManager.for_lifecycle_db(db_path=db)) as manager:
+            adapter = ToolAdapter(
+                workspace_root=tmp_path,
+                runtime_registry=runtime.tools,
+                policy={"tools": {"allow_exact": ["github.open_pr"]}},
+                task_manager=manager,
+                agent_id=request.agent_id,
+            )
+            result = dispatch_project_pr(
+                adapter,
+                task_id=request.meta["inbound_metadata"]["linked_task_id"],
+                session_id=request.session_id,
+                agent_id=request.agent_id,
+            )
+            observed.append(
+                (get_ident(), current_project_cycle_claim(), result, request)
+            )
+        return TurnResponse(final_text="published")
+
+    runtime.runtime_manager = AgentRuntimeManager(turn_executor=execute)
+    executor = CronTurnExecutor(
+        runtime=runtime,
+        cron_store=cron,
+        request_builder=lambda payload, agent, memory, watch: (
+            build_manager_turn_request(
+                payload,
+                default_agent_id=agent,
+                trusted_memory_consolidation_context=memory,
+                trusted_watch_context=watch,
+            )
+        ),
+        timeout_s=5,
+    )
+    provider_registry().register(provider)
+    try:
+        outcome = executor.execute(job, {"run_id": "cron-queued"})
+    finally:
+        runtime.runtime_manager.shutdown()
+        provider_registry().reset()
+    assert len(observed) == 1, outcome
+    thread, claim, result, request = observed[0]
+    assert thread != get_ident()
+    assert claim.task_id == "task-1" and claim.owner_id == "cron:cron-queued"
+    assert claim.owner_id not in str(request)
+    assert result.status == "success", result
+    assert provider.mutation_calls == 1
+    assert current_project_cycle_claim() is None
+    assert outcome["metadata"]["decision"] == "stop"
+
+
+def test_cancel_between_verifiers_stops_cycle_and_wake(tmp_path, monkeypatch):
+    from openminion.modules.task.project import verification
+
+    executor, cron, _, job, runtime = _seed_project(
+        tmp_path,
+        monkeypatch,
+        verifier_passes=True,
+        verification_commands=("true", "false"),
+    )
+    db = resolve_database_path(
+        DEFAULT_INTEGRATED_SQLITE_SUBPATH, env=runtime.config.runtime.env
+    )
+    commands = []
+    verify = verification._run_project_verification
+
+    def cancel_after_first(command, **kwargs):
+        commands.append(command)
+        result = verify(command, **kwargs)
+        if len(commands) == 1:
+            with closing(TaskManager.for_lifecycle_db(db_path=db)) as other:
+                other.transition_task(
+                    task_id="task-1", to_state=TaskLifecycleState.CANCELLED
+                )
+        return result
+
+    monkeypatch.setattr(verification, "_run_project_verification", cancel_after_first)
+    result = executor.execute(job, {"run_id": "cron-cancel"})
+    assert commands == ["true"]
+    assert result["metadata"]["decision"] == "stop"
+    assert result["metadata"]["next_wake_job_id"] is None
+    assert not cron.jobs
+    with closing(TaskManager.for_lifecycle_db(db_path=db)) as reader:
+        assert reader.get_task("task-1").state == TaskLifecycleState.CANCELLED
+        assert reader.get_latest_checkpoint("task-1")[0] == "initial"
+    assert (
+        AutonomyRunStore().require(job["payload"]["run_id"]).status
+        == AutonomyRunStatus.CANCELLED
+    )
+
+
 def test_project_cycle_schedules_one_deterministic_wake_and_reconciles_retry(
     tmp_path,
     monkeypatch,
@@ -350,6 +464,28 @@ def test_project_cycle_schedules_one_deterministic_wake_and_reconciles_retry(
         "file.move": "bypass",
         "file.write": "bypass",
     }
+
+
+def test_duplicate_wake_cannot_restart_paused_project(tmp_path, monkeypatch):
+    executor, cron, runtime_manager, job, runtime = _seed_project(
+        tmp_path, monkeypatch, verifier_passes=False
+    )
+    first = executor.execute(job, {"run_id": "first"})
+    wake = first["metadata"]["next_wake_job_id"]
+    cron.delete_cron_job(wake)
+    db = resolve_database_path(
+        DEFAULT_INTEGRATED_SQLITE_SUBPATH, env=runtime.config.runtime.env
+    )
+    with closing(TaskManager.for_lifecycle_db(db_path=db)) as tasks:
+        tasks.transition_task(task_id="task-1", to_state=TaskLifecycleState.PAUSED)
+        paused = executor.execute(job, {"run_id": "duplicate"})
+        assert paused["metadata"]["next_wake_job_id"] is None
+        assert not cron.jobs
+        tasks.transition_task(task_id="task-1", to_state=TaskLifecycleState.ACTIVE)
+    resumed = executor.execute(job, {"run_id": "resumed"})
+    assert resumed["metadata"]["next_wake_job_id"] == wake
+    assert list(cron.jobs) == [wake]
+    assert len(runtime_manager.submitted) == 1
 
 
 def test_focus_created_wake_advances_then_cancelled_stale_wake_is_inert(

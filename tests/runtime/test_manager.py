@@ -1,8 +1,18 @@
 from __future__ import annotations
 
-from threading import Event
+from contextlib import closing
+from threading import Event, get_ident
 from time import monotonic, sleep
 
+import pytest
+
+from tests.brain.tools.test_readonly_gate import dispatch_project_pr
+from tests.tools.github import test_project_open_pr as opening
+from openminion.modules.task import TaskManager
+from openminion.modules.task.runtime.lifecycle_models import (
+    current_project_cycle_claim,
+    project_cycle_scope,
+)
 from openminion.services.runtime import (
     AgentRuntimeManager,
     TurnError,
@@ -44,6 +54,65 @@ def test_manager_preserves_trusted_task_context() -> None:
         assert seen[0].trusted_task_context == {"memory_consolidation_job": "true"}
     finally:
         manager.shutdown()
+
+
+def test_timed_out_turn_keeps_only_its_own_project_claim(tmp_path, monkeypatch) -> None:
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    tasks = opening._project_manager(tmp_path)
+    opening._issue_grant(tasks)
+    claim = tasks.lifecycle_repository.acquire_project_cycle_claim(
+        task_id="task-1",
+        owner_id="private-owner",
+        expected_checkpoint_id="checkpoint-1",
+    )
+    release = Event()
+    seen = []
+    provider = opening._ProjectGithubProvider()
+    opening.register_provider(provider)
+
+    def execute(request, _emit, _cancel):
+        assert release.wait(timeout=5)
+        seen.append((get_ident(), current_project_cycle_claim()))
+        if request.trace_id == "first":
+            result = dispatch_project_pr(
+                opening._adapter(tmp_path, tasks),
+                task_id="task-1",
+                session_id=request.session_id,
+                agent_id=request.agent_id,
+            )
+            return TurnResponse(final_text=result.error.code)
+        return TurnResponse(final_text="ok")
+
+    manager = AgentRuntimeManager(turn_executor=execute)
+    try:
+        with project_cycle_scope(claim):
+            handle = manager.submit_turn(
+                TurnRequest("first", "agent-1", "session-1", "work")
+            )
+            with pytest.raises(TimeoutError):
+                handle.result(timeout_s=0)
+        tasks.lifecycle_repository.release_project_cycle_claim(claim)
+        ordinary = manager.submit_turn(
+            TurnRequest("next", "agent-1", "session-1", "chat")
+        )
+        release.set()
+        assert handle.result(timeout_s=5).final_text == "POLICY_DENIED"
+        assert ordinary.result(timeout_s=5).final_text == "ok"
+        assert seen[0][0] == seen[1][0] != get_ident()
+        assert seen[0][1] is claim and seen[1][1] is None
+        assert handle.request_meta == {}
+    finally:
+        release.set()
+        manager.shutdown()
+        tasks.close()
+        opening.provider_registry().reset()
+    assert provider.mutation_calls == 0
+    with closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as reader:
+        policy = opening.load_project_policy_state(reader, task_id="task-1")
+        assert [grant.uses for grant in policy.grants] == [0]
+        checkpoint = opening.load_latest_project_checkpoint(reader, task_id="task-1")
+        assert checkpoint.checkpoint_id == "checkpoint-1"
+        assert not checkpoint.project_run.effect_refs
 
 
 def test_per_agent_fifo_serialization() -> None:

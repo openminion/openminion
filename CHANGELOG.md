@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Prevent overlapping project cycles from publishing the same Git or GitHub
+  action. A pending action and its permission use now commit together.
+  Check the remote outcome of interrupted work before retrying.
+
 - Explain unresolved coding plan steps and retained verification evidence at
   budget closeout, keeping the plan resumable without claiming completion or
   executing more tools. Credit @nooon41 for the report. Refs #1373.

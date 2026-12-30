@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 from openminion.modules.tool.base import ToolExecutionContext, ToolExecutionResult
 from openminion.modules.tool.contracts import ProviderToolCall
 from openminion.modules.tool.constants import OPENMINION_CONFIG_PATH_ENV
+from openminion.modules.runtime.sync import raise_if_cancelled
 from openminion.modules.tool.diagnostics.events import (
     emit_tool_execution_event,
     emit_tool_execution_started,
@@ -591,9 +592,7 @@ def execute_single_call(
 
         effective_runtime_binding_id = resolution.runtime_binding_id
         if not effective_runtime_binding_id and isinstance(tool, ToolSpec):
-            effective_runtime_binding_id = str(
-                getattr(tool, "runtime_binding_id", "") or ""
-            ).strip()
+            effective_runtime_binding_id = str(tool.runtime_binding_id or "").strip()
 
         arguments = adapt_arguments_for_runtime_call(
             model_tool_id=resolution.model_tool_id,
@@ -617,6 +616,7 @@ def execute_single_call(
             boundary_adapter.step(tool)
 
         with track_tool_cancellation(context, raw_tool_name, call.id):
+            raise_if_cancelled()
             if isinstance(tool, ToolSpec):
                 executed = execute_tool_spec_call_registry_toolspec_runtime(
                     tool=tool,

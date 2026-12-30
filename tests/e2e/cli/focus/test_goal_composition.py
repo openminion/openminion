@@ -355,18 +355,21 @@ def test_terminal_project_schedule_compensates_after_metadata_failure(
         "openminion.cli.commands.autonomy_project.configured_cron_store",
         lambda *_args, **_kwargs: cron_store,
     )
-    original_update = TaskManager.update_task_metadata
-    calls = 0
+    original_mutate = TaskManager.mutate_task_metadata
+    failed = False
 
-    def fail_once(self, *, task_id, metadata):  # noqa: ANN001
-        nonlocal calls
-        if "linked_cron_job_id" in metadata:
-            calls += 1
-        if calls == 1 and "linked_cron_job_id" in metadata:
-            raise RuntimeError("task metadata unavailable")
-        return original_update(self, task_id=task_id, metadata=metadata)
+    def fail_link(self, *, task_id, mutate):  # noqa: ANN001
+        def reject_wake(metadata):
+            nonlocal failed
+            updated = mutate(metadata)
+            if not failed and "linked_cron_job_id" in updated:
+                failed = True
+                raise RuntimeError("task metadata unavailable")
+            return updated
 
-    monkeypatch.setattr(TaskManager, "update_task_metadata", fail_once)
+        return original_mutate(self, task_id=task_id, mutate=reject_wake)
+
+    monkeypatch.setattr(TaskManager, "mutate_task_metadata", fail_link)
 
     async def approve(*_args) -> bool:
         return True

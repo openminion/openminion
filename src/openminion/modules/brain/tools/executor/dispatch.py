@@ -1,5 +1,7 @@
 from typing import TYPE_CHECKING, Any
 
+from openminion.modules.task.project import current_project_cycle_claim
+
 from ...diagnostics.events import CanonicalEventLogger
 from ...constants import BRAIN_COMMAND_KIND_TOOL, STATE_KEY_MODULE_STATE
 from ...execution.public_taxonomy import public_surface_payload_for_state
@@ -82,6 +84,11 @@ def _inject_runtime_tool_metadata(
         meta = {}
         payload["meta"] = meta
     meta["orchestration"] = dict(lineage)
+    if state.resume_task_id_hint or current_project_cycle_claim() is not None:
+        meta["orchestration"].update(
+            project_cycle_required=True,
+            agent_id=state.agent_id,
+        )
     meta["base_permission_mode"] = state.permission_mode
     meta["permission_overrides"] = dict(state.permission_overrides)
     module_state = getattr(state, STATE_KEY_MODULE_STATE, None)

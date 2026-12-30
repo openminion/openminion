@@ -4,6 +4,9 @@ import shlex
 import hashlib
 import shutil
 import subprocess
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -433,20 +436,41 @@ def validate_project_verifier(
             raise ValueError(f"verification executable is unavailable: {argv[0]}")
 
 
+_before_verifier: ContextVar[Callable[[], ProjectCheckpoint] | None] = ContextVar(
+    "before_project_verifier", default=None
+)
+
+
+@contextmanager
+def project_verification_scope(
+    check: Callable[[], ProjectCheckpoint],
+) -> Iterator[None]:
+    token = _before_verifier.set(check)
+    try:
+        yield
+    finally:
+        _before_verifier.reset(token)
+
+
 def run_project_verification_commands(
     commands: tuple[str, ...],
     *,
     workspace: Path,
     timeout_seconds: int = DEFAULT_PROJECT_VERIFICATION_TIMEOUT_SECONDS,
 ) -> tuple[TestEvidence, ...]:
-    return tuple(
-        _run_project_verification(
-            command,
-            workspace=workspace,
-            timeout_seconds=timeout_seconds,
+    results = []
+    check = _before_verifier.get()
+    for command in commands:
+        if check is not None:
+            check()
+        results.append(
+            _run_project_verification(
+                command,
+                workspace=workspace,
+                timeout_seconds=timeout_seconds,
+            )
         )
-        for command in commands
-    )
+    return tuple(results)
 
 
 def _run_project_verification(
