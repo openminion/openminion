@@ -68,6 +68,10 @@ This file tracks package-facing release notes for `openminion`.
 - Reject malformed blockchain preparation references before selecting a
   transaction for approval. Empty requests still select the latest preparation
   in the current session.
+- Recognize an exact repeated tool name and arguments object before policy
+  review when the registered schema validates the inner request. Preserve
+  published aliases and reject malformed wrappers instead of dropping their
+  fields and applying defaults.
 
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.

@@ -559,7 +559,14 @@ def test_provider_free_focus_permission_journey(
                 FocusScenario(
                     scenario_id="oppc-full-exact",
                     prompt="tool blockchain.send_transaction "
-                    + json.dumps({"preparation_digest": preparation_digest_value}),
+                    + json.dumps(
+                        {
+                            "name": "blockchain.send_transaction",
+                            "arguments": {
+                                "preparation_digest": preparation_digest_value
+                            },
+                        }
+                    ),
                     expected_markers=("Confirmation denied. The action was not run.",),
                     requires_approval=True,
                     approval_reply="no",

@@ -52,6 +52,30 @@ def resolve_tool_spec_payload(
     return RunnerToolCatalog(runner).get_tool_schema(tool_name)
 
 
+def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) -> None:
+    args = command.args
+    if (
+        args.keys() != {"name", "arguments"}
+        or args["name"] != command.tool_name
+        or not isinstance(args["arguments"], dict)
+    ):
+        return
+    model = RunnerToolCatalog(runner).get_tool_args_model(command.tool_name)
+    validate = getattr(model, "model_validate", None)
+    if not callable(validate):
+        return
+    # Native arguments take precedence over a repeated provider envelope.
+    try:
+        validate(args)
+    except (TypeError, ValidationError):
+        try:
+            command.args = validate(args["arguments"]).model_dump(
+                by_alias=True, exclude_unset=True
+            )
+        except (TypeError, ValidationError):
+            return
+
+
 def sanitize_tool_command_args(
     runner: "BrainRunner",
     *,
@@ -68,10 +92,12 @@ def sanitize_tool_command_args(
     model_validate = getattr(args_model, "model_validate", None)
     if callable(model_validate):
         try:
-            existing_args = model_validate(existing_args).model_dump()
+            existing_args = model_validate(existing_args).model_dump(by_alias=True)
             command.args = dict(existing_args)
         except ValidationError:
-            pass
+            # Never turn a rejected call envelope into a call with defaults.
+            if "arguments" in existing_args or "tool_calls" in existing_args:
+                return dict(existing_args), []
     known_keys = _parameter_keys_from_spec_payload(
         resolve_tool_spec_payload(runner, tool_name=tool_name)
     )
@@ -90,6 +116,7 @@ __all__ = [
     "_JSON_SCHEMA_TOP_LEVEL_KEYS",
     "_parameter_keys_from_spec_payload",
     "_spec_like_payload",
+    "normalize_tool_call_envelope",
     "resolve_tool_spec_payload",
     "sanitize_tool_command_args",
 ]

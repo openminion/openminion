@@ -1,15 +1,55 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
-from openminion.modules.brain.schemas import ToolCommand
+import pytest
+from pydantic import ValidationError
+
+from openminion.modules.brain.runner.delegates import _approve_delegate
+from openminion.modules.brain.schemas import PolicyDecision, ToolCommand, WorkingState
 from openminion.modules.brain.tools.executor.arguments import sanitize_tool_command_args
 from openminion.modules.tool import ToolRegistry
+from openminion.tools.blockchain.plugin import register as register_blockchain_tools
 from openminion.tools.exec.plugin import register as register_exec_tools
+from openminion.tools.gws.plugin import register as register_gws_tools
+from openminion.tools.task.plugin import register as register_task_tools
 
 
-def test_sanitizer_canonicalizes_registered_model_aliases_before_filtering() -> None:
+@pytest.fixture
+def runner():
     registry = ToolRegistry()
     register_exec_tools(registry)
-    runner = SimpleNamespace(tool_api=SimpleNamespace(registry=registry))
+    register_blockchain_tools(registry)
+    register_gws_tools(registry)
+    register_task_tools(registry)
+    schemas = [
+        {"name": name, "parameters": spec.args_model.model_json_schema()}
+        for name, spec in registry.list().items()
+    ]
+    return SimpleNamespace(
+        tool_api=SimpleNamespace(registry=registry, list_tools=lambda: schemas)
+    )
+
+
+def _approve(runner, command, expected):
+    state = WorkingState(
+        session_id="s",
+        agent_id="a",
+        budgets_remaining=dict(
+            ticks=1, tool_calls=1, a2a_calls=0, tokens=1000, time_ms=1000
+        ),
+    )
+
+    def evaluate(*, command, **kwargs):
+        assert command.args == expected
+        return PolicyDecision(outcome="ALLOW", explanation="fixture")
+
+    runner.policy_api = SimpleNamespace(evaluate=evaluate)
+    return _approve_delegate(runner, state=state, command=command, logger=Mock())
+
+
+def test_sanitizer_canonicalizes_registered_model_aliases_before_filtering(
+    runner,
+) -> None:
     command = ToolCommand(
         title="compile",
         tool_name="exec.run",
@@ -21,3 +61,97 @@ def test_sanitizer_canonicalizes_registered_model_aliases_before_filtering() -> 
     assert sanitized["command"] == "python -m py_compile example.py"
     assert "command_line" not in sanitized
     assert removed == []
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("exec.list", {"name": "other", "arguments": {"include_exited": True}}),
+        (
+            "task.show",
+            {"name": "task.show", "arguments": {"task_id": "a", "runs_limit": []}},
+        ),
+        ("blockchain.send_transaction", {"tool_calls": [{"name": "other"}]}),
+        (
+            "blockchain.send_transaction",
+            {
+                "name": "blockchain.send_transaction",
+                "arguments": {"preparation_digest": "bad"},
+            },
+        ),
+        (
+            "blockchain.send_transaction",
+            {
+                "name": "blockchain.send_transaction",
+                "arguments": {},
+                "preparation_digest": "sha256:" + "a" * 64,
+            },
+        ),
+    ],
+)
+def test_invalid_registered_args_cannot_be_filtered_into_valid_defaults(
+    runner, name, args
+):
+    command = ToolCommand(title="invalid", tool_name=name, args=args)
+    command = _approve(runner, command, args)
+    sanitized, removed = sanitize_tool_command_args(runner, command=command)
+
+    assert sanitized == command.args == args
+    assert removed == []
+    with pytest.raises(ValidationError):
+        runner.tool_api.registry.get(name).args_model.model_validate(command.args)
+
+
+def test_contract_arguments_are_not_a_call_envelope(runner):
+    args = {
+        "action": "resolved_contract_call",
+        "resolution_digest": "sha256:" + "b" * 64,
+        "function_signature": "quote(uint256)",
+        "arguments": [7],
+    }
+    command = ToolCommand(title="quote", tool_name="blockchain.inspect", args=args)
+    command = _approve(runner, command, args)
+    assert sanitize_tool_command_args(runner, command=command) == (args, [])
+
+
+@pytest.mark.parametrize(
+    ("name", "args"),
+    [
+        ("exec.list", {"include_exited": True}),
+        ("blockchain.inspect", {"action": "chain_summary"}),
+        ("blockchain.send_transaction", {"preparation_digest": "sha256:" + "c" * 64}),
+    ],
+)
+def test_policy_and_dispatch_see_the_same_unwrapped_arguments(runner, name, args):
+    command = ToolCommand(
+        title="wrapped", tool_name=name, args={"name": name, "arguments": args}
+    )
+    approved = _approve(runner, command, args)
+    assert sanitize_tool_command_args(runner, command=approved) == (args, [])
+
+
+def test_wrapped_tool_preserves_published_json_alias(runner):
+    args = {"service": "drive", "method": "list", "json": {"fields": "id"}}
+    command = ToolCommand(
+        title="list", tool_name="gws.call", args={"name": "gws.call", "arguments": args}
+    )
+    approved = _approve(runner, command, args)
+    sanitized, removed = sanitize_tool_command_args(runner, command=approved)
+    assert sanitized["json"] == args["json"]
+    assert removed == []
+
+
+def test_unwrapped_unknown_sibling_still_filtered(runner):
+    command = ToolCommand(
+        title="list", tool_name="exec.list", args={"include_exited": True, "unknown": 1}
+    )
+    assert sanitize_tool_command_args(runner, command=command) == (
+        {"include_exited": True},
+        ["unknown"],
+    )
+
+
+def test_no_unwrapping_without_registered_schema(runner):
+    args = {"name": "custom.lookup", "arguments": {"id": 1}}
+    command = ToolCommand(title="lookup", tool_name="custom.lookup", args=args)
+    assert _approve(runner, command, args).args == args

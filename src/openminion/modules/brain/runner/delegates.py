@@ -83,6 +83,7 @@ from .tick.context import (
     _grant_once_from_confirmation,
 )
 from ..tools.executor import execute_action
+from ..tools.executor.arguments import normalize_tool_call_envelope
 from openminion.modules.tool.contracts.model_ids import (  # noqa: PLC0415
     MODEL_TASK_CANCEL,
     MODEL_TASK_DELEGATE,
@@ -320,6 +321,8 @@ def _approve_delegate(
     command: Command,
     logger: Any,
 ) -> Command:
+    if isinstance(command, ToolCommand):
+        normalize_tool_call_envelope(runner, command)
     decision = _evaluate_policy_decision(
         runner, state=state, command=command, logger=logger
     )
