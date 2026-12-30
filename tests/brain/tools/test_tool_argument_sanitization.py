@@ -73,6 +73,13 @@ def test_sanitizer_canonicalizes_registered_model_aliases_before_filtering(
         ("task.list", {"name": "other", "arguments": {"limit": 7}}),
         ("weather", {"name": "other", "arguments": {"location": "Tokyo"}}),
         ("weather", {"name": "weather", "arguments": {"unknown": "Tokyo"}}),
+        (
+            "gws.call",
+            {
+                "name": "gws.call",
+                "arguments": {"service": "drive", "method": "list", "dry_run": 1},
+            },
+        ),
         ("task.list", {"name": "task.list", "arguments": {"unknown": 7}}),
         ("task.list", {"name": "task.list", "arguments": {"limit": 7, "extra": 1}}),
         ("exec.list", {"name": "other", "arguments": {"include_exited": True}}),
@@ -119,6 +126,18 @@ def test_wrapped_nested_alias_cannot_revert_to_default_after_policy(runner, alia
 
     runner.tool_api.registry = {"search": SimpleNamespace(args_model=Search)}
     args = {"name": "search", "arguments": {"query": {"minTotal": 7}}}
+    command = ToolCommand(title="search", tool_name="search", args=args)
+    assert _approve(runner, command, args).disposition == "policy_denied"
+    assert command.args == args
+
+
+def test_wrapped_unpublished_field_name_cannot_be_filtered_out(runner):
+    class Search(BaseModel):
+        model_config = ConfigDict(populate_by_name=True)
+        min_total: int = Field(default=0, alias="minTotal")
+
+    runner.tool_api.registry = {"search": SimpleNamespace(args_model=Search)}
+    args = {"name": "search", "arguments": {"min_total": 7}}
     command = ToolCommand(title="search", tool_name="search", args=args)
     assert _approve(runner, command, args).disposition == "policy_denied"
     assert command.args == args

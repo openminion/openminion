@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ValidationError
@@ -72,15 +73,17 @@ def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) ->
     ):
         return False
     inner = args["arguments"]
+    if fields and inner.keys() - fields.keys():
+        return False
     try:
         parsed = model.model_validate(inner)
-    except (TypeError, ValidationError):
-        return False
-    # Unwrap only; a renamed or ignored input could become a default at dispatch.
-    if (
-        parsed.model_extra
-        or parsed.model_dump(mode="json", exclude_unset=True) != inner
-    ):
+        # Compare JSON, not Python values: 1 and true must not be interchangeable.
+        validated = parsed.model_dump(mode="json", exclude_unset=True)
+        if parsed.model_extra or json.dumps(validated, sort_keys=True) != json.dumps(
+            inner, sort_keys=True
+        ):
+            return False
+    except (TypeError, ValueError):
         return False
     command.args = inner
     return True
