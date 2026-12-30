@@ -1,13 +1,101 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-28
+Last updated: 2026-12-30
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-## Current package line - 2026-12-28
+## Current package line - 2026-12-30
+
+- Require an explicit `--sqlite <file>` for SQLite `storage verify` and
+  `storage migrate`, including `--plan` and `--verify`. Omitted or empty paths
+  now exit 1 before opening storage instead of selecting a file named
+  `:memory:`. PostgreSQL selection and explicit filenames are unchanged; these
+  commands operate on the supplied file, not the whole home.
+  Credit @bilal-feroz for the report, proposal and regression scenarios.
+  Refs #1322, #1098.
+
+- Explain unresolved coding plan steps and retained verification evidence at
+  budget closeout, keeping the plan resumable without claiming completion or
+  executing more tools. Credit @nooon41 for the report. Refs #1373.
+
+- Explain missing records, collection errors and remaining pages in offline
+  AWS assessments. Coverage reflects only the supplied request. Collection
+  origin and freshness remain unverified.
+
+- Add `--summary` to `export security-report` and `export security-review`
+  for local coverage and decision counts without private prose or identifiers.
+  Full exports remain the default.
+
+- Recheck missing SQLite session compatibility columns under the existing write
+  transaction so competing stores do not add the same column twice. Preserve
+  legacy rows, migration history and read-only access when repair is unnecessary.
+  Credit @aimanmalib for the concurrent-startup report and migration work.
+  Refs #1323, #1223, #1271.
+
+- Reuse verified project Git push and tag receipts without sending the write
+  again. Project reports now distinguish recorded GitHub successes from
+  uncertain writes and hide explicit pull request keys.
+
+- Allow manual exec-matrix verification of a published wheel, recording its
+  artifact and installed imports while retaining the existing test list and
+  normal source checks. Refs #1334.
+
+- Invoke ambiguous tool handlers once with arguments first, preserving their
+  failure instead of retrying with swapped arguments and repeating effects.
+  Named context-first handlers retain their order; ambiguous external
+  context-first handlers must use arguments-first order or name their context
+  parameter `ctx`. Credit to @Tharun2075 for the report, proposal and controls.
+  Refs #1331, #1150.
+
+- Add registered command-route confirmation regression coverage and clarify
+  executable allowlists, caller consent and host-isolation limits. Runtime
+  permissions and target selection are unchanged. Credit @0xNexuz for the
+  original report and policy evidence. Refs #1352, #1086.
+
+- Leave malformed automatic memory extractions pending for authorized
+  recovery instead of recording them as successful empty captures. An
+  explicit empty list still completes without storing a candidate.
+
+- Stop offering memory search, write and forget tools when
+  `runtime.memory_enabled` is false. These tools require the disabled service.
+
+- Preserve every segment of relative file-tool and Git paths, preventing a
+  workspace-named child from being mistaken for its parent. Callers relying on
+  the old stripped workspace prefix must use the unprefixed relative path or
+  an allowed absolute path. Permission and containment rules remain unchanged.
+  Credit to @cipoklean for the report and proposal. Refs #1328, #1196.
+
+- Stop automatic retries of configured EVM submissions and reject mismatched
+  transaction and receipt evidence. Check simulation observations for drift
+  and allow local calldata and revert decoding without an RPC configuration.
+  Add offline blockchain development guidance without adding wallet authority.
+- Keep session commands and blockchain tool discovery usable without Web3.py.
+  Enabled tools report the missing dependency before execution. The inspection
+  tool now names the action for reading the chain ID and block height.
+
+- Include saved project verification references in a security review export
+  with `--project-task-id`. The original finding assessment stays unchanged.
+
+- Replaying a completed project pull request, workflow dispatch or release
+  now checks the saved receipt without re-entering the write handler. An
+  uncertain pull-request creation stays pending until a unique match is found.
+- Reject blank manual evidence and reviewer guidance. Keep the latest execution
+  status in inspection and exclude private artifact paths from debug exports.
+- Support separately approved draft pull requests with revision and content
+  checks on creation and replay.
+
+- Show unfinished prerequisites for project steps in session-scoped task
+  views. Project reports distinguish confirmed Git pushes and tags from
+  uncertain writes. Interrupted cycles retain effects
+  recorded before the interruption, even when the checkpoint ID is unchanged.
+- Connect session timeline entries to recorded decisions, approvals and
+  provider attempts by ID. Hide policy prompt bodies and distinguish reported
+  tool results from confirmed execution.
+
+## 0.1.28 - 2026-12-28
 
 - Recheck pending SQLite session migrations after acquiring the existing write
   transaction, so another store's committed migration is not applied twice.

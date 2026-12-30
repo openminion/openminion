@@ -565,6 +565,7 @@ def test_task_lifecycle_terminal_state_overrides_project_status() -> None:
     )
 
     assert item.state == ProjectOperatorWorkState.CANCELLED
+    assert item.resume_action == ProjectOperatorResumeAction.NONE
 
 
 def test_domain_verification_closure_passes_only_with_required_structural_evidence() -> (

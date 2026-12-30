@@ -7,8 +7,6 @@ from collections.abc import Callable, Mapping
 from typing import Any, Literal
 from urllib.parse import quote, urlsplit, urlunsplit
 
-from web3 import Web3
-
 from openminion.base.version import OPENMINION_VERSION
 from openminion.tools.blockchain.public_https import (
     DEFAULT_TIMEOUT_SECONDS,
@@ -278,6 +276,8 @@ def _hex_data(value: Any, operation: str, exact_bytes: int | None = None) -> str
 
 
 def _code_hash(code: str) -> str:
+    from web3 import Web3
+
     return f"0x{Web3.keccak(hexstr=code).hex().removeprefix('0x')}"
 
 
@@ -344,6 +344,8 @@ def _sourcify_contract(
     rpc_code: str,
     https_request: _HttpsRequest,
 ) -> tuple[str, list[FunctionAbi], Literal["match", "exact_match"]]:
+    from web3 import Web3
+
     url = _sourcify_url(chain_id, address)
     try:
         response = _request(
@@ -619,6 +621,8 @@ def _observe_contract_lineage(
                     else "EIP-1967 implementation storage is not a canonical address."
                 ),
             )
+        from web3 import Web3
+
         implementation_address = Web3.to_checksum_address(f"0x{storage[-40:]}")
         implementation_code = _hex_data(
             rpc.call("eth_getCode", [implementation_address, block_tag]),
@@ -743,6 +747,8 @@ def _resolve(
     *,
     https_request: _HttpsRequest,
 ) -> dict[str, Any]:
+    from web3 import Web3
+
     rpc_url = _normalized_rpc_url(request.rpc_url)
     target_address = Web3.to_checksum_address(request.contract_address)
     expected_checkpoint = (

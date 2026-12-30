@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -9,6 +10,7 @@ from openminion.modules.tool.registry import ToolRegistry, ToolSpec
 from openminion.services.runtime.routine_context import (
     ToolRegistryPreTurnContext,
 )
+from openminion.tools.exec.plugin import register as register_exec
 from openminion.tools.github.interfaces import TOOL_GITHUB_LIST_PRS
 from openminion.tools.github.plugin import register as register_github_tools
 from openminion.tools.github.providers import (
@@ -194,3 +196,57 @@ def test_routine_provider_check_requires_exact_no_fallback_configuration(
     assert (
         fallback.exact_provider_enabled(family="search", provider_id="brave") is False
     )
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_routine_handler_failure_does_not_repeat_effect(
+    tmp_path, allowed: bool
+) -> None:
+    effect = tmp_path / "effect.txt"
+
+    def handler(arguments, runtime):
+        with effect.open("a", encoding="utf-8") as stream:
+            stream.write("effect\n")
+        raise ValueError("routine handler failed")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="test.effect", args_model=dict, min_scope="READ_ONLY", handler=handler
+        )
+    )
+    ctx = ToolRegistryPreTurnContext(
+        registry=registry, allowed_tools=("test.effect",) if allowed else ()
+    )
+    result = ctx.invoke_tool(name="test.effect", args={})
+
+    assert not result["ok"]
+    if allowed:
+        assert effect.read_text(encoding="utf-8") == "effect\n"
+        assert result["error"]["code"] == "TOOL_EXEC_FAILED"
+        assert result["error"]["message"] == "ValueError: routine handler failed"
+    else:
+        assert result["error"]["code"] == "POLICY_DENIED"
+        assert not effect.exists()
+
+
+def test_routine_exec_allowlist_does_not_supply_confirmation(tmp_path):
+    registry = ToolRegistry()
+    register_exec(registry)
+    handler = Mock(return_value={"status": "ok"})
+    registry.get("exec.run").handler = handler
+    context = ToolRegistryPreTurnContext(
+        registry=registry,
+        routine_id="permission",
+        session_id="permission",
+        allowed_tools=("exec.run",),
+        metadata={"workspace_root": str(tmp_path)},
+    )
+
+    result = context.invoke_tool(
+        name="exec.run", args={"command": "python3.11 -c 'print(1)'"}
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == "CONFIRM_REQUIRED"
+    handler.assert_not_called()

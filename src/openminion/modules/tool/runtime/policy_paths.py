@@ -1,3 +1,5 @@
+"""Resolve tool paths through workspace and permission boundaries."""
+
 from __future__ import annotations
 
 import os
@@ -107,9 +109,6 @@ def resolve_path(ctx: "RuntimeContext", raw_path: str, operation: str) -> str:
     relative_base_dir = resolve_relative_base_dir(ctx)
     candidate = Path(raw_path).expanduser()
     if not candidate.is_absolute():
-        parts = candidate.parts
-        if parts and parts[0] == workspace_root.name:
-            candidate = Path(*parts[1:]) if len(parts) > 1 else Path(".")
         candidate = relative_base_dir / candidate
     resolved = candidate.resolve(strict=False)
 

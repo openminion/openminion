@@ -230,10 +230,6 @@ def _h_fetch(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
 
 
 def _h_push(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
-    reconciled = getattr(ctx, "git_remote_reconciled_result", None)
-    if isinstance(reconciled, dict):
-        return dict(reconciled)
-
     cwd = _remote_workspace(ctx)
     remote = _remote_token(args.get("remote"), field="remote")
     source_ref = _remote_token(args.get("source_ref"), field="source_ref")
@@ -275,7 +271,7 @@ def _h_push(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
         raise _remote_failure(result)
     try:
         remote_oid = resolve_git_remote_ref_oid(cwd, remote=remote, ref=target_ref)
-    except ToolRuntimeError as exc:
+    except (ToolRuntimeError, subprocess.TimeoutExpired) as exc:
         raise _uncertain_remote_error(cwd=cwd, remote=remote) from exc
     if remote_oid != source_oid:
         raise _uncertain_remote_error(cwd=cwd, remote=remote)
@@ -354,9 +350,6 @@ def _h_tag(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
     tag_name = _remote_token(name, field="name")
     tag_ref = f"refs/tags/{tag_name}"
     _validate_full_ref(cwd, tag_ref, field="name")
-    reconciled = getattr(ctx, "git_remote_reconciled_result", None)
-    if isinstance(reconciled, dict):
-        return dict(reconciled)
     remote = _remote_token(args.get("remote"), field="remote")
     require_configured_git_remote(cwd, remote)
     before_oid = resolve_git_remote_ref_oid(cwd, remote=remote, ref=tag_ref)
@@ -399,7 +392,7 @@ def _h_tag(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
             remote=remote,
             ref=f"{tag_ref}^{{}}",
         )
-    except ToolRuntimeError as exc:
+    except (ToolRuntimeError, subprocess.TimeoutExpired) as exc:
         raise _uncertain_remote_error(cwd=cwd, remote=remote) from exc
     if remote_oid != tag_oid or remote_target_oid != target_oid:
         raise _uncertain_remote_error(cwd=cwd, remote=remote)

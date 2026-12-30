@@ -131,6 +131,61 @@ has expired, the export marks it unavailable and keeps the saved decisions.
 Neither export runs checks, approves repairs or publishes data. Treat copies
 as private project data.
 
+### Summarize a saved assessment
+
+For a shorter briefing, add `--summary` to either export.
+
+```bash
+openminion export security-report --report-ref "$REPORT_REF" --summary
+openminion export security-review --review-ref "$REVIEW_REF" --summary
+```
+
+The report shows each requested check, its status, returned and total
+scanner counts, truncation and separate candidate and rejection totals.
+Zero candidates can accompany a blocked check. The review shows decision
+counts. A follow-up separates original coverage, rescan coverage, prior
+outcomes and new decisions. If a linked report has expired, its coverage
+is unavailable and the saved review counts remain visible.
+
+Summaries omit names, paths, references, revisions and free text. Check the
+full private record for scope and limitations before sharing any counts.
+Keep a private list of agreed questions, exclusions, evidence dates and
+retest owners. For example, a complete source check with one candidate and a
+complete image inventory answer two questions. A cloud record missing a page
+is partial. A synthetic fixture leaves the deployed access policy unassessed.
+Record any withdrawal of authorization and stop work until the owner renews it.
+
+### Include project checks
+
+Project references appear only in the full view. Choose either
+`--project-task-id` or `--summary`.
+
+If a project published the initial review in its final cycle, include the
+saved project checks with the task ID from that project.
+
+```bash
+openminion export security-review --review-ref "$REVIEW_REF" --project-task-id "$TASK_ID"
+```
+
+This requires a completed, verified project with the same reviewer, session
+and report. The project must finish clean at the reviewed repository root
+and revision. The commands must match the approved launch and pass in that
+workspace. The export lists approval, checkpoint and check references. It
+omits command text and output. A passing project check does not establish
+reproduction of a finding. If the project evidence is missing or mismatched,
+omit the task ID to read the original review alone.
+
+Manual evidence, review rationale, fix objectives and individual test or
+evidence requests must contain nonblank text. A previously saved report
+with blank manual evidence fails validation when reopened.
+
+To share an accepted candidate separately, request a draft using
+`github.open_pr` with `draft=true`. The project grant binds the repository,
+branches, head commit and normalized title and body. Include the review and
+candidate references in the approved text. An uncertain response requires
+matching readback before the project records success. If delivery is denied
+or unavailable, retain the local review and patch. The reviewer cannot publish.
+
 Follow the [review and repair procedure](../examples/security-reviewer-readonly/README.md)
 for complete evidence loading, one accepted finding per approved project,
 failing-before verification, isolated delegated repair, independent child
@@ -378,8 +433,10 @@ starting. Existing host scan calls retain their original trusted-source meaning.
 - `security.scan_image` accepts one Docker-save image archive. It inspects package
   inventory without starting the assessed image or pulling from a registry.
 - `security.evaluate_aws_snapshot` evaluates supplied offline facts for public
-  administrative ingress and unencrypted EBS volumes. Missing resources,
-  collection errors or remaining pages produce partial coverage.
+  administrative ingress and unencrypted EBS volumes. The `limitations` field
+  lists all applicable reasons for partial coverage, including missing
+  records, collection errors and remaining pages. Even 2/2 observed records
+  can be partial when pages remain.
 - `security.export_sarif` exports canonical scan or source-report evidence as
   SARIF 2.1.0. Candidate/rejected interpretation and incomplete execution remain
   visible. Compatibility is validated against the schema only.
@@ -387,6 +444,19 @@ starting. Existing host scan calls retain their original trusted-source meaning.
   target lineage, scanner, worker image and configuration/rules/database.
   It reports exact IDs as added, present or not observed. Different or missing
   provenance produces `not_comparable`; absence never means resolved.
+
+Compare the requested identities in the file with the owner's approved
+inventory. A completed snapshot covering one requested resource can still
+leave a second approved resource unassessed. Verify the origin and capture
+date separately. The evaluator checks UTC format and does no live collection.
+
+For example, keep four questions fixed across two approved snapshots.
+An owner can account for all running builds and document a failed restore.
+Both questions have evidence, even though recovery failed. One of two cloud
+records gives partial coverage. An application report from another environment
+leaves the last question unassessed. If a later snapshot includes a second
+instance with an unmapped build, running-build coverage becomes partial too.
+Keep the earlier result. Its retest cannot establish the new build's status.
 
 Raw archives are opaque, creating-session artifacts: no text extraction, preview
 or retrieval indexing. A fresh session may rescan identical approved archive

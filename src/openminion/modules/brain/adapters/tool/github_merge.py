@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -11,14 +9,16 @@ from typing import Any
 from openminion.modules.brain.constants import BRAIN_ACTION_STATUS_SUCCESS
 from openminion.modules.task.project.effects import (
     ProjectEffectRecord,
-    ProjectEffectReplayDecision,
     ProjectEffectStatus,
-    evaluate_project_effect_replay,
-    load_project_effect_receipt,
-    load_project_effect_record,
     save_project_effect_record,
 )
 from openminion.modules.task.project.models import ProjectCheckpoint
+from openminion.modules.task.project.github import (
+    github_effect_id,
+    merge_pr_preconditions,
+    merge_pr_result_ref,
+    github_merge_pr_action_scope,
+)
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
     evaluate_project_permission,
@@ -28,6 +28,7 @@ from openminion.modules.tool.diagnostics.events import (
     emit_tool_invoke_operation_for_context,
 )
 from openminion.modules.tool.errors import ToolRuntimeError
+from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
 from openminion.tools.github.interfaces import TOOL_GITHUB_MERGE_PR
 from openminion.tools.github.plugin import fetch_merge_checks, read_merge_pr
 from openminion.tools.github.pull_requests import (
@@ -40,26 +41,12 @@ from .project_github import (
     _raise_github_policy_denial,
     _require_project_checkpoint,
     _with_project_facts,
+    completed_github_receipt,
+    github_receipt_mismatch,
+    github_replay_effect,
+    github_replay_result,
 )
 from .results import run_tool_spec
-
-
-def github_merge_pr_action_scope(
-    *,
-    owner: str,
-    repo: str,
-    number: int,
-    expected_head_sha: str,
-    merge_method: str,
-    expected_checks: list[str],
-) -> str:
-    checks_sha = hashlib.sha256(
-        json.dumps(sorted(expected_checks), separators=(",", ":")).encode()
-    ).hexdigest()
-    return (
-        f"repository={owner}/{repo};pr={number};head_sha={expected_head_sha};"
-        f"merge_method={merge_method};checks_sha256={checks_sha}"
-    )
 
 
 @dataclass(frozen=True)
@@ -110,17 +97,11 @@ def _merge_identity(
         merge_method=merge_method,
         expected_checks=expected_checks,
     )
-    checks_hash = scope.rsplit("=", 1)[-1]
     return (
         scope,
         scope,
-        f"effect:github.merge_pr:{hashlib.sha256(scope.encode()).hexdigest()}",
-        (
-            f"github:repository:{owner}/{repo}",
-            f"github:pull:{number}@{head_sha}",
-            f"github:merge_method:{merge_method}",
-            f"github:checks:{checks_hash}",
-        ),
+        github_effect_id(TOOL_GITHUB_MERGE_PR, scope),
+        merge_pr_preconditions(owner, repo, number, head_sha, merge_method, scope),
     )
 
 
@@ -140,30 +121,18 @@ def _begin_github_merge_pr_project_effect(
     number = int(args.get("number") or 0)
     merge_method = str(args.get("merge_method") or "")
     expected_checks = list(args.get("expected_checks") or [])
-    existing = load_project_effect_record(
-        task_manager,
+    existing = github_replay_effect(
+        checkpoint,
         task_id=task_id,
         effect_id=effect_id,
-    )
-    replay = evaluate_project_effect_replay(
-        existing,
+        actor_ref=actor_ref,
+        tool_name=TOOL_GITHUB_MERGE_PR,
         idempotency_key=action_key,
         precondition_refs=preconditions,
     )
-    if replay.decision == ProjectEffectReplayDecision.BLOCK_STALE_PRECONDITION:
-        raise ToolRuntimeError(
-            "INVALID_REQUEST",
-            "The merge inputs changed since this action was recorded.",
-            {
-                "reason_code": replay.reason,
-                "project_task_id": task_id,
-                "project_effect_id": effect_id,
-                "repository_action_scope": scope,
-            },
-        )
 
     preflight = read_merge_pr(args, ctx)
-    require_merge_pr_ready(
+    data = require_merge_pr_ready(
         preflight,
         expected_owner=owner,
         expected_repo=repo,
@@ -171,22 +140,8 @@ def _begin_github_merge_pr_project_effect(
         expected_head_sha=head_sha,
         allow_merged=existing is not None,
     )
-    reconciled = False
-    if existing is not None and replay.decision in {
-        ProjectEffectReplayDecision.REUSE_EXISTING,
-        ProjectEffectReplayDecision.BLOCK_DUPLICATE,
-    }:
-        was_started = existing.status == ProjectEffectStatus.STARTED
-        effect = _resume_github_merge_pr_project_effect(
-            task_manager,
-            existing=existing,
-            args=args,
-            preflight=preflight,
-            scope=scope,
-            ctx=ctx,
-        )
-        reconciled = was_started and effect.status == ProjectEffectStatus.SUCCEEDED
-    else:
+    effect = existing
+    if effect is None:
         checks = fetch_merge_checks(args, ctx)
         require_merge_checks(
             checks,
@@ -218,8 +173,14 @@ def _begin_github_merge_pr_project_effect(
         number=number,
         merge_method=merge_method,
         expected_checks=tuple(expected_checks),
-        reconciled=reconciled,
+        reconciled=(
+            existing is not None and existing.status == ProjectEffectStatus.STARTED
+        ),
     )
+    if existing is not None:
+        started = _resume_github_merge_pr_project_effect(
+            task_manager, started, preflight=preflight, data=data, ctx=ctx
+        )
     emit_tool_invoke_operation_for_context(
         ctx=ctx,
         operation="invoke",
@@ -256,6 +217,14 @@ def execute_github_merge_pr_project_effect(
         args=args,
         ctx=ctx,
     )
+    if started.effect.status == ProjectEffectStatus.SUCCEEDED:
+        return github_replay_result(
+            ctx.github_merge_pr_reconciled_result,
+            facts=started.facts(),
+            ctx=ctx,
+            start_time=start_time,
+            background_write_authorized=background_write_authorized,
+        )
     try:
         result = run_tool_spec(
             spec=spec,
@@ -382,28 +351,15 @@ def _authorize_github_merge_pr_project_effect(
 
 def _resume_github_merge_pr_project_effect(
     task_manager: Any,
+    started: GithubMergePrProjectEffect,
     *,
-    existing: ProjectEffectRecord,
-    args: Mapping[str, Any],
     preflight: Mapping[str, Any],
-    scope: str,
+    data: Mapping[str, Any],
     ctx: Any,
-) -> ProjectEffectRecord:
-    data = require_merge_pr_ready(
-        preflight,
-        expected_owner=str(args.get("owner") or ""),
-        expected_repo=str(args.get("repo") or ""),
-        expected_number=int(args.get("number") or 0),
-        expected_head_sha=str(args.get("expected_head_sha") or ""),
-        allow_merged=True,
-    )
-    receipt = load_project_effect_receipt(
-        task_manager,
-        task_id=existing.task_id,
-        effect_id=existing.effect_id,
-    )
+) -> GithubMergePrProjectEffect:
+    existing = started.effect
     if existing.status == ProjectEffectStatus.STARTED:
-        if not bool(data.get("merged", False)):
+        if not data["merged"]:
             raise ToolRuntimeError(
                 "UPSTREAM_ERROR",
                 "The prior pull-request merge is still uncertain; it was not repeated.",
@@ -412,24 +368,20 @@ def _resume_github_merge_pr_project_effect(
                     "project_task_id": existing.task_id,
                     "project_effect_id": existing.effect_id,
                     "project_effect_status": existing.status.value,
-                    "repository_action_scope": scope,
+                    "repository_action_scope": started.scope,
                 },
             )
-        receipt = _merge_pr_readback_receipt(preflight, args)
+        receipt = _merge_pr_receipt(preflight, started, readback=True)
         existing = _succeeded_merge_effect(existing, receipt, readback=True)
         save_project_effect_record(task_manager, existing, receipt=receipt)
-    if receipt is None:
-        raise ToolRuntimeError(
-            "INTERNAL_ERROR",
-            "The completed project effect has no pull-request merge receipt.",
-            {
-                "reason_code": "project_effect_receipt_missing",
-                "project_task_id": existing.task_id,
-                "project_effect_id": existing.effect_id,
-            },
-        )
+        started = _effect_state(started, existing)
+    else:
+        receipt = completed_github_receipt(started.checkpoint, existing)
+        _validate_merge_pr_receipt(receipt, started, replay=True)
+        if existing.result_ref != merge_pr_result_ref(receipt):
+            raise github_receipt_mismatch()
     ctx.github_merge_pr_reconciled_result = _merge_pr_result_from_receipt(receipt)
-    return existing
+    return started
 
 
 def _record_merge_pr_failure(
@@ -504,10 +456,7 @@ def _succeeded_merge_effect(
     return effect.model_copy(
         update={
             "status": ProjectEffectStatus.SUCCEEDED,
-            "result_ref": (
-                f"github:pull:{receipt['owner']}/{receipt['repo']}#{receipt['number']}"
-                f"@{receipt['merge_commit_sha']}"
-            ),
+            "result_ref": merge_pr_result_ref(receipt),
             "verification_refs": (
                 ("github.merge_pr:readback",) if readback else effect.verification_refs
             ),
@@ -521,107 +470,90 @@ def _succeeded_merge_effect(
 def _merge_pr_receipt(
     result: Mapping[str, Any],
     started: GithubMergePrProjectEffect,
+    *,
+    readback: bool = False,
 ) -> dict[str, Any]:
     raw_data = result.get("data")
-    if not isinstance(raw_data, Mapping) or raw_data.get("merged") is not True:
+    data = raw_data if isinstance(raw_data, Mapping) else {}
+    source = result.get("source")
+    receipt = {
+        "owner": data.get("owner"),
+        "repo": data.get("repo"),
+        "number": data.get("number"),
+        "merged": data.get("merged"),
+        "message": (
+            "Reconciled from pull-request readback."
+            if readback
+            else str(data.get("message") or "")
+        ),
+        "head_sha": data.get("head_sha"),
+        "merge_method": started.merge_method if readback else data.get("merge_method"),
+        "merge_commit_sha": data.get("merge_commit_sha"),
+        "provider_id": (
+            source.get("provider_id") if isinstance(source, Mapping) else None
+        ),
+    }
+    _validate_merge_pr_receipt(receipt, started)
+    return receipt
+
+
+def _validate_merge_pr_receipt(
+    receipt: Mapping[str, Any],
+    started: GithubMergePrProjectEffect,
+    *,
+    replay: bool = False,
+) -> None:
+    number = receipt.get("number")
+    merge_commit_sha = receipt.get("merge_commit_sha")
+    if receipt.get("merged") is not True or type(number) is not int:
+        if replay:
+            raise github_receipt_mismatch()
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub merge response did not confirm the merge.",
             {"reason_code": "github_merge_pr_result_bad_result"},
         )
-    raw_source = result.get("source")
-    source = raw_source if isinstance(raw_source, Mapping) else {}
-    actual = (
-        str(raw_data.get("owner") or ""),
-        str(raw_data.get("repo") or ""),
-        int(raw_data.get("number") or 0),
-        str(raw_data.get("head_sha") or ""),
-        str(raw_data.get("merge_method") or ""),
-    )
-    expected = (
-        started.owner,
-        started.repo,
-        started.number,
-        started.head_sha,
-        started.merge_method,
-    )
-    if actual != expected:
+    if (
+        receipt.get("owner") != started.owner
+        or receipt.get("repo") != started.repo
+        or number != started.number
+        or receipt.get("head_sha") != started.head_sha
+        or receipt.get("merge_method") != started.merge_method
+    ):
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub merge response did not match the approved action.",
             {"reason_code": "github_merge_pr_result_mismatch"},
         )
-    merge_commit_sha = str(raw_data.get("merge_commit_sha") or "")
-    provider_id = str(source.get("provider_id") or "")
-    if not merge_commit_sha or not provider_id:
+    if (
+        not isinstance(merge_commit_sha, str)
+        or not merge_commit_sha.strip()
+        or (not replay and receipt["provider_id"] != DEFAULT_GITHUB_PROVIDER_ID)
+    ):
+        if replay and merge_commit_sha:
+            raise github_receipt_mismatch()
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub merge response omitted required receipt fields.",
             {"reason_code": "github_merge_pr_result_incomplete"},
         )
-    return {
-        "owner": started.owner,
-        "repo": started.repo,
-        "number": started.number,
-        "merged": True,
-        "message": str(raw_data.get("message") or ""),
-        "head_sha": started.head_sha,
-        "merge_method": started.merge_method,
-        "merge_commit_sha": merge_commit_sha,
-        "provider_id": provider_id,
-    }
-
-
-def _merge_pr_readback_receipt(
-    result: Mapping[str, Any],
-    args: Mapping[str, Any],
-) -> dict[str, Any]:
-    data = require_merge_pr_ready(
-        result,
-        expected_owner=str(args.get("owner") or ""),
-        expected_repo=str(args.get("repo") or ""),
-        expected_number=int(args.get("number") or 0),
-        expected_head_sha=str(args.get("expected_head_sha") or ""),
-        allow_merged=True,
-    )
-    merge_commit_sha = str(data.get("merge_commit_sha") or "")
-    raw_source = result.get("source")
-    source = raw_source if isinstance(raw_source, Mapping) else {}
-    provider_id = str(source.get("provider_id") or "")
-    if not merge_commit_sha or not provider_id:
-        raise ToolRuntimeError(
-            "INVALID_RESPONSE",
-            "GitHub merge readback omitted required receipt fields.",
-            {"reason_code": "github_merge_pr_result_incomplete"},
-        )
-    return {
-        "owner": str(data.get("owner") or ""),
-        "repo": str(data.get("repo") or ""),
-        "number": int(data.get("number") or 0),
-        "merged": True,
-        "message": "Reconciled from pull-request readback.",
-        "head_sha": str(data.get("head_sha") or ""),
-        "merge_method": str(args.get("merge_method") or ""),
-        "merge_commit_sha": merge_commit_sha,
-        "provider_id": provider_id,
-    }
 
 
 def _merge_pr_result_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "data": {
-            "owner": str(receipt.get("owner") or ""),
-            "repo": str(receipt.get("repo") or ""),
-            "number": int(receipt.get("number") or 0),
-            "merged": True,
+            "owner": receipt["owner"],
+            "repo": receipt["repo"],
+            "number": receipt["number"],
+            "merged": receipt["merged"],
             "message": str(receipt.get("message") or ""),
-            "head_sha": str(receipt.get("head_sha") or ""),
-            "merge_method": str(receipt.get("merge_method") or ""),
-            "merge_commit_sha": str(receipt.get("merge_commit_sha") or ""),
+            "head_sha": receipt["head_sha"],
+            "merge_method": receipt["merge_method"],
+            "merge_commit_sha": receipt["merge_commit_sha"],
             "reconciled": True,
         },
-        "source": {"provider_id": str(receipt.get("provider_id") or "")},
+        "source": {"provider_id": receipt["provider_id"]},
     }
 
 

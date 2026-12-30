@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
@@ -1166,7 +1168,13 @@ def test_project_worker_reconciles_interruption_checkpoint_before_run_save(
     assert manager.get_task("task-1").state == TaskLifecycleState.PAUSED
 
 
-def test_project_cycle_preserves_effect_state_across_restart(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("interrupted", "receipt_number"),
+    [(False, 17), (True, 17), (True, 18)],
+)
+def test_project_cycle_preserves_effect_state_across_restart(
+    tmp_path, interrupted, receipt_number
+) -> None:
     store, manager, run = _project(tmp_path)
     effect = ProjectEffectRecord(
         effect_id="effect:github.open_pr:open-pr-1",
@@ -1182,39 +1190,48 @@ def test_project_cycle_preserves_effect_state_across_restart(tmp_path) -> None:
     receipt = {
         "owner": "openminion",
         "repo": "example",
-        "number": 17,
+        "number": receipt_number,
         "head_sha": "abc1234",
     }
 
     def turn(_request: ProjectTurnRequest) -> ProjectTurnResult:
         save_project_effect_record(manager, effect, receipt=receipt)
+        if interrupted:
+            raise RuntimeError("lost response after publication")
         return ProjectTurnResult(summary="opened pull request")
 
-    result = ProjectWorker(
+    worker = ProjectWorker(
         task_manager=manager,
         autonomy_store=store,
         turn=turn,
         verify=lambda: (_evidence(_TestEvidenceStatus.FAILED),),
         owner_id="worker-1",
-    ).run_cycle(run.run_id)
-
-    assert effect.effect_id in result.project_run.effect_refs
+    )
+    if interrupted:
+        with pytest.raises(RuntimeError, match="lost response after publication"):
+            worker.run_cycle(run.run_id)
+        assert store.require(run.run_id).status == AutonomyRunStatus.BLOCKED
+    else:
+        result = worker.run_cycle(run.run_id)
+        assert effect.effect_id in result.project_run.effect_refs
     manager.close()
-    restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
-    loaded = load_project_effect_record(
-        restarted,
-        task_id="task-1",
-        effect_id=effect.effect_id,
-    )
-    assert loaded is not None and loaded.status == ProjectEffectStatus.SUCCEEDED
-    assert (
-        load_project_effect_receipt(
-            restarted,
-            task_id="task-1",
-            effect_id=effect.effect_id,
+    with closing(
+        TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    ) as restarted:
+        checkpoint = load_latest_project_checkpoint(restarted, task_id="task-1")
+        assert checkpoint is not None
+        assert effect.effect_id in checkpoint.project_run.effect_refs
+        key = {"task_id": effect.task_id, "effect_id": effect.effect_id}
+        assert load_project_effect_record(restarted, **key) == effect
+        assert load_project_effect_receipt(restarted, **key) == receipt
+        report = build_project_report_from_task(restarted, task_id=effect.task_id)
+        assert not report.completed_effect_refs
+        digest = sha256(effect.idempotency_key.encode()).hexdigest()
+        assert report.uncertain_effect_refs == (
+            f"effect:github.open_pr:sha256:{digest}",
         )
-        == receipt
-    )
+        assert report.project_run.effect_refs == report.uncertain_effect_refs
+        assert effect.idempotency_key not in report.model_dump_json()
 
 
 def test_project_checks_wait_fail_repair_and_pass_across_restart(tmp_path) -> None:

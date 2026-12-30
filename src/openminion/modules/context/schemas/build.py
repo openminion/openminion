@@ -50,3 +50,10 @@ class BuildPackRequest(BaseModel):
     gateway_memory_spans: list[MemoryContextSpan] = Field(default_factory=list)
     include_identity: bool = True
     self_awareness: Dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def user_message_only(self) -> bool:
+        return (
+            self.purpose == "reflect"
+            and self.phase_hints.get("user_message_only") is True
+        )

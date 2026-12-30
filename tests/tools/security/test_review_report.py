@@ -13,7 +13,11 @@ from openminion.modules.brain.loop.tools.messages import action_result_to_tool_m
 from openminion.modules.brain.schemas import ActionError, ActionResult
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.tools.security.plugin import _h_publish_report, _h_review_report
-from openminion.tools.security.review import render_security_review
+from openminion.tools.security.review import (
+    render_security_report,
+    render_security_review,
+    render_security_review_summary,
+)
 from openminion.tools.security.review_schemas import SecurityReviewArgs
 from tests._csc_fixtures import _csc_install_default_agent
 from tests.tools.security.test_audit_report import (
@@ -188,8 +192,6 @@ def test_evidence_response_rejects_unrelated_evidence(audit_context, invalid):
         _reviewer(ctx),
     )
     evidence = {} if invalid == "unchanged" else {"F-2": "Additional form evidence."}
-    if invalid == "blank":
-        evidence["F-2"] = "  "
     if invalid == "padded":
         evidence["F-2"] = "  Observed the approved fixture's invalid-value case. "
     if invalid == "settled":
@@ -201,6 +203,10 @@ def test_evidence_response_rejects_unrelated_evidence(audit_context, invalid):
         finding_ids=ids,
         evidence=evidence,
     )
+    if invalid == "blank":
+        refreshed = _rewrite(
+            ctx, refreshed, lambda p: p["findings"][1].update(evidence_summary="  ")
+        )
     if invalid == "substitute":
         refreshed = _rewrite(
             ctx, refreshed, lambda p: p["findings"][1].update(title="Different finding")
@@ -214,6 +220,37 @@ def test_evidence_response_rejects_unrelated_evidence(audit_context, invalid):
     with pytest.raises(ToolRuntimeError):
         _h_review_report(dict(response, prior_review_ref=prior["review_ref"]), reviewer)
     assert not reviewer.artifacts
+
+
+def test_blank_manual_evidence_cannot_be_published_or_reviewed(audit_context):
+    ctx, revision = audit_context
+    with pytest.raises(ValidationError, match="manual findings require"):
+        _source(ctx, revision, evidence={"F-1": "  "})
+    saved = _rewrite(
+        ctx,
+        _source(ctx, revision),
+        lambda p: p["findings"][0].update(evidence_summary="  "),
+    )
+    with pytest.raises(ToolRuntimeError, match="invalid schema"):
+        _h_review_report(_initial(saved), _reviewer(ctx))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"rationale": " "},
+        {"remediation_objective": " "},
+        {"verification_criteria": ["valid", " "]},
+        {"evidence_requests": [" "]},
+    ],
+)
+def test_review_decisions_require_nonblank_guidance(change):
+    decision = "needs_more_evidence" if "evidence_requests" in change else "accepted"
+    args = _initial(
+        "artifact://sha256/" + "a" * 64, [dict(_decision(decision=decision), **change)]
+    )
+    with pytest.raises(ValidationError):
+        SecurityReviewArgs.model_validate(args)
 
 
 def test_review_terminal_events_bind_call_and_report_without_prose(
@@ -288,6 +325,42 @@ def test_review_terminal_events_bind_call_and_report_without_prose(
     assert rows[3]["error_code"] == "INVALID_ARGUMENT"
 
 
+def test_report_summary_counts_dispositions_without_finding_fields(audit_context):
+    ctx, revision = audit_context
+    source = _source(ctx, revision, finding_ids=("private-id", "other"))
+
+    def mark_rejected(report):
+        report["findings"][1].update(disposition="rejected", severity="private-rating")
+
+    report = _rewrite(ctx, source, mark_rejected)
+    summary = render_security_report(ctx.artifactctl, report, summary=True)
+    assert "Report findings: 1 candidate, 1 rejected" in summary
+    assert "private-id" not in summary and "private-rating" not in summary
+
+
+@pytest.mark.parametrize("status", ["blocked", "partial"])
+def test_report_summary_keeps_incomplete_coverage(audit_context, status):
+    ctx, revision = audit_context
+    ctx.agent_id = "author"
+    ctx.trace_id = "report-trace"
+    ctx.tool_name = "security.publish_report"
+    failed = _scan(check="dependencies", revision=revision, status="failed")
+    refs = {"dependencies": _store_scan(ctx, failed)}
+    if status == "partial":
+        scan = _scan(check="code", revision=revision, truncated=True, finding=True)
+        scan.total_findings = 3
+        refs["code"] = _store_scan(ctx, scan)
+    args = _publish_args(revision=revision, refs=refs, summary="private-note")
+    ref = _h_publish_report(args, ctx)["report_ref"]
+    summary = render_security_report(ctx.artifactctl, ref, summary=True)
+    assert f"Coverage: {status}" in summary
+    assert "dependencies: failed, 0/0 returned, truncated: no" in summary
+    assert "Report findings: 0 candidate, 0 rejected" in summary
+    assert "private-note" not in summary and "EXEC_ERROR" not in summary
+    if status == "partial":
+        assert "code: completed, 1/3 returned, truncated: yes" in summary
+
+
 def test_export_saved_review(audit_context, capsys, tmp_path):
     ctx, revision = audit_context
     source = _source(ctx, revision, finding_ids=("F-1", "F-2", "F-3"))
@@ -338,6 +411,27 @@ def test_export_saved_review(audit_context, capsys, tmp_path):
     unreviewed = capsys.readouterr().out
     assert "unreviewed" in unreviewed and "F-1 — candidate" in unreviewed
     assert "Suggested fix" not in unreviewed
+    for parsed, totals in (
+        (command, "Decisions: 1 accepted, 1 rejected, 1 pending evidence"),
+        (report_command, "Report findings: 3 candidate, 0 rejected"),
+    ):
+        parsed.summary = True
+        assert parsed.handler(parsed) == 0
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert totals in captured.out
+        assert "Runtime behavior is unverified" in captured.out
+        assert "code: completed, 0/0 returned, truncated: no" in captured.out
+        for marker in (
+            "artifact://",
+            revision,
+            "F-1",
+            "app.py",
+            "example.invalid",
+            "fixture",
+        ):
+            assert marker not in captured.out
+        parsed.summary = False
     report_command.report_ref = ref
     assert report_command.handler(report_command) == 1
     assert capsys.readouterr().out == ""
@@ -358,6 +452,9 @@ def test_export_saved_review(audit_context, capsys, tmp_path):
     saved = render_security_review(ctx.artifactctl, ref)
     assert "Original report unavailable" in saved
     assert "app.py:1" in saved and "Reject invalid fixture input." in saved
+    summary = render_security_review_summary(ctx.artifactctl, ref)
+    assert "Report unavailable" in summary and "Coverage:" not in summary
+    assert "Decisions: 1 accepted" in summary
 
 
 def test_export_rejects_changed_review_bytes(audit_context):
@@ -373,6 +470,8 @@ def test_export_rejects_changed_review_bytes(audit_context):
     )
     with pytest.raises(ToolRuntimeError, match="digest mismatch"):
         render_security_review(ctx.artifactctl, ref)
+    with pytest.raises(ToolRuntimeError, match="digest mismatch"):
+        render_security_review_summary(ctx.artifactctl, ref)
 
 
 def test_review_exports_accepted_findings_by_severity(audit_context):
@@ -421,10 +520,21 @@ def test_export_separates_reused_finding_ids_across_revisions(audit_context):
     assert "Reject invalid fixture input." in current
     assert "Synthetic validation issue" in earlier and "New form issue" not in earlier
     assert "New form issue" in current and "Synthetic validation issue" not in current
+    summary = render_security_review_summary(ctx.artifactctl, ref)
+    assert summary.count("Coverage: completed") == 2
+    assert "Prior outcomes: 1 resolved, 0 residual, 0 not reproduced" in summary
+    assert "New decisions: 1 accepted, 0 rejected, 0 pending evidence" in summary
+    assert canary not in summary and "New form issue" not in summary
     ctx.artifactctl.delete(rescan)
     archived = render_security_review(ctx.artifactctl, ref)
     assert "Rescan report unavailable" in archived
     assert "Synthetic validation issue" not in archived.split("## New finding")[1]
+    original, rescan_summary = render_security_review_summary(
+        ctx.artifactctl, ref
+    ).split("## Rescan")
+    assert "Coverage: completed" in original
+    assert "Report unavailable" in rescan_summary and "Coverage:" not in rescan_summary
+    assert "New decisions: 1 accepted" in rescan_summary
 
 
 def test_initial_review_is_immutable_and_projects_only_accepted_findings(audit_context):
@@ -777,6 +887,7 @@ def test_redaction_preserves_structural_runtime_identity(audit_context):
         lambda p: p.update(summary="x" * 4001),
         lambda p: p.update(extra="not a contract field"),
         lambda p: p.update(finding_reviews=[_decision()] * 201),
+        lambda p: p["finding_reviews"][0].update(proof="reproduced"),
         lambda p: p["finding_reviews"][0].update(verification_criteria=[]),
         lambda p: p["finding_reviews"][0].update(evidence_requests=["not allowed"]),
         lambda p: p["finding_reviews"][0].update(rationale="x" * 3001),

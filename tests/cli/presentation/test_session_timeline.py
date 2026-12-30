@@ -111,6 +111,37 @@ def test_tool_entries_come_from_outbound_metadata() -> None:
     assert tool.summary == "tool probe_tool reported ok"
 
 
+def test_research_invocations_distinguish_reused_call_ids() -> None:
+    calls = [
+        {"turn_scope_id": "turn-1", "call_id": "call-1", **provenance}
+        for provenance in (
+            {},
+            {"research_invocation_id": "child-a"},
+            {"research_invocation_id": "child-b"},
+        )
+    ]
+    entries = build_timeline(
+        messages=[_message("outbound", "done", metadata=_tool_results(*calls))],
+        events=[
+            _event(index, "tool.call.requested", call)
+            for index, call in enumerate(calls, 1)
+        ],
+    )
+    rows = timeline_payload(session_id="sess-1", entries=entries)["entries"]
+    for name in ("tool.call.requested", "tool.result.reported"):
+        facts = [row["facts"] for row in rows if row["event_type"] == name]
+        assert [item.get("research_invocation_id") for item in facts] == [
+            None,
+            "child-a",
+            "child-b",
+        ]
+        assert all(item["call_id"] == "call-1" for item in facts)
+        assert all(item["turn_scope_id"] == "turn-1" for item in facts)
+    text = render_timeline(session_id="sess-1", entries=entries)
+    for child in ("child-a", "child-b"):
+        assert text.count(f"research_invocation_id={child}") == 2
+
+
 def test_tool_entries_fall_back_to_cumulative_metadata() -> None:
     entries = build_timeline(
         messages=[
@@ -338,7 +369,7 @@ def test_unknown_event_stays_an_honest_event_row() -> None:
     assert entry.event_type == "session.renamed"
 
 
-def test_approval_prompt_maps_body_to_pending_approval() -> None:
+def test_approval_prompt_omits_body_from_pending_approval() -> None:
     (entry,) = build_timeline(
         events=[
             _event(
@@ -353,7 +384,7 @@ def test_approval_prompt_maps_body_to_pending_approval() -> None:
     assert entry.kind == "approval"
     assert entry.actor == "policy"
     assert entry.status == "pending"
-    assert entry.summary == "Policy confirmation required. Run exec?"
+    assert entry.summary == "policy confirmation prompt"
     assert entry.event_type == "policy_confirmation_prompt"
 
 
@@ -544,6 +575,7 @@ def test_timeline_payload_shape_and_no_raw_metadata() -> None:
     assert payload["shown_count"] == 2
     (tool_payload, message_payload) = payload["entries"]
     assert set(tool_payload) == {
+        "facts",
         "seq",
         "timestamp",
         "kind",
@@ -554,6 +586,10 @@ def test_timeline_payload_shape_and_no_raw_metadata() -> None:
         "event_id",
     }
     assert tool_payload["seq"] == 1
+    assert tool_payload["facts"] == {
+        "call_id": "unknown",
+        "physical_attempt": "unknown",
+    }
     assert tool_payload["summary"] == "tool probe_tool reported ok"
     assert tool_payload["event_type"] == "tool.result.reported"
     assert message_payload["summary"] == "done"
@@ -591,6 +627,26 @@ def test_text_is_truncated_once_to_160_characters() -> None:
 
     assert len(entry.summary) == 160
     assert entry.summary.endswith("...")
+
+
+def test_sensitive_fields_and_long_ids_stay_out_of_visible_previews() -> None:
+    entries = build_timeline(
+        messages=[
+            _message("inbound", 'request {"api_key":"private-key"}'),
+            _message(
+                "outbound",
+                'arguments={"path":"private-path"}',
+                metadata={"run_id": "r" * 120, "request_id": "t" * 120},
+            ),
+        ]
+    )
+    text = render_timeline(session_id="s", entries=entries)
+    payload = timeline_payload(session_id="s", entries=entries)
+    for output in (text, json.dumps(payload)):
+        assert "private-" not in output
+        assert "r" * 120 in output
+        assert "t" * 120 in output
+    assert all(len(line) <= 160 for line in text.splitlines())
 
 
 def test_unicode_is_preserved_and_controls_are_stripped() -> None:

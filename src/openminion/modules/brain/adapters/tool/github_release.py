@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -11,14 +9,16 @@ from typing import Any
 from openminion.modules.brain.constants import BRAIN_ACTION_STATUS_SUCCESS
 from openminion.modules.task.project.effects import (
     ProjectEffectRecord,
-    ProjectEffectReplayDecision,
     ProjectEffectStatus,
-    evaluate_project_effect_replay,
-    load_project_effect_receipt,
-    load_project_effect_record,
     save_project_effect_record,
 )
 from openminion.modules.task.project.models import ProjectCheckpoint
+from openminion.modules.task.project.github import (
+    github_effect_id,
+    github_release_action_scope,
+    release_preconditions,
+    release_result_ref,
+)
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
     evaluate_project_permission,
@@ -28,27 +28,33 @@ from openminion.modules.tool.diagnostics.events import (
     emit_tool_invoke_operation_for_context,
 )
 from openminion.modules.tool.errors import ToolRuntimeError
+from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
 from openminion.tools.github.interfaces import TOOL_GITHUB_CREATE_RELEASE
 from openminion.tools.github.plugin import read_release
+from openminion.tools.github.releases import valid_release_id
 
 from .project_github import (
     _is_uncertain_github_error,
     _raise_github_policy_denial,
     _require_project_checkpoint,
     _with_project_facts,
+    completed_github_receipt,
+    github_receipt_mismatch,
+    github_replay_effect,
+    github_replay_result,
 )
 from .results import run_tool_spec
 
 
-def github_release_action_scope(args: Mapping[str, Any]) -> str:
-    content = {key: args.get(key) for key in ("title", "notes", "draft", "prerelease")}
-    content_sha = hashlib.sha256(
-        json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    return (
-        f"repository={args.get('owner')}/{args.get('repo')};tag={args.get('tag')};"
-        f"commit_sha={args.get('expected_commit_sha')};content_sha256={content_sha}"
-    )
+_RELEASE_FIELDS = (
+    "release_id",
+    "tag",
+    "title",
+    "notes",
+    "draft",
+    "prerelease",
+    "html_url",
+)
 
 
 @dataclass(frozen=True)
@@ -109,6 +115,14 @@ def execute_github_release_project_effect(
         args=args,
         ctx=ctx,
     )
+    if started.effect.status == ProjectEffectStatus.SUCCEEDED:
+        return github_replay_result(
+            ctx.github_create_release_reconciled_result,
+            facts=started.facts(),
+            ctx=ctx,
+            start_time=start_time,
+            background_write_authorized=background_write_authorized,
+        )
     try:
         result = run_tool_spec(
             spec=spec,
@@ -136,26 +150,17 @@ def _begin_release_effect(
 ) -> GithubReleaseProjectEffect:
     checkpoint = _require_project_checkpoint(task_manager, task_id)
     scope = github_release_action_scope(args)
-    effect_id = (
-        f"effect:github.create_release:{hashlib.sha256(scope.encode()).hexdigest()}"
+    effect_id = github_effect_id(TOOL_GITHUB_CREATE_RELEASE, scope)
+    preconditions = release_preconditions(args, scope)
+    existing = github_replay_effect(
+        checkpoint,
+        task_id=task_id,
+        effect_id=effect_id,
+        actor_ref=actor_ref,
+        tool_name=TOOL_GITHUB_CREATE_RELEASE,
+        idempotency_key=scope,
+        precondition_refs=preconditions,
     )
-    preconditions = (
-        f"github:repository:{args.get('owner')}/{args.get('repo')}",
-        f"github:tag:{args.get('tag')}@{args.get('expected_commit_sha')}",
-        f"github:release:{scope.rsplit('=', 1)[-1]}",
-    )
-    existing = load_project_effect_record(
-        task_manager, task_id=task_id, effect_id=effect_id
-    )
-    replay = evaluate_project_effect_replay(
-        existing, idempotency_key=scope, precondition_refs=preconditions
-    )
-    if replay.decision == ProjectEffectReplayDecision.BLOCK_STALE_PRECONDITION:
-        raise ToolRuntimeError(
-            "INVALID_REQUEST",
-            "The release request changed since this action was recorded.",
-            {"reason_code": replay.reason, "project_effect_id": effect_id},
-        )
     preflight = read_release(args, ctx)
     data = _release_data(preflight, args)
     expected_sha = str(args.get("expected_commit_sha") or "")
@@ -166,20 +171,17 @@ def _begin_release_effect(
             {"reason_code": "github_release_tag_sha_mismatch"},
         )
     reconciled = False
-    if existing is not None and replay.decision in {
-        ProjectEffectReplayDecision.REUSE_EXISTING,
-        ProjectEffectReplayDecision.BLOCK_DUPLICATE,
-    }:
-        was_started = existing.status == ProjectEffectStatus.STARTED
+    if existing is not None:
+        reconciled = existing.status == ProjectEffectStatus.STARTED
         effect = _resume_release_effect(
             task_manager,
+            checkpoint=checkpoint,
             existing=existing,
             preflight=preflight,
             args=args,
             scope=scope,
             ctx=ctx,
         )
-        reconciled = was_started and effect.status == ProjectEffectStatus.SUCCEEDED
     else:
         if data.get("release") is not None:
             raise ToolRuntimeError(
@@ -254,15 +256,13 @@ def _release_state(
 def _resume_release_effect(
     task_manager: Any,
     *,
+    checkpoint: ProjectCheckpoint,
     existing: ProjectEffectRecord,
     preflight: Mapping[str, Any],
     args: Mapping[str, Any],
     scope: str,
     ctx: Any,
 ) -> ProjectEffectRecord:
-    receipt = load_project_effect_receipt(
-        task_manager, task_id=existing.task_id, effect_id=existing.effect_id
-    )
     if existing.status == ProjectEffectStatus.STARTED:
         receipt = _release_receipt(preflight, args)
         if receipt["release_id"] is None:
@@ -279,21 +279,19 @@ def _resume_release_effect(
         existing = existing.model_copy(
             update={
                 "status": ProjectEffectStatus.SUCCEEDED,
-                "result_ref": f"github:release:{receipt['release_id']}",
+                "result_ref": release_result_ref(receipt["release_id"]),
                 "verification_refs": ("github.create_release:readback",),
                 "non_reversible_reason": "OpenMinion does not delete a created release automatically.",
             }
         )
         save_project_effect_record(task_manager, existing, receipt=receipt)
-    if receipt is None:
-        raise ToolRuntimeError(
-            "INTERNAL_ERROR",
-            "The completed release effect has no receipt.",
-            {
-                "reason_code": "project_effect_receipt_missing",
-                "project_effect_id": existing.effect_id,
-            },
-        )
+    else:
+        receipt = completed_github_receipt(checkpoint, existing)
+        if not valid_release_id(receipt.get("release_id")) or (
+            existing.result_ref != release_result_ref(receipt["release_id"])
+        ):
+            raise github_receipt_mismatch()
+        _validate_release_content(receipt, args)
     ctx.github_create_release_reconciled_result = _release_result_from_receipt(receipt)
     return existing
 
@@ -331,7 +329,7 @@ def _finalize_release_result(
         effect = started.effect.model_copy(
             update={
                 "status": ProjectEffectStatus.SUCCEEDED,
-                "result_ref": f"github:release:{receipt['release_id']}",
+                "result_ref": release_result_ref(receipt["release_id"]),
                 "non_reversible_reason": "OpenMinion does not delete a created release automatically.",
             }
         )
@@ -407,9 +405,7 @@ def _release_data(
             "GitHub release result omitted data.",
             {"reason_code": "github_release_result_invalid"},
         )
-    expected = tuple(str(args.get(key) or "") for key in ("owner", "repo", "tag"))
-    actual = tuple(str(data.get(key) or "") for key in ("owner", "repo", "tag"))
-    if actual != expected:
+    if any(data.get(key) != args[key] for key in ("owner", "repo", "tag")):
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub release result does not match the approved target.",
@@ -424,69 +420,58 @@ def _release_receipt(
     data = _release_data(result, args)
     source = result.get("source")
     release = data.get("release")
-    if release is not None and not isinstance(release, Mapping):
+    if release is None:
+        return {"release_id": None}
+    if not isinstance(release, Mapping):
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub release result contains malformed release facts.",
             {"reason_code": "github_release_result_invalid"},
         )
-    expected = {
-        "owner": str(args.get("owner") or ""),
-        "repo": str(args.get("repo") or ""),
-        "tag": str(args.get("tag") or ""),
-        "tag_sha": str(args.get("expected_commit_sha") or ""),
+    receipt = {
+        **{key: release.get(key) for key in _RELEASE_FIELDS},
+        "owner": data["owner"],
+        "repo": data["repo"],
+        "tag_sha": data.get("tag_sha"),
+        "provider_id": (
+            source.get("provider_id") if isinstance(source, Mapping) else None
+        ),
     }
-    if str(data.get("tag_sha") or "") != expected["tag_sha"]:
+    _validate_release_content(receipt, args)
+    if receipt["provider_id"] != DEFAULT_GITHUB_PROVIDER_ID or not valid_release_id(
+        receipt.get("release_id")
+    ):
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub release result omitted release or provider identity.",
+            {"reason_code": "github_release_result_incomplete"},
+        )
+    return receipt
+
+
+def _validate_release_content(
+    receipt: Mapping[str, Any], args: Mapping[str, Any]
+) -> None:
+    if receipt.get("tag_sha") != args["expected_commit_sha"]:
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub release result does not match the approved tag and commit.",
             {"reason_code": "github_release_result_mismatch"},
         )
-    if release is not None and (
-        str(release.get("tag") or "") != expected["tag"]
-        or str(release.get("title") or "") != str(args.get("title") or "")
-        or str(release.get("notes") or "") != str(args.get("notes") or "")
-        or not isinstance(release.get("draft"), bool)
-        or release.get("draft") != args.get("draft")
-        or not isinstance(release.get("prerelease"), bool)
-        or release.get("prerelease") != args.get("prerelease")
+    fields = ("owner", "repo", "tag", "title", "notes")
+    if (
+        any(receipt.get(key) != args[key] for key in fields)
+        or receipt.get("draft") is not args["draft"]
+        or receipt.get("prerelease") is not args["prerelease"]
     ):
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub release result does not match the approved release content.",
             {"reason_code": "github_release_result_mismatch"},
         )
-    provider_id = (
-        str(source.get("provider_id") or "") if isinstance(source, Mapping) else ""
-    )
-    if release is not None and not provider_id:
-        raise ToolRuntimeError(
-            "INVALID_RESPONSE",
-            "GitHub release result omitted provider identity.",
-            {"reason_code": "github_release_result_incomplete"},
-        )
-    release_data = dict(release or {})
-    return {
-        **expected,
-        **release_data,
-        "release_id": release_data.get("release_id"),
-        "provider_id": provider_id,
-    }
 
 
 def _release_result_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
-    release = {
-        key: receipt.get(key)
-        for key in (
-            "release_id",
-            "tag",
-            "title",
-            "notes",
-            "draft",
-            "prerelease",
-            "html_url",
-        )
-    }
     return {
         "ok": True,
         "data": {
@@ -494,10 +479,10 @@ def _release_result_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
             "repo": receipt.get("repo"),
             "tag": receipt.get("tag"),
             "tag_sha": receipt.get("tag_sha"),
-            "release": release,
+            "release": {key: receipt.get(key) for key in _RELEASE_FIELDS},
             "reconciled": True,
         },
-        "source": {"provider_id": str(receipt.get("provider_id") or "")},
+        "source": {"provider_id": receipt["provider_id"]},
     }
 
 

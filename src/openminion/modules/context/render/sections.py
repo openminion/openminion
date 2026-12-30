@@ -197,6 +197,11 @@ def judge_context_section(request: BuildPackRequest) -> str:
         return ""
 
     lines: list[str] = []
+    if "available_memory_refs" in hints and request.llm_call_id:
+        lines.append(f"_llm_call_id: {request.llm_call_id}")
+        lines.append(
+            "available_memory_refs: " + json.dumps(hints["available_memory_refs"])
+        )
     applied_steering = hints.get("applied_turn_steering")
     if isinstance(applied_steering, list) and applied_steering:
         lines.append(

@@ -7,11 +7,7 @@ from openminion.modules.storage.backends.registry import (
     default_backend_registry,
 )
 from openminion.modules.storage.backends.blob_store import BlobStore, BlobStoreFS
-from openminion.modules.storage.engine import (
-    ModuleStorage,
-    StorageEngine,
-    StorageEngineConfig,
-)
+from .engine import ModuleStorage, StorageEngine, StorageEngineConfig
 from openminion.modules.storage.backends.hybrid_store import HybridStore
 from openminion.modules.storage.interfaces import (
     STORAGE_INTERFACE_VERSION,
@@ -40,7 +36,7 @@ from openminion.modules.storage.runtime.session_store.keys import (
     normalize_participant_type,
 )
 from openminion.modules.storage.runtime.vector_sync import VectorSyncScheduler
-from openminion.modules.storage.runtime.context import build_runtime_storage
+from .runtime.context import build_runtime_storage, open_session_reader
 from openminion.modules.storage.record_store import RecordStore, RecordStoreSQLite
 from .telemetry import NoopStorageTelemetryHook, StorageTelemetryHook
 from openminion.modules.storage.backends.zvec import ZvecVectorStore
@@ -82,6 +78,7 @@ __all__ = (
     "ZvecVectorStore",
     "default_backend_registry",
     "build_runtime_storage",
+    "open_session_reader",
     "BlobStoreInterface",
     "StructuredStoreInterface",
     "VectorStoreInterface",

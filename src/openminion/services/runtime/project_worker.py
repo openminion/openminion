@@ -60,6 +60,7 @@ from openminion.modules.task.project import (
     checkpoints as project_cp,
     effects as project_effects,
 )
+from openminion.modules.task.project.verification import project_verification_refs
 from openminion.modules.task.project import policy as project_policy
 from openminion.modules.task.project import progress as project_progress
 from openminion.modules.task.project.models import SecurityRepairContext
@@ -773,10 +774,7 @@ class ProjectWorker:
             else None
         )
         verification = evaluation.verification
-        validation_refs = tuple(
-            f"verification:{evaluation.cycle_id}:{index}:{item.status.value}"
-            for index, item in enumerate(verification, start=1)
-        )
+        validation_refs = project_verification_refs(evaluation.cycle_id, verification)
         latest_verification_ms = max(
             (item.ended_at_ms for item in verification), default=0
         )

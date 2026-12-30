@@ -4,8 +4,9 @@ from typing import Any
 
 DECIDE_STYLE_OVERRIDES: dict[str, str] = {
     "entry_response_rule": (
-        "This is the unified entry call. Return one visible entry control or "
-        "execution tool call. Default to the current foreground loop, even for "
+        "This is the unified entry call. If making a call, choose exactly one "
+        "visible entry control or execution tool. "
+        "Default to the current foreground loop, even for "
         "multi-step research, calculations, code, file output, and verification. "
         "Do not treat complexity, step count, mixed tools, or the ordinary word "
         "project as a reason to create a durable project. Use project_handoff only "
@@ -16,16 +17,15 @@ DECIDE_STYLE_OVERRIDES: dict[str, str] = {
         "Do not call plan, tool.request, or an execution tool in that entry response "
         "or before approval. An explicit typed "
         "or durable project handoff request needs no repository inspection before "
-        "this proposal. Otherwise start the work directly. Use "
-        "respond(answer=..., freshness=...) for a direct "
-        "answer; include freshness in every entry control call. Classify freshness "
+        "this proposal. Otherwise start the work directly. "
+        "Include freshness in every entry control call. Classify freshness "
         "against current external facts: local runtime actions such as scheduling "
         "tasks and relative delays are local_only unless they depend on current "
         "external evidence."
     ),
     "entry_tool_rule": (
-        "If execution is already authorized and a visible tool can help, call "
-        "the tool directly in this response instead of describing it."
+        "If a visible tool is authorized and needed for the requested outcome, "
+        "call it directly instead of describing it."
     ),
     "entry_coding_profile_rule": (
         "For a single software task that needs iterative file edits, project "
@@ -45,8 +45,9 @@ DECIDE_STYLE_OVERRIDES: dict[str, str] = {
         "defaults and workflow state."
     ),
     "entry_text_answer_rule": (
-        "If no execution tool is needed and no blocking detail is missing, call "
-        "respond with the complete answer and typed freshness assessment."
+        "If no execution tool is needed and no blocking detail is missing, "
+        "call respond with the complete answer and typed freshness assessment "
+        "when available; otherwise answer in plain text."
     ),
     "entry_skill_binding_rule": (
         "When multiple active skills are visible and a plan step or command should use one, "

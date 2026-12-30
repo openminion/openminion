@@ -3,7 +3,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .constants import DEFAULT_GITHUB_DIFF_MAX_LINES
+from .constants import DEFAULT_GITHUB_DIFF_MAX_LINES, GITHUB_MERGE_METHODS
 
 
 def _normalize_owner_repo(value: Any, *, field: str) -> str:
@@ -196,6 +196,7 @@ class GithubOpenPrArgs(_RepoArgsBase):
     base: str = Field(..., min_length=1, description="Base branch")
     title: str = Field(..., min_length=1, description="PR title")
     body: str = Field(..., min_length=1, description="PR body")
+    draft: bool = Field(default=False, description="Open as a draft pull request")
 
     @field_validator("head", mode="before")
     @classmethod
@@ -255,7 +256,7 @@ class GithubMergePrArgs(_PrArgsBase):
     @classmethod
     def _normalize_merge_method(cls, value: Any) -> str:
         token = str(value or "").strip().lower()
-        if token not in {"merge", "squash", "rebase"}:
+        if token not in GITHUB_MERGE_METHODS:
             raise ValueError("merge_method must be one of merge|squash|rebase")
         return token
 

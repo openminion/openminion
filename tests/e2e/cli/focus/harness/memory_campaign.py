@@ -207,6 +207,31 @@ def read_state(
             return {
                 "session_id": slot,
                 "brain_session_id": brain_session,
+                "closure_events": [
+                    event.event_type
+                    for event in events
+                    if event.event_type
+                    in {
+                        "brain.closure_gate.started",
+                        "brain.closure_gate.missing_context",
+                        "brain.closure_gate.invalid_structured_output",
+                        "brain.closure_gate.completed",
+                        "brain.closure_gate.failed",
+                        "brain.fail_closed.judge_invalid_output",
+                    }
+                ],
+                "extraction": [
+                    {
+                        "event": event.event_type.rsplit(".", 1)[-1],
+                        "extracted_items": event.data.get("extracted_items"),
+                    }
+                    for event in events
+                    if event.event_type
+                    in {
+                        "brain.auto_fact_extraction.completed",
+                        "brain.auto_fact_extraction.skipped",
+                    }
+                ],
                 "memory_write_events": [
                     {
                         "event_id": event.event_id,

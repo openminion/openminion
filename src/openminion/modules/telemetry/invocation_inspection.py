@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
+from itertools import islice
 from typing import Any
 
 from openminion.modules.telemetry.debug_usage import (
@@ -15,7 +16,7 @@ from openminion.modules.telemetry.usage.coverage import (
 )
 from openminion.modules.telemetry.schemas import TelemetryEvent
 from openminion.modules.telemetry.service import TelemetryService
-from openminion.modules.telemetry.trace.metadata import source_report_fields
+from openminion.modules.telemetry.trace.metadata import structural_artifact_fields
 from openminion.modules.telemetry.storage.base import (
     TelemetryEventPageRow,
     TelemetryStore,
@@ -33,7 +34,6 @@ _STRUCTURAL_RESULT_FIELDS = (
     "redaction_count",
     "duration_ms",
     "artifact_count",
-    "artifact_refs",
 )
 _TERMINAL_OUTCOMES = {
     "agent.invocation.completed": (1, "completed"),
@@ -56,7 +56,7 @@ def _safe_structural_tool_result(item: dict[str, Any]) -> dict[str, Any] | None:
                 for field in _STRUCTURAL_RESULT_FIELDS
                 if field in data
             },
-            **source_report_fields(data),
+            **structural_artifact_fields(data),
         },
         "error_code": str(item.get("error_code") or ""),
         "call_id": str(item.get("call_id") or ""),
@@ -111,7 +111,7 @@ def safe_event_row(event: TelemetryEvent) -> dict[str, Any]:
     row: dict[str, Any] = {
         "timestamp": event.timestamp,
         "event_type": event.event_type,
-        **source_report_fields(data),
+        **structural_artifact_fields(data),
     }
     for field in (
         "status",
@@ -132,7 +132,6 @@ def safe_event_row(event: TelemetryEvent) -> dict[str, Any]:
         "rejected_count",
         "redaction_count",
         "artifact_count",
-        "artifact_refs",
     ):
         value = data.get(field)
         if value is not None and value != "":
@@ -161,6 +160,26 @@ def safe_event_row(event: TelemetryEvent) -> dict[str, Any]:
         if structural_results:
             row["tool_results"] = structural_results
     return row
+
+
+def read_session_events(
+    service: TelemetryService,
+    session_id: str,
+    *,
+    event_types: tuple[str, ...],
+    limit: int,
+) -> list[TelemetryEvent]:
+    if not session_id:
+        raise ValueError("session_id is required")
+    store = service._store
+    rows = iter_event_rows(
+        store,
+        high_water=store.event_high_water(),
+        session_id=session_id,
+        event_types=event_types,
+    )
+    recent = [row.event for row in islice(rows, limit) if row.timestamp_valid]
+    return recent[::-1]
 
 
 def read_invocation_events(
@@ -260,7 +279,7 @@ def _aggregate_snapshot_events(events: list[Any]) -> dict[str, Any]:
             if segment["ended_at"] is None
             else max(segment["ended_at"], event.timestamp)
         )
-        if data.get("status"):
+        if not segment["status"] and data.get("status"):
             segment["status"] = str(data["status"])
     return totals
 
@@ -426,6 +445,7 @@ __all__ = [
     "build_invocation_snapshot",
     "iter_event_rows",
     "read_invocation_events",
+    "read_session_events",
     "read_safe_invocation_event_rows",
     "safe_event_row",
     "select_invocation_snapshots",

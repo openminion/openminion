@@ -216,7 +216,7 @@ class SecurityAuditFinding(BaseModel):
             if self.evidence_summary:
                 raise ValueError("scanner findings must not use evidence_summary")
         else:
-            if not self.evidence_summary:
+            if not self.evidence_summary.strip():
                 raise ValueError("manual findings require evidence_summary")
             if self.evidence_ref is not None or self.scanner_finding_ids:
                 raise ValueError("manual findings must not use scanner evidence fields")

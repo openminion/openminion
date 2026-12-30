@@ -1,7 +1,7 @@
 # Session timeline
 
 Status: active
-Last updated: 2026-11-27
+Last updated: 2026-12-28
 
 `openminion sessions timeline <session-id>` prints a compact, payload-free
 chronology for one session in the configured runtime store. Inside the
@@ -25,7 +25,8 @@ openminion sessions timeline <session-id> --json
 ```
 
 `sessions timeline` reads at most `--limit` recent messages and at most
-`--limit` recent events from the same session, builds one ordered timeline, and
+`--limit` recent events from the same session, plus up to `--limit` matching
+local telemetry records when available. It builds one ordered timeline and
 shows the latest `--limit` entries. `--limit` defaults to 500 and is clamped to
 1 through 5000. A nonnumeric value is rejected by the argument parser.
 
@@ -40,25 +41,31 @@ The timeline reads the configured runtime store through its existing owners:
 
 1. Messages from the session store's `messages` table. `inbound` renders as
    `user` and `outbound` renders as `assistant`; any other role keeps its role
-   as the actor.
+   as the actor. Message previews can include conversation text. Treat the
+   output as private even though recognized credentials are masked.
 2. Tool rows from the outbound message metadata. `tool_results` is preferred
    and `tool_calls_cumulative` is the fallback; both may be a JSON string or a
    list. A malformed or non-list value keeps the message and adds no tool
    rows. A row is a recorded result fact, not an execution event: it reads the
    exact `call_id`, `tool_name`, and `ok` keys and at most a bounded
    `error_code` (the top-level key, or `data.error_code` for a failed result).
-   Tool `data`, `content`, `error`, and every other metadata value are never
-   summarized. The summary is `tool <tool_name> reported ok|failed`, plus
+   Tool `data`, `content`, and `error` bodies are never summarized.
+   The summary is `tool <tool_name> reported ok|failed|unknown`, plus
    `(<error_code>)` when a failed result records one. The row's event type is
    the timeline label `tool.result.reported`; no such event is written.
-3. Approval prompts from `policy_confirmation_prompt` events. The summary is
-   the event payload's `body`, and the entry is shown as a pending `policy`
-   approval.
+3. Approval requests and decisions. A `policy_confirmation_prompt` shows a
+   pending approval without the prompt body. Use recorded approval and
+   trace IDs to match a request to its resolution.
 4. Agent handoffs from `agent.switched` events, rendered as
    `<from_agent_id> -> <to_agent_id>` with the reason when present.
 5. Agent bindings from `agent.bound` events, rendered as
    `agent bound <agent_id> (profile <profile_version>)` and kept as an event,
    not a handoff.
+6. Selected local telemetry for this session. Follow request, turn, invocation
+   and call IDs where present. Provider attempts come from recorded timing
+   data. Tool lifecycle rows and projected results are not proof of a handler
+   call: `physical_attempt=unknown` means the timeline cannot verify it.
+   Missing rows do not establish that nothing ran.
 
 Tool rows have the outbound message's observation time, not a per-call
 execution time: the outbound message `created_at` is used, and every tool row
@@ -79,11 +86,11 @@ message row). No prefix or wildcard filter is used. Every other event type,
 including `run.failed`, `run.cancelled`, `run.completed`, `turn.outcome`,
 `thread.decision`, session-context, memory and knowledge-graph observations,
 and any unknown or future type, stays an `event` row with the event type as
-its summary. Event payloads are never included.
+its summary. The timeline selects individual facts, never the raw event payload.
 
 ## Output
 
-Text lines are `<timestamp>  <kind padded to 8>  <summary>`; message summaries
+Text lines show a timestamp, kind, summary and available facts. Message summaries
 prefix the actor (`user: ...`). Entries are sorted by their parsed timestamp,
 with a stable source order for ties and malformed timestamps. The header shows
 the number of fetched entries and marks the output `(latest N)` when only the
@@ -92,9 +99,9 @@ the command did not fetch.
 
 `--json` returns `ok`, `session_id`, `event_count`, `shown_count`, and entries
 with `seq`, `timestamp`, `kind`, `actor`, `summary`, `status`, `event_type`, and
-`event_id`. Raw message metadata and raw event payloads are never included; a
-tool row carries only the tool name, its reported outcome, and an optional
-bounded error code.
+`event_id`. Entries may also include a `facts` object with identifiers,
+outcomes and recorded attempts. Do not infer a relationship from adjacent
+timestamps alone.
 
 ## Related commands
 

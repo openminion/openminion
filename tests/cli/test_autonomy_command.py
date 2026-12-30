@@ -5,7 +5,8 @@ import io
 import json
 import shlex
 import sys
-from contextlib import nullcontext, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stdout
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -23,6 +24,10 @@ from openminion.cli.commands.autonomy_project import (
     run_project_turn,
 )
 from openminion.cli.parser.base import build_parser
+from openminion.modules.brain.adapters.tool.project_git import (
+    GitRemoteProjectAction,
+    _readback_receipt,
+)
 from openminion.modules.task import (
     AutonomyRunError,
     AutonomyRunStatus,
@@ -38,6 +43,12 @@ from openminion.modules.task import (
 )
 from openminion.modules.task.constants import DEFAULT_INTEGRATED_SQLITE_SUBPATH
 from openminion.modules.task.project import AutonomyLoopConditionKind
+from openminion.modules.task.project.effects import (
+    ProjectEffectRecord,
+    ProjectEffectStatus,
+    save_project_effect_record,
+)
+from openminion.modules.task.project.policy import issue_project_permission_grant
 from openminion.modules.task.plan import TaskPlan, TaskPlanStep
 from openminion.modules.llm.providers.contracts import ProviderError
 from openminion.services.runtime.project_worker import (
@@ -533,6 +544,176 @@ def _seed_project_task(db_path: Path) -> None:
         validation_refs=("pytest:tests/cli/test_autonomy_command.py",),
         decision=ProjectCycleDecision.CONTINUE,
     )
+
+
+@pytest.mark.parametrize(
+    ("changes", "has_receipt"),
+    [
+        pytest.param({"status": "started", "result_ref": None}, False, id="started"),
+        pytest.param({"result_ref": None}, True, id="incomplete"),
+        pytest.param({}, False, id="missing-receipt"),
+        pytest.param({"task_id": "other-task"}, True, id="foreign-task"),
+    ],
+)
+def test_project_status_inspects_effects_without_resuming(
+    tmp_path: Path, changes: dict, has_receipt: bool
+) -> None:
+    db_path = tmp_path / "tasks.db"
+    _seed_project_task(db_path)
+    with closing(TaskManager.for_lifecycle_db(db_path=db_path)) as manager:
+        for branch in ("first", "second"):
+            action = GitRemoteProjectAction(
+                tool_name="git.push",
+                repository="/workspace",
+                remote="origin",
+                source_ref="refs/heads/main",
+                ref=f"refs/heads/{branch}",
+                expected_oid="a" * 40,
+                previous_oid=None,
+            )
+            effect = ProjectEffectRecord(
+                task_id="task-1",
+                effect_id=f"effect:git.push:{branch}",
+                idempotency_key=action.scope,
+                actor_ref="private-actor",
+                capability_ref=action.tool_name,
+                precondition_refs=action.precondition_refs,
+                result_ref=action.result_ref,
+                non_reversible_reason="published",
+                status=ProjectEffectStatus.SUCCEEDED,
+            )
+            receipt = _readback_receipt(
+                action, observed_oid=action.expected_oid, observed_target_oid=None
+            )
+            save_project_effect_record(
+                manager,
+                effect,
+                receipt=receipt if branch == "first" or has_receipt else None,
+            )
+        checkpoint_id, state = manager.get_latest_checkpoint("task-1")
+        state["payload"]["project_effects"]["effect:git.push:second"].update(changes)
+        manager.save_checkpoint("task-1", checkpoint_id, state)
+        issue_project_permission_grant(
+            manager,
+            task_id="task-1",
+            grant_id="private-grant",
+            tool_name="git.push",
+            scope=action.scope,
+            issued_at_ms=1,
+            expires_at_ms=4_000_000_000_000,
+            max_uses=1,
+        )
+        task = manager.get_task("task-1")
+        checkpoint = manager.get_latest_checkpoint("task-1")
+        code, output = _run_project_cli(tmp_path, db_path, "status")
+        assert code == 0
+        inbox = json.loads(output)["operator_inbox"]
+        assert inbox["resume_action"] == "inspect-blocker"
+        assert "do not repeat" in inbox["resume_hint"]
+        assert inbox["completed_effect_refs"] == ["effect:git.push:first"]
+        assert inbox["uncertain_effect_refs"] == ["effect:git.push:second"]
+        command = [*_root_args(tmp_path), "autonomy", "project", "--task-db"]
+        code, shown = _run_cli([*command, str(db_path), "show", "task-1"])
+        assert code == 0
+        assert "completed_effect_refs: effect:git.push:first" in shown
+        assert "uncertain_effect_refs: effect:git.push:second" in shown
+        assert "private-" not in output + shown
+        assert manager.get_task("task-1") == task
+        assert manager.get_latest_checkpoint("task-1") == checkpoint
+
+
+def _save_private_pr(manager, task_id, case):
+    from tests.tools.github.test_project_open_pr import _open_pr_result
+
+    key = "private-pr-key"
+    ref = f"effect:github.open_pr:{key}"
+    result = _open_pr_result()
+    data = result["data"]
+    repo = f"{data['owner']}/{data['repo']}"
+    effect = ProjectEffectRecord(
+        task_id=task_id,
+        effect_id=ref,
+        idempotency_key=key,
+        actor_ref="agent:writer",
+        capability_ref="github.open_pr",
+        precondition_refs=(
+            f"github:repository:{repo}",
+            f"github:head:{data['head']}@{data['head_sha']}",
+            f"github:base:{data['base']}",
+        ),
+        result_ref=f"github:pull:{repo}#17",
+        non_reversible_reason="published",
+        status=ProjectEffectStatus.SUCCEEDED,
+    )
+    save_project_effect_record(manager, effect, receipt={**data, **result["source"]})
+    cid, state = manager.get_latest_checkpoint(task_id)
+    if case == "missing":
+        del state["payload"]["project_effects"][ref]
+    elif case == "conflict":
+        state["payload"]["project_effect_receipts"][ref]["number"] = 18
+    elif case == "mixed":
+        state["project_run"]["effect_refs"].append("effect:git.push:missing")
+    manager.save_checkpoint(task_id, cid, state)
+    return f"effect:github.open_pr:sha256:{sha256(key.encode()).hexdigest()}"
+
+
+@pytest.mark.parametrize("case", ["confirmed", "conflict", "missing", "mixed"])
+def test_private_pr_projection(tmp_path, case):
+    db_path = tmp_path / "tasks.db"
+    _seed_project_task(db_path)
+    with closing(TaskManager.for_lifecycle_db(db_path=db_path)) as manager:
+        display = _save_private_pr(manager, "task-1", case)
+        checkpoint = manager.get_latest_checkpoint("task-1")
+        task = manager.get_task("task-1")
+    confirmed = case in ("confirmed", "mixed")
+    completed = [display] if confirmed else []
+    uncertain = [] if confirmed else [display]
+    if case == "mixed":
+        uncertain.append("effect:git.push:missing")
+    for action in ("status", "show", "report"):
+        code, output = _run_project_cli(tmp_path, db_path, action)
+        assert code == 0 and "private-pr-key" not in output
+        report = action == "report"
+        view = json.loads(output)["project_report" if report else "operator_inbox"]
+        assert view["completed_effect_refs"] == completed
+        assert view["uncertain_effect_refs"] == uncertain
+        run = view["project_run"] if report else view
+        assert run["effect_refs"] == completed + uncertain
+        code, text = _run_cli(
+            [
+                *_root_args(tmp_path),
+                "autonomy",
+                "project",
+                "--task-db",
+                str(db_path),
+                action,
+                "task-1",
+            ]
+        )
+        assert code == 0 and display in text and "private-pr-key" not in text
+        assert ("do not repeat" in text) == bool(uncertain)
+    with closing(TaskManager.for_lifecycle_db(db_path=db_path)) as manager:
+        assert manager.get_latest_checkpoint("task-1") == checkpoint
+        assert manager.get_task("task-1") == task
+        if uncertain:
+            manager.transition_task(task_id="task-1", to_state="cancelled")
+            code, output = _run_project_cli(tmp_path, db_path, "report")
+            assert (
+                code == 0
+                and json.loads(output)["project_report"]["next_action"] == "stop"
+            )
+
+
+def test_project_status_without_task_session_metadata(tmp_path: Path) -> None:
+    db_path = tmp_path / "tasks.db"
+    _seed_project_task(db_path)
+    with closing(TaskManager.for_lifecycle_db(db_path=db_path)) as manager:
+        metadata = manager.get_task("task-1").metadata
+        del metadata["parent_session_id"]
+        manager.update_task_metadata(task_id="task-1", metadata=metadata)
+    code, output = _run_project_cli(tmp_path, db_path, "status")
+    assert code == 0
+    assert json.loads(output)["operator_inbox"]["resume_action"] == "continue"
 
 
 def test_autonomy_project_operator_controls_use_task_lifecycle_db(

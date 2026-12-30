@@ -8,12 +8,13 @@ from typing import Any, cast
 from openminion.modules.brain.constants import BRAIN_ACTION_STATUS_SUCCESS
 from openminion.modules.task.project.checkpoints import load_latest_project_checkpoint
 from openminion.modules.task.project.effects import (
+    GitRemoteProjectAction,
     ProjectEffectRecord,
-    ProjectEffectReplayDecision,
     ProjectEffectStatus,
-    evaluate_project_effect_replay,
-    load_project_effect_receipt,
-    load_project_effect_record,
+    checkpoint_effect_receipt,
+    checkpoint_replay_record,
+    confirmed_git_action,
+    valid_git_oid,
     save_project_effect_record,
 )
 from openminion.modules.task.project.models import (
@@ -23,6 +24,8 @@ from openminion.modules.task.project.models import (
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
     evaluate_project_permission,
+    load_project_policy_state,
+    project_tool_denied,
 )
 from openminion.modules.task.project.turn import project_workspace
 from openminion.modules.tool.contracts.model_ids import MODEL_GIT_PUSH, MODEL_GIT_TAG
@@ -40,38 +43,7 @@ from openminion.tools.git.runtime import (
 )
 
 
-@dataclass(frozen=True)
-class GitRemoteProjectAction:
-    tool_name: str
-    repository: str
-    remote: str
-    source_ref: str
-    ref: str
-    expected_oid: str
-    previous_oid: str | None
-    expected_target_oid: str | None = None
-
-    @property
-    def scope(self) -> str:
-        fields = (
-            f"repository={self.repository};remote={self.remote};"
-            f"source_ref={self.source_ref};ref={self.ref};"
-            f"expected_oid={self.expected_oid}"
-        )
-        if self.expected_target_oid:
-            fields += f";expected_target_oid={self.expected_target_oid}"
-        return fields
-
-    @property
-    def precondition_refs(self) -> tuple[str, ...]:
-        refs = (
-            f"git:repository:{self.repository}",
-            f"git:local:{self.source_ref}@{self.expected_oid}",
-            f"git:remote:{self.remote}:{self.ref}@{self.previous_oid or 'absent'}",
-        )
-        if self.expected_target_oid:
-            return (*refs, f"git:target:{self.ref}@{self.expected_target_oid}")
-        return refs
+from .results import tool_result_envelope
 
 
 @dataclass(frozen=True)
@@ -101,11 +73,11 @@ def is_git_remote_project_action(tool_name: str, args: Mapping[str, Any]) -> boo
 
 
 def git_push_action_scope(args: Mapping[str, Any], ctx: Any) -> str:
-    return _git_push_action(args, ctx).scope
+    return cast(str, _git_push_action(args, ctx).scope)
 
 
 def git_tag_push_action_scope(args: Mapping[str, Any], ctx: Any) -> str:
-    return _git_tag_push_action(args, ctx).scope
+    return cast(str, _git_tag_push_action(args, ctx).scope)
 
 
 def _git_push_action(args: Mapping[str, Any], ctx: Any) -> GitRemoteProjectAction:
@@ -162,13 +134,32 @@ def _project_action(
     raise ValueError(f"unsupported project Git action: {tool_name}")
 
 
-def _load_git_project_checkpoint(task_manager: Any, task_id: str) -> ProjectCheckpoint:
+def _require_git_project_access(
+    task_manager: Any, task_id: str, tool_name: str, ctx: Any
+) -> ProjectCheckpoint:
     checkpoint = load_latest_project_checkpoint(task_manager, task_id=task_id)
     if checkpoint is None:
         raise ToolRuntimeError(
             "NOT_FOUND",
             "Project tool execution requires a current project checkpoint.",
             {"reason_code": "project_checkpoint_missing", "project_task_id": task_id},
+        )
+    repository = str(resolve_git_repo_root(ctx))
+    _require_project_repository(checkpoint, repository)
+    policy = load_project_policy_state(task_manager, task_id=task_id)
+    if project_tool_denied(policy, tool_name):
+        emit_tool_invoke_operation_for_context(
+            ctx=ctx,
+            operation="blocked_by_policy",
+            tool_name=tool_name,
+            status="error",
+            error_code="POLICY_DENIED",
+            extra={"project_task_id": task_id, "project_permission_decision": "denied"},
+        )
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Tool is denied by project policy.",
+            {"reason_code": "denied"},
         )
     return checkpoint
 
@@ -231,46 +222,36 @@ def begin_git_remote_project_effect(
     args: Mapping[str, Any],
     ctx: Any,
 ) -> GitRemoteProjectEffect:
-    checkpoint = _load_git_project_checkpoint(task_manager, task_id)
-    repository = str(resolve_git_repo_root(ctx))
-    _require_project_repository(checkpoint, repository)
+    checkpoint = _require_git_project_access(task_manager, task_id, tool_name, ctx)
     action = _project_action(tool_name, args, ctx)
     action_key = action.scope
     effect_id = f"effect:{action.tool_name}:{action_key}"
-    existing = load_project_effect_record(
-        task_manager,
-        task_id=task_id,
-        effect_id=effect_id,
-    )
-    if existing is not None:
-        action = _action_with_recorded_remote_state(existing, action)
-    replay = evaluate_project_effect_replay(
-        existing,
-        idempotency_key=action_key,
-        precondition_refs=action.precondition_refs,
-    )
-    if replay.decision == ProjectEffectReplayDecision.BLOCK_STALE_PRECONDITION:
+    try:
+        existing = checkpoint_replay_record(
+            checkpoint,
+            effect_id,
+            task_id=task_id,
+            actor_ref=actor_ref,
+            tool_name=tool_name,
+            idempotency_key=action_key,
+        )
+        if existing is not None and "status" not in existing.model_fields_set:
+            raise ValueError("Missing publication status")
+    except ValueError:
         raise ToolRuntimeError(
-            "INVALID_REQUEST",
-            "The repository state changed since this project action was recorded.",
-            {
-                "reason_code": replay.reason,
-                "project_task_id": task_id,
-                "project_effect_id": effect_id,
-                "repository_action_scope": action.scope,
-            },
-        )
-    if existing is not None and replay.decision in {
-        ProjectEffectReplayDecision.REUSE_EXISTING,
-        ProjectEffectReplayDecision.BLOCK_DUPLICATE,
-    }:
-        return _reuse_or_reconcile_git_effect(
-            task_manager=task_manager,
-            checkpoint=checkpoint,
-            existing=existing,
-            action=action,
-            ctx=ctx,
-        )
+            "INTERNAL_ERROR",
+            "The saved project action does not match this invocation.",
+            {"reason_code": "project_effect_identity_mismatch"},
+        ) from None
+    if existing is not None:
+        receipt = checkpoint_effect_receipt(checkpoint, effect_id)
+        action = _check_saved_publication(existing, action, receipt)
+        if existing.status != ProjectEffectStatus.FAILED:
+            if existing.status == ProjectEffectStatus.STARTED:
+                existing = _reconcile_git_effect(task_manager, existing, action)
+            return GitRemoteProjectEffect(
+                task_id, checkpoint.project_run.project_run_id, action, existing
+            )
 
     permission = evaluate_project_permission(
         task_manager,
@@ -319,36 +300,57 @@ def begin_git_remote_project_effect(
     return started
 
 
-def _action_with_recorded_remote_state(
-    existing: ProjectEffectRecord,
+def _check_saved_publication(
+    effect: ProjectEffectRecord,
     action: GitRemoteProjectAction,
+    receipt: dict[str, Any] | None,
 ) -> GitRemoteProjectAction:
-    local_ref = f"git:local:{action.source_ref}@{action.expected_oid}"
-    repository_ref = f"git:repository:{action.repository}"
-    remote_prefix = f"git:remote:{action.remote}:{action.ref}@"
-    if repository_ref not in existing.precondition_refs:
-        return action
-    if local_ref not in existing.precondition_refs:
-        return action
-    if action.expected_target_oid and (
-        f"git:target:{action.ref}@{action.expected_target_oid}"
-        not in existing.precondition_refs
+    if effect.status != ProjectEffectStatus.SUCCEEDED and (
+        effect.status not in (ProjectEffectStatus.STARTED, ProjectEffectStatus.FAILED)
+        or receipt is not None
+        or effect.result_ref is not None
+        or effect.rollback_ref is not None
+        or effect.non_reversible_reason is not None
+        or effect.verification_refs
     ):
-        return action
-    recorded_remote = next(
-        (
-            ref.removeprefix(remote_prefix)
-            for ref in existing.precondition_refs
-            if ref.startswith(remote_prefix)
-        ),
-        None,
-    )
-    if recorded_remote is None:
-        return action
-    return replace(
-        action,
-        previous_oid=None if recorded_remote == "absent" else recorded_remote,
-    )
+        raise ToolRuntimeError(
+            "INTERNAL_ERROR",
+            "The stored Git publication cannot be resumed in this state.",
+            {"reason_code": "project_effect_status_unsupported"},
+        )
+    # Only a prior send can account for a changed remote. A failed retry needs the live ref.
+    if (
+        effect.status != ProjectEffectStatus.FAILED
+        and len(effect.precondition_refs) >= 3
+    ):
+        prior = effect.precondition_refs[2].rpartition("@")[2]
+        if prior == "absent" or valid_git_oid(prior, length=len(action.expected_oid)):
+            action = replace(action, previous_oid=None if prior == "absent" else prior)
+    if effect.precondition_refs != action.precondition_refs:
+        raise ToolRuntimeError(
+            "INVALID_REQUEST",
+            "The repository state changed since this project action was recorded.",
+            {
+                "reason_code": "precondition_refs_changed",
+                "project_task_id": effect.task_id,
+                "project_effect_id": effect.effect_id,
+                "repository_action_scope": action.scope,
+            },
+        )
+    if effect.status == ProjectEffectStatus.SUCCEEDED:
+        if receipt is None:
+            raise ToolRuntimeError(
+                "INTERNAL_ERROR",
+                "The completed project effect has no Git receipt.",
+                {"reason_code": "project_effect_receipt_missing"},
+            )
+        if confirmed_git_action(effect, receipt) != action:
+            raise ToolRuntimeError(
+                "INTERNAL_ERROR",
+                "The stored Git receipt does not match the publication.",
+                {"reason_code": "project_effect_receipt_mismatch"},
+            )
+    return action
 
 
 def execute_git_remote_project_effect(
@@ -359,6 +361,8 @@ def execute_git_remote_project_effect(
     actor_ref: str,
     args: Mapping[str, Any],
     ctx: Any,
+    start_time: float,
+    background_write_authorized: bool,
     invoke: Callable[[], dict[str, Any]],
 ) -> dict[str, Any]:
     started = begin_git_remote_project_effect(
@@ -369,6 +373,15 @@ def execute_git_remote_project_effect(
         args=args,
         ctx=ctx,
     )
+    if started.effect.status == ProjectEffectStatus.SUCCEEDED:
+        outputs = _git_completion(started, _reconciled_result(started.action), ctx)
+        return tool_result_envelope(
+            outputs,
+            context=ctx,
+            start_time=start_time,
+            tool_name=tool_name,
+            background_write_authorized=background_write_authorized,
+        )
     try:
         return _finalize_git_project_result(
             task_manager,
@@ -439,27 +452,24 @@ def _complete_git_project_effect(
     terminal = started.effect.model_copy(
         update={
             "status": ProjectEffectStatus.SUCCEEDED,
-            "result_ref": (
-                f"git:remote:{started.action.remote}:{started.action.ref}"
-                f"@{started.action.expected_oid}"
-            ),
+            "result_ref": started.action.result_ref,
             "non_reversible_reason": (
                 "OpenMinion does not automatically reverse published Git refs."
             ),
         }
     )
     save_project_effect_record(task_manager, terminal, receipt=receipt)
-    completed = GitRemoteProjectEffect(
-        task_id=started.task_id,
-        project_run_id=started.project_run_id,
-        action=started.action,
-        effect=terminal,
-    )
+    return _git_completion(replace(started, effect=terminal), result, ctx)
+
+
+def _git_completion(
+    completed: GitRemoteProjectEffect, result: Mapping[str, Any], ctx: Any
+) -> dict[str, Any]:
     facts = completed.facts()
     emit_tool_invoke_operation_for_context(
         ctx=ctx,
         operation="completed",
-        tool_name=started.action.tool_name,
+        tool_name=completed.action.tool_name,
         extra=facts,
     )
     enriched = dict(result)
@@ -483,13 +493,10 @@ def _fail_git_project_effect(
     if not uncertain:
         effect = effect.model_copy(update={"status": ProjectEffectStatus.FAILED})
         save_project_effect_record(task_manager, effect)
-    current = GitRemoteProjectEffect(
-        task_id=started.task_id,
-        project_run_id=started.project_run_id,
-        action=started.action,
-        effect=effect,
-    )
-    facts = {**current.facts(), "project_effect_uncertain": uncertain}
+    facts = {
+        **replace(started, effect=effect).facts(),
+        "project_effect_uncertain": uncertain,
+    }
     emit_tool_invoke_operation_for_context(
         ctx=ctx,
         operation="completed",
@@ -501,87 +508,51 @@ def _fail_git_project_effect(
     return facts
 
 
-def _reuse_or_reconcile_git_effect(
-    *,
-    task_manager: Any,
-    checkpoint: ProjectCheckpoint,
-    existing: ProjectEffectRecord,
-    action: GitRemoteProjectAction,
-    ctx: Any,
-) -> GitRemoteProjectEffect:
-    receipt = load_project_effect_receipt(
-        task_manager,
-        task_id=existing.task_id,
-        effect_id=existing.effect_id,
+def _reconcile_git_effect(
+    task_manager: Any, existing: ProjectEffectRecord, action: GitRemoteProjectAction
+) -> ProjectEffectRecord:
+    observed_oid = resolve_git_remote_ref_oid(
+        action.repository,
+        remote=action.remote,
+        ref=action.ref,
     )
-    if existing.status == ProjectEffectStatus.STARTED:
-        observed_oid = resolve_git_remote_ref_oid(
+    observed_target_oid = (
+        resolve_git_remote_ref_oid(
             action.repository,
             remote=action.remote,
-            ref=action.ref,
+            ref=f"{action.ref}^{{}}",
         )
-        observed_target_oid = (
-            resolve_git_remote_ref_oid(
-                action.repository,
-                remote=action.remote,
-                ref=f"{action.ref}^{{}}",
-            )
-            if action.expected_target_oid
-            else None
-        )
-        if observed_oid != action.expected_oid or (
-            action.expected_target_oid
-            and observed_target_oid != action.expected_target_oid
-        ):
-            raise ToolRuntimeError(
-                GIT_REMOTE_OUTCOME_UNCERTAIN,
-                "The prior Git remote update is still uncertain; it was not repeated.",
-                {
-                    "reason_code": "git_remote_readback_mismatch",
-                    "project_task_id": existing.task_id,
-                    "project_effect_id": existing.effect_id,
-                    "project_effect_status": existing.status.value,
-                    "repository_action_scope": action.scope,
-                },
-            )
-        receipt = _readback_receipt(
-            action,
-            observed_oid=observed_oid,
-            observed_target_oid=observed_target_oid,
-        )
-        existing = existing.model_copy(
-            update={
-                "status": ProjectEffectStatus.SUCCEEDED,
-                "result_ref": (
-                    f"git:remote:{action.remote}:{action.ref}@{action.expected_oid}"
-                ),
-                "verification_refs": (f"{action.tool_name}:readback",),
-                "non_reversible_reason": (
-                    "OpenMinion does not automatically reverse published Git refs."
-                ),
-            }
-        )
-        save_project_effect_record(task_manager, existing, receipt=receipt)
-    if receipt is None:
+        if action.expected_target_oid
+        else None
+    )
+    if not action.matches_readback(observed_oid, observed_target_oid):
         raise ToolRuntimeError(
-            "INTERNAL_ERROR",
-            "The completed project effect has no Git receipt.",
+            GIT_REMOTE_OUTCOME_UNCERTAIN,
+            "The prior Git remote update is still uncertain; it was not repeated.",
             {
-                "reason_code": "project_effect_receipt_missing",
+                "reason_code": "git_remote_readback_mismatch",
                 "project_task_id": existing.task_id,
                 "project_effect_id": existing.effect_id,
+                "project_effect_status": existing.status.value,
+                "repository_action_scope": action.scope,
             },
         )
-    current = GitRemoteProjectEffect(
-        task_id=existing.task_id,
-        project_run_id=checkpoint.project_run.project_run_id,
-        action=action,
-        effect=existing,
+    receipt = _readback_receipt(
+        action,
+        observed_oid=observed_oid,
+        observed_target_oid=observed_target_oid,
     )
-    ctx.git_remote_expected_before_oid = action.previous_oid
-    ctx.git_remote_expected_oid = action.expected_oid
-    ctx.git_remote_reconciled_result = _git_result_from_receipt(receipt)
-    return current
+    existing = existing.model_copy(
+        update={
+            "status": ProjectEffectStatus.SUCCEEDED,
+            "result_ref": action.result_ref,
+            "verification_refs": (f"{action.tool_name}:readback",),
+            "non_reversible_reason": (
+                "OpenMinion does not automatically reverse published Git refs."
+            ),
+        }
+    )
+    return save_project_effect_record(task_manager, existing, receipt=receipt)
 
 
 def _git_receipt(
@@ -621,34 +592,28 @@ def _readback_receipt(
     }
 
 
-def _git_result_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
-    tool_name = str(receipt.get("tool_name") or "")
-    ref = str(receipt.get("ref") or "")
+def _reconciled_result(action: GitRemoteProjectAction) -> dict[str, Any]:
     parsed = {
         "action": "push",
-        "repository": str(receipt.get("repository") or ""),
-        "remote": str(receipt.get("remote") or ""),
-        "previous_remote_oid": receipt.get("previous_remote_oid"),
-        "remote_oid": str(receipt.get("remote_oid") or ""),
+        "repository": action.repository,
+        "remote": action.remote,
+        "previous_remote_oid": action.previous_oid,
+        "remote_oid": action.expected_oid,
         "reconciled": True,
     }
-    if tool_name == MODEL_GIT_TAG:
+    if action.tool_name == MODEL_GIT_TAG:
         parsed.update(
-            {
-                "name": ref.removeprefix("refs/tags/"),
-                "tag_ref": ref,
-                "tag_oid": str(receipt.get("expected_oid") or ""),
-                "target_oid": str(receipt.get("expected_target_oid") or ""),
-                "remote_target_oid": receipt.get("remote_target_oid"),
-            }
+            name=action.ref.removeprefix("refs/tags/"),
+            tag_ref=action.ref,
+            tag_oid=action.expected_oid,
+            target_oid=action.expected_target_oid,
+            remote_target_oid=action.expected_target_oid,
         )
     else:
         parsed.update(
-            {
-                "source_ref": str(receipt.get("source_ref") or ""),
-                "source_oid": str(receipt.get("expected_oid") or ""),
-                "target_ref": ref,
-            }
+            source_ref=action.source_ref,
+            source_oid=action.expected_oid,
+            target_ref=action.ref,
         )
     return {
         "command": [],
