@@ -66,6 +66,8 @@ def test_sanitizer_canonicalizes_registered_model_aliases_before_filtering(
 @pytest.mark.parametrize(
     ("name", "args"),
     [
+        ("task.list", {"name": "other", "arguments": {"limit": 7}}),
+        ("task.list", {"name": "task.list", "arguments": {"unknown": 7}}),
         ("exec.list", {"name": "other", "arguments": {"include_exited": True}}),
         (
             "task.show",
@@ -93,7 +95,15 @@ def test_invalid_registered_args_cannot_be_filtered_into_valid_defaults(
     runner, name, args
 ):
     command = ToolCommand(title="invalid", tool_name=name, args=args)
-    command = _approve(runner, command, args)
+    rejected = _approve(runner, command, args)
+    assert rejected.disposition == "policy_denied"
+    assert command.args == args
+
+
+def test_preapproved_invalid_send_cannot_be_filtered_into_latest(runner):
+    name = "blockchain.send_transaction"
+    args = {"name": name, "arguments": {"preparation_digest": "bad"}}
+    command = ToolCommand(title="invalid", tool_name=name, args=args)
     sanitized, removed = sanitize_tool_command_args(runner, command=command)
 
     assert sanitized == command.args == args
@@ -118,6 +128,7 @@ def test_contract_arguments_are_not_a_call_envelope(runner):
     ("name", "args"),
     [
         ("exec.list", {"include_exited": True}),
+        ("task.list", {"limit": 7}),
         ("blockchain.inspect", {"action": "chain_summary"}),
         ("blockchain.send_transaction", {"preparation_digest": "sha256:" + "c" * 64}),
     ],

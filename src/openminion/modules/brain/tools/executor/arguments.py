@@ -52,28 +52,37 @@ def resolve_tool_spec_payload(
     return RunnerToolCatalog(runner).get_tool_schema(tool_name)
 
 
-def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) -> None:
+def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) -> bool:
     args = command.args
+    envelope_keys = args.keys() & {"arguments", "tool_calls"}
+    if not envelope_keys:
+        return True
+    model = RunnerToolCatalog(runner).get_tool_args_model(command.tool_name)
+    validate = getattr(model, "model_validate", None)
+    if not callable(validate):
+        return True
+
+    def validated(payload: dict[str, Any]) -> dict[str, Any] | None:
+        try:
+            return validate(payload).model_dump(by_alias=True, exclude_unset=True)
+        except (TypeError, ValidationError):
+            return None
+
+    # A permissive model can silently ignore the wrapper and return defaults.
+    native = validated(args)
+    if native is not None and envelope_keys <= native.keys():
+        return True
     if (
         args.keys() != {"name", "arguments"}
         or args["name"] != command.tool_name
         or not isinstance(args["arguments"], dict)
     ):
-        return
-    model = RunnerToolCatalog(runner).get_tool_args_model(command.tool_name)
-    validate = getattr(model, "model_validate", None)
-    if not callable(validate):
-        return
-    # Native arguments take precedence over a repeated provider envelope.
-    try:
-        validate(args)
-    except (TypeError, ValidationError):
-        try:
-            command.args = validate(args["arguments"]).model_dump(
-                by_alias=True, exclude_unset=True
-            )
-        except (TypeError, ValidationError):
-            return
+        return False
+    inner = validated(args["arguments"])
+    if inner is None or (args["arguments"] and not inner):
+        return False
+    command.args = inner
+    return True
 
 
 def sanitize_tool_command_args(
