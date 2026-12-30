@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-22
+Last updated: 2026-12-29
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -14,6 +14,158 @@ This file tracks package-facing release notes for `openminion`.
   model and keeps the `consolidation model unavailable` exit 2. Memory store
   errors are reported before any provider is built (Refs #969).
 
+- Recheck missing SQLite session compatibility columns under the existing write
+  transaction so competing stores do not add the same column twice. Preserve
+  legacy rows, migration history and read-only access when repair is unnecessary.
+  Credit @aimanmalib for the concurrent-startup report and migration work.
+  Refs #1323, #1223, #1271.
+
+- Allow manual exec-matrix verification of a published wheel, recording its
+  artifact and installed imports while retaining the existing test list and
+  normal source checks. Refs #1334.
+
+- Invoke ambiguous tool handlers once with arguments first, preserving their
+  failure instead of retrying with swapped arguments and repeating effects.
+  Named context-first handlers retain their order; ambiguous external
+  context-first handlers must use arguments-first order or name their context
+  parameter `ctx`. Credit to @Tharun2075 for the report, proposal and controls.
+  Refs #1331, #1150.
+
+- Add registered command-route confirmation regression coverage and clarify
+  executable allowlists, caller consent and host-isolation limits. Runtime
+  permissions and target selection are unchanged. Credit @0xNexuz for the
+  original report and policy evidence. Refs #1352, #1086.
+
+- Leave malformed automatic memory extractions pending for authorized
+  recovery instead of recording them as successful empty captures. An
+  explicit empty list still completes without storing a candidate.
+
+- Stop offering memory search, write and forget tools when
+  `runtime.memory_enabled` is false. These tools require the disabled service.
+
+- Preserve every segment of relative file-tool and Git paths, preventing a
+  workspace-named child from being mistaken for its parent. Callers relying on
+  the old stripped workspace prefix must use the unprefixed relative path or
+  an allowed absolute path. Permission and containment rules remain unchanged.
+  Credit to @cipoklean for the report and proposal. Refs #1328, #1196.
+
+- Include saved project verification references in a security review export
+  with `--project-task-id`. The original finding assessment stays unchanged.
+
+- Replaying a completed project pull request, workflow dispatch or release
+  now checks the saved receipt without re-entering the write handler. An
+  uncertain pull-request creation stays pending until a unique match is found.
+- Reject blank manual evidence and reviewer guidance. Keep the latest execution
+  status in inspection and exclude private artifact paths from debug exports.
+- Support separately approved draft pull requests with revision and content
+  checks on creation and replay.
+
+- Show unfinished prerequisites for project steps in session-scoped task
+  views. Project reports distinguish confirmed Git pushes and tags from
+  uncertain writes. Interrupted cycles retain effects
+  recorded before the interruption, even when the checkpoint ID is unchanged.
+- Connect session timeline entries to recorded decisions, approvals and
+  provider attempts by ID. Hide policy prompt bodies and distinguish reported
+  tool results from confirmed execution.
+
+## Current package line - 2026-12-28
+
+- Recheck pending SQLite session migrations after acquiring the existing write
+  transaction, so another store's committed migration is not applied twice.
+  Preserve per-migration rollback and current-database behavior; broader concurrent
+  startup remains separate. Credit to @aimanmalib. Refs #1323, #1223, #1271.
+
+- Project repairs preserve unaffected work but require fresh completion of
+  reopened steps in dependency order. Linked goals wait for verified results.
+- Stopped or superseded parent runs cannot apply child changes. Previously
+  issued artifacts without a current assignment require a new delegation.
+- Compacted sessions separate current work from historical summaries and
+  omit old confirmation prompts from newly built context.
+
+- Memory imports require explicit trusted destination restrictions after scope
+  rewrites and refuse unauthorized record, candidate and reference owners before
+  writing. Reviewed imports require new v2 plans and approvals; direct unscoped
+  provenance import is refused. Additive SQLite and PostgreSQL migrations retain
+  candidate namespaces, and PostgreSQL record writes preserve namespaces already
+  supported by its schema. Existing rows acquire no inferred authority
+  (Refs #1326, #1138, #1208; related proposal #878).
+
+- SQLite memory imports commit database changes atomically, preserve superseded
+  record links through ID remapping, supersede exact-ID conflicts, and refuse
+  conflicting record identities, missing endpoints or repeated
+  source record IDs. Reviewed imports roll back their transaction without
+  restoring over unrelated writes. External publication failures after commit
+  report the committed database and incomplete stage; do not repeat the import
+  (Refs #1327, #1138, #1208).
+
+- Session context now keeps the newest matching tool results when the
+  event limit is reached and displays them in their original order.
+
+- SQLite CLI backups quote destination filenames so spaces, quotes and
+  backslashes retain their literal meaning (Refs #1200, #1343).
+
+- Memory bundle exports with `scopes=[]` and `include_candidates=True` now
+  include candidates from all scopes, including scopes with no regular
+  records. Explicit scope selection and candidate status handling are
+  unchanged (Refs #1138, #1325).
+
+- Session retention holds can be re-added after release, and adding an
+  already-active hold is idempotent instead of raising a raw database
+  integrity error. Reactivation preserves the original creation time and
+  records the new activation in the event history; repeated release returns
+  false without another event. PostgreSQL hold writes use the existing hold
+  key, and nested record-store transactions retain the outer caller's commit
+  or rollback boundary and exclude other callers until it ends
+  (Refs #1301, #1320).
+- File-backed session todo plans now persist LRU order across reopen,
+  including read touches; a failed read-touch save is retried on the next
+  read of that session instead of leaving the persisted order stale
+  (Refs #1299).
+
+- SQLite runtime migrations recheck a pending version after acquiring the
+  database write transaction, avoiding duplicate schema or ledger writes by
+  competing connections. Each migration keeps its own commit and failure
+  boundary. Session migrations, WAL setup and module Alembic startup are
+  unchanged (Refs #1223, #1271, #1323).
+
+- `openminion storage verify` now reads the verification report's `ok`
+  result: a SQLite file that opens but fails `PRAGMA quick_check` is reported
+  as `failed` and exits 1 instead of `passed` and 0. Healthy files and files
+  SQLite cannot read keep their results (Refs #1097, #1321).
+
+- The exec-validation CI runner now invokes its selected tests and propagates
+  their exit status instead of returning success without running them (Refs #1334).
+- Exec session termination on Windows uses native process termination without
+  looking up unavailable POSIX signals, including during timeout and cleanup.
+  POSIX process-group signaling is unchanged (Refs #1334).
+- Windows exec inherits native executable lookup settings and reads only
+  available pipe output, so input, polling and timeout handling can proceed
+  while a child is running. Windows command errors no longer receive POSIX
+  toolchain-not-found classification; parser and host trust restrictions
+  are unchanged (Refs #1334).
+
+- Module storage restore verifies and reports the requested target database,
+  including when it differs from the module's configured database. Later module
+  operations retain their original database binding (Refs #1317).
+
+- SQLite restore validates snapshots and restores in place under SQLite exclusive
+  access, preserving committed data on interrupted copies and refusing contention
+  without automatic retries. Invalid target headers and orphan sidecars require
+  explicit offline recovery; automatic migration rollback reports that refusal
+  with the retained snapshot. Failed creation may leave an empty target file;
+  file existence does not mean restore succeeded (Refs #1318, #1200, #1059).
+
+- The runtime client now preserves explicit tool dependencies when passing
+  calls to the adaptive loop, so a failed prerequisite prevents dispatch.
+  The legacy direct `AgentService` rejects a dependent batch in full instead
+  of executing its calls independently.
+- Parallel child calls now report usage to the parent turn. Orchestration
+  checks the turn's cancellation signal before starting more work.
+- Paired Telegram senders with `run.cancel` can send `/cancel current` to
+  interrupt their own active turn in the same chat or topic. This is local
+  to the running process. It does not stop a profile or undo completed work.
+- Interrupted Brain calls retain the last returned provider receipt, including
+  reported tokens and cost, without counting retries as additional logical calls.
 - In adaptive turns, a tool with explicit dependencies waits for successful
   prerequisites. Do not mix control calls with dependency edges. Independent
   calls can still run. Cancellation stops new child work, not effects already
@@ -61,7 +213,7 @@ This file tracks package-facing release notes for `openminion`.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
 
-## Current package line - 2026-12-14
+## 0.1.27 - 2026-12-14
 
 - Carry missing-plan outcomes through the Brain execution loop as typed results
   instead of matching error prose, so recovery and termination use the actual

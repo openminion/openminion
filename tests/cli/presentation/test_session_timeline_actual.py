@@ -335,7 +335,7 @@ def test_real_two_tool_turn_does_not_expose_result_payloads(
         assert "nested" not in rendered
 
 
-def test_real_approval_prompt_maps_the_prompt_body(
+def test_real_approval_prompt_omits_the_prompt_body(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -369,13 +369,11 @@ def test_real_approval_prompt_maps_the_prompt_body(
         provider.close()
 
     assert len(prompts) == 1
-    body = str(prompts[0].payload["body"])
-    flat = " ".join(body.split())
-    expected = flat if len(flat) <= 160 else f"{flat[:157]}..."
+    assert prompts[0].payload["body"]
     approval = next(entry for entry in entries if entry.kind == "approval")
     assert approval.actor == "policy"
     assert approval.status == "pending"
-    assert approval.summary == expected
+    assert approval.summary == "policy confirmation prompt"
     assert not any(entry.kind == "tool" for entry in entries)
 
 
@@ -531,7 +529,7 @@ def test_actual_durable_approval_store_projects_text_and_json_with_legacy_neighb
     )
     assert legacy.kind == "approval"
     assert legacy.status == "pending"
-    assert legacy.summary == "Legacy policy prompt for write_file?"
+    assert legacy.summary == "policy confirmation prompt"
 
     unrelated = next(
         entry for entry in entries if entry.event_type == "session.renamed"
@@ -565,4 +563,4 @@ def test_actual_durable_approval_store_projects_text_and_json_with_legacy_neighb
         assert "approval denied for apply_remediation (deny)" in rendered
         assert "approval expired for apply_remediation" in rendered
         assert "approval cancelled for apply_remediation" in rendered
-        assert "Legacy policy prompt for write_file?" in rendered
+        assert "Legacy policy prompt for write_file?" not in rendered

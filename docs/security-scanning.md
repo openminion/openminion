@@ -131,6 +131,32 @@ has expired, the export marks it unavailable and keeps the saved decisions.
 Neither export runs checks, approves repairs or publishes data. Treat copies
 as private project data.
 
+If a project published the initial review in its final cycle, include the
+saved project checks with the task ID from that project.
+
+```bash
+openminion export security-review --review-ref "$REVIEW_REF" --project-task-id "$TASK_ID"
+```
+
+This requires a completed, verified project with the same reviewer, session
+and report. The project must finish clean at the reviewed repository root
+and revision. The commands must match the approved launch and pass in that
+workspace. The export lists approval, checkpoint and check references. It
+omits command text and output. A passing project check does not establish
+reproduction of a finding. If the project evidence is missing or mismatched,
+omit the task ID to read the original review alone.
+
+Manual evidence, review rationale, fix objectives and individual test or
+evidence requests must contain nonblank text. A previously saved report
+with blank manual evidence fails validation when reopened.
+
+To share an accepted candidate separately, request a draft using
+`github.open_pr` with `draft=true`. The project grant binds the repository,
+branches, head commit and normalized title and body. Include the review and
+candidate references in the approved text. An uncertain response requires
+matching readback before the project records success. If delivery is denied
+or unavailable, retain the local review and patch. The reviewer cannot publish.
+
 Follow the [review and repair procedure](../examples/security-reviewer-readonly/README.md)
 for complete evidence loading, one accepted finding per approved project,
 failing-before verification, isolated delegated repair, independent child

@@ -336,7 +336,7 @@ def run_storage_verify(args) -> None:
         )
         try:
             report = runner.verify(level="quick")
-            passed = getattr(report, "passed", True)
+            passed = report.ok
             result = {
                 "module_id": module_id,
                 "status": "passed" if passed else "failed",

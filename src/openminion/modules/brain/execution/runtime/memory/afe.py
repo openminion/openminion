@@ -7,7 +7,6 @@ from openminion.modules.llm.client_call import usage_payload_from_response_usage
 from openminion.modules.llm.schemas import LLMResponse
 
 from ....diagnostics.events import CanonicalEventLogger
-from ....retry import call_structured_with_retry
 from ....schemas import UserMessageCandidateReport, WorkingState, new_uuid
 from ...memory.records import _afe_config, _afe_model
 from ...delegation import _runner_delegate
@@ -161,7 +160,7 @@ def _afe_hints(
     return {
         "_llm_call_id": llm_call_id,
         "user_input": text,
-        "afe_user_message": text,
+        "user_message_only": True,
         "structured_timeout_seconds": extraction_timeout_seconds,
         "style_overrides": {
             "auto_fact_extraction_contract": (
@@ -218,8 +217,8 @@ def _run_afe_reflection(
             hints=config_data.hints,
             logger=logger,
         )
-        raw = call_structured_with_retry(
-            runner.llm_api,
+        # The optional retry policy turns malformed reports into successful empty captures.
+        raw = runner.llm_api.call_structured(
             model=config_data.model,
             purpose="reflect",
             context=context,
@@ -227,7 +226,14 @@ def _run_afe_reflection(
             on_response=debit_response,
         )
         state.llm_calls_used += 1
-        return UserMessageCandidateReport.model_validate(raw)
+        report = UserMessageCandidateReport.model_validate(raw)
+        # Storage skips blank items but preserves the original ordinals of valid siblings.
+        if report.items and not any(
+            item.title.strip() and item.content.strip()
+            for item in report.items[: config_data.max_items]
+        ):
+            raise ValueError("No usable automatic capture items")
+        return report
     except Exception as exc:  # noqa: BLE001
         return _emit_afe_skipped(
             logger=logger,

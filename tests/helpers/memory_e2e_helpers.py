@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 import sqlite3
 from typing import Any
+from unittest.mock import Mock
 
 from openminion.base.config import OpenMinionConfig
 from openminion.modules.memory.config import from_base_config
@@ -18,6 +19,22 @@ from openminion.modules.memory.storage.base import (
 from openminion.modules.memory.models import MemoryCandidate
 from openminion.modules.memory.storage.sqlite.store import SQLiteMemoryStore
 from openminion.services.agent.memory.gateway_adapter import MemoryServiceGatewayAdapter
+
+
+def stub_empty_extraction(monkeypatch, llm) -> Mock:
+    """Echo returns plain text; supply a valid abstention only for extraction."""
+    from openminion.modules.brain.schemas import UserMessageCandidateReport
+
+    original = llm.call_structured
+    empty_report = Mock(return_value={"items": []})
+
+    def respond(**kwargs):
+        if kwargs["schema"] is UserMessageCandidateReport:
+            return empty_report()
+        return original(**kwargs)
+
+    monkeypatch.setattr(llm, "call_structured", respond)
+    return empty_report
 
 
 def _apply_config_overrides(config: Any, overrides: dict[str, Any]) -> Any:

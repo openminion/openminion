@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import json
+import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
-from typing import Generic, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
 
 from openminion.base.errors.contracts import ErrorInfo
+
+if TYPE_CHECKING:
+    from openminion.modules.task.surface import TaskSurface
 
 T = TypeVar("T")
 
@@ -56,6 +61,7 @@ class WorkItemOverview:
     pending_action_count: int
     due_at: str = ""
     schedule_summary: str = ""
+    dependency_lines: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -157,6 +163,78 @@ def _runtime_overview(
     )
 
 
+def _step_label(step_id: str) -> str:
+    if step_id == "unknown" or not re.fullmatch(r"[A-Za-z0-9_.-]+", step_id):
+        return json.dumps(step_id)
+    return step_id
+
+
+def task_dependency_lines(
+    surface: TaskSurface, task: dict[str, Any]
+) -> tuple[str, ...]:
+    project = task.get("project")
+    if not project:
+        if task["operator_state"] in {"waiting", "failed"}:
+            return ("  blocked_by=unknown",)
+        return ()
+
+    unknown = ("  plan: unknown blocked_by=unknown",)
+    if (
+        surface.source is None
+        or not surface.session_id
+        or task.get("activity", {}).get("session_id") != surface.session_id
+        or task.get("agent_id") != surface.agent_id
+    ):
+        return unknown
+
+    from openminion.modules.task import (
+        AutonomyRunStatus,
+        load_latest_project_checkpoint,
+    )
+    from openminion.modules.task.plan import TaskPlan, completed_step_ids
+
+    try:
+        checkpoint = load_latest_project_checkpoint(surface.source, task_id=task["id"])
+        if checkpoint is None or "task_plan" not in checkpoint.payload:
+            return unknown
+        run = checkpoint.project_run
+        if (
+            run.task_id != task["id"]
+            or run.session_id != surface.session_id
+            or run.execution_selectors.agent_id != surface.agent_id
+            or run.project_run_id != project["project_run_id"]
+            or run.autonomy_run_id != project["autonomy_run_id"]
+            or run.goal_id != project["goal_id"]
+        ):
+            return unknown
+        plan = TaskPlan.model_validate(checkpoint.payload["task_plan"])
+    except ValueError:
+        return unknown
+
+    completed = completed_step_ids(plan)
+    running = (
+        task["operator_state"] == "running" and run.status == AutonomyRunStatus.RUNNING
+    )
+    restricted = checkpoint.payload.get("plan_revision_required") or (
+        checkpoint.payload.get("detail_code") == "waiting_for_checks"
+    )
+    lines = []
+    for step in plan.steps:
+        blockers = [_step_label(key) for key in step.depends_on if key not in completed]
+        if step.status == "completed":
+            state = "completed"
+        elif plan.status != "active":
+            state = "unknown"
+        elif blockers or step.status == "blocked" or restricted:
+            state = f"waiting blocked_by={','.join(blockers) or 'unknown'}"
+        elif not running:
+            state = "unknown"
+        else:
+            state = "running" if step.status == "in_progress" else "ready"
+        lines.append(f"  step {_step_label(step.step_id)}: {state}")
+    return tuple(lines)
+
+
 def _work_overview(
     owner: object,
     *,
@@ -171,12 +249,13 @@ def _work_overview(
     source = resolve_task_surface_source(owner)
     if source is None:
         return _unavailable("task-surface", "OVERVIEW_TASK_SOURCE_UNAVAILABLE")
-    payload = build_task_surface(
+    surface = build_task_surface(
         source,
         agent_id=str(getattr(runtime, "agent_id", "") or ""),
         session_id=str(getattr(runtime, "session_id", "") or ""),
         limit=20,
-    ).inventory()
+    )
+    payload = surface.inventory()
     tasks = list(payload.get("tasks", []))
     statuses = Counter(str(task.get("status", "unknown")) for task in tasks)
     data = WorkOverview(
@@ -193,6 +272,7 @@ def _work_overview(
                 pending_action_count=len(task.get("pending_actions", [])),
                 due_at=str(task.get("due_at") or ""),
                 schedule_summary=str(task.get("schedule_summary") or ""),
+                dependency_lines=task_dependency_lines(surface, task),
             )
             for task in tasks[:5]
         ),
@@ -393,6 +473,7 @@ def _render_work(section: OverviewSection[WorkOverview]) -> str:
                 (
                     f"  {item.status:<10} {item.task_id}  {item.title}",
                     f"             {' · '.join(details)}",
+                    *item.dependency_lines,
                 )
             )
     return "\n".join(lines)

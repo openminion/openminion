@@ -196,6 +196,7 @@ class GithubOpenPrArgs(_RepoArgsBase):
     base: str = Field(..., min_length=1, description="Base branch")
     title: str = Field(..., min_length=1, description="PR title")
     body: str = Field(..., min_length=1, description="PR body")
+    draft: bool = Field(default=False, description="Open as a draft pull request")
 
     @field_validator("head", mode="before")
     @classmethod

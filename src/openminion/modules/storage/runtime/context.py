@@ -1,16 +1,20 @@
 from __future__ import annotations
 
 import logging
-from contextlib import suppress
+import shutil
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from sqlite3 import Connection
+from tempfile import TemporaryDirectory
 from typing import Any
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 
+from openminion.base.config.core import StorageConfig
 from openminion.base.config.env import EnvironmentConfig
+from openminion.modules.storage.backends.registry import default_backend_registry
 from openminion.modules.storage.engine import StorageEngine, StorageEngineConfig
-from openminion.modules.storage.record_store import RecordStore
+from openminion.modules.storage.record_store import RecordStore, RecordStoreSQLite
 from openminion.modules.storage.telemetry import StorageTelemetryHook
 from openminion.modules.storage.runtime.idempotency_store import IdempotencyStore
 from openminion.modules.storage.runtime.migrations import (
@@ -107,6 +111,54 @@ def _emit_schema_drift_warning(report: SchemaDriftReport, *, sqlite_path: Path) 
             "schema_drift_report": payload,
         },
     )
+
+
+@contextmanager
+def open_session_reader(
+    storage: StorageConfig, *, env: EnvironmentConfig
+) -> Iterator[SessionStore]:
+    """Inspect existing sessions without running startup migrations."""
+    if storage.backend == "postgres":
+        from openminion.modules.storage.migrations.postgres_schema import (
+            RUNTIME,
+            check_module_connection,
+        )
+        from openminion.modules.storage.runtime.validation import (
+            validate_postgres_config,
+        )
+
+        options = storage.record_backend_options()
+        validate_postgres_config(storage.postgres_url)
+        from sqlalchemy import create_engine
+
+        probe = create_engine(storage.postgres_url)
+        try:
+            schema = check_module_connection(probe, RUNTIME)
+            if not schema.ledger:
+                raise RuntimeError(
+                    "No runtime storage ledger in the PostgreSQL base schema"
+                )
+        finally:
+            probe.dispose()
+        records = default_backend_registry().create_record(
+            storage.record_backend(), options
+        )
+        with closing(records):
+            yield SessionStore(records)
+        return
+
+    path = resolve_database_path(storage.path, env=env)
+    if Path(f"{path}-wal").exists() or Path(f"{path}-shm").exists():
+        with closing(RecordStoreSQLite(path, read_only=True)) as reader:
+            yield SessionStore(reader)
+        return
+
+    # Even mode=ro can create WAL sidecars beside a closed database.
+    with TemporaryDirectory(prefix="openminion-session-inspection-") as directory:
+        snapshot = Path(directory) / "session.db"
+        shutil.copyfile(path, snapshot)
+        with closing(RecordStoreSQLite(snapshot, read_only=True)) as reader:
+            yield SessionStore(reader)
 
 
 def build_runtime_storage(

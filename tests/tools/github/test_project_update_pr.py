@@ -380,13 +380,18 @@ def test_project_update_pr_persists_effect_after_consuming_exact_grant(
         "repository_pr_number": 17,
         "project_effect_reconciled": False,
     }
-    replayed = _adapter(tmp_path, manager).execute(
+    manager.close()
+    provider.body = "Changed after the title update"
+    restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    replayed = _adapter(tmp_path, restarted).execute(
         command=_command(idempotency_key="new-command-id"),
         session_id="session-1",
         trace_id="turn-2",
     )
     assert replayed["outputs"]["data"]["reconciled"] is True
+    assert replayed["outputs"]["data"]["body"] == "Original body"
     assert provider.mutation_calls == 1
+    restarted.close()
 
 
 def test_project_update_pr_denies_without_matching_grant(

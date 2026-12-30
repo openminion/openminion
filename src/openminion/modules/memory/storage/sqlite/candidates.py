@@ -18,7 +18,9 @@ def candidate_put(store: Any, candidate: MemoryCandidate) -> str:
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
     previous_ref_values: list[Any] = []
     with store._write_lock, store._connect() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        owns_transaction = not conn.in_transaction
+        if owns_transaction:
+            conn.execute("BEGIN IMMEDIATE")
         existing = conn.execute(
             """
             SELECT evidence_json
@@ -52,8 +54,9 @@ def candidate_put(store: Any, candidate: MemoryCandidate) -> str:
             INSERT OR REPLACE INTO memory_candidates (
                 candidate_id, session_id, proposed_scope, type, key, title,
                 content_json, tags_json, entities_json, source, confidence,
-                evidence_json, meta_json, status, review_json, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                evidence_json, meta_json, status, review_json, created_at, updated_at,
+                namespace_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 candidate.candidate_id,
@@ -73,9 +76,13 @@ def candidate_put(store: Any, candidate: MemoryCandidate) -> str:
                 json.dumps(vars(candidate.review)) if candidate.review else None,
                 candidate.created_at or now,
                 candidate.updated_at or now,
+                json.dumps(candidate.namespace.as_dict())
+                if candidate.namespace
+                else None,
             ),
         )
-        conn.execute("COMMIT")
+        if owns_transaction:
+            conn.execute("COMMIT")
     if previous_ref_values:
         store._remove_artifact_refs(
             owner_id=candidate.candidate_id,

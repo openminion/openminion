@@ -304,7 +304,7 @@ class TaskPlanTerminalSignal(BaseModel):
         return _trimmed_non_empty(value)
 
 
-def _completed_step_ids(plan: TaskPlan) -> set[str]:
+def completed_step_ids(plan: TaskPlan) -> set[str]:
     return {step.step_id for step in plan.steps if step.status == "completed"}
 
 
@@ -313,14 +313,28 @@ def _require_completed_dependencies(step: TaskPlanStep, completed: set[str]) -> 
         raise ValueError("task plan step requires completed dependencies")
 
 
-def validate_task_plan_progress(plan: TaskPlan) -> None:
+def validate_task_plan_progress(
+    plan: TaskPlan, *, previous: TaskPlan | None = None
+) -> None:
     """Check new snapshots without changing how historical plans deserialize."""
-    completed = _completed_step_ids(plan)
+    completed = completed_step_ids(plan)
     for step in plan.steps:
         if step.step_id in completed:
             _require_completed_dependencies(step, completed)
     if plan.status == "completed" and len(completed) != len(plan.steps):
         raise ValueError("task plan completion requires every step to be completed")
+    if previous is None:
+        return
+    prior = {step.step_id: step for step in previous.steps}
+    current = {step.step_id: step for step in plan.steps}
+    for step_id in completed & completed_step_ids(previous):
+        inputs = current[step_id].depends_on
+        if set(inputs) != set(prior[step_id].depends_on) or any(
+            prior[key].output_summary != current[key].output_summary
+            or prior[key].description != current[key].description
+            for key in inputs
+        ):
+            raise ValueError(f"{step_id} requires fresh completion after input changes")
 
 
 def apply_task_plan_signals(
@@ -358,7 +372,7 @@ def apply_task_plan_signals(
         if not matching:
             raise ValueError(f"unknown task plan step: {signal.step_id}")
         if step_status == "completed":
-            _require_completed_dependencies(matching[0], _completed_step_ids(plan))
+            _require_completed_dependencies(matching[0], completed_step_ids(plan))
         steps = [
             step.model_copy(
                 update={
@@ -391,8 +405,7 @@ def apply_task_plan_signals(
     if completed is not None:
         status = "completed"
     updated = plan.model_copy(update={"steps": steps, "status": status})
-    if updated.status == "completed":
-        validate_task_plan_progress(updated)
+    validate_task_plan_progress(updated, previous=plan)
     return updated
 
 
@@ -408,7 +421,7 @@ def apply_task_plan_assignment(
     selected = matching[0]
     if selected.status != "pending":
         raise ValueError("task plan assignment requires a pending step")
-    if not _completed_step_ids(plan).issuperset(selected.depends_on):
+    if not completed_step_ids(plan).issuperset(selected.depends_on):
         raise ValueError("task plan assignment requires completed dependencies")
     steps = [
         step.model_copy(

@@ -603,7 +603,7 @@ def _revise_completed_project_plan(
         ):
             raise ValueError("The completed project plan is no longer current")
         break
-    revised, _, _ = updated_checkpoint_task_plan(
+    revised, _, _, _ = updated_checkpoint_task_plan(
         checkpoint,
         ProjectTurnResult(summary=revision.reason, task_plan_revision=revision),
     )

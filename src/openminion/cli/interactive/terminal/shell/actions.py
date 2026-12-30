@@ -16,7 +16,11 @@ from openminion.cli.presentation.models import (
 )
 from openminion.cli.presentation.styles import StyleToken
 from openminion.cli.presentation.markers import token_rich_style as _style
-from openminion.cli.presentation.session_timeline import build_timeline, render_timeline
+from openminion.cli.presentation.session_timeline import (
+    build_timeline,
+    read_timeline_telemetry,
+    render_timeline,
+)
 from openminion.cli.presentation.theme import handle_theme
 from openminion.cli.presentation.theme_roots import resolve_theme_data_root
 from openminion.cli.presentation.detail_modes import resolve_details_mode
@@ -610,6 +614,9 @@ def _handle_slash_timeline(text: str, *, runtime: Any, console: Console) -> None
         entries = build_timeline(
             messages=list_messages(session_id),
             events=list_events(session_id),
+            telemetry=read_timeline_telemetry(
+                getattr(runtime, "api_runtime", None), session_id, limit=500
+            ),
         )
     except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError) as exc:
         console.print(

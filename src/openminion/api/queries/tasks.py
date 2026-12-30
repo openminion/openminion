@@ -34,6 +34,7 @@ def show_task(
         limit=limit,
     ).show_task(task_id, runs_limit=runs_limit)
     if task is not None and task.get("project"):
+        from openminion.modules.task.project import ProjectOperatorResumeAction
         from openminion.modules.task.project.reports import (
             build_project_report_from_task,
         )
@@ -41,5 +42,10 @@ def show_task(
         report = build_project_report_from_task(source, task_id=task_id)
         if session_id and report.project_run.session_id != session_id:
             return None
+        if (
+            report.uncertain_effect_refs
+            and task["resume_action"] == ProjectOperatorResumeAction.CONTINUE
+        ):
+            task["resume_action"] = ProjectOperatorResumeAction.INSPECT_BLOCKER.value
         task["project_report"] = report.model_dump(mode="json")
     return task

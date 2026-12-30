@@ -108,6 +108,17 @@ GitHub runs these deterministic workflows for pushes and pull requests on both
 explicit dispatch. A workflow appearing in GitHub does not by itself mean the
 repository currently requires that check for merge.
 
+## Published exec validation
+
+To check a released wheel, manually run **Exec Validation OS Matrix** with its
+`version` input set to the exact published version to verify. It installs
+that version from PyPI and runs the existing exec test list on Linux, macOS and
+Windows. The logs record the artifact URL and digest, installed version and import
+location; source imports and test failures fail the job. This does not publish a
+package. An empty version, a push or a PR keeps the normal source-test path.
+Use a test revision compatible with the selected package and record both
+revisions; a passing source job is not installed-package evidence.
+
 ## Focus regression confidence
 
 The `focus-e2e` Actions job runs `make test-e2e-ci` independently of the package

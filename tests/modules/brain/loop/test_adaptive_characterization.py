@@ -865,6 +865,7 @@ def test_adaptive_revision_keeps_same_turn_progress_and_linkage(
     sync.assert_called_once_with(
         plan_id="p",
         root_goal_id="goal",
+        tasks=None,
         terminal_status="completed",
         reason="task_plan_completed",
     )
@@ -897,6 +898,7 @@ def test_reconcile_successful_task_plan_syncs_after_terminal(
     sync.assert_called_once_with(
         plan_id="p",
         root_goal_id="goal",
+        tasks=None,
         terminal_status="completed",
         reason="task_plan_completed",
     )

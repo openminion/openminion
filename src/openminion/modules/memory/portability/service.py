@@ -118,7 +118,7 @@ class MemoryBundleServiceOps:
         if not include_candidates:
             return []
         candidates: list[Any] = []
-        for scope in normalized_scopes:
+        for scope in normalized_scopes or (None,):
             candidates.extend(
                 self._service.candidate_list(
                     CandidateListOptions(

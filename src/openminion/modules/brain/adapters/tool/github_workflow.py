@@ -11,11 +11,7 @@ from typing import Any
 from openminion.modules.brain.constants import BRAIN_ACTION_STATUS_SUCCESS
 from openminion.modules.task.project.effects import (
     ProjectEffectRecord,
-    ProjectEffectReplayDecision,
     ProjectEffectStatus,
-    evaluate_project_effect_replay,
-    load_project_effect_receipt,
-    load_project_effect_record,
     save_project_effect_record,
 )
 from openminion.modules.task.project.models import ProjectCheckpoint
@@ -28,16 +24,31 @@ from openminion.modules.tool.diagnostics.events import (
     emit_tool_invoke_operation_for_context,
 )
 from openminion.modules.tool.errors import ToolRuntimeError
+from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
 from openminion.tools.github.interfaces import TOOL_GITHUB_DISPATCH_WORKFLOW
-from openminion.tools.github.plugin import read_dispatch_workflow
+from openminion.tools.github.plugin import (
+    resolve_github_provider,
+    read_dispatch_workflow,
+)
+from openminion.tools.github.workflows import (
+    valid_workflow_run_ids,
+    validate_workflow_dispatch,
+)
 
 from .project_github import (
     _is_uncertain_github_error,
     _raise_github_policy_denial,
     _require_project_checkpoint,
     _with_project_facts,
+    completed_github_receipt,
+    github_receipt_mismatch,
+    github_replay_effect,
+    github_replay_result,
 )
 from .results import run_tool_spec
+
+
+_WORKFLOW_FIELDS = ("owner", "repo", "workflow", "ref", "request_id", "target")
 
 
 def github_workflow_action_scope(args: Mapping[str, Any]) -> str:
@@ -112,6 +123,14 @@ def execute_github_workflow_project_effect(
         args=args,
         ctx=ctx,
     )
+    if started.effect.status == ProjectEffectStatus.SUCCEEDED:
+        return github_replay_result(
+            ctx.github_dispatch_workflow_reconciled_result,
+            facts={**started.facts(), "project_effect_uncertain": False},
+            ctx=ctx,
+            start_time=start_time,
+            background_write_authorized=background_write_authorized,
+        )
     try:
         result = run_tool_spec(
             spec=spec,
@@ -138,33 +157,32 @@ def _begin_workflow_effect(
     ctx: Any,
 ) -> GithubWorkflowProjectEffect:
     checkpoint = _require_project_checkpoint(task_manager, task_id)
+    validate_workflow_dispatch(args, ctx)
     scope = github_workflow_action_scope(args)
     effect_id = (
         f"effect:github.dispatch_workflow:{hashlib.sha256(scope.encode()).hexdigest()}"
     )
     preconditions = _workflow_preconditions(args)
-    existing = load_project_effect_record(
-        task_manager, task_id=task_id, effect_id=effect_id
+    existing = github_replay_effect(
+        checkpoint,
+        task_id=task_id,
+        effect_id=effect_id,
+        actor_ref=actor_ref,
+        tool_name=TOOL_GITHUB_DISPATCH_WORKFLOW,
+        idempotency_key=scope,
+        precondition_refs=preconditions,
     )
-    replay = evaluate_project_effect_replay(
-        existing, idempotency_key=scope, precondition_refs=preconditions
-    )
-    if replay.decision == ProjectEffectReplayDecision.BLOCK_STALE_PRECONDITION:
-        raise ToolRuntimeError(
-            "INVALID_REQUEST",
-            "The workflow request changed since this action was recorded.",
-            {"reason_code": replay.reason, "project_effect_id": effect_id},
-        )
     reconciled = False
-    if existing is not None and replay.decision in {
-        ProjectEffectReplayDecision.REUSE_EXISTING,
-        ProjectEffectReplayDecision.BLOCK_DUPLICATE,
-    }:
-        was_started = existing.status == ProjectEffectStatus.STARTED
+    if existing is not None:
+        reconciled = existing.status == ProjectEffectStatus.STARTED
         effect = _resume_workflow_effect(
-            task_manager, existing=existing, args=args, scope=scope, ctx=ctx
+            task_manager,
+            checkpoint=checkpoint,
+            existing=existing,
+            args=args,
+            scope=scope,
+            ctx=ctx,
         )
-        reconciled = was_started and effect.status == ProjectEffectStatus.SUCCEEDED
     else:
         permission = evaluate_project_permission(
             task_manager,
@@ -240,17 +258,19 @@ def _workflow_preconditions(args: Mapping[str, Any]) -> tuple[str, ...]:
     return tuple(refs)
 
 
+def _workflow_result_ref(run_id: int) -> str:
+    return f"github:workflow_run:{run_id}"
+
+
 def _resume_workflow_effect(
     task_manager: Any,
     *,
+    checkpoint: ProjectCheckpoint,
     existing: ProjectEffectRecord,
     args: Mapping[str, Any],
     scope: str,
     ctx: Any,
 ) -> ProjectEffectRecord:
-    receipt = load_project_effect_receipt(
-        task_manager, task_id=existing.task_id, effect_id=existing.effect_id
-    )
     if existing.status == ProjectEffectStatus.STARTED:
         readback = read_dispatch_workflow(args, ctx)
         try:
@@ -278,21 +298,28 @@ def _resume_workflow_effect(
         existing = existing.model_copy(
             update={
                 "status": ProjectEffectStatus.SUCCEEDED,
-                "result_ref": f"github:workflow_run:{receipt['run_id']}",
+                "result_ref": _workflow_result_ref(receipt["run_id"]),
                 "verification_refs": ("github.dispatch_workflow:readback",),
                 "non_reversible_reason": "OpenMinion does not cancel a dispatched workflow automatically.",
             }
         )
         save_project_effect_record(task_manager, existing, receipt=receipt)
-    if receipt is None:
-        raise ToolRuntimeError(
-            "INTERNAL_ERROR",
-            "The completed workflow effect has no receipt.",
-            {
-                "reason_code": "project_effect_receipt_missing",
-                "project_effect_id": existing.effect_id,
-            },
-        )
+    else:
+        resolve_github_provider()
+        receipt = completed_github_receipt(checkpoint, existing)
+        run = receipt.get("run")
+        run_id = receipt.get("run_id")
+        if (
+            receipt.get("match") != "exact"
+            or receipt.get("truncated") is not False
+            or type(run_id) is not int
+            or not isinstance(run, Mapping)
+            or not valid_workflow_run_ids(run)
+            or run.get("run_id") != run_id
+            or existing.result_ref != _workflow_result_ref(run_id)
+        ):
+            raise github_receipt_mismatch()
+        _validate_workflow_request(receipt, run, args)
     ctx.github_dispatch_workflow_reconciled_result = _workflow_result_from_receipt(
         receipt
     )
@@ -327,7 +354,7 @@ def _finalize_workflow_result(
             effect = effect.model_copy(
                 update={
                     "status": ProjectEffectStatus.SUCCEEDED,
-                    "result_ref": f"github:workflow_run:{receipt['run_id']}",
+                    "result_ref": _workflow_result_ref(receipt["run_id"]),
                     "non_reversible_reason": "OpenMinion does not cancel a dispatched workflow automatically.",
                 }
             )
@@ -409,20 +436,6 @@ def _workflow_receipt(
             "GitHub workflow result omitted data or provider identity.",
             {"reason_code": "github_workflow_result_invalid"},
         )
-    expected = {
-        "owner": str(args.get("owner") or ""),
-        "repo": str(args.get("repo") or ""),
-        "workflow": str(args.get("workflow") or ""),
-        "ref": str(args.get("ref") or ""),
-        "request_id": str(args.get("request_id") or ""),
-        "target": str(args.get("target") or ""),
-    }
-    if any(str(data.get(key) or "") != value for key, value in expected.items()):
-        raise ToolRuntimeError(
-            "INVALID_RESPONSE",
-            "GitHub workflow result does not match the approved request.",
-            {"reason_code": "github_workflow_result_mismatch"},
-        )
     runs = data.get("runs")
     if not isinstance(runs, list):
         raise ToolRuntimeError(
@@ -433,6 +446,7 @@ def _workflow_receipt(
     match = str(data.get("match") or "")
     if (
         match not in {"exact", "not_found", "ambiguous"}
+        or (match == "exact" and data.get("truncated") is not False)
         or (match == "not_found" and runs)
         or (match in {"exact", "ambiguous"} and not runs)
     ):
@@ -446,51 +460,57 @@ def _workflow_receipt(
         if match == "exact" and len(runs) == 1 and isinstance(runs[0], Mapping)
         else {}
     )
-    run_id = run.get("run_id")
-    provider_id = str(source.get("provider_id") or "")
-    if match == "exact" and (not isinstance(run_id, int) or not provider_id):
+    provider_id = source.get("provider_id")
+    if match == "exact" and (
+        not valid_workflow_run_ids(run) or provider_id != DEFAULT_GITHUB_PROVIDER_ID
+    ):
         raise ToolRuntimeError(
             "INVALID_RESPONSE",
             "GitHub workflow exact match omitted run or provider identity.",
             {"reason_code": "github_workflow_result_incomplete"},
         )
-    if match == "exact" and (
-        str(run.get("request_id") or "") != expected["request_id"]
-        or str(run.get("head_branch") or "") != expected["ref"]
-        or str(run.get("event") or "") != "workflow_dispatch"
-    ):
-        raise ToolRuntimeError(
-            "INVALID_RESPONSE",
-            "GitHub workflow run does not match the approved request.",
-            {"reason_code": "github_workflow_result_mismatch"},
-        )
+    _validate_workflow_request(data, run, args)
     return {
-        **expected,
+        **{key: data[key] for key in _WORKFLOW_FIELDS},
         "match": match,
-        "run_id": run_id,
+        "run_id": run.get("run_id"),
         "run": dict(run),
         "provider_id": provider_id,
         "truncated": bool(data.get("truncated")),
     }
 
 
+def _validate_workflow_request(
+    data: Mapping[str, Any], run: Mapping[str, Any], args: Mapping[str, Any]
+) -> None:
+    if any(data.get(key) != args[key] for key in _WORKFLOW_FIELDS):
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub workflow result does not match the approved request.",
+            {"reason_code": "github_workflow_result_mismatch"},
+        )
+    if run and (
+        run.get("request_id") != args["request_id"]
+        or run.get("head_branch") != args["ref"]
+        or run.get("event") != "workflow_dispatch"
+    ):
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub workflow run does not match the approved request.",
+            {"reason_code": "github_workflow_result_mismatch"},
+        )
+
+
 def _workflow_result_from_receipt(receipt: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "ok": True,
         "data": {
-            key: receipt.get(key)
-            for key in (
-                "owner",
-                "repo",
-                "workflow",
-                "ref",
-                "request_id",
-                "target",
-                "match",
-            )
-        }
-        | {"runs": [dict(receipt.get("run") or {})], "reconciled": True},
-        "source": {"provider_id": str(receipt.get("provider_id") or "")},
+            **{key: receipt[key] for key in _WORKFLOW_FIELDS},
+            "match": receipt["match"],
+            "runs": [dict(receipt["run"])],
+            "reconciled": True,
+        },
+        "source": {"provider_id": receipt["provider_id"]},
     }
 
 

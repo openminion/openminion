@@ -1,2 +1,1 @@
 # path	loc	reason
-src/openminion/tools/github/rest.py	1005	GitHub pull-request mutations remain in the existing REST provider owner.

@@ -14,11 +14,19 @@ from openminion.base.time import utc_now_iso
 from openminion.modules.artifact.control import ArtifactCtl
 from openminion.modules.artifact.errors import ArtifactCtlError
 from openminion.modules.artifact.models import ArtifactMeta
+from openminion.modules.telemetry.usage import usage_event_session_id
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool import RuntimeContext
 from openminion.modules.task import TaskLifecycleRecord, TaskLifecycleState, TaskManager
-from openminion.modules.task.project.models import SecurityRepairContext
-from openminion.modules.task.project.verification import security_repair_file_identity
+from openminion.modules.task.project.models import (
+    ProjectCheckpoint,
+    SecurityRepairContext,
+)
+from openminion.modules.task.project.policy import repository_project_launch_approved
+from openminion.modules.task.project.verification import (
+    security_repair_file_identity,
+    verified_project_checks,
+)
 
 from .interfaces import TOOL_SECURITY_PUBLISH_REPORT, TOOL_SECURITY_REVIEW_REPORT
 from .schemas import (
@@ -352,7 +360,62 @@ def _read_finding_review(
     return review, meta
 
 
-def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
+def _project_verification(
+    lines: list[str],
+    checkpoint: ProjectCheckpoint,
+    review: SecurityFindingReview,
+    review_ref: str,
+) -> None:
+    run = checkpoint.project_run
+    selectors = run.execution_selectors
+    reviews = checkpoint.payload.get("security_reviews")
+    sessions = {
+        usage_event_session_id(
+            {
+                "session_id": run.session_id,
+                "metadata": {"conversation_id": run.project_run_id},
+            }
+        )
+    }
+    if selectors.turn_target == "focus":
+        sessions.add(
+            usage_event_session_id({"session_id": run.session_id, "target": "focus"})
+        )
+    if (
+        not isinstance(reviews, dict)
+        or reviews.get(review_ref) != review.source_report_ref
+        or selectors.agent_id != review.reviewer_agent_id
+        or review.reviewer_session_id not in sessions
+        or review.review_kind != "initial"
+        or review.scope.target != "."
+        or not repository_project_launch_approved(checkpoint)
+    ):
+        raise ToolRuntimeError("INVALID_ARGUMENT", "project does not match this review")
+
+    check_refs = verified_project_checks(
+        checkpoint, revision=review.scope.target_revision
+    )
+    if not check_refs:
+        raise ToolRuntimeError("INVALID_ARGUMENT", "project checks were not verified")
+
+    lines.extend(
+        [
+            "",
+            "## Project verification",
+            "",
+            "Project checks passed. The cycle ended with a clean workspace at the reviewed revision.",
+        ]
+    )
+    _field(lines, "Project", run.project_run_id)
+    _field(lines, "Launch approval", run.operator_decision_log_ref)
+    _field(lines, "Checkpoint", checkpoint.checkpoint_id)
+    for ref in check_refs:
+        _field(lines, "Check", ref)
+
+
+def render_security_review(
+    ctl: ArtifactCtl, review_ref: str, *, project: ProjectCheckpoint | None = None
+) -> str:
     review, meta = _read_finding_review(ctl, review_ref)
     lines = [
         f"# Source security review — {review.review_status}",
@@ -374,6 +437,12 @@ def render_security_review(ctl: ArtifactCtl, review_ref: str) -> str:
         lines.append(
             "- Original report unavailable. Showing saved review details only."
         )
+    if project is not None:
+        if original is None:
+            raise ToolRuntimeError(
+                "INVALID_ARGUMENT", "project review source unavailable"
+            )
+        _project_verification(lines, project, review, review_ref)
     previous = _candidate_findings(original) if original else {}
     details: dict[str, SecurityAuditFinding | SecurityRemediationFinding] = {
         item.finding_id: item for item in review.remediation_brief

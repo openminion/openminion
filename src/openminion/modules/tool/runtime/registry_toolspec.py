@@ -1,3 +1,5 @@
+"""Adapt ToolSpec arguments, invocation and results for runtime callers."""
+
 import copy
 import inspect
 import json
@@ -377,13 +379,7 @@ def invoke_tool_spec_handler(
         if second_is_ctx and not first_is_ctx:
             return handler(arguments, runtime_ctx)
 
-    try:
-        return handler(arguments, runtime_ctx)
-    except Exception as first_error:
-        try:
-            return handler(runtime_ctx, arguments)
-        except Exception:
-            raise first_error
+    return handler(arguments, runtime_ctx)
 
 
 def resolve_workspace(*, context: ToolExecutionContext) -> Path:

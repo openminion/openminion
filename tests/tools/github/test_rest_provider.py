@@ -407,6 +407,27 @@ def test_fetch_checks_rejects_malformed_check_runs(
     assert exc.value.details["reason_code"] == "github_response_shape_invalid"
 
 
+@pytest.mark.parametrize("status", [401, 502])
+def test_project_http_error_omits_response_body(
+    monkeypatch: pytest.MonkeyPatch, status: int
+) -> None:
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+
+    def fake_urlopen(request: Any, timeout: float) -> _FakeResponse:
+        raise HTTPError(
+            request.full_url, status, "Error", None, io.BytesIO(b"private-body")
+        )
+
+    monkeypatch.setattr("openminion.tools.github.rest.urlopen", fake_urlopen)
+    with pytest.raises(ToolRuntimeError) as exc:
+        GithubRestProvider().read_update_pr(
+            args={"owner": "openminion", "repo": "test-repo-for-agent", "number": 17},
+            ctx=SimpleNamespace(project_task_id="task-1"),
+        )
+    assert exc.value.details["status_code"] == status
+    assert "private-body" not in str(exc.value.details)
+
+
 def test_auth_invalid_maps_401(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
 
@@ -620,7 +641,10 @@ def test_commit_files_maps_git_data_requests(monkeypatch: pytest.MonkeyPatch) ->
     )
 
 
-def test_open_pr_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("head_sha", [None, "abc1234"])
+def test_open_pr_request_shape(
+    monkeypatch: pytest.MonkeyPatch, head_sha: str | None
+) -> None:
     monkeypatch.setenv("GITHUB_TOKEN", "test-token")
     captured: list[tuple[str, str, dict[str, Any] | None]] = []
 
@@ -639,6 +663,8 @@ def test_open_pr_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
             "number": 12,
             "html_url": "https://github.com/o/r/pull/12",
             "state": "open",
+            "head": {"ref": "openminion-smoke/test", "sha": "abc1234"},
+            "base": {"ref": "main"},
         }
 
     monkeypatch.setattr(GithubRestProvider, "_request_json", fake_request_json)
@@ -653,9 +679,10 @@ def test_open_pr_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
             "title": "Smoke PR",
             "body": "Created by smoke test.",
         },
-        ctx=None,
+        ctx=SimpleNamespace(github_open_pr_head_sha=head_sha) if head_sha else None,
     )
 
+    assert result["data"].get("head_sha") == head_sha
     assert result["data"]["number"] == 12
     assert result["data"]["owner"] == "openminion"
     assert result["data"]["repo"] == "test-repo-for-agent"
@@ -671,6 +698,42 @@ def test_open_pr_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:
             },
         )
     ]
+
+
+def test_open_draft_requires_observed_branch_and_revision(monkeypatch):
+    monkeypatch.setenv("GITHUB_TOKEN", "test-token")
+    args = dict(
+        owner="openminion",
+        repo="test-repo-for-agent",
+        head="openminion-smoke/test",
+        base="main",
+        title="Review",
+        body="Evidence",
+        draft=True,
+    )
+    row = dict(
+        number=12,
+        state="open",
+        title="Review",
+        body="Evidence",
+        draft=True,
+        head={"ref": args["head"], "sha": "abc1234"},
+        base={"ref": "main"},
+    )
+
+    def request(self, *, body, **kwargs):
+        assert body["draft"] is True
+        return row
+
+    monkeypatch.setattr(GithubRestProvider, "_request_json", request)
+    provider = GithubRestProvider()
+    ctx = SimpleNamespace(github_open_pr_head_sha="abc1234")
+    result = provider.open_pr(args=args, ctx=ctx)
+    assert result["data"]["draft"] is True
+    assert result["data"]["body"] == args["body"]
+    row["head"]["sha"] = "def5678"
+    with pytest.raises(ToolRuntimeError, match="Unexpected draft"):
+        provider.open_pr(args=args, ctx=ctx)
 
 
 def test_update_pr_reads_open_pr_and_patches_only_requested_fields(
@@ -803,6 +866,45 @@ def _merge_args(**updates: Any) -> dict[str, Any]:
     }
 
 
+@pytest.mark.parametrize(
+    ("number", "head_sha"),
+    [("17", "abc1234"), (17.5, "abc1234"), (True, "abc1234"), (17, True)],
+)
+@pytest.mark.parametrize(
+    "read_pr", [GithubRestProvider.read_update_pr, GithubRestProvider.read_merge_pr]
+)
+def test_update_and_merge_pr_reject_invalid_readback_identity(
+    monkeypatch: pytest.MonkeyPatch, read_pr: Any, number: Any, head_sha: Any
+) -> None:
+    provider = GithubRestProvider()
+    args = {"owner": "openminion", "repo": "test-repo-for-agent", "number": 17}
+    row = {"number": number, "state": "open", "head": {"sha": head_sha}}
+    monkeypatch.setattr(provider, "_request_json_or_none_on_404", lambda **kw: row)
+
+    with pytest.raises(ToolRuntimeError) as exc:
+        read_pr(provider, args=args, ctx=_merge_context())
+    assert exc.value.code == "INVALID_RESPONSE"
+
+
+def test_merge_pr_rejects_boolean_readback_commit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    provider = GithubRestProvider()
+    row = {
+        "number": 17,
+        "state": "closed",
+        "head": {"sha": "abc1234"},
+        "merged": True,
+        "merge_commit_sha": True,
+    }
+    monkeypatch.setattr(provider, "_request_json_or_none_on_404", lambda **kw: row)
+
+    with pytest.raises(ToolRuntimeError) as exc:
+        provider.read_merge_pr(args=_merge_args(), ctx=_merge_context())
+    assert exc.value.code == "INVALID_RESPONSE"
+    assert exc.value.details["reason_code"] == "github_merge_pr_result_incomplete"
+
+
 def test_merge_pr_reads_exact_head_and_checks_before_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -919,8 +1021,27 @@ def test_merge_pr_reconciled_result_does_not_bypass_policy() -> None:
     assert exc.value.details["reason_code"] == "POLICY_DENIED_MERGE"
 
 
-def test_merge_pr_rejects_provider_conflict(
+@pytest.mark.parametrize(
+    ("response", "code", "reason"),
+    [
+        (
+            {"merged": False, "message": "Head changed"},
+            "UPSTREAM_ERROR",
+            "github_merge_pr_conflict",
+        ),
+        (
+            {"merged": True, "sha": True},
+            "INVALID_RESPONSE",
+            "github_merge_pr_result_incomplete",
+        ),
+        ({"merged": True}, "INVALID_RESPONSE", "github_response_shape_invalid"),
+    ],
+)
+def test_merge_pr_rejects_conflict_or_invalid_commit(
     monkeypatch: pytest.MonkeyPatch,
+    response: dict[str, Any],
+    code: str,
+    reason: str,
 ) -> None:
     monkeypatch.setattr(
         GithubRestProvider,
@@ -953,18 +1074,51 @@ def test_merge_pr_rejects_provider_conflict(
     monkeypatch.setattr(
         GithubRestProvider,
         "_request_json",
-        lambda self, **kwargs: {"merged": False, "message": "Head changed"},
+        lambda self, **kwargs: response,
     )
 
     with pytest.raises(ToolRuntimeError) as exc:
         GithubRestProvider().merge_pr(args=_merge_args(), ctx=_merge_context())
 
-    assert exc.value.code == "UPSTREAM_ERROR"
-    assert exc.value.details["reason_code"] == "github_merge_pr_conflict"
+    assert exc.value.code == code
+    assert exc.value.details["reason_code"] == reason
 
 
-def test_find_open_pr_matches_exact_head_sha(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("numbers", "stale_count", "expected"),
+    [
+        pytest.param([12], 0, 12, id="exact"),
+        pytest.param([12], 1, 12, id="one-exact"),
+        pytest.param([], 1, None, id="stale"),
+        pytest.param([], 0, None, id="absent"),
+        pytest.param([17, 18], 0, None, id="multiple"),
+        pytest.param([18, 17], 0, None, id="reversed"),
+        pytest.param([17], 99, None, id="full-page"),
+        pytest.param([True], 0, None, id="boolean"),
+        pytest.param([0], 0, None, id="zero"),
+        pytest.param([-1], 0, None, id="negative"),
+        pytest.param(["17"], 0, None, id="numeric-text"),
+        pytest.param(["bad"], 0, None, id="text"),
+    ],
+)
+def test_find_open_pr_matches_exact_head_sha(
+    monkeypatch: pytest.MonkeyPatch,
+    numbers: list[Any],
+    stale_count: int,
+    expected: int | None,
+) -> None:
     captured: dict[str, Any] = {}
+
+    def row(number: Any, sha: str) -> dict[str, Any]:
+        return {
+            "number": number,
+            "html_url": (
+                f"https://github.com/openminion/test-repo-for-agent/pull/{number}"
+            ),
+            "state": "open",
+            "head": {"ref": "openminion-smoke/test", "sha": sha},
+            "base": {"ref": "main"},
+        }
 
     def fake_request_json(
         self: GithubRestProvider,
@@ -976,14 +1130,8 @@ def test_find_open_pr_matches_exact_head_sha(monkeypatch: pytest.MonkeyPatch) ->
     ) -> Any:
         del self, ctx, kwargs
         captured.update(path=path, query=query)
-        return [
-            {
-                "number": 12,
-                "html_url": "https://github.com/openminion/test-repo-for-agent/pull/12",
-                "state": "open",
-                "head": {"ref": "openminion-smoke/test", "sha": "abc1234"},
-                "base": {"ref": "main"},
-            }
+        return [row(number, "abc1234") for number in numbers] + [
+            row(100 + i, "def5678") for i in range(stale_count)
         ]
 
     monkeypatch.setattr(GithubRestProvider, "_request_json", fake_request_json)
@@ -999,10 +1147,14 @@ def test_find_open_pr_matches_exact_head_sha(monkeypatch: pytest.MonkeyPatch) ->
         head_sha="abc1234",
     )
 
-    assert result is not None
-    assert result["data"]["owner"] == "openminion"
-    assert result["data"]["repo"] == "test-repo-for-agent"
-    assert result["data"]["head_sha"] == "abc1234"
+    if expected is None:
+        assert result is None
+    else:
+        assert result is not None
+        assert result["data"]["number"] == expected
+        assert result["data"]["owner"] == "openminion"
+        assert result["data"]["repo"] == "test-repo-for-agent"
+        assert result["data"]["head_sha"] == "abc1234"
     assert captured == {
         "path": "/repos/openminion/test-repo-for-agent/pulls",
         "query": {
@@ -1012,6 +1164,27 @@ def test_find_open_pr_matches_exact_head_sha(monkeypatch: pytest.MonkeyPatch) ->
             "per_page": "100",
         },
     }
+
+
+def test_find_open_pr_rejects_incomplete_second_match(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    args = {
+        "owner": "openminion",
+        "repo": "test-repo-for-agent",
+        "head": "openminion-smoke/test",
+        "base": "main",
+    }
+    head = {"ref": args["head"]}
+    base = {"ref": args["base"]}
+    rows = [
+        {"number": 17, "head": {**head, "sha": "abc1234"}, "base": base},
+        {"number": 18, "head": head, "base": base},
+    ]
+    monkeypatch.setattr(GithubRestProvider, "_request_json", lambda self, **kw: rows)
+    with pytest.raises(ToolRuntimeError) as exc:
+        GithubRestProvider().find_open_pr(args=args, ctx=None, head_sha="abc1234")
+    assert exc.value.code == "INVALID_RESPONSE"
 
 
 def test_post_comment_request_shape(monkeypatch: pytest.MonkeyPatch) -> None:

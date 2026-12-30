@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import os
 from pathlib import Path
 from urllib.parse import quote_plus
@@ -7,6 +8,7 @@ import uuid
 
 import pytest
 
+from openminion.modules.session.retention import SessionRetentionService
 from openminion.modules.session.runtime.factory import build_module_session_store
 from openminion.modules.session.storage.base import SessionStore
 from openminion.modules.session.storage.store import PostgresSessionStore
@@ -18,6 +20,8 @@ from openminion.modules.storage.engine import StorageEngineConfig
 from openminion.modules.storage.backends.postgres import (
     RecordStorePostgres,
 )
+
+from tests.storage.postgres_test_utils import open_postgres_record_store
 
 pytestmark = pytest.mark.postgres
 
@@ -184,3 +188,99 @@ def test_build_module_session_store_returns_postgres_store(tmp_path: Path) -> No
                 sqlalchemy.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
             )
         admin_engine.dispose()
+
+
+@pytest.mark.parametrize("operation", ["add", "reactivate", "release"])
+def test_postgres_retention_rolls_back_event_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    with open_postgres_record_store("retention") as (record_store, _schema):
+        store = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        service = SessionRetentionService(store)
+        session_id = store.create_session(session_id="retention-rollback")
+        hold_id = None
+        if operation != "add":
+            hold_id = service.add_hold(session_id=session_id, reason="legal")
+        if operation == "reactivate":
+            assert service.release_hold(hold_id)
+        before_holds = record_store.query_rows("session_retention_holds")
+        before_events = store.get_events(session_id)
+        before_session = store.get_session(session_id)
+        append_event = store.append_event
+
+        def fail_after_event(*args, **kwargs):
+            append_event(*args, **kwargs)
+            raise RuntimeError("after real event")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "append_event", fail_after_event)
+            with pytest.raises(RuntimeError, match="after real event"):
+                if operation == "release":
+                    service.release_hold(hold_id)
+                else:
+                    service.add_hold(session_id=session_id, reason="legal")
+        store.close()
+        reopened = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        try:
+            assert record_store.query_rows("session_retention_holds") == before_holds
+            assert reopened.get_events(session_id) == before_events
+            assert reopened.get_session(session_id) == before_session
+            service = SessionRetentionService(reopened)
+            if operation == "release":
+                assert service.release_hold(hold_id)
+            else:
+                assert service.add_hold(session_id=session_id, reason="legal")
+            assert len(reopened.get_events(session_id)) == len(before_events) + 1
+        finally:
+            reopened.close()
+
+
+def test_postgres_retention_hold_lifecycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with open_postgres_record_store("retention") as (record_store, _schema):
+        store = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        service = SessionRetentionService(store)
+        session_id = store.create_session(session_id="retention-lifecycle")
+        created_at = "2026-01-01T00:00:00+00:00"
+        monkeypatch.setattr(
+            "openminion.modules.session.retention._utc_now",
+            lambda: datetime(2026, 1, 1, tzinfo=timezone.utc),
+        )
+        hold_id = service.add_hold(session_id=session_id, reason="legal")
+        assert service.add_hold(session_id=session_id, reason="legal") == hold_id
+        assert service.release_hold(hold_id)
+        assert not service.release_hold(hold_id)
+        assert not service.release_hold("missing")
+        monkeypatch.setattr(
+            "openminion.modules.session.retention._utc_now",
+            lambda: datetime(2026, 1, 3, tzinfo=timezone.utc),
+        )
+        monkeypatch.setattr(
+            store._event_writer, "_utc_now_iso", lambda: "2026-01-03T00:00:00+00:00"
+        )
+        assert service.add_hold(session_id=session_id, reason="legal") == hold_id
+        store.close()
+        reopened = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        try:
+            holds = record_store.query_rows("session_retention_holds")
+            assert len(holds) == 1
+            assert holds[0]["created_at"] == created_at
+            assert holds[0]["released_at"] is None
+            events = reopened.get_events(session_id)
+            assert [event["event_type"] for event in events] == [
+                "session.retention.hold_added",
+                "session.retention.hold_released",
+                "session.retention.hold_added",
+            ]
+            assert events[-1]["timestamp"] == "2026-01-03T00:00:00+00:00"
+        finally:
+            reopened.close()

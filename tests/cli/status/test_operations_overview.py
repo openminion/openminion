@@ -157,6 +157,7 @@ def test_build_operations_overview_reuses_existing_read_owners(
                 "waiting",
                 "inspect-blocker",
                 1,
+                dependency_lines=("  blocked_by=unknown",),
             ),
         ),
     )

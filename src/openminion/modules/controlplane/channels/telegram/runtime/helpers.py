@@ -342,6 +342,10 @@ def _enqueue_inbox(
     inbound: Any,
     envelope: TelegramInboundEnvelope,
 ) -> bool:
+    # The single inbox worker may be waiting for the turn we need to stop.
+    command = runner._command_parser.parse(inbound.text)
+    if command and command.canonical == "cancel" and command.args == ["current"]:
+        return False
     store = runner._store  # noqa: SLF001
     if (
         store is None

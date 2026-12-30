@@ -1,3 +1,5 @@
+"""Memory command registration and operator output."""
+
 import json
 import os
 import sys
@@ -584,6 +586,7 @@ def _register_memory_read_command_handlers(app: typer.Typer) -> None:
         trust: str = typer.Option("direct", "--trust"),
         conflict: str = typer.Option("skip", "--conflict"),
         id_mode: str = typer.Option("preserve", "--id-mode"),
+        allow_scope: list[str] | None = typer.Option(None, "--allow-scope"),
         dry_run: bool = typer.Option(False, "--dry-run"),
         json_out: bool = typer.Option(False, "--json"),
         db: Optional[str] = typer.Option(None, "--db"),
@@ -592,15 +595,9 @@ def _register_memory_read_command_handlers(app: typer.Typer) -> None:
         svc = _get_service(db, ctx)
         rewrites: dict[str, str] = {}
         for item in scope_rewrite:
-            raw = item.strip()
-            if not raw or "=" not in raw:
-                typer.echo(
-                    "Error: --scope-rewrite must use source=target format",
-                    err=True,
-                )
-                raise typer.Exit(1)
-            src, dst = (part.strip() for part in raw.split("=", 1))
-            if not src or not dst:
+            src, separator, dst = item.partition("=")
+            src, dst = src.strip(), dst.strip()
+            if not separator or not src or not dst:
                 typer.echo(
                     "Error: --scope-rewrite must use source=target format",
                     err=True,
@@ -617,6 +614,9 @@ def _register_memory_read_command_handlers(app: typer.Typer) -> None:
                     conflict_mode=cast(Any, conflict),
                     id_mode=cast(Any, id_mode),
                     dry_run=dry_run,
+                    namespace_allowlist=None
+                    if allow_scope is None
+                    else [MemoryNamespace.from_scope(scope) for scope in allow_scope],
                 ),
             )
         except Exception as exc:  # noqa: BLE001

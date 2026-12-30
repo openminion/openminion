@@ -45,8 +45,9 @@ class MemoryRegistrar:
                 ModelToolDef(
                     model_tool_id=MODEL_MEMORY_WRITE,
                     description=(
-                        "Store something the user explicitly asks to remember in "
-                        "the active agent scope. For a correction, search first "
+                        "Write only on explicit request to save or update a memory. "
+                        "A statement alone is not a save request. Default to the "
+                        "active agent scope. For a correction, search first "
                         "and reuse the prior scope, type, and key."
                     ),
                     parameters={},

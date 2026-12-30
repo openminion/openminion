@@ -5,10 +5,12 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 from openminion.base.logging import format_structured_event, get_logger
+from openminion.modules.brain import LongRunningGoalRuntime
+from openminion.modules.brain.execution.worktree_children import project_child_scope
 from openminion.modules.brain.loop.strategies.coding.contracts import (
     select_project_allowed_tools,
 )
@@ -58,6 +60,7 @@ from openminion.modules.task.project import (
     checkpoints as project_cp,
     effects as project_effects,
 )
+from openminion.modules.task.project.verification import project_verification_refs
 from openminion.modules.task.project import policy as project_policy
 from openminion.modules.task.project import progress as project_progress
 from openminion.modules.task.project.models import SecurityRepairContext
@@ -67,6 +70,9 @@ from openminion.modules.task.project.verification import (
 )
 from openminion.services.runtime.routine_context import ToolRegistryPreTurnContext
 from openminion.tools.github.interfaces import TOOL_GITHUB_FETCH_CHECKS
+
+if TYPE_CHECKING:
+    from openminion.modules.task.runtime.lifecycle import ProjectCycleClaim
 
 _LOGGER = get_logger("project_worker")
 
@@ -128,6 +134,7 @@ def build_cron_project_worker(
 
     worker = ProjectWorker(
         task_manager=task_manager,
+        storage_path=runtime.storage_path,
         autonomy_store=autonomy_store,
         turn=lambda request: project_turn_from_payload(
             request,
@@ -171,12 +178,14 @@ class ProjectWorker:
         autonomy_store: AutonomyRunStore,
         turn: Callable[[ProjectTurnRequest], ProjectTurnResult],
         verify: Callable[[], tuple[TestEvidence, ...]],
+        storage_path: Path | None = None,
         claim_ttl_seconds: int = 120,
         owner_id: str | None = None,
         fetch_checks: Callable[[Mapping[str, object]], Mapping[str, object]]
         | None = None,
     ) -> None:
         self._task_manager = task_manager
+        self._storage_path = storage_path
         self._autonomy_store = autonomy_store
         self._turn = turn
         self._verify = verify
@@ -380,7 +389,7 @@ class ProjectWorker:
         checkpoint: ProjectCheckpoint,
         observed_checkpoint: ProjectCheckpoint | None,
         task: TaskLifecycleRecord,
-        claim: Any,
+        claim: ProjectCycleClaim,
         cycle_number: int,
         triggering_cron_job_id: str | None,
         check_events: tuple[dict[str, object], ...],
@@ -391,6 +400,7 @@ class ProjectWorker:
         evaluation = self._evaluate_cycle(
             run,
             checkpoint,
+            claim=claim,
             operator_guidance=guidance[0],
             cycle_number=cycle_number,
             project_tool_calls_remaining=project_tool_calls_remaining,
@@ -434,6 +444,7 @@ class ProjectWorker:
             evaluation,
             triggering_cron_job_id=triggering_cron_job_id,
         )
+        plan_payload = project_cp.plan_checkpoint_payload(checkpoint, evaluation.turn)
         committed = commit_project_run_checkpoint(
             self._task_manager,
             updated_project,
@@ -447,9 +458,7 @@ class ProjectWorker:
                 effect_payload=project_effects.project_effect_checkpoint_payload(
                     checkpoint
                 ),
-                plan_payload=project_cp.plan_checkpoint_payload(
-                    checkpoint, evaluation.turn
-                ),
+                plan_payload=plan_payload,
                 repository_payload=project_cp.advance_repository_lifecycle_payload(
                     checkpoint,
                     updated_project,
@@ -540,6 +549,9 @@ class ProjectWorker:
         if recovered is None:
             return None
         terminal_run, terminal_checkpoint, decision, verification = recovered
+        LongRunningGoalRuntime.complete_verified_project(
+            terminal_checkpoint, self._storage_path
+        )
         return ProjectWorkerResult(
             run=terminal_run,
             project_run=terminal_checkpoint.project_run,
@@ -653,6 +665,7 @@ class ProjectWorker:
         run: AutonomyRun,
         checkpoint: ProjectCheckpoint,
         *,
+        claim: ProjectCycleClaim,
         operator_guidance: dict[str, object],
         cycle_number: int,
         project_tool_calls_remaining: int | None,
@@ -694,7 +707,8 @@ class ProjectWorker:
             plan_revision_required=revision_required,
         )
         self._log_cycle("project.cycle.started", run, project_run, cycle_id=cycle_id)
-        turn_result = self._turn(request)
+        with project_child_scope(claim):
+            turn_result = self._turn(request)
         verification = self._verify_turn(
             checkpoint, turn_result, revision_required=revision_required
         )
@@ -760,10 +774,7 @@ class ProjectWorker:
             else None
         )
         verification = evaluation.verification
-        validation_refs = tuple(
-            f"verification:{evaluation.cycle_id}:{index}:{item.status.value}"
-            for index, item in enumerate(verification, start=1)
-        )
+        validation_refs = project_verification_refs(evaluation.cycle_id, verification)
         latest_verification_ms = max(
             (item.ended_at_ms for item in verification), default=0
         )
@@ -869,6 +880,7 @@ class ProjectWorker:
             decision=evaluation.decision,
             status=evaluation.status,
         )
+        LongRunningGoalRuntime.complete_verified_project(committed, self._storage_path)
         self._log_cycle(
             "project.cycle.finished",
             run,

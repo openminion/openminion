@@ -1,6 +1,7 @@
 import json
 from openminion.modules.brain.execution.task_context import execution_task_text
 from dataclasses import replace
+from threading import Lock
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -26,7 +27,11 @@ from openminion.modules.brain.schemas import (
     WorkingState,
     new_uuid,
 )
-from openminion.modules.brain.execution.loop_contracts import ExecutionResult
+from openminion.modules.brain.execution.loop_contracts import (
+    ExecutionContext,
+    ExecutionResult,
+)
+from openminion.modules.runtime.sync import is_turn_cancelled
 from openminion.modules.brain.loop.services import runner_from_context
 from ..child_tasks import (
     BudgetAllocator,
@@ -733,6 +738,25 @@ class CompletionRatioMonitor(ProgressMonitor):
             if getattr(candidate, "status", None) == "completed":
                 completed += 1
         return attempts >= 2 and completed == 0
+
+
+class TurnCancellationPolicy:
+    """Keep an observed parent stop across workers for this execution only."""
+
+    def __init__(self, policy: CancellationPolicy) -> None:
+        self._policy = policy
+        self._lock = Lock()
+        self._stopped = False
+
+    def should_cancel(
+        self, *, ctx: ExecutionContext, results: list[ChildTaskResult], attempts: int
+    ) -> bool:
+        with self._lock:
+            if not self._stopped:
+                self._stopped = is_turn_cancelled() or self._policy.should_cancel(
+                    ctx=ctx, results=results, attempts=attempts
+                )
+            return self._stopped
 
 
 class AbortOnNewMessagePolicy(CancellationPolicy):

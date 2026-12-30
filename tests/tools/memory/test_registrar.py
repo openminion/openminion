@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
+from openminion.base.config import OpenMinionConfig
+from openminion.modules.tool.bootstrap import build_runtime_bootstrap
 from openminion.modules.tool.contracts.model_ids import (
     MODEL_MEMORY_FORGET,
     MODEL_MEMORY_SEARCH,
@@ -59,3 +63,15 @@ def test_memory_registrar_registers_runtime_candidates() -> None:
     assert "memory.write" in names
     assert "memory.search" in names
     assert "memory.forget" in names
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_runtime_bootstrap_matches_memory_availability(enabled: bool) -> None:
+    config = OpenMinionConfig()
+    config.runtime.memory_enabled = enabled
+    bootstrap = build_runtime_bootstrap(config=config.runtime)
+    names = {name for name in bootstrap.registry.list() if name.startswith("memory.")}
+    expected = {MODEL_MEMORY_WRITE, MODEL_MEMORY_SEARCH, MODEL_MEMORY_FORGET}
+    assert names == (expected if enabled else set())
+    assert bootstrap.contract_drift_report is not None
+    assert not bootstrap.contract_drift_report.has_drift

@@ -1,9 +1,12 @@
+"""Decode PostgreSQL memory rows."""
+
 from typing import Any
 
 from openminion.modules.memory.models import (
     ArtifactRef,
     CandidateReview,
     MemoryCandidate,
+    MemoryNamespace,
     MemoryRecord,
     MemoryTierTransition,
 )
@@ -26,6 +29,11 @@ def _create_record_from_row(row: dict[str, Any]) -> MemoryRecord:
     return MemoryRecord(
         id=str(row["id"]),
         scope=str(row["scope"]),
+        namespace=(
+            MemoryNamespace.from_dict(_json_loads(row["namespace_json"], None))
+            if row["namespace_json"] is not None
+            else None
+        ),
         type=row["type"],
         content=_json_loads(row.get("content_json"), row.get("content_json") or ""),
         created_at=str(row["created_at"]),
@@ -76,6 +84,11 @@ def _create_candidate_from_row(row: dict[str, Any]) -> MemoryCandidate:
         candidate_id=str(row["candidate_id"]),
         session_id=str(row["session_id"]),
         proposed_scope=str(row["proposed_scope"]),
+        namespace=(
+            MemoryNamespace.from_dict(_json_loads(row["namespace_json"], None))
+            if row["namespace_json"] is not None
+            else None
+        ),
         type=row["type"],
         key=row.get("key"),
         title=row.get("title"),

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any
 
 from openminion.modules.controlplane.contracts.policy_client import PolicyClient
+from openminion.modules.controlplane.contracts.models import ResolvedContext
 from openminion.modules.controlplane.runtime.client import RuntimeClient
 from openminion.modules.controlplane.runtime.auth import AuthEvaluator
 from openminion.modules.controlplane.storage.base import ControlplaneStore
@@ -31,6 +33,7 @@ class CommandRegistry(
     runtime_client: RuntimeClient | None = None
     policy_client: PolicyClient | None = None
     memory_client: Any | None = None
+    cancel_current: Callable[[ResolvedContext], bool] | None = None
 
     def __post_init__(self) -> None:
         self._handlers: dict[str, Handler] = {}

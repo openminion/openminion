@@ -57,15 +57,16 @@ def _entry_enabled_for_runtime_config(
     entry: _ToolBootstrapEntry,
     config: Any | None,
 ) -> bool:
+    runtime_cfg = getattr(config, "runtime", config)
+    if entry.module_name == "openminion.tools.memory":
+        return bool(getattr(runtime_cfg, "memory_enabled", True))
     if entry.module_name == "openminion.tools.blockchain":
-        runtime_cfg = getattr(config, "runtime", config)
         tools_cfg = getattr(runtime_cfg, "tools", None)
         blockchain_cfg = getattr(tools_cfg, "blockchain", None)
         return bool(blockchain_cfg and getattr(blockchain_cfg, "enabled", False))
     if entry.module_name == "openminion.tools.commerce":
         from openminion.tools.commerce.config import coerce_commerce_tool_runtime_config
 
-        runtime_cfg = getattr(config, "runtime", config)
         tools_cfg = getattr(runtime_cfg, "tools", None)
         commerce_cfg = coerce_commerce_tool_runtime_config(
             getattr(tools_cfg, "commerce", None)
@@ -73,7 +74,6 @@ def _entry_enabled_for_runtime_config(
         return bool(commerce_cfg and commerce_cfg.enabled)
     if entry.module_name != "openminion.tools.reaction":
         return True
-    runtime_cfg = getattr(config, "runtime", config)
     if runtime_cfg is None:
         return True
     raw = getattr(runtime_cfg, "reactions_enabled", True)

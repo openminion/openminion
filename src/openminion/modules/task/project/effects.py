@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from openminion.modules.task.runtime.lifecycle import TaskManager
+from openminion.modules.tool.contracts.model_ids import MODEL_GIT_PUSH, MODEL_GIT_TAG
 
 from .checkpoints import load_latest_project_checkpoint
 from .models import ProjectCheckpoint
@@ -141,6 +143,32 @@ def load_project_effect_record(
     checkpoint = load_latest_project_checkpoint(task_manager, task_id=task_id)
     if checkpoint is None:
         raise KeyError(f"project checkpoint not found: {task_id}")
+    return checkpoint_effect_record(checkpoint, effect_id)
+
+
+def checkpoint_replay_record(
+    checkpoint: ProjectCheckpoint, effect_id: str
+) -> ProjectEffectRecord | None:
+    """Only a genuinely empty slot can authorize a new action."""
+    effects = checkpoint.payload.get(_PROJECT_EFFECTS_PAYLOAD_KEY, {})
+    receipts = checkpoint.payload.get(_PROJECT_EFFECT_RECEIPTS_PAYLOAD_KEY, {})
+    if not isinstance(effects, Mapping) or not isinstance(receipts, Mapping):
+        raise ValueError("Invalid checkpoint effect index")
+    if effect_id in receipts and not isinstance(receipts[effect_id], Mapping):
+        raise ValueError("Invalid checkpoint receipt")
+    record = checkpoint_effect_record(checkpoint, effect_id)
+    if record is None and (
+        effect_id in effects
+        or effect_id in receipts
+        or effect_id in checkpoint.project_run.effect_refs
+    ):
+        raise ValueError("Missing checkpoint effect")
+    return record
+
+
+def checkpoint_effect_record(
+    checkpoint: ProjectCheckpoint, effect_id: str
+) -> ProjectEffectRecord | None:
     raw_effects = checkpoint.payload.get(_PROJECT_EFFECTS_PAYLOAD_KEY)
     if not isinstance(raw_effects, Mapping):
         return None
@@ -159,11 +187,95 @@ def load_project_effect_receipt(
     checkpoint = load_latest_project_checkpoint(task_manager, task_id=task_id)
     if checkpoint is None:
         raise KeyError(f"project checkpoint not found: {task_id}")
+    return checkpoint_effect_receipt(checkpoint, effect_id)
+
+
+def checkpoint_effect_receipt(
+    checkpoint: ProjectCheckpoint, effect_id: str
+) -> dict[str, Any] | None:
     raw_receipts = checkpoint.payload.get(_PROJECT_EFFECT_RECEIPTS_PAYLOAD_KEY)
     if not isinstance(raw_receipts, Mapping):
         return None
     raw_receipt = raw_receipts.get(effect_id)
     return dict(raw_receipt) if isinstance(raw_receipt, Mapping) else None
+
+
+@dataclass(frozen=True)
+class GitRemoteProjectAction:
+    tool_name: str
+    repository: str
+    remote: str
+    source_ref: str
+    ref: str
+    expected_oid: str
+    previous_oid: str | None
+    expected_target_oid: str | None = None
+
+    @property
+    def scope(self) -> str:
+        fields = (
+            f"repository={self.repository};remote={self.remote};"
+            f"source_ref={self.source_ref};ref={self.ref};"
+            f"expected_oid={self.expected_oid}"
+        )
+        if self.expected_target_oid:
+            fields += f";expected_target_oid={self.expected_target_oid}"
+        return fields
+
+    @property
+    def precondition_refs(self) -> tuple[str, ...]:
+        refs = (
+            f"git:repository:{self.repository}",
+            f"git:local:{self.source_ref}@{self.expected_oid}",
+            f"git:remote:{self.remote}:{self.ref}@{self.previous_oid or 'absent'}",
+        )
+        if self.expected_target_oid:
+            return (*refs, f"git:target:{self.ref}@{self.expected_target_oid}")
+        return refs
+
+    @property
+    def result_ref(self) -> str:
+        return f"git:remote:{self.remote}:{self.ref}@{self.expected_oid}"
+
+    def matches_readback(
+        self, observed_oid: str | None, observed_target_oid: str | None
+    ) -> bool:
+        return observed_oid == self.expected_oid and (
+            not self.expected_target_oid
+            or observed_target_oid == self.expected_target_oid
+        )
+
+
+def checkpoint_effect_confirmed(
+    checkpoint: ProjectCheckpoint, effect: ProjectEffectRecord
+) -> bool:
+    if effect.capability_ref not in (MODEL_GIT_PUSH, MODEL_GIT_TAG):
+        return False
+    receipt = checkpoint_effect_receipt(checkpoint, effect.effect_id)
+    if not receipt:
+        return False
+    try:
+        action = GitRemoteProjectAction(
+            tool_name=receipt["tool_name"],
+            repository=receipt["repository"],
+            remote=receipt["remote"],
+            source_ref=receipt["source_ref"],
+            ref=receipt["ref"],
+            expected_oid=receipt["expected_oid"],
+            previous_oid=receipt["previous_remote_oid"],
+            expected_target_oid=receipt.get("expected_target_oid"),
+        )
+    except KeyError:
+        return False
+    return (
+        action.tool_name == effect.capability_ref
+        and action.scope == effect.idempotency_key
+        and action.precondition_refs == effect.precondition_refs
+        and action.result_ref == effect.result_ref
+        and action.matches_readback(
+            receipt.get("remote_oid"), receipt.get("remote_target_oid")
+        )
+    )
 
 
 def project_effect_checkpoint_payload(
@@ -220,10 +332,15 @@ def save_project_effect_record(
 
 
 __all__ = [
+    "GitRemoteProjectAction",
     "ProjectEffectRecord",
     "ProjectEffectReplayDecision",
     "ProjectEffectReplayResult",
     "ProjectEffectStatus",
+    "checkpoint_effect_confirmed",
+    "checkpoint_effect_receipt",
+    "checkpoint_effect_record",
+    "checkpoint_replay_record",
     "evaluate_project_effect_replay",
     "load_project_effect_receipt",
     "load_project_effect_record",

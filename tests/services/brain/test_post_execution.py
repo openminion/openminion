@@ -1024,7 +1024,10 @@ def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, end)
         assert "task_plan.abandoned" not in metadata
         if end.startswith("revise"):
             turn = project_turn_result_from_response(response={"metadata": metadata})
-            plan, revision, count = updated_checkpoint_task_plan(checkpoint, turn)
+            plan, revision, count, reopened = updated_checkpoint_task_plan(
+                checkpoint, turn
+            )
+            assert not reopened
             if end == "revise":
                 assert [step.status for step in plan.steps] == ["pending", "pending"]
             elif end == "revise_blocked":
@@ -1032,6 +1035,7 @@ def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, end)
             else:
                 assert plan.steps[1].output_summary == "revised"
             assert "task_plan.step_completed" not in metadata
+            assert "task_plan.steps_completed" not in metadata
             assert "task_plan.step_blocked" not in metadata
             assert revision.revision_id == "reset" and count == 2
             return
@@ -1040,7 +1044,12 @@ def test_replaced_plan_projection_roundtrips_current_sqlite_facts(tmp_path, end)
         ] == ["new-plan"]
         turn = project_turn_result_from_response(response={"metadata": metadata})
         assert turn.task_plan_step_completed.output_summary == "fixed"
-        plan, revision, count = updated_checkpoint_task_plan(checkpoint, turn)
+        assert [signal.step_id for signal in turn.task_plan_steps_completed] == [
+            "inspect",
+            "repair",
+        ]
+        plan, revision, count, reopened = updated_checkpoint_task_plan(checkpoint, turn)
+        assert not reopened
         assert plan.plan_id == "new-plan"
         assert [step.status for step in plan.steps] == ["completed", "completed"]
         assert plan.status == ("completed" if end == "complete" else "active")

@@ -1,10 +1,12 @@
 from collections.abc import Mapping
+from http.client import HTTPException
 from typing import Any, Callable
 
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool.registry import ToolRegistry
 from openminion.modules.tool.registry.catalog import ToolSpec
 
+from .config import profile_config_from_context
 from .interfaces import (
     TOOL_GITHUB_COMMIT_FILES,
     TOOL_GITHUB_FETCH_CHECKS,
@@ -21,7 +23,9 @@ from .interfaces import (
     TOOL_GITHUB_POST_PR_COMMENT,
     TOOL_GITHUB_POST_PR_REVIEW,
 )
+from .policy import allowed_open_pr, ensure_merge_allowed, ensure_repository_allowed
 from .providers import GithubProvider, provider_registry
+from .pull_requests import require_open_pr_result
 from .schemas import (
     GithubCommitFilesArgs,
     GithubFetchChecksArgs,
@@ -58,7 +62,7 @@ _PROVIDER_RESOLVERS: dict[str, str] = {
 }
 
 
-def _resolve_provider() -> GithubProvider:
+def resolve_github_provider() -> GithubProvider:
     provider = provider_registry().default()
     if provider is None:
         raise ToolRuntimeError(
@@ -72,7 +76,8 @@ def _resolve_provider() -> GithubProvider:
 
 
 def resolve_open_pr_head_sha(args: Mapping[str, Any], ctx: Any) -> str:
-    return _resolve_provider().resolve_open_pr_head_sha(args=args, ctx=ctx)
+    allowed_open_pr(args, ctx)
+    return resolve_github_provider().resolve_open_pr_head_sha(args=args, ctx=ctx)
 
 
 def find_open_pr(
@@ -81,32 +86,41 @@ def find_open_pr(
     *,
     head_sha: str,
 ) -> dict[str, Any] | None:
-    row = _resolve_provider().find_open_pr(args=args, ctx=ctx, head_sha=head_sha)
+    row = resolve_github_provider().find_open_pr(args=args, ctx=ctx, head_sha=head_sha)
     return dict(row) if row is not None else None
 
 
 def read_update_pr(args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
-    result = _resolve_provider().read_update_pr(args=args, ctx=ctx)
-    return _validated_provider_result(TOOL_GITHUB_UPDATE_PR, result)
+    ensure_repository_allowed(
+        owner=args["owner"], repo=args["repo"], config=profile_config_from_context(ctx)
+    )
+    result = resolve_github_provider().read_update_pr(args=args, ctx=ctx)
+    return _validated_readback(TOOL_GITHUB_UPDATE_PR, result)
 
 
 def read_merge_pr(args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
-    result = _resolve_provider().read_merge_pr(args=args, ctx=ctx)
-    return _validated_provider_result(TOOL_GITHUB_MERGE_PR, result)
+    policy = profile_config_from_context(ctx)
+    ensure_repository_allowed(owner=args["owner"], repo=args["repo"], config=policy)
+    ensure_merge_allowed(requested=True, config=policy)
+    result = resolve_github_provider().read_merge_pr(args=args, ctx=ctx)
+    return _validated_readback(TOOL_GITHUB_MERGE_PR, result)
 
 
 def read_dispatch_workflow(args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
-    result = _resolve_provider().read_dispatch_workflow(args=args, ctx=ctx)
-    return _validated_provider_result(TOOL_GITHUB_DISPATCH_WORKFLOW, result)
+    result = resolve_github_provider().read_dispatch_workflow(args=args, ctx=ctx)
+    return _validated_readback(TOOL_GITHUB_DISPATCH_WORKFLOW, result)
 
 
 def read_release(args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
-    result = _resolve_provider().read_release(args=args, ctx=ctx)
-    return _validated_provider_result(TOOL_GITHUB_CREATE_RELEASE, result)
+    ensure_repository_allowed(
+        owner=args["owner"], repo=args["repo"], config=profile_config_from_context(ctx)
+    )
+    result = resolve_github_provider().read_release(args=args, ctx=ctx)
+    return _validated_readback(TOOL_GITHUB_CREATE_RELEASE, result)
 
 
 def fetch_merge_checks(args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
-    result = _resolve_provider().fetch_checks(
+    result = resolve_github_provider().fetch_checks(
         args={
             "owner": args.get("owner"),
             "repo": args.get("repo"),
@@ -115,7 +129,18 @@ def fetch_merge_checks(args: Mapping[str, Any], ctx: Any) -> dict[str, Any]:
         },
         ctx=ctx,
     )
-    return _validated_provider_result(TOOL_GITHUB_FETCH_CHECKS, result)
+    return _validated_readback(TOOL_GITHUB_FETCH_CHECKS, result)
+
+
+def _validated_readback(tool_name: str, result: Any) -> dict[str, Any]:
+    evidence = _validated_provider_result(tool_name, result)
+    if evidence.get("ok") is not True:
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub did not return a successful project readback.",
+            {"reason_code": "github_readback_failed"},
+        )
+    return evidence
 
 
 def _validated_provider_result(
@@ -137,7 +162,7 @@ def _dispatch(
     ctx: Any,
 ) -> dict[str, Any]:
     method_name = _PROVIDER_RESOLVERS[tool_name]
-    provider = _resolve_provider()
+    provider = resolve_github_provider()
     method: Callable[..., Mapping[str, Any]] = getattr(provider, method_name)
     result = method(args=dict(args), ctx=ctx)
     return _validated_provider_result(tool_name, result)
@@ -168,7 +193,44 @@ def _h_commit_files(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
 
 
 def _h_open_pr(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
-    return _dispatch(TOOL_GITHUB_OPEN_PR, args, ctx)
+    head_sha = getattr(ctx, "github_open_pr_head_sha", None)
+    if head_sha is None:
+        return _dispatch(TOOL_GITHUB_OPEN_PR, args, ctx)
+
+    try:
+        result = _dispatch(TOOL_GITHUB_OPEN_PR, args, ctx)
+    except (OSError, HTTPException):
+        raise ToolRuntimeError(
+            "UPSTREAM_ERROR",
+            "GitHub pull request could not be confirmed.",
+            {"reason_code": "github_api_unreachable"},
+        ) from None
+    except ToolRuntimeError as exc:
+        if exc.code == "POLICY_DENIED":
+            raise
+        code = exc.code
+        details = exc.details
+        provider_code = None
+    else:
+        if result.get("ok") is not False:
+            require_open_pr_result(result, args, head_sha)
+            return result
+        error = result.get("error")
+        error = error if isinstance(error, Mapping) else {}
+        code = "UPSTREAM_ERROR"
+        details = error.get("details") or {}
+        provider_code = error.get("code")
+
+    safe = {}
+    if isinstance(details, Mapping):
+        safe = {
+            key: details[key]
+            for key in ("reason_code", "status_code")
+            if key in details
+        }
+    if provider_code:
+        safe["provider_error_code"] = provider_code
+    raise ToolRuntimeError(code, "GitHub pull request failed.", safe)
 
 
 def _h_update_pr(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
@@ -308,5 +370,6 @@ __all__ = [
     "read_release",
     "read_update_pr",
     "register",
+    "resolve_github_provider",
     "resolve_open_pr_head_sha",
 ]
