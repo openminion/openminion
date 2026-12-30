@@ -65,7 +65,7 @@ The supported switch is the top-level `brain.auto_fact_extraction` section:
 | `max_items_per_turn` | `5` | Maximum candidates requested from one message. |
 | `min_user_message_chars` | `8` | Shorter messages, after trimming, are skipped. |
 | `initial_confidence` | `0.3` | Confidence given to staged candidates. |
-| `timeout_seconds` | `20` | Transport read timeout for the call; not a bound on total extraction time (#634). |
+| `timeout_seconds` | `20` | Transport read timeout, sent only when this field is configured; otherwise the provider's own timeout applies. Not a bound on total extraction time (#634). |
 
 ```json
 {

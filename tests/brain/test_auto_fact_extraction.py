@@ -9,10 +9,12 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from openminion.base.config import OpenMinionConfig
 from openminion.modules.brain.adapters.context import LocalContextAdapter
 from openminion.modules.brain.adapters.memory import LocalMemoryAdapter
 from openminion.modules.brain.adapters.session import LocalSessionStore
-from openminion.modules.brain.config import RunnerOptions
+from openminion.modules.brain.config import RunnerOptions, from_base_config
+from openminion.modules.brain.constants import DEFAULT_CONFIG_FILENAME
 from openminion.modules.brain.execution.memory import extract_user_message_candidates
 from openminion.modules.brain.runner.tick.context import TickRunContext
 from openminion.modules.brain.runner.tick.input_processing import process_user_input
@@ -374,17 +376,13 @@ def test_afe_caps_items_per_turn() -> None:
 
     report["items"][0]["title"] = " "
 
-    class _CapConfig:
-        enabled = True
-        model_tier = "reflect"
-        max_items_per_turn = 3
-        min_user_message_chars = 1
-
     with TemporaryDirectory() as tmp:
         runner = _runner(
             Path(tmp),
             llm_api=_MockLLM(report=report),
-            afe_config=_CapConfig(),
+            afe_config=AutoFactExtractionConfig(
+                max_items_per_turn=3, min_user_message_chars=1
+            ),
         )
         logger = _Logger()
 
@@ -647,13 +645,43 @@ def _reflect_request_metadata(afe_config: Any) -> dict[str, Any]:
     return _request_metadata(purpose="reflect", context={}, hints=kept, mode_name=None)
 
 
-def test_afe_explicit_timeout_reaches_the_request() -> None:
-    metadata = _reflect_request_metadata(AutoFactExtractionConfig(timeout_seconds=5))
+@pytest.mark.parametrize("source", ["base_config", "brain_file"])
+@pytest.mark.parametrize(
+    ("brain", "expected"),
+    [
+        ({}, None),
+        ({"thinking": "low"}, None),
+        ({"auto_fact_extraction": {"max_items_per_turn": 3}}, None),
+        (
+            {"thinking": "low", "auto_fact_extraction": {"max_items_per_turn": 3}},
+            None,
+        ),
+        ({"auto_fact_extraction": {"timeout_seconds": 5}}, 5),
+        ({"auto_fact_extraction": {"timeout_seconds": 20}}, 20),
+    ],
+)
+def test_afe_sends_only_a_configured_timeout(
+    tmp_path: Path, source: str, brain: dict[str, Any], expected: int | None
+) -> None:
+    payload: dict[str, Any] = {
+        "agents": {"openminion": {"name": "openminion", "provider": "echo"}},
+        "default_agent": "openminion",
+    }
+    if source == "base_config":
+        payload["brain"] = brain
+    else:
+        budgets = _profile().budgets.model_dump(mode="json")
+        (tmp_path / DEFAULT_CONFIG_FILENAME).write_text(
+            json.dumps({"brain": {"budgets": budgets, **brain}}), encoding="utf-8"
+        )
 
-    assert metadata["timeout_seconds"] == 5
+    runtime = from_base_config(
+        base_config=OpenMinionConfig.from_dict(payload),
+        home_root=tmp_path,
+        data_root=tmp_path / "data",
+    )
+    metadata = _reflect_request_metadata(
+        runtime.brain.to_agent_profile().auto_fact_extraction
+    )
 
-
-def test_afe_default_timeout_leaves_the_request_unchanged() -> None:
-    metadata = _reflect_request_metadata(AutoFactExtractionConfig())
-
-    assert "timeout_seconds" not in metadata
+    assert metadata.get("timeout_seconds") == expected

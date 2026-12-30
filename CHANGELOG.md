@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Send `brain.auto_fact_extraction.timeout_seconds` with the extraction request
+  only when it is configured. When it is omitted, the provider's own timeout
+  applies, as in 0.1.28; unrelated `brain` overrides do not count as configuring
+  it. Refs #1293, #634.
+
 - Recheck missing SQLite session compatibility columns under the existing write
   transaction so competing stores do not add the same column twice. Preserve
   legacy rows, migration history and read-only access when repair is unnecessary.
