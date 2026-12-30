@@ -7,9 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Prevent overlapping project cycles from publishing the same Git or GitHub
-  action. A pending action and its permission use now commit together.
-  Check the remote outcome of interrupted work before retrying.
+- Send Ollama schema requests without a conflicting tool-call instruction.
+  For the minimal agent or capability profile, let Ollama choose its thinking
+  setting for structured output instead of forcing it off. Explicit off,
+  detailed and per-request settings are unchanged.
+
 - Reject malformed blockchain preparation references before selecting a
   transaction for approval. Empty requests still select the latest preparation
   in the current session.
@@ -17,6 +19,10 @@ This file tracks package-facing release notes for `openminion`.
   when the registered schema preserves the supplied inputs. Reject ambiguous
   wrappers instead of applying defaults. Preserve the published GWS `json`
   argument during dispatch with Pydantic 2.11 or later.
+
+- Prevent overlapping project cycles from publishing the same Git or GitHub
+  action. A pending action and its permission use now commit together.
+  Check the remote outcome of interrupted work before retrying.
 
 ## Current package line - 2026-12-30
 

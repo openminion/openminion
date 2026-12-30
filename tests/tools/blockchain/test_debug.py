@@ -349,37 +349,76 @@ def test_simulation_pins_both_operations_unless_pending(identifier) -> None:
     )
 
 
+@pytest.fixture
+def simulation_client() -> _Web3:
+    client = _Web3()
+    client.eth = Mock(wraps=client.eth, chain_id=31337)
+    return client
+
+
+def _simulation_rpc_error() -> Web3RPCError:
+    return Web3RPCError(
+        "private provider text",
+        rpc_response={"error": {"code": -32000, "message": "private node data"}},
+    )
+
+
 @pytest.mark.parametrize(
     "observations",
     [
+        [TimeoutError("private provider text")],
+        [_simulation_rpc_error()],
         [{"number": 8, "hash": b"a" * 32}],
         [{"number": 7, "hash": None}],
         [{"number": 7, "hash": b"short"}],
         [{"number": 7, "hash": b"a" * 32}, {"number": 7, "hash": b"b" * 32}],
-        [{"number": 7, "hash": b"a" * 32}, Web3Exception("private provider text")],
+        [_Eth.get_block(7), Web3Exception("private provider text")],
+        [_Eth.get_block(7), TimeoutError("private provider text")],
+        [_Eth.get_block(7), _simulation_rpc_error()],
     ],
 )
-def test_simulation_rejects_unverified_block_identity(observations) -> None:
-    client = _Web3()
-    client.eth.get_block = Mock(side_effect=observations)
+def test_simulation_rejects_unverified_block_identity(
+    simulation_client, observations
+) -> None:
+    eth = simulation_client.eth
+    eth.get_block.side_effect = observations
     result = debug_blockchain(
-        {**SIMULATION, "block_identifier": "7"}, _context(), web3=client
+        {**SIMULATION, "block_identifier": "7"}, _context(), web3=simulation_client
     )
+    expected = [call.get_block(7)]
+    if len(observations) == 2:
+        expected.extend(
+            [call.call(ANY, 7), call.estimate_gas(ANY, 7), call.get_block(7)]
+        )
+    assert eth.method_calls == expected
     assert result["error"]["code"] == "RPC_UNAVAILABLE"
     assert result["error"]["details"] == {"operation": "simulate"}
-    assert "private provider text" not in str(result)
+    assert "private" not in str(result)
 
 
-def test_simulation_does_not_attribute_a_revert_to_a_replaced_block() -> None:
-    client = _Web3()
-    client.eth.get_block = Mock(
-        side_effect=[{"number": 7, "hash": value * 32} for value in (b"a", b"b")]
-    )
-    client.eth.call_error = ContractLogicError("private provider text")
+@pytest.mark.parametrize("stage", ["call", "estimate"])
+@pytest.mark.parametrize(
+    ("recheck", "expected_code"),
+    [
+        (_Eth.get_block(7), "SIMULATION_REVERTED"),
+        ({"number": 7, "hash": b"b" * 32}, "RPC_UNAVAILABLE"),
+    ],
+)
+def test_simulation_rechecks_block_before_reporting_revert(
+    simulation_client, stage, recheck, expected_code
+) -> None:
+    eth = simulation_client.eth
+    eth.get_block.side_effect = [_Eth.get_block(7), recheck]
+    operation = eth.call if stage == "call" else eth.estimate_gas
+    operation.side_effect = ContractLogicError("private provider text")
     result = debug_blockchain(
-        {**SIMULATION, "block_identifier": "latest"}, _context(), web3=client
+        {**SIMULATION, "block_identifier": "latest"}, _context(), web3=simulation_client
     )
-    assert result["error"]["code"] == "RPC_UNAVAILABLE"
+    expected = [call.get_block("latest"), call.call(ANY, 7)]
+    if stage == "estimate":
+        expected.append(call.estimate_gas(ANY, 7))
+    assert eth.method_calls == [*expected, call.get_block(7)]
+    assert result["error"]["code"] == expected_code
     assert "private provider text" not in str(result)
 
 
@@ -416,13 +455,6 @@ def test_debug_simulation_success_and_structured_no_data_revert() -> None:
     assert "private provider text" not in str(reverted)
 
 
-def _simulation_rpc_error() -> Web3RPCError:
-    return Web3RPCError(
-        "private provider text",
-        rpc_response={"error": {"code": -32000, "message": "private node data"}},
-    )
-
-
 @pytest.mark.parametrize(
     ("call_error", "estimate_error"),
     [
@@ -434,16 +466,14 @@ def _simulation_rpc_error() -> Web3RPCError:
     ],
 )
 def test_debug_separates_transport_failure_from_revert(
-    call_error: Exception | None, estimate_error: Exception | None
+    simulation_client, call_error: Exception | None, estimate_error: Exception | None
 ) -> None:
-    client = _Web3()
-    eth = Mock(wraps=client.eth, chain_id=31337)
+    eth = simulation_client.eth
     eth.call.side_effect = call_error
     eth.estimate_gas.side_effect = estimate_error
-    client.eth = eth
 
     result = debug_blockchain(
-        {**SIMULATION, "block_identifier": "7"}, _context(), web3=client
+        {**SIMULATION, "block_identifier": "7"}, _context(), web3=simulation_client
     )
 
     expected = [call.get_block(7), call.call(ANY, 7)]

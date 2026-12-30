@@ -5,6 +5,11 @@ from typing import Any
 from openminion.modules.llm.reasoning import (
     normalize_optional_reasoning_profile,
 )
+from openminion.modules.llm.reasoning.constants import (
+    THINKING_REASONING_PROFILE_MINIMAL,
+    THINKING_SOURCE_AGENT_RUNTIME,
+    THINKING_SOURCE_CAPABILITY_DEFINITION,
+)
 
 from ...contracts.adapter import (
     ProviderAdapterResult,
@@ -50,12 +55,16 @@ _OLLAMA_STRUCTURED_OUTPUT_INSTRUCTION = (
 def _messages_ollama(
     request: LLMRequest,
     *,
-    include_fallback_instruction: bool,
+    schema_format: dict[str, Any] | str | None,
+    tool_call_strategy: str,
     enable_vision_input: bool,
 ) -> list[dict[str, Any]]:
+    if schema_format is not None:
+        request = request.model_copy(update={"tools": None, "tool_choice": None})
     messages = _messages_openai_like(
         request,
-        include_fallback_instruction=include_fallback_instruction,
+        include_fallback_instruction=schema_format is None
+        and supports_fallback_tool_calling(tool_call_strategy),
         enable_vision_input=enable_vision_input,
         supports_vision_input=False,
     )
@@ -63,6 +72,8 @@ def _messages_ollama(
         for tool_call in message.get("tool_calls", []):
             function = tool_call["function"]
             function["arguments"] = json.loads(function["arguments"])
+    if schema_format is not None:
+        return _insert_ollama_schema_instruction(messages, schema_format=schema_format)
     return messages
 
 
@@ -204,7 +215,7 @@ def _resolve_ollama_schema_format(request: LLMRequest) -> dict[str, Any] | str |
     return dict(schema) if isinstance(schema, dict) else "json"
 
 
-def _resolve_ollama_think(request: LLMRequest) -> bool | None:
+def _resolve_ollama_think(request: LLMRequest, *, schema_only: bool) -> bool | None:
     metadata = request.metadata
     raw_profile = (
         metadata.get("thinking_provider_effort")
@@ -213,6 +224,14 @@ def _resolve_ollama_think(request: LLMRequest) -> bool | None:
     )
     normalized = normalize_optional_reasoning_profile(raw_profile)
     if normalized is None:
+        return None
+    # Forced think=false can leave a schema response empty on reasoning models.
+    if (
+        schema_only
+        and normalized == THINKING_REASONING_PROFILE_MINIMAL
+        and metadata.get("thinking_source_layer")
+        in (THINKING_SOURCE_AGENT_RUNTIME, THINKING_SOURCE_CAPABILITY_DEFINITION)
+    ):
         return None
     return normalized == "detailed"
 
@@ -246,19 +265,12 @@ class OllamaProvider:
         )
         schema_format = _resolve_ollama_schema_format(request)
         schema_only_submit_output = schema_format is not None
-        include_fallback_instruction = (
-            supports_fallback_tool_calling(tool_call_strategy)
-            and not schema_only_submit_output
-        )
         messages = _messages_ollama(
             request,
-            include_fallback_instruction=include_fallback_instruction,
+            schema_format=schema_format,
+            tool_call_strategy=tool_call_strategy,
             enable_vision_input=bool(config.get("enable_vision_input", False)),
         )
-        if schema_only_submit_output:
-            messages = _insert_ollama_schema_instruction(
-                messages, schema_format=schema_format
-            )
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -269,7 +281,9 @@ class OllamaProvider:
             payload["format"] = schema_format
         elif request.tools and supports_native_tool_calling(tool_call_strategy):
             payload["tools"] = build_openai_tools_payload(request.tools)
-        think_value = _resolve_ollama_think(request)
+        think_value = _resolve_ollama_think(
+            request, schema_only=schema_only_submit_output
+        )
         if think_value is not None:
             payload["think"] = think_value
 
