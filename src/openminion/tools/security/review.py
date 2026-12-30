@@ -3,6 +3,7 @@
 import hashlib
 import re
 import uuid
+from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, cast
@@ -298,12 +299,36 @@ def _finding_details(
 
 
 _SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_SUMMARY_NOTICE = (
+    "Source evidence only. Runtime behavior is unverified. "
+    "Review the omitted scope and limitations privately before sharing counts."
+)
 
 
-def render_security_report(ctl: ArtifactCtl, report_ref: str) -> str:
+def _summary_coverage(report: SecurityAuditReport | None) -> str:
+    if report is None:
+        return "- Report unavailable"
+    lines = [f"- Coverage: {report.execution_status}"]
+    for check in report.checks:
+        returned = f"{check.returned_findings}/{check.total_findings} returned"
+        limit = "truncated: yes" if check.truncated else "truncated: no"
+        lines.append(f"- {check.check}: {check.status}, {returned}, {limit}")
+    return "\n".join(lines)
+
+
+def render_security_report(
+    ctl: ArtifactCtl, report_ref: str, *, summary: bool = False
+) -> str:
     content, meta = _read_review_artifact(ctl, report_ref, TOOL_SECURITY_PUBLISH_REPORT)
     report = SecurityAuditReport.model_validate_json(content)
     lines = ["# Source security report — unreviewed", ""]
+    if summary:
+        counts = Counter(item.disposition for item in report.findings)
+        lines.extend([_SUMMARY_NOTICE, "", _summary_coverage(report)])
+        lines.append(
+            f"- Report findings: {counts['candidate']} candidate, {counts['rejected']} rejected"
+        )
+        return "\n".join(lines)
     _field(lines, "Report", meta.to_ref().ref)
     _field(lines, "Revision", report.scope.target_revision)
     _coverage(lines, report)
@@ -411,6 +436,31 @@ def _project_verification(
     _field(lines, "Checkpoint", checkpoint.checkpoint_id)
     for ref in check_refs:
         _field(lines, "Check", ref)
+
+
+def render_security_review_summary(ctl: ArtifactCtl, review_ref: str) -> str:
+    review, _ = _read_finding_review(ctl, review_ref)
+    original = _linked_report(ctl, review.source_report_ref, review)
+    title = f"# Source security review — {review.review_kind}, {review.review_status}"
+    lines = [title, _SUMMARY_NOTICE, "## Original source", _summary_coverage(original)]
+    decisions = review.finding_reviews
+    heading = "Decisions"
+    if review.rescan_report_ref:
+        rescan = _linked_report(ctl, review.rescan_report_ref, review)
+        lines.extend(["## Rescan", _summary_coverage(rescan)])
+        outcomes = Counter(item.outcome for item in review.closure_reviews)
+        lines.append(
+            f"- Prior outcomes: {outcomes['resolved']} resolved, "
+            f"{outcomes['residual']} residual, {outcomes['not_reproduced']} not reproduced"
+        )
+        decisions = review.new_finding_reviews
+        heading = "New decisions"
+    counts = Counter(item.decision for item in decisions)
+    lines.append(
+        f"- {heading}: {counts['accepted']} accepted, {counts['rejected']} rejected, "
+        f"{counts['needs_more_evidence']} pending evidence"
+    )
+    return "\n\n".join(lines)
 
 
 def render_security_review(
