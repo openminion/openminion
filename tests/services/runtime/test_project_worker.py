@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from argparse import Namespace
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -11,6 +12,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from openminion.cli.commands import autonomy
 from openminion.cli.commands.autonomy_project import resume_project_run
 from openminion.modules.brain.loop.strategies.coding.contracts import (
     PROJECT_CODING_ALLOWED_TOOLS,
@@ -1181,6 +1183,41 @@ def test_project_worker_replans_once_then_commits_verified_completion(
     assert proof["cycle_summaries"] == ["worked", "worked"]
 
 
+@pytest.mark.parametrize("failure", ["proof", "run save"])
+def test_foreground_project_finalization_failure(tmp_path, monkeypatch, failure):
+    store, manager, run = _project(tmp_path)
+    turn = Mock(return_value=ProjectTurnResult(summary="finished"))
+    verify = Mock(return_value=(_evidence(_TestEvidenceStatus.PASSED),))
+    monkeypatch.setattr(autonomy, "_project_turn", turn)
+    monkeypatch.setattr(autonomy, "run_project_verification_commands", verify)
+    error = OSError(f"{failure} unavailable")
+    save = store.save
+
+    def save_run(candidate):
+        if candidate.status == AutonomyRunStatus.COMPLETED:
+            raise error
+        save(candidate)
+
+    args = Namespace(replay_response="finished")
+    with monkeypatch.context() as patch:
+        if failure == "proof":
+            patch.setattr(store, "write_proof_packet", Mock(side_effect=error))
+        else:
+            patch.setattr(store, "save", save_run)
+        with pytest.raises(OSError) as caught:
+            autonomy._execute_project(args, store, manager, run, workspace=tmp_path)
+    assert caught.value is error
+    assert caught.value.__cause__ is None
+    assert store.require(run.run_id).status == AutonomyRunStatus.RUNNING
+    recovered = ProjectWorker(
+        task_manager=manager, autonomy_store=store, turn=turn, verify=verify
+    ).run_cycle(run.run_id)
+    assert recovered.reconciled_only
+    assert recovered.run.status == AutonomyRunStatus.COMPLETED
+    turn.assert_called_once()
+    verify.assert_called_once()
+
+
 def test_project_worker_recovers_terminal_checkpoint_after_proof_write_failure(
     tmp_path,
     monkeypatch,
@@ -1213,8 +1250,9 @@ def test_project_worker_recovers_terminal_checkpoint_after_proof_write_failure(
         raise OSError("proof store unavailable")
 
     monkeypatch.setattr(store, "write_proof_packet", fail_proof)
-    with pytest.raises(OSError, match="proof store unavailable"):
+    with pytest.raises(OSError, match="proof store unavailable") as caught:
         worker.run_cycle(run.run_id)
+    assert caught.value.__cause__ is None
 
     persisted = store.require(run.run_id)
     checkpoint = load_latest_project_checkpoint(manager, task_id="task-1")
@@ -1276,8 +1314,9 @@ def test_project_worker_recovers_after_proof_write_before_final_run_save(
         turn=turn,
         verify=verify,
     )
-    with pytest.raises(OSError, match="final run save unavailable"):
+    with pytest.raises(OSError, match="final run save unavailable") as caught:
         worker.run_cycle(run.run_id)
+    assert caught.value.__cause__ is None
 
     persisted = store.require(run.run_id)
     assert persisted.status == AutonomyRunStatus.RUNNING
@@ -3208,6 +3247,32 @@ def test_prose_only_progress_cannot_close_without_verifier(tmp_path) -> None:
 
     assert result.decision == ProjectCycleDecision.BLOCKED
     assert result.run.status == AutonomyRunStatus.BLOCKED
+
+
+def test_cancelled_blocked_project_ignores_late_wake(tmp_path, monkeypatch):
+    store, manager, run = _project(tmp_path)
+    worker = ProjectWorker(
+        task_manager=manager,
+        autonomy_store=store,
+        turn=Mock(side_effect=RuntimeError("interrupted")),
+        verify=lambda: pytest.fail("unexpected verification"),
+    )
+    with pytest.raises(RuntimeError, match="interrupted"):
+        worker.run_cycle(run.run_id, triggering_cron_job_id="wake:0")
+    blocked = store.require(run.run_id)
+    assert blocked.status == AutonomyRunStatus.BLOCKED
+    autonomy.cancel_project_task_wake(Namespace(), blocked, manager)
+    cancelled = store.transition(
+        run.run_id, status=AutonomyRunStatus.CANCELLED, phase=AutonomyRunPhase.CLOSED
+    )
+    save = Mock(wraps=store.save)
+    monkeypatch.setattr(store, "save", save)
+    result = worker.run_cycle(run.run_id, triggering_cron_job_id="wake:0")
+    save.assert_not_called()
+    assert result.decision == ProjectCycleDecision.STOP
+    assert result.run == store.require(run.run_id) == cancelled
+    assert manager.get_task(run.task_id).state == TaskLifecycleState.CANCELLED
+    assert manager.get_latest_checkpoint(run.task_id)[0] == blocked.checkpoint_id
 
 
 def test_cancelled_task_stops_without_another_turn(tmp_path) -> None:

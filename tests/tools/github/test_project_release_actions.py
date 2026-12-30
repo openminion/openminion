@@ -4,7 +4,7 @@ import hashlib
 from collections.abc import Mapping
 from contextlib import closing
 from dataclasses import dataclass, field
-from http.client import IncompleteRead
+from http.client import BadStatusLine, IncompleteRead
 from io import BytesIO
 from typing import Any
 from unittest.mock import Mock, patch
@@ -736,7 +736,9 @@ def test_workflow_started_reconciles_after_restart_without_repeat(
     assert telemetry.operations[-1]["extra"]["project_effect_reconciled"] is True
 
 
-@pytest.mark.parametrize("status", [403, 404, 422])
+@pytest.mark.parametrize(
+    "status", [403, 404, 422, ConnectionResetError(), BadStatusLine("private")]
+)
 def test_workflow_lookup_refusal_after_dispatch(monkeypatch, tmp_path, status):
     monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
     register_provider(rest.GithubRestProvider())
@@ -745,7 +747,9 @@ def test_workflow_lookup_refusal_after_dispatch(monkeypatch, tmp_path, status):
     scope = github_workflow_action_scope(_WORKFLOW_ARGS)
     responses = [
         BytesIO(),
-        HTTPError("https://example.invalid", status, "private", {}, BytesIO()),
+        HTTPError("https://example.invalid", status, "private", {}, BytesIO())
+        if isinstance(status, int)
+        else status,
         BytesIO(b'{"workflow_runs": []}'),
     ]
     with (
@@ -765,7 +769,8 @@ def test_workflow_lookup_refusal_after_dispatch(monkeypatch, tmp_path, status):
             assert grant.uses == 1
         methods = [call.args[0].method for call in send.call_args_list]
         assert methods == ["POST", "GET", "GET"]
-        assert first["error"]["details"]["status_code"] == status
+        if isinstance(status, int):
+            assert first["error"]["details"]["status_code"] == status
         for result in (first, second):
             assert result["error"]["details"]["project_effect_uncertain"] is True
 

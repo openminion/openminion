@@ -1035,6 +1035,8 @@ def test_merge_pr_reconciled_result_does_not_bypass_policy() -> None:
             "github_merge_pr_result_incomplete",
         ),
         ({"merged": True}, "INVALID_RESPONSE", "github_response_shape_invalid"),
+        ({}, "INVALID_RESPONSE", "github_response_shape_invalid"),
+        ({"merged": "false"}, "INVALID_RESPONSE", "github_response_shape_invalid"),
     ],
 )
 def test_merge_pr_rejects_conflict_or_invalid_commit(

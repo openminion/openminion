@@ -480,7 +480,9 @@ def save_project_effect_record(
         else:
             policy = policy_from_metadata(task.metadata)
             if started:
-                if not policy or admitted not in policy.grants:
+                if not policy or not any(
+                    grant.covers_use(admitted) for grant in policy.grants
+                ):
                     raise StaleProjectCycleClaim("project approval changed")
             elif project_tool_denied(policy, effect.capability_ref):
                 raise StaleProjectCycleClaim("project action denied")

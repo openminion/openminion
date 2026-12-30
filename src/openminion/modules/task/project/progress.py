@@ -215,7 +215,7 @@ def block_terminal_proof_recovery(
             "next_wake_job_id": None,
         }
     )
-    blocked_checkpoint = project_checkpoints.advance_proof_recovery(
+    blocked_checkpoint = project_checkpoints.advance_project_checkpoint(
         task_manager,
         project_run,
         expected_checkpoint_id=checkpoint.checkpoint_id,

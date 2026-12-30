@@ -1290,6 +1290,29 @@ def test_project_cycle_records_and_replays_from_checkpoints(tmp_path) -> None:
     assert restarted_manager.get_checkpoint("task-1", cycle.checkpoint_id) is not None
 
 
+def test_record_cycle_preserves_new_publication(tmp_path):
+    manager, _ = _create_project_task(tmp_path)
+    before = load_latest_project_checkpoint(manager, task_id="task-1")
+    pending = _admit_project_effect(manager)
+    record_project_cycle(
+        manager,
+        before.project_run,
+        cycle_id="next",
+        milestone="review",
+        intended_action="inspect",
+        evidence_refs=("proof",),
+        validation_refs=("check",),
+        decision=ProjectCycleDecision.CONTINUE,
+    )
+    after = load_latest_project_checkpoint(manager, task_id="task-1")
+    assert after.project_run.effect_refs == (pending.effect_id,)
+    assert (
+        checkpoint_effect_record(after, pending.effect_id).status
+        == ProjectEffectStatus.STARTED
+    )
+    manager.close()
+
+
 def test_project_cycle_requires_reason_for_terminal_decisions(tmp_path) -> None:
     manager = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
     manager.create_task(

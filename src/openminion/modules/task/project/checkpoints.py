@@ -772,18 +772,18 @@ def save_project_run_checkpoint(
     return checkpoint
 
 
-def advance_proof_recovery(
+def advance_project_checkpoint(
     task_manager: TaskManager,
     project_run: ProjectRun,
     *,
-    expected_checkpoint_id: str,
+    expected_checkpoint_id: str | None,
     checkpoint_id: str,
     payload: dict[str, object],
 ) -> ProjectCheckpoint:
     repository = task_manager.lifecycle_repository
     claim = repository.acquire_project_cycle_claim(
         task_id=project_run.task_id,
-        owner_id=f"proof-recovery:{project_run.project_run_id}",
+        owner_id=f"checkpoint:{project_run.project_run_id}",
         expected_checkpoint_id=expected_checkpoint_id,
     )
     try:
@@ -926,9 +926,13 @@ def record_project_cycle(
     checkpoint_payload: dict[str, object] = {"cycle": record.model_dump(mode="json")}
     if payload:
         checkpoint_payload["payload"] = dict(payload)
-    save_project_run_checkpoint(
+    latest = task_manager.get_latest_checkpoint(project_run.task_id)
+    if latest is None:
+        link_project_run_to_task(task_manager, project_run)
+    advance_project_checkpoint(
         task_manager,
         project_run,
+        expected_checkpoint_id=project_run.last_checkpoint_id if latest else None,
         checkpoint_id=effective_checkpoint_id,
         payload=checkpoint_payload,
     )
@@ -953,7 +957,7 @@ def replay_project_cycles(
 
 
 __all__ = [
-    "advance_proof_recovery",
+    "advance_project_checkpoint",
     "advance_repository_lifecycle_payload",
     "begin_repository_check_observation",
     "build_project_run_projection",

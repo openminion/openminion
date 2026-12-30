@@ -382,6 +382,8 @@ def _execute_project(
                 else ProjectCycleDecision.BLOCKED,
                 verification=(),
             )
+        if checkpoint.checkpoint_id != current.checkpoint_id:
+            raise
         error_info = error_info_from_exception(exc, default_code=type(exc).__name__)
         failed = store.transition(
             run.run_id,

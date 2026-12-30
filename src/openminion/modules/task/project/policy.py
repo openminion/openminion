@@ -463,14 +463,15 @@ def debit_project_permission(
     state = policy_from_metadata(record.metadata)
     tool, scope = permission.tool_name, permission.scope
     current = _check_permission(state, tool, scope)
+    grant = _matching_grant(state, tool, scope) if state else None
     if (
         current != permission
         or not current.allowed
         or not current.grant_id
         or state is None
         or preflight is None
-        or _matching_grant(state, tool, scope)
-        != _matching_grant(preflight, tool, scope)
+        or grant is None
+        or not grant.covers_use(_matching_grant(preflight, tool, scope))
     ):
         raise ToolRuntimeError(
             "POLICY_DENIED",

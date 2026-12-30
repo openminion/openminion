@@ -228,26 +228,23 @@ class ProjectWorker:
         triggering_cron_job_id: str | None = None,
     ) -> ProjectWorkerResult:
         run, checkpoint, task = self._load_cycle(run_id)
-        terminal = self._terminal_checkpoint_result(run, checkpoint)
-        if terminal is not None:
-            return terminal
+        if (
+            task.state != TaskLifecycleState.CANCELLED
+            or checkpoint.project_run.status == AutonomyRunStatus.CANCELLED
+        ):
+            terminal = self._terminal_checkpoint_result(run, checkpoint)
+            if terminal is not None:
+                return terminal
         inactive = self._inactive_task_result(
-            run,
-            checkpoint,
-            task,
-            triggering_cron_job_id=triggering_cron_job_id,
+            run, checkpoint, task, triggering_cron_job_id=triggering_cron_job_id
         )
         if inactive is not None:
             return inactive
         run = project_progress.reconcile_run_projection(
-            run,
-            checkpoint.project_run,
-            autonomy_store=self._autonomy_store,
+            run, checkpoint.project_run, autonomy_store=self._autonomy_store
         )
         reconciled = self._reconciled_cron_cycle(
-            run,
-            checkpoint,
-            triggering_cron_job_id=triggering_cron_job_id,
+            run, checkpoint, triggering_cron_job_id=triggering_cron_job_id
         )
         if reconciled is not None:
             return reconciled
@@ -375,7 +372,7 @@ class ProjectWorker:
                 project_tool_calls_remaining=budget.remaining.get("tool_calls"),
                 cycle_limit=budget.limits["iterations"],
             )
-            return self._commit_cycle(
+            committed, evaluation, next_event = self._commit_cycle(
                 run=run,
                 observed_checkpoint=checkpoint if check_event is not None else None,
                 task=current_task,
@@ -408,6 +405,15 @@ class ProjectWorker:
                     raise
                 raise exc from stale
             raise
+        else:
+            return self._finalize_cycle(
+                run,
+                evaluation,
+                committed=committed,
+                check_events=tuple(
+                    event for event in (check_event, next_event) if event is not None
+                ),
+            )
         finally:
             with suppress(StaleProjectCycleClaim):
                 repository.release_project_cycle_claim(claim)
@@ -445,7 +451,7 @@ class ProjectWorker:
         guidance_revision: int,
         triggering_cron_job_id: str | None,
         check_event: dict[str, object] | None,
-    ) -> ProjectWorkerResult:
+    ) -> tuple[ProjectCheckpoint, _CycleEvaluation, dict[str, object] | None]:
         checkpoint = self._check_cycle(claim)
         checkpoint, next_check_event = project_progress.begin_next_repository_check(
             checkpoint,
@@ -508,14 +514,7 @@ class ProjectWorker:
                 operator_guidance_consumed_revision=guidance_revision,
             ),
         )
-        return self._finalize_cycle(
-            run,
-            evaluation,
-            committed=committed,
-            check_events=tuple(
-                event for event in (check_event, next_check_event) if event is not None
-            ),
-        )
+        return committed, evaluation, next_check_event
 
     def _terminal_repository_check_result(
         self,
@@ -550,8 +549,7 @@ class ProjectWorker:
         if not run.task_id:
             raise ValueError("autonomy run is missing task_id")
         checkpoint = load_latest_project_checkpoint(
-            self._task_manager,
-            task_id=run.task_id,
+            self._task_manager, task_id=run.task_id
         )
         if checkpoint is None:
             raise ValueError("project worker requires an initial checkpoint")
@@ -644,16 +642,17 @@ class ProjectWorker:
                 outcome="cancelled",
                 triggering_cron_job_id=triggering_cron_job_id,
             )
-        terminal_run = run.model_copy(
-            update={
-                "status": terminal_status,
-                "phase": AutonomyRunPhase.CLOSED,
-                "updated_at_ms": now_ms(),
-            }
-        )
-        self._autonomy_store.save(terminal_run)
+        if run.status != terminal_status or run.phase != AutonomyRunPhase.CLOSED:
+            run = run.model_copy(
+                update={
+                    "status": terminal_status,
+                    "phase": AutonomyRunPhase.CLOSED,
+                    "updated_at_ms": now_ms(),
+                }
+            )
+            self._autonomy_store.save(run)
         return ProjectWorkerResult(
-            run=terminal_run,
+            run=run,
             project_run=checkpoint.project_run,
             decision=(
                 ProjectCycleDecision.BLOCKED

@@ -192,6 +192,14 @@ class ProjectPermissionGrant(_StrictProjectModel):
             raise ValueError("uses must not exceed max_uses")
         return self
 
+    def covers_use(self, earlier: ProjectPermissionGrant | None) -> bool:
+        return (
+            earlier is not None
+            and self.uses >= earlier.uses
+            and self.model_dump(exclude={"uses"})
+            == earlier.model_dump(exclude={"uses"})
+        )
+
 
 class ProjectBudgetPolicy(_StrictProjectModel):
     max_iterations: int = Field(default=0, ge=0)

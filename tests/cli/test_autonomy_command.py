@@ -30,6 +30,7 @@ from openminion.cli.main import main
 from openminion.cli.commands.autonomy_project import (
     apply_resume_overrides,
     run_project_turn,
+    schedule_project_wake,
 )
 from openminion.cli.parser.base import build_parser
 from openminion.modules.brain.adapters.tool.project_git import (
@@ -50,7 +51,10 @@ from openminion.modules.task import (
     ProjectCycleDecision,
 )
 from openminion.modules.task.constants import DEFAULT_INTEGRATED_SQLITE_SUBPATH
-from openminion.modules.task.project import AutonomyLoopConditionKind
+from openminion.modules.task.project import (
+    AutonomyLoopConditionKind,
+    StaleProjectCycleClaim,
+)
 from openminion.modules.task.project.effects import (
     ProjectEffectRecord,
     ProjectEffectStatus,
@@ -1994,6 +1998,61 @@ def test_unattended_autonomy_schedules_one_cycle_and_cancel_removes_it(
     assert cancel_code == 0
     assert json.loads(cancelled_output)["run"]["status"] == "cancelled"
     assert cron_store.jobs == {}
+
+
+def test_unattended_resume_after_run_projection_save_failure(tmp_path):
+    save = AutonomyRunStore.save
+    failed = []
+
+    def fail_projection(store, run):
+        if run.operator_summary == "first cycle":
+            failed.append(run.checkpoint_id)
+            raise OSError("run projection unavailable")
+        save(store, run)
+
+    args = [*_root_args(tmp_path), "autonomy"]
+    with patch.object(AutonomyRunStore, "save", fail_projection):
+        _run_cli(
+            [
+                *args,
+                "start",
+                "--goal",
+                "resume interrupted work",
+                "--workspace",
+                str(tmp_path),
+                "--replay-response",
+                "first cycle",
+                "--verify-command",
+                "false",
+                "--max-iterations",
+                "3",
+                "--json",
+            ]
+        )
+    store = AutonomyRunStore(root=resolve_autonomy_state_root(tmp_path / "home"))
+    (run,) = store.list_runs()
+    db = tmp_path / "data" / DEFAULT_INTEGRATED_SQLITE_SUBPATH
+    with closing(TaskManager.for_lifecycle_db(db_path=db)) as manager:
+        checkpoint = load_latest_project_checkpoint(manager, task_id=run.task_id)
+        with pytest.raises(StaleProjectCycleClaim, match="no longer current"):
+            schedule_project_wake(
+                cron_store=None, store=store, manager=manager, run=run
+            )
+    assert failed == [checkpoint.checkpoint_id]
+    assert checkpoint.expected_checkpoint_id == run.checkpoint_id
+    assert checkpoint.next_wake_job_id
+
+    with (
+        patch("openminion.cli.commands.autonomy.ensure_project_daemon_ready"),
+        patch("openminion.cli.commands.autonomy_project.configured_cron_store") as cron,
+    ):
+        code, output = _run_cli([*args, "resume", run.run_id, "--unattended", "--json"])
+    assert code == 0
+    assert json.loads(output)["run"]["checkpoint_id"] == checkpoint.checkpoint_id
+    assert store.require(run.run_id).checkpoint_id == checkpoint.checkpoint_id
+    add_job = cron.return_value.add_cron_job
+    add_job.assert_called_once()
+    assert add_job.call_args.kwargs["job_id"] == checkpoint.next_wake_job_id
 
 
 def test_unattended_start_daemon_failure_precedes_durable_launch(

@@ -218,6 +218,7 @@ def _issue_grant(
     scope: str | None = None,
     issued_at_ms: int | None = None,
     expires_at_ms: int | None = None,
+    max_uses: int = 1,
 ) -> None:
     issued = now_ms() if issued_at_ms is None else issued_at_ms
     issue_project_permission_grant(
@@ -228,7 +229,7 @@ def _issue_grant(
         scope=scope or _scope(),
         issued_at_ms=issued,
         expires_at_ms=expires_at_ms or issued + 60_000,
-        max_uses=1,
+        max_uses=max_uses,
     )
 
 
@@ -384,6 +385,35 @@ def test_interleaved_project_reservations(tmp_path, other_key, spare):
         checkpoint = load_latest_project_checkpoint(peer, task_id="task-1")
         assert len(checkpoint.project_run.effect_refs) == expected
         assert len(checkpoint.payload["project_effect_receipts"]) == expected
+
+
+@pytest.mark.parametrize("during", ["preflight", "handler"])
+def test_distinct_in_flight_actions_can_share_one_grant(tmp_path, during):
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    with closing(_project_manager(tmp_path)) as manager:
+        _issue_grant(manager, max_uses=2)
+
+        resolve = provider.resolve_open_pr_head_sha
+
+        def second(**kwargs):
+            provider.resolve_open_pr_head_sha = resolve
+            provider.on_open_pr = None
+            assert _publish(tmp_path, manager, "another")["status"] == "success"
+            return _HEAD_SHA
+
+        if during == "preflight":
+            provider.resolve_open_pr_head_sha = second
+        else:
+            provider.on_open_pr = second
+        assert _publish(tmp_path, manager)["status"] == "success"
+        checkpoint = load_latest_project_checkpoint(manager, task_id="task-1")
+        assert (
+            len(checkpoint.payload["project_effect_receipts"])
+            == provider.mutation_calls
+            == 2
+        )
+        assert load_project_policy_state(manager, task_id="task-1").grants[0].uses == 2
 
 
 def test_session_rebound_during_project_publication(tmp_path):

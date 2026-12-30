@@ -408,7 +408,7 @@ def resume_project_run(
         payload.pop("proof_recovery_failed", None)
         payload.pop("error", None)
         payload["decision_reason"] = "terminal_proof_recovery_resumed"
-        resumed_checkpoint = project_checkpoints.advance_proof_recovery(
+        resumed_checkpoint = project_checkpoints.advance_project_checkpoint(
             manager,
             checkpoint.project_run.model_copy(update={"updated_at_ms": now_ms()}),
             expected_checkpoint_id=checkpoint.checkpoint_id,
@@ -424,6 +424,18 @@ def resume_project_run(
         phase=AutonomyRunPhase.EXECUTE,
         operator_summary="Autonomy run resumed.",
     )
+    project = checkpoint.project_run
+    if (
+        resumed_checkpoint is None
+        and running.checkpoint_id is not None
+        and checkpoint.expected_checkpoint_id == running.checkpoint_id
+        and project.status == AutonomyRunStatus.RUNNING
+        and project.autonomy_run_id == running.run_id
+        and project.task_id == running.task_id
+        and project.session_id == running.session_id
+        and project.goal_id == running.goal_id
+    ):
+        resumed_checkpoint = checkpoint
     if resumed_checkpoint is not None:
         running = running.model_copy(
             update={
