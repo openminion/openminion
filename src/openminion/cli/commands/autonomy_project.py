@@ -51,7 +51,10 @@ from openminion.modules.task.project import (
 from openminion.modules.task.project import checkpoints as project_checkpoints
 from openminion.modules.task.project import progress as project_progress
 from openminion.modules.task.project.turn import project_turn_result_from_response
-from openminion.modules.task.project.models import SecurityRepairContext
+from openminion.modules.task.project.models import (
+    ProjectCheckpoint,
+    SecurityRepairContext,
+)
 from openminion.services.runtime.project_worker import (
     ProjectTurnRequest,
     ProjectTurnResult,
@@ -360,6 +363,24 @@ def resume_project_task(
     return None
 
 
+def _resume_proof_recovery(
+    manager: TaskManager, checkpoint: ProjectCheckpoint
+) -> ProjectCheckpoint:
+    project = checkpoint.project_run
+    payload = dict(checkpoint.payload)
+    payload.pop("proof_recovery_failed")
+    payload.pop("error", None)
+    payload["decision_reason"] = "terminal_proof_recovery_resumed"
+    timestamp = now_ms()
+    return project_checkpoints.advance_project_checkpoint(
+        manager,
+        project.model_copy(update={"updated_at_ms": timestamp}),
+        expected_checkpoint_id=checkpoint.checkpoint_id,
+        checkpoint_id=f"{project.project_run_id}:proof-recovery-resumed:{timestamp}",
+        payload=payload,
+    )
+
+
 def resume_project_run(
     manager: TaskManager,
     store: AutonomyRunStore,
@@ -406,20 +427,7 @@ def resume_project_run(
     project = checkpoint.project_run
     resumed_checkpoint = None
     if checkpoint.payload.get("proof_recovery_failed"):
-        payload = dict(checkpoint.payload)
-        payload.pop("proof_recovery_failed", None)
-        payload.pop("error", None)
-        payload["decision_reason"] = "terminal_proof_recovery_resumed"
-        resumed_checkpoint = project_checkpoints.advance_project_checkpoint(
-            manager,
-            checkpoint.project_run.model_copy(update={"updated_at_ms": now_ms()}),
-            expected_checkpoint_id=checkpoint.checkpoint_id,
-            checkpoint_id=(
-                f"{checkpoint.project_run.project_run_id}:proof-recovery-resumed:"
-                f"{now_ms()}"
-            ),
-            payload=payload,
-        )
+        resumed_checkpoint = _resume_proof_recovery(manager, checkpoint)
     elif (
         run.checkpoint_id is not None
         and checkpoint.expected_checkpoint_id == run.checkpoint_id
