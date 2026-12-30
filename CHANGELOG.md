@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Send Ollama schema requests without a conflicting tool-call instruction.
+  For the minimal agent or capability profile, let Ollama choose its thinking
+  setting for structured output instead of forcing it off. Explicit off,
+  detailed and per-request settings are unchanged.
+
 - Correlate closure judgments, automatic fact extraction and native action
   contexts with their model usage. Closure judgments now register before
   context assembly and retire on success or failure.
