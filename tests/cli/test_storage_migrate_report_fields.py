@@ -25,7 +25,7 @@ _LOCATE_ERROR = (
 
 def _args(**overrides) -> SimpleNamespace:
     values = {
-        "sqlite": "",
+        "sqlite": "test.db",
         "backend": "sqlite",
         "postgres_url": "",
         "module": "secret",

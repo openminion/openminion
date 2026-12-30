@@ -28,11 +28,17 @@ signer remains the only write identity.
 
 ## Install
 
-Install the optional Web3.py dependency:
+With blockchain disabled, the tools are absent. If enabled without Web3.py,
+the tools are listed with a missing `python:web3` dependency. Install the
+extra in the environment running OpenMinion before calling them:
 
 ```bash
 python -m pip install 'openminion[blockchain]'
 ```
+
+For a configured network, call `blockchain.inspect` with
+`{"action":"chain_summary"}` to verify the chain ID and latest block height
+without a signer.
 
 ## Configure autonomous read-only access
 

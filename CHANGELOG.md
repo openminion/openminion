@@ -11,6 +11,16 @@ This file tracks package-facing release notes for `openminion`.
   action. A pending action and its permission use now commit together.
   Check the remote outcome of interrupted work before retrying.
 
+## Current package line - 2026-12-30
+
+- Require an explicit `--sqlite <file>` for SQLite `storage verify` and
+  `storage migrate`, including `--plan` and `--verify`. Omitted or empty paths
+  now exit 1 before opening storage instead of selecting a file named
+  `:memory:`. PostgreSQL selection and explicit filenames are unchanged; these
+  commands operate on the supplied file, not the whole home.
+  Credit @bilal-feroz for the report, proposal and regression scenarios.
+  Refs #1322, #1098.
+
 - Explain unresolved coding plan steps and retained verification evidence at
   budget closeout, keeping the plan resumable without claiming completion or
   executing more tools. Credit @nooon41 for the report. Refs #1373.
@@ -66,6 +76,9 @@ This file tracks package-facing release notes for `openminion`.
   transaction and receipt evidence. Check simulation observations for drift
   and allow local calldata and revert decoding without an RPC configuration.
   Add offline blockchain development guidance without adding wallet authority.
+- Keep session commands and blockchain tool discovery usable without Web3.py.
+  Enabled tools report the missing dependency before execution. The inspection
+  tool now names the action for reading the chain ID and block height.
 
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.
@@ -86,7 +99,7 @@ This file tracks package-facing release notes for `openminion`.
   provider attempts by ID. Hide policy prompt bodies and distinguish reported
   tool results from confirmed execution.
 
-## Current package line - 2026-12-28
+## 0.1.28 - 2026-12-28
 
 - Recheck pending SQLite session migrations after acquiring the existing write
   transaction, so another store's committed migration is not applied twice.
