@@ -12,6 +12,20 @@ Runtime migrations 13, 14 and 15 add data that every writer must maintain
 from then on. A process from before such a migration does not maintain it, so
 these upgrades need every writer to move together.
 
+## Explicit SQLite maintenance targets
+
+`openminion storage verify --sqlite <file>` and
+`openminion storage migrate --sqlite <file>` require a filename for SQLite,
+including `migrate --plan` and `migrate --verify`. An omitted or empty filename
+exits 1 with an error on stderr and no stdout, including with `--json`, before
+opening storage. Update scripts that previously omitted `--sqlite`.
+
+Every selected module operates on that one supplied file; these commands do
+not check or migrate every database in the runtime home. Use `--module <id>`
+to select one module. Explicit filenames, including whitespace, keep their
+existing meaning. PostgreSQL still uses its URL and module schema selection
+and does not require `--sqlite`.
+
 ## Coordinated upgrade
 
 1. Stop every process that writes the runtime database: gateways, API
