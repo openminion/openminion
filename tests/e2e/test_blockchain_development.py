@@ -218,6 +218,7 @@ def _vault():
     _edit(ctx, source, "amount < balances", "amount <= balances")
     passed = _exec(ctx, command)
     assert "[PASS] testFullWithdrawal" in passed
+    assert "[PASS] testZeroValueChangesAllowance" in passed
     assert "[PASS] testOverdraftPreservesBalance" in _verify(ctx, command)
     assert _trace_location(ctx, trace) is None
     assert _changes(ctx, "vault") == {source}

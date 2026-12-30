@@ -13,6 +13,7 @@ from openminion.modules.context.schemas import BuildConstraints, BuildPackReques
 from openminion.modules.context.service import ContextCtlService
 from openminion.modules.skill.runtime.skill import Skill
 from openminion.services.agent.context.runtime import _append_project_context_block
+from tests.e2e.test_blockchain_development import _context, _read
 from tests.skill.admission_helpers import ingest_file_and_admit
 from tests.skill.test_sample_skills import _cfg
 from tests.skill.test_skill_preroute_to_context import (
@@ -38,6 +39,7 @@ def test_development_guidance_reaches_context(tmp_path, directory, manifest, com
     (root / ".git").mkdir()
     (root / "AGENTS.md").write_text("Run the unrelated root target.")
     (project / "AGENTS.md").write_text(f"Read {manifest}. Verify with {command}.")
+    (project / manifest).write_text('[profile.default]\nsrc = "src"\n')
     query = f"Reproduce the failing contract test under {directory} without deploying."
     skills = Path(__file__).resolve().parents[2] / "docs/skills"
     with closing(Skill(_cfg(tmp_path))) as ctl:
@@ -71,6 +73,7 @@ def test_development_guidance_reaches_context(tmp_path, directory, manifest, com
         )
     rendered = "\n".join(str(message.content) for message in pack.messages)
     assert f"Read {manifest}. Verify with {command}." in rendered
+    assert 'src = "src"' in _read(_context(project), manifest)
     assert "unrelated root target" not in rendered
     assert "missing compiler and required version; do not install" in rendered
     assert "credential-free isolation" in rendered
