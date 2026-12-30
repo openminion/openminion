@@ -7,6 +7,8 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+## Current package line - 2026-12-30
+
 - Require an explicit `--sqlite <file>` for SQLite `storage verify` and
   `storage migrate`, including `--plan` and `--verify`. Omitted or empty paths
   now exit 1 before opening storage instead of selecting a file named
@@ -93,7 +95,7 @@ This file tracks package-facing release notes for `openminion`.
   provider attempts by ID. Hide policy prompt bodies and distinguish reported
   tool results from confirmed execution.
 
-## Current package line - 2026-12-28
+## 0.1.28 - 2026-12-28
 
 - Recheck pending SQLite session migrations after acquiring the existing write
   transaction, so another store's committed migration is not applied twice.
