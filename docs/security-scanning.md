@@ -131,6 +131,35 @@ has expired, the export marks it unavailable and keeps the saved decisions.
 Neither export runs checks, approves repairs or publishes data. Treat copies
 as private project data.
 
+### Summarize a saved assessment
+
+For a shorter briefing, add `--summary` to either export.
+
+```bash
+openminion export security-report --report-ref "$REPORT_REF" --summary
+openminion export security-review --review-ref "$REVIEW_REF" --summary
+```
+
+The report shows each requested check, its status, returned and total
+scanner counts, truncation and separate candidate and rejection totals.
+Zero candidates can accompany a blocked check. The review shows decision
+counts. A follow-up separates original coverage, rescan coverage, prior
+outcomes and new decisions. If a linked report has expired, its coverage
+is unavailable and the saved review counts remain visible.
+
+Summaries omit names, paths, references, revisions and free text. Check the
+full private record for scope and limitations before sharing any counts.
+Keep a private list of agreed questions, exclusions, evidence dates and
+retest owners. For example, a complete source check with one candidate and a
+complete image inventory answer two questions. A cloud record missing a page
+is partial. A synthetic fixture leaves the deployed access policy unassessed.
+Record any withdrawal of authorization and stop work until the owner renews it.
+
+### Include project checks
+
+Project references appear only in the full view. Choose either
+`--project-task-id` or `--summary`.
+
 If a project published the initial review in its final cycle, include the
 saved project checks with the task ID from that project.
 
