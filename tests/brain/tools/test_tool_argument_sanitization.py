@@ -74,6 +74,7 @@ def test_sanitizer_canonicalizes_registered_model_aliases_before_filtering(
         ("weather", {"name": "other", "arguments": {"location": "Tokyo"}}),
         ("weather", {"name": "weather", "arguments": {"unknown": "Tokyo"}}),
         ("task.list", {"name": "task.list", "arguments": {"unknown": 7}}),
+        ("task.list", {"name": "task.list", "arguments": {"limit": 7, "extra": 1}}),
         ("exec.list", {"name": "other", "arguments": {"include_exited": True}}),
         (
             "task.show",
@@ -151,10 +152,13 @@ def test_policy_and_dispatch_see_the_same_unwrapped_arguments(runner, name, args
     assert removed == []
 
 
-def test_wrapped_tool_preserves_published_json_alias(runner):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_tool_preserves_published_json_alias(runner, wrapped):
     args = {"service": "drive", "method": "list", "json": {"fields": "id"}}
     command = ToolCommand(
-        title="list", tool_name="gws.call", args={"name": "gws.call", "arguments": args}
+        title="list",
+        tool_name="gws.call",
+        args={"name": "gws.call", "arguments": args} if wrapped else args,
     )
     approved = _approve(runner, command, args)
     sanitized, removed = sanitize_tool_command_args(runner, command=approved)

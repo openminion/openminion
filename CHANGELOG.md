@@ -77,9 +77,9 @@ This file tracks package-facing release notes for `openminion`.
   transaction for approval. Empty requests still select the latest preparation
   in the current session.
 - Recognize an exact repeated tool name and arguments object before policy
-  review when the registered schema validates the inner request. Preserve
-  published aliases and reject malformed wrappers instead of dropping their
-  fields and applying defaults.
+  review when the registered schema validates the inner request. Reject
+  malformed wrappers instead of dropping fields and applying defaults.
+  Keep the published GWS `json` argument through dispatch.
 
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.

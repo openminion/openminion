@@ -75,11 +75,12 @@ def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) ->
         parsed = model.model_validate(args["arguments"])
     except (TypeError, ValidationError):
         return False
-    inner = parsed.model_dump(by_alias=True, exclude_unset=True)
+    inner = parsed.model_dump(exclude_unset=True)
     if (
         not isinstance(inner, dict)
         or parsed.model_extra
-        or (args["arguments"] and not inner)
+        or args["arguments"].keys() - inner.keys()
+        or (fields and inner.keys() - fields.keys())
     ):
         return False
     command.args = inner
@@ -102,7 +103,7 @@ def sanitize_tool_command_args(
     model_validate = getattr(args_model, "model_validate", None)
     if callable(model_validate):
         try:
-            existing_args = model_validate(existing_args).model_dump(by_alias=True)
+            existing_args = model_validate(existing_args).model_dump()
             command.args = dict(existing_args)
         except ValidationError:
             # Never turn a rejected call envelope into a call with defaults.
