@@ -440,6 +440,11 @@ def test_aws_snapshot_is_session_bound_and_incomplete_stays_partial(
     try:
         result = execute("owner")
         assert len(ctx.artifacts) == 1
+        saved_ref = result["artifact_ref"]
+        assert ctx.artifactctl.get(saved_ref).session_id == ctx.session_id
+        saved = json.loads(
+            ctx.artifactctl.read_bytes(saved_ref, session_id=ctx.session_id)
+        )
         ctx.session_id = "other"
         with pytest.raises(ToolRuntimeError, match="access"):
             execute("foreign")
@@ -448,8 +453,6 @@ def test_aws_snapshot_is_session_bound_and_incomplete_stays_partial(
     finally:
         service.close_sync()
     assert result["status"] == "partial" and result["source"] == "fixture"
-    saved_ref = result["artifact_ref"]
-    saved = json.loads(ctx.artifactctl.read_bytes(saved_ref))
     assert saved["schema_version"] == "aws-security-assessment/v1"
     assert saved["limitations"] == (
         f"{_AWS_LIMITS} The supplied collection reported errors. "
