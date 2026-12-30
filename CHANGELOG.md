@@ -7,6 +7,16 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Reject malformed blockchain preparation references before selecting a
+  transaction for approval. Empty requests still select the latest preparation
+  in the current session.
+- Unwrap a repeated tool name and arguments object before policy review only
+  when the registered schema preserves the supplied inputs. Reject ambiguous
+  wrappers instead of applying defaults. Preserve the published GWS `json`
+  argument during dispatch with Pydantic 2.11 or later.
+
+## Current package line - 2026-12-30
+
 - Require an explicit `--sqlite <file>` for SQLite `storage verify` and
   `storage migrate`, including `--plan` and `--verify`. Omitted or empty paths
   now exit 1 before opening storage instead of selecting a file named
@@ -73,13 +83,6 @@ This file tracks package-facing release notes for `openminion`.
 - Keep session commands and blockchain tool discovery usable without Web3.py.
   Enabled tools report the missing dependency before execution. The inspection
   tool now names the action for reading the chain ID and block height.
-- Reject malformed blockchain preparation references before selecting a
-  transaction for approval. Empty requests still select the latest preparation
-  in the current session.
-- Recognize an exact repeated tool name and arguments object before policy
-  review when the registered schema validates the inner request. Reject
-  malformed wrappers instead of dropping fields and applying defaults.
-  Keep the published GWS `json` argument through dispatch.
 
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.
@@ -100,7 +103,7 @@ This file tracks package-facing release notes for `openminion`.
   provider attempts by ID. Hide policy prompt bodies and distinguish reported
   tool results from confirmed execution.
 
-## Current package line - 2026-12-28
+## 0.1.28 - 2026-12-28
 
 - Recheck pending SQLite session migrations after acquiring the existing write
   transaction, so another store's committed migration is not applied twice.
