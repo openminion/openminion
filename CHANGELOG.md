@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Explain missing records, collection errors and remaining pages in offline
+  AWS assessments. Coverage reflects only the supplied request. Collection
+  origin and freshness remain unverified.
+
 - Add `--summary` to `export security-report` and `export security-review`
   for local coverage and decision counts without private prose or identifiers.
   Full exports remain the default.

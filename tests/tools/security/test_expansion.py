@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import jsonschema
@@ -68,6 +69,57 @@ def test_aws_complete_corrected_and_partial():
     assert evaluate(parse(data), "ref")["candidates"] == []
     data["volumes"] = []
     assert evaluate(parse(data), "ref")["status"] == "partial"
+
+
+_AWS_LIMITS = (
+    "Coverage is limited to the supplied request. Collection origin and "
+    "freshness are unverified. No live collection or reachability proof."
+)
+_COLLECTION_ERROR = {"resource_id": "vol-fixture", "code": "PRIVATE_ERROR"}
+
+
+@pytest.mark.parametrize(
+    "changes, requested, observed, reason",
+    [
+        ({}, 2, 2, ""),
+        ({"requested_volume_ids": [], "volumes": []}, 1, 1, ""),
+        ({"captured_at": "2027-01-01T00:00:00Z"}, 2, 2, ""),
+        ({"volumes": []}, 2, 1, "Requested records are missing."),
+        (
+            {"collection_errors": [_COLLECTION_ERROR]},
+            2,
+            2,
+            "The supplied collection reported errors.",
+        ),
+        (
+            {"pagination_remaining": True},
+            2,
+            2,
+            "Collection is incomplete because pages remain.",
+        ),
+        (
+            {
+                "volumes": [],
+                "collection_errors": [_COLLECTION_ERROR],
+                "pagination_remaining": True,
+            },
+            2,
+            1,
+            "Requested records are missing. The supplied collection reported errors. "
+            "Collection is incomplete because pages remain.",
+        ),
+    ],
+)
+def test_aws_coverage_is_limited_to_supplied_records(
+    changes, requested, observed, reason
+):
+    result = evaluate(parse(snapshot() | changes), "ref")
+    assert result["status"] == ("partial" if reason else "completed")
+    assert result["review_status"] == "unreviewed"
+    assert result["coverage"] == {"requested": requested, "observed": observed}
+    assert result["limitations"] == (
+        f"{_AWS_LIMITS} {reason}" if reason else _AWS_LIMITS
+    )
 
 
 @pytest.mark.parametrize(
@@ -351,23 +403,77 @@ def test_export_preserves_rejected_interpretation_and_session_access(audit_conte
         export_sarif_handler({"input_ref": report["report_ref"]}, ctx)
 
 
-def test_aws_snapshot_is_session_bound_and_incomplete_stays_partial(audit_context):  # noqa: F811
+def test_aws_snapshot_is_session_bound_and_incomplete_stays_partial(
+    audit_context, tmp_path
+):  # noqa: F811
+    from openminion.modules.brain.adapters.tool.results import run_tool_spec
+    from openminion.modules.telemetry.service import TelemetryCtl, TelemetryService
+    from openminion.modules.tool import build_default_tool_registry
     from openminion.modules.tool.errors import ToolRuntimeError
-    from openminion.tools.security.aws_snapshot import evaluate_snapshot_handler
 
     ctx, _ = audit_context
     data = snapshot()
     data["pagination_remaining"] = True
+    data["collection_errors"] = [_COLLECTION_ERROR]
     ref = ctx.artifactctl.ingest_bytes(
         json.dumps(data).encode(), mime="application/json", session_id=ctx.session_id
     ).ref
     ctx.tool_name = "security.evaluate_aws_snapshot"
-    result = evaluate_snapshot_handler({"input_ref": ref}, ctx)
+    spec = build_default_tool_registry(strict=False).get(ctx.tool_name)
+    service = TelemetryService(
+        str(tmp_path / "cas" / "events.db"), include_local_content=True
+    )
+    ctx.telemetryctl = TelemetryCtl(service)
+    ctx.trace_id = "snapshot"
+
+    def execute(call_id):
+        ctx.tool_call_id = call_id
+        return run_tool_spec(
+            spec=spec,
+            validated_args={"input_ref": ref},
+            context=ctx,
+            start_time=time.monotonic(),
+            background_write_authorized=False,
+            tool_name=ctx.tool_name,
+        )["outputs"]
+
+    try:
+        result = execute("owner")
+        assert len(ctx.artifacts) == 1
+        ctx.session_id = "other"
+        with pytest.raises(ToolRuntimeError, match="access"):
+            execute("foreign")
+        assert len(ctx.artifacts) == 1
+        events = asyncio.run(service.get_events())
+    finally:
+        service.close_sync()
     assert result["status"] == "partial" and result["source"] == "fixture"
-    assert ctx.artifactctl.read_bytes(result["artifact_ref"])
-    ctx.session_id = "other"
-    with pytest.raises(ToolRuntimeError, match="access"):
-        evaluate_snapshot_handler({"input_ref": ref}, ctx)
+    saved_ref = result["artifact_ref"]
+    saved = json.loads(ctx.artifactctl.read_bytes(saved_ref))
+    assert saved["schema_version"] == "aws-security-assessment/v1"
+    assert saved["limitations"] == (
+        f"{_AWS_LIMITS} The supplied collection reported errors. "
+        "Collection is incomplete because pages remain."
+    )
+    assert result == dict(
+        saved, ok=True, artifact_ref=saved_ref, artifact_refs=[saved_ref]
+    )
+    assert [event.event_type for event in events] == [
+        "tool.execution.started",
+        "tool.execution.completed",
+        "tool.execution.started",
+        "tool.execution.failed",
+    ]
+    assert events[1].data["result_status"] == "partial"
+    assert events[3].data["error_code"] == "POLICY_DENIED"
+    assert "limitations" not in events[1].data
+    for marker in (
+        "PRIVATE_ERROR",
+        "vol-fixture",
+        "sg-fixture",
+        data["caller_account_id"],
+    ):
+        assert marker not in saved["limitations"] and marker not in str(events)
 
 
 def test_web_headers_never_export_secret_values(monkeypatch):
