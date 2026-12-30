@@ -416,26 +416,40 @@ def test_debug_simulation_success_and_structured_no_data_revert() -> None:
     assert "private provider text" not in str(reverted)
 
 
+def _simulation_rpc_error() -> Web3RPCError:
+    return Web3RPCError(
+        "private provider text",
+        rpc_response={"error": {"code": -32000, "message": "private node data"}},
+    )
+
+
 @pytest.mark.parametrize(
-    "failure",
+    ("call_error", "estimate_error"),
     [
-        Web3Exception("private provider text"),
-        TimeoutError("private provider text"),
-        Web3RPCError(
-            "private provider text",
-            rpc_response={"error": {"code": -32000, "message": "private node data"}},
-        ),
+        (Web3Exception("private provider text"), None),
+        (TimeoutError("private provider text"), None),
+        (_simulation_rpc_error(), None),
+        (None, TimeoutError("private provider text")),
+        (None, _simulation_rpc_error()),
     ],
 )
-def test_debug_separates_transport_failure_from_revert(failure: Exception) -> None:
+def test_debug_separates_transport_failure_from_revert(
+    call_error: Exception | None, estimate_error: Exception | None
+) -> None:
     client = _Web3()
-    client.eth.call = Mock(side_effect=failure)
+    eth = Mock(wraps=client.eth, chain_id=31337)
+    eth.call.side_effect = call_error
+    eth.estimate_gas.side_effect = estimate_error
+    client.eth = eth
 
     result = debug_blockchain(
         {**SIMULATION, "block_identifier": "7"}, _context(), web3=client
     )
 
-    client.eth.call.assert_called_once_with(ANY, 7)
+    expected = [call.get_block(7), call.call(ANY, 7)]
+    if estimate_error is not None:
+        expected.append(call.estimate_gas(ANY, 7))
+    assert eth.method_calls == expected
     assert result["error"]["code"] == "RPC_UNAVAILABLE"
     assert result["error"]["details"] == {"operation": "simulate"}
     assert "private" not in str(result)

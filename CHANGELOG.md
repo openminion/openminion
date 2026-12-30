@@ -65,6 +65,9 @@ This file tracks package-facing release notes for `openminion`.
 - Keep session commands and blockchain tool discovery usable without Web3.py.
   Enabled tools report the missing dependency before execution. The inspection
   tool now names the action for reading the chain ID and block height.
+- Reject malformed blockchain preparation references before selecting a
+  transaction for approval. Empty requests still select the latest preparation
+  in the current session.
 
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.

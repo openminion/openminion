@@ -152,6 +152,32 @@ def test_prepared_transaction_survives_runtime_recreation(tmp_path) -> None:
     ).is_file()
 
 
+def test_invalid_reference_never_selects_latest_preparation(tmp_path) -> None:
+    env = _env(tmp_path)
+    context = SimpleNamespace(session_id="session-a", env=env)
+    first, latest = _prepared_with_nonce("1"), _prepared_with_nonce("2")
+    save_prepared_transaction(first, context)
+    save_prepared_transaction(latest, context)
+    reference = {"preparation_digest": first["preparation_digest"]}
+
+    assert (
+        resolve_prepared_transaction(reference, session_id="session-a", env=env)
+        == first
+    )
+    assert resolve_prepared_transaction({}, session_id="session-a", env=env) == latest
+    for malformed in (
+        {"name": "blockchain.send_transaction", "arguments": reference},
+        {
+            "tool_calls": [
+                {"name": "blockchain.send_transaction", "arguments": reference}
+            ]
+        },
+        {"preparation_digest": ""},
+    ):
+        with pytest.raises(PreparationReferenceError):
+            resolve_prepared_transaction(malformed, session_id="session-a", env=env)
+
+
 def test_configured_preparations_use_collision_resistant_session_roots(
     tmp_path,
 ) -> None:
