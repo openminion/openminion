@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -15,6 +13,12 @@ from openminion.modules.task.project.effects import (
     save_project_effect_record,
 )
 from openminion.modules.task.project.models import ProjectCheckpoint
+from openminion.modules.task.project.github import (
+    github_effect_id,
+    github_release_action_scope,
+    release_preconditions,
+    release_result_ref,
+)
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
     evaluate_project_permission,
@@ -51,17 +55,6 @@ _RELEASE_FIELDS = (
     "prerelease",
     "html_url",
 )
-
-
-def github_release_action_scope(args: Mapping[str, Any]) -> str:
-    content = {key: args.get(key) for key in ("title", "notes", "draft", "prerelease")}
-    content_sha = hashlib.sha256(
-        json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    return (
-        f"repository={args.get('owner')}/{args.get('repo')};tag={args.get('tag')};"
-        f"commit_sha={args.get('expected_commit_sha')};content_sha256={content_sha}"
-    )
 
 
 @dataclass(frozen=True)
@@ -157,14 +150,8 @@ def _begin_release_effect(
 ) -> GithubReleaseProjectEffect:
     checkpoint = _require_project_checkpoint(task_manager, task_id)
     scope = github_release_action_scope(args)
-    effect_id = (
-        f"effect:github.create_release:{hashlib.sha256(scope.encode()).hexdigest()}"
-    )
-    preconditions = (
-        f"github:repository:{args.get('owner')}/{args.get('repo')}",
-        f"github:tag:{args.get('tag')}@{args.get('expected_commit_sha')}",
-        f"github:release:{scope.rsplit('=', 1)[-1]}",
-    )
+    effect_id = github_effect_id(TOOL_GITHUB_CREATE_RELEASE, scope)
+    preconditions = release_preconditions(args, scope)
     existing = github_replay_effect(
         checkpoint,
         task_id=task_id,
@@ -266,10 +253,6 @@ def _release_state(
     )
 
 
-def _release_result_ref(release_id: int) -> str:
-    return f"github:release:{release_id}"
-
-
 def _resume_release_effect(
     task_manager: Any,
     *,
@@ -296,7 +279,7 @@ def _resume_release_effect(
         existing = existing.model_copy(
             update={
                 "status": ProjectEffectStatus.SUCCEEDED,
-                "result_ref": _release_result_ref(receipt["release_id"]),
+                "result_ref": release_result_ref(receipt["release_id"]),
                 "verification_refs": ("github.create_release:readback",),
                 "non_reversible_reason": "OpenMinion does not delete a created release automatically.",
             }
@@ -305,7 +288,7 @@ def _resume_release_effect(
     else:
         receipt = completed_github_receipt(checkpoint, existing)
         if not valid_release_id(receipt.get("release_id")) or (
-            existing.result_ref != _release_result_ref(receipt["release_id"])
+            existing.result_ref != release_result_ref(receipt["release_id"])
         ):
             raise github_receipt_mismatch()
         _validate_release_content(receipt, args)
@@ -346,7 +329,7 @@ def _finalize_release_result(
         effect = started.effect.model_copy(
             update={
                 "status": ProjectEffectStatus.SUCCEEDED,
-                "result_ref": _release_result_ref(receipt["release_id"]),
+                "result_ref": release_result_ref(receipt["release_id"]),
                 "non_reversible_reason": "OpenMinion does not delete a created release automatically.",
             }
         )

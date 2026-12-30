@@ -6,6 +6,7 @@ import json
 import shlex
 import sys
 from contextlib import closing, nullcontext, redirect_stdout
+from hashlib import sha256
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -619,6 +620,88 @@ def test_project_status_inspects_effects_without_resuming(
         assert "private-" not in output + shown
         assert manager.get_task("task-1") == task
         assert manager.get_latest_checkpoint("task-1") == checkpoint
+
+
+def _save_private_pr(manager, task_id, case):
+    from tests.tools.github.test_project_open_pr import _open_pr_result
+
+    key = "private-pr-key"
+    ref = f"effect:github.open_pr:{key}"
+    result = _open_pr_result()
+    data = result["data"]
+    repo = f"{data['owner']}/{data['repo']}"
+    effect = ProjectEffectRecord(
+        task_id=task_id,
+        effect_id=ref,
+        idempotency_key=key,
+        actor_ref="agent:writer",
+        capability_ref="github.open_pr",
+        precondition_refs=(
+            f"github:repository:{repo}",
+            f"github:head:{data['head']}@{data['head_sha']}",
+            f"github:base:{data['base']}",
+        ),
+        result_ref=f"github:pull:{repo}#17",
+        non_reversible_reason="published",
+        status=ProjectEffectStatus.SUCCEEDED,
+    )
+    save_project_effect_record(manager, effect, receipt={**data, **result["source"]})
+    cid, state = manager.get_latest_checkpoint(task_id)
+    if case == "missing":
+        del state["payload"]["project_effects"][ref]
+    elif case == "conflict":
+        state["payload"]["project_effect_receipts"][ref]["number"] = 18
+    elif case == "mixed":
+        state["project_run"]["effect_refs"].append("effect:git.push:missing")
+    manager.save_checkpoint(task_id, cid, state)
+    return f"effect:github.open_pr:sha256:{sha256(key.encode()).hexdigest()}"
+
+
+@pytest.mark.parametrize("case", ["confirmed", "conflict", "missing", "mixed"])
+def test_private_pr_projection(tmp_path, case):
+    db_path = tmp_path / "tasks.db"
+    _seed_project_task(db_path)
+    with closing(TaskManager.for_lifecycle_db(db_path=db_path)) as manager:
+        display = _save_private_pr(manager, "task-1", case)
+        checkpoint = manager.get_latest_checkpoint("task-1")
+        task = manager.get_task("task-1")
+    confirmed = case in ("confirmed", "mixed")
+    completed = [display] if confirmed else []
+    uncertain = [] if confirmed else [display]
+    if case == "mixed":
+        uncertain.append("effect:git.push:missing")
+    for action in ("status", "show", "report"):
+        code, output = _run_project_cli(tmp_path, db_path, action)
+        assert code == 0 and "private-pr-key" not in output
+        report = action == "report"
+        view = json.loads(output)["project_report" if report else "operator_inbox"]
+        assert view["completed_effect_refs"] == completed
+        assert view["uncertain_effect_refs"] == uncertain
+        run = view["project_run"] if report else view
+        assert run["effect_refs"] == completed + uncertain
+        code, text = _run_cli(
+            [
+                *_root_args(tmp_path),
+                "autonomy",
+                "project",
+                "--task-db",
+                str(db_path),
+                action,
+                "task-1",
+            ]
+        )
+        assert code == 0 and display in text and "private-pr-key" not in text
+        assert ("do not repeat" in text) == bool(uncertain)
+    with closing(TaskManager.for_lifecycle_db(db_path=db_path)) as manager:
+        assert manager.get_latest_checkpoint("task-1") == checkpoint
+        assert manager.get_task("task-1") == task
+        if uncertain:
+            manager.transition_task(task_id="task-1", to_state="cancelled")
+            code, output = _run_project_cli(tmp_path, db_path, "report")
+            assert (
+                code == 0
+                and json.loads(output)["project_report"]["next_action"] == "stop"
+            )
 
 
 def test_project_status_without_task_session_metadata(tmp_path: Path) -> None:

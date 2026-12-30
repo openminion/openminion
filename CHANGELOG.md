@@ -17,10 +17,9 @@ This file tracks package-facing release notes for `openminion`.
   Credit @aimanmalib for the concurrent-startup report and migration work.
   Refs #1323, #1223, #1271.
 
-- Stop automatic retries of configured EVM submissions and reject mismatched
-  transaction and receipt evidence. Check simulation observations for drift
-  and allow local calldata and revert decoding without an RPC configuration.
-  Add offline blockchain development guidance without adding wallet authority.
+- Reuse verified project Git push and tag receipts without sending the write
+  again. Project reports now distinguish recorded GitHub successes from
+  uncertain writes and hide explicit pull request keys.
 
 - Allow manual exec-matrix verification of a published wheel, recording its
   artifact and installed imports while retaining the existing test list and
@@ -50,6 +49,11 @@ This file tracks package-facing release notes for `openminion`.
   the old stripped workspace prefix must use the unprefixed relative path or
   an allowed absolute path. Permission and containment rules remain unchanged.
   Credit to @cipoklean for the report and proposal. Refs #1328, #1196.
+
+- Stop automatic retries of configured EVM submissions and reject mismatched
+  transaction and receipt evidence. Check simulation observations for drift
+  and allow local calldata and revert decoding without an RPC configuration.
+  Add offline blockchain development guidance without adding wallet authority.
 
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.

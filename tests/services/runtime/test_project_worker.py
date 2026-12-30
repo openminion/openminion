@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
@@ -1225,7 +1226,12 @@ def test_project_cycle_preserves_effect_state_across_restart(
         assert load_project_effect_receipt(restarted, **key) == receipt
         report = build_project_report_from_task(restarted, task_id=effect.task_id)
         assert not report.completed_effect_refs
-        assert report.uncertain_effect_refs == (effect.effect_id,)
+        digest = sha256(effect.idempotency_key.encode()).hexdigest()
+        assert report.uncertain_effect_refs == (
+            f"effect:github.open_pr:sha256:{digest}",
+        )
+        assert report.project_run.effect_refs == report.uncertain_effect_refs
+        assert effect.idempotency_key not in report.model_dump_json()
 
 
 def test_project_checks_wait_fail_repair_and_pass_across_restart(tmp_path) -> None:
