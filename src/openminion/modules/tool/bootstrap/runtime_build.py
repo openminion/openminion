@@ -81,6 +81,9 @@ def _optional_contract_omissions(
         MODEL_BLOCKCHAIN_RESOLVE_CONTRACT,
         MODEL_BLOCKCHAIN_PREPARE_TRANSACTION,
         MODEL_BLOCKCHAIN_SEND_TRANSACTION,
+        MODEL_MEMORY_FORGET,
+        MODEL_MEMORY_SEARCH,
+        MODEL_MEMORY_WRITE,
     )
     from openminion.modules.tool.contracts.runtime_ids import (
         RUNTIME_BLOCKCHAIN_DEBUG,
@@ -88,6 +91,9 @@ def _optional_contract_omissions(
         RUNTIME_BLOCKCHAIN_RESOLVE_CONTRACT,
         RUNTIME_BLOCKCHAIN_PREPARE_TRANSACTION,
         RUNTIME_BLOCKCHAIN_SEND_TRANSACTION,
+        RUNTIME_MEMORY_FORGET,
+        RUNTIME_MEMORY_SEARCH,
+        RUNTIME_MEMORY_WRITE,
     )
 
     runtime_cfg = getattr(config, "runtime", config)
@@ -95,6 +101,13 @@ def _optional_contract_omissions(
     blockchain_cfg = getattr(tools_cfg, "blockchain", None)
     missing_model_ids: set[str] = set()
     missing_runtime_ids: set[str] = set()
+    if not getattr(runtime_cfg, "memory_enabled", True):
+        missing_model_ids.update(
+            {MODEL_MEMORY_FORGET, MODEL_MEMORY_SEARCH, MODEL_MEMORY_WRITE}
+        )
+        missing_runtime_ids.update(
+            {RUNTIME_MEMORY_FORGET, RUNTIME_MEMORY_SEARCH, RUNTIME_MEMORY_WRITE}
+        )
     if not (blockchain_cfg and getattr(blockchain_cfg, "enabled", False)):
         missing_model_ids.update(
             {

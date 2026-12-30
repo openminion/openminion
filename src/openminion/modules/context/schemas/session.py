@@ -26,6 +26,7 @@ class SessionSlice(BaseModel):
     last_event_id: Optional[str] = None
     summary_short: str
     summary_long: Optional[str] = None
+    session_guidance: str = ""
     conversation_summary: str = ""
     active_task_plan: Optional[TaskPlan] = None
     continuation: Optional[Dict[str, Any]] = None

@@ -270,7 +270,12 @@ def _adapter(
         telemetryctl=telemetry,
         agent_id="agent-1",
         agent_profile=SimpleNamespace(
-            provider_config_overrides={"github": {"allow_merge": True}}
+            provider_config_overrides={
+                "github": {
+                    "allow_merge": True,
+                    "allowed_repositories": ["openminion/test-repo-for-agent"],
+                }
+            }
         ),
     )
 
@@ -497,9 +502,11 @@ def test_project_merge_pr_rejects_stale_grant_scope(
     assert provider.mutation_calls == 0
 
 
-def test_project_merge_pr_records_provider_conflict_as_terminal(
+@pytest.mark.parametrize("merged", [False, True], ids=["unmerged", "already-merged"])
+def test_project_merge_pr_retry_after_known_conflict(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
+    merged: bool,
 ) -> None:
     monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
     manager = _project_manager(tmp_path)
@@ -520,6 +527,41 @@ def test_project_merge_pr_records_provider_conflict_as_terminal(
         effect_id=_effect_id(),
     )
     assert effect is not None and effect.status == ProjectEffectStatus.FAILED
+    assert provider.mutation_calls == 1
+    manager.close()
+
+    restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    _issue_grant(restarted, grant_id="grant-2")
+    provider.return_conflict = False
+    if merged:
+        provider.merged = True
+        provider.merge_commit_sha = "external123"
+    retry = _adapter(tmp_path, restarted).execute(
+        command=_command(command_id="attempt-2"),
+        session_id="session-1",
+        trace_id="turn-2",
+    )
+    policy = load_project_policy_state(restarted, task_id="task-1")
+    assert policy is not None
+    grant_uses = {grant.grant_id: grant.uses for grant in policy.grants}
+    current = load_project_effect_record(
+        restarted, task_id="task-1", effect_id=_effect_id()
+    )
+    restarted.close()
+    if merged:
+        assert retry["status"] == "error"
+        assert retry["error"]["code"] == "INVALID_REQUEST"
+        assert retry["error"]["details"]["reason_code"] == (
+            "github_merge_pr_already_merged"
+        )
+        assert current == effect
+        assert provider.mutation_calls == 1
+        assert grant_uses == {"grant-1": 1, "grant-2": 0}
+    else:
+        assert retry["status"] == "success"
+        assert current is not None and current.status == ProjectEffectStatus.SUCCEEDED
+        assert provider.check_calls == provider.mutation_calls == 2
+        assert grant_uses == {"grant-1": 1, "grant-2": 1}
 
 
 @pytest.mark.parametrize(

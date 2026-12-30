@@ -6,6 +6,7 @@ import subprocess
 import sys
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from pydantic import BaseModel
@@ -15,6 +16,7 @@ from openminion.base.config.mcp import (
     mcp_publish_config_to_dict,
 )
 from openminion.modules.tool.registry import ToolRegistry, ToolSpec
+from openminion.tools.exec.plugin import register as register_exec
 from openminion.tools.mcp.server import (
     MCPServerError,
     PublishedTool,
@@ -850,3 +852,45 @@ def test_a_supplied_malformed_argument_value_never_invokes_the_tool(
 
     assert invocations == 0
     assert response["error"]["code"] == -32602
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_published_exec_refuses_unconfirmed_calls(legacy):
+    registry = ToolRegistry()
+    register_exec(registry)
+    handler = Mock(return_value={"status": "ok"})
+    registry.get("exec.run").handler = handler
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(
+            runtime=SimpleNamespace(
+                mcp_publish={
+                    "enabled": True,
+                    "include_tools": ["exec.run"],
+                }
+            )
+        ),
+        tools=registry,
+        authored_tools=None,
+        sandbox_runner=None,
+    )
+    tools = build_runtime_published_tools(runtime)
+    assert len(tools) == 1
+
+    response = handle_published_mcp_request(
+        tools,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": tools[0].name,
+                "arguments": {"command": "python3.11 -c 'print(1)'"},
+                **({} if legacy else _modern_meta()),
+            },
+        },
+        legacy=legacy,
+    )
+
+    assert response["result"]["isError"] is True
+    assert "confirm" in response["result"]["content"][0]["text"].lower()
+    handler.assert_not_called()

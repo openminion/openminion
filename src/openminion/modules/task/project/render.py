@@ -44,6 +44,17 @@ def render_project_control_result(result: ProjectControlResult) -> str:
     return "\n".join(lines)
 
 
+def project_effect_lines(
+    completed: tuple[str, ...], uncertain: tuple[str, ...]
+) -> list[str]:
+    lines = []
+    if completed:
+        lines.append(f"completed_effect_refs: {', '.join(completed)}")
+    if uncertain:
+        lines.append(f"uncertain_effect_refs: {', '.join(uncertain)}")
+    return lines
+
+
 def render_project_operator_inbox_item(item: ProjectOperatorInboxItem) -> str:
     lines = [
         f"task_id: {item.task_id}",
@@ -70,6 +81,9 @@ def render_project_operator_inbox_item(item: ProjectOperatorInboxItem) -> str:
         lines.append(f"verifier_refs: {', '.join(item.verifier_refs)}")
     if item.effect_refs:
         lines.append(f"effect_refs: {', '.join(item.effect_refs)}")
+    lines.extend(
+        project_effect_lines(item.completed_effect_refs, item.uncertain_effect_refs)
+    )
     if item.next_wake_job_id:
         lines.append(f"next_wake: {item.next_wake_job_id}")
     if item.claim_owner_id:
@@ -81,6 +95,7 @@ def render_project_operator_inbox_item(item: ProjectOperatorInboxItem) -> str:
 
 
 __all__ = [
+    "project_effect_lines",
     "render_project_control_result",
     "render_project_operator_inbox_item",
     "render_project_run_summary",

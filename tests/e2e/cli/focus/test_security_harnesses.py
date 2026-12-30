@@ -48,6 +48,7 @@ pytestmark = pytest.mark.e2e
         (True, "security.publish_report", "INVALID_ARGUMENT", False, False),
         (True, "security.review_report", "POLICY_DENIED", False, False),
         (True, "security.review_report", "EXEC_ERROR", False, False),
+        (True, "security.review_report", "CANCELLED", False, False),
         (True, "security.review_report", "INVALID_ARGUMENT", True, False),
     ],
 )
@@ -99,7 +100,7 @@ def test_source_publication_recovery_preserves_failure_boundaries(
 
 @pytest.mark.parametrize(
     "terminal_statuses",
-    [[], [None], ["error"], ["failed"], ["active"], ["done", "error"]],
+    [[], [None], ["error"], ["failed"], ["cancelled"], ["active"], ["done", "error"]],
 )
 def test_source_publication_requires_successful_terminal_turn(terminal_statuses):
     events = [

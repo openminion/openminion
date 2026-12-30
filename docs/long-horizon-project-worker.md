@@ -54,6 +54,18 @@ Explicit values remain authoritative, including lower limits. Security policy,
 provider retry, autonomous continuation, and project-worker budgets still
 apply separately; raising one ceiling does not bypass the others.
 
+## Starting work versus simulating a goal
+
+Use `/project start --goal <text> --repository <path> --verify-command <command>`
+to launch project work. Inspect the target repository and verification command
+first. `/goal run <goal-id>` records an active run at zero turns. It does not
+start a worker. The goal command rejects `--project`.
+
+Both `--replay` and the scripted `--live` option simulate supplied outcomes.
+Use a disposable session and goal: a simulation can replace an active run,
+change goal state and persist ledger or proof records. Those records are
+not evidence of actual project execution.
+
 ## Current Proof Shape
 
 The current alpha proof uses deterministic compressed pilots, a validation-only
@@ -76,6 +88,21 @@ for real elapsed time.
 The interim certification check is support evidence only. It does not replace
 the real elapsed 8-hour research and 24-hour code-bearing certification pilots.
 
+## Repeating a GitHub action
+
+For project PR creation, update and merge, workflow dispatch and release
+creation, repeat the original action with the same inputs and key. OpenMinion
+checks current policy and the saved receipt. A completed replay returns the
+recorded result, not a fresh claim about GitHub. It does not spend another
+grant or send the write again.
+
+If a write may have reached GitHub, a repeat can reconcile an exact match.
+An empty, ambiguous or incomplete lookup is not proof that the write failed.
+Keep the checkpoint and inspect the repository and run history before taking
+further action. Do the same for missing or conflicting receipts. Do not clear
+history or change the open-PR key to bypass the check: a new key names a
+different action. A known refusal still requires current authorization to retry.
+
 ## Claim Boundary
 
 The project-worker path is suitable for alpha testing and contributor
@@ -96,6 +123,11 @@ ordinary chat replies do not approve it. The proposal retains the current
 permission profile and must have a usable verifier before work starts.
 
 Use `/project status [RUN_ID]` or `/project show RUN_ID` to inspect a project.
+The report confirms Git pushes and tags only when the recorded action matches
+its readback. It lists other reported writes as uncertain, even with a receipt.
+Check the destination before repeating any uncertain write.
+Reading status does not resume work or use an approval.
+
 Use `/project pause RUN_ID`, then `/project redirect RUN_ID --direction TEXT`,
 to change the next cycle's direction. Redirect requires a paused project and
 is rejected while an active cycle claim remains; retry it after pause reaches

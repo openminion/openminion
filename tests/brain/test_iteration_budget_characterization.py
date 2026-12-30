@@ -120,20 +120,22 @@ class LoopStateCarriesDynamicCapTests(unittest.TestCase):
             "`consecutive_noops` safety counter.",
         )
 
-    def test_loop_predicate_uses_dynamic_cap_helper(self) -> None:
+    @staticmethod
+    def _loop_source() -> str:
         from openminion.modules.brain.loop.tools import (
             engine,
             loop_dispatch,
             loop_execution,
         )
+        from openminion.modules.brain.loop.tools.iteration import execution, helpers
 
-        source = "\n".join(
-            (
-                inspect.getsource(engine),
-                inspect.getsource(loop_dispatch),
-                inspect.getsource(loop_execution),
-            )
+        return "\n".join(
+            inspect.getsource(module)
+            for module in (engine, loop_dispatch, loop_execution, execution, helpers)
         )
+
+    def test_loop_predicate_uses_dynamic_cap_helper(self) -> None:
+        source = self._loop_source()
         self.assertIn(
             "if loop_state.iteration >= _effective_cap(profile, loop_state):",
             source,
@@ -162,19 +164,7 @@ class LoopStateCarriesDynamicCapTests(unittest.TestCase):
         )
 
     def test_emission_sites_use_dynamic_cap(self) -> None:
-        from openminion.modules.brain.loop.tools import (
-            engine,
-            loop_dispatch,
-            loop_execution,
-        )
-
-        source = "\n".join(
-            (
-                inspect.getsource(engine),
-                inspect.getsource(loop_dispatch),
-                inspect.getsource(loop_execution),
-            )
-        )
+        source = self._loop_source()
         # No emission site passes the static profile cap after AIB-06.
         self.assertNotIn(
             "llm_call_limit=profile.max_iterations",
@@ -188,6 +178,9 @@ class LoopStateCarriesDynamicCapTests(unittest.TestCase):
         dynamic_count = (
             source.count("llm_call_limit=_effective_cap(profile, loop_state)")
             + source.count("llm_call_limit=_effective_cap(profile, self.loop_state)")
+            + source.count(
+                "llm_call_limit=_effective_cap(self.profile, self.loop_state)"
+            )
             + source.count("llm_call_limit=effective_cap(profile, loop_state)")
         )
         self.assertEqual(

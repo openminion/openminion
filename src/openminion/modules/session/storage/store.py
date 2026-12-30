@@ -22,22 +22,18 @@ from ..interfaces import (
     SESSION_REPOSITORY_INTERFACE_VERSION,
 )
 from openminion.modules.storage.migrations.module_ids import module_id_from_package
-from openminion.modules.storage.runtime.module_integrity import (
-    verify_module_integrity,
-)
+from openminion.modules.storage.runtime.module_integrity import verify_module_integrity
 from .base import SessionStore
 from .component_wiring import build_store_components
 from .context import RunStore
 from .migrations import MIGRATIONS, list_migrations
-from .schema import _ensure_store_column
+from .schema import _ensure_store_column, _table_columns
 from .slices import (
     SliceLimits as SliceLimits,
     normalize_slice_limits,
     stable_slice_hash,
 )
-from .queries import (
-    _CLOSED_TASK_STATUSES as _SLICE_CLOSED_TASK_STATUSES,
-)
+from .queries import _CLOSED_TASK_STATUSES as _SLICE_CLOSED_TASK_STATUSES
 from .components import (
     _list_recent_archive_ref_lines as _list_recent_archive_ref_lines_facade,
     acquire_cron_runs as _acquire_cron_runs_facade,
@@ -109,7 +105,6 @@ from openminion.modules.storage.record_store import RecordStore, RecordStoreSQLi
 from openminion.modules.storage.runtime.provider_selection import (
     resolve_storage_provider,
 )
-
 from openminion.base.time import utc_now_iso as _utc_now_iso
 
 
@@ -539,16 +534,17 @@ class SQLiteSessionStore(SessionStore):
                 )
                 """
             )
-            applied = {
-                int(row["version"])
-                for row in self._record_store.query_dicts(
-                    "SELECT version FROM migrations"
-                )
-            }
+            rows = self._record_store.query_dicts("SELECT version FROM migrations")
+            applied = {int(row["version"]) for row in rows}
             for migration in MIGRATIONS:
                 if migration.version in applied:
                     continue
                 with self._record_store.transaction():
+                    if self._record_store.query_dicts(
+                        "SELECT 1 FROM migrations WHERE version = ?",
+                        (migration.version,),
+                    ):
+                        continue  # Applied by another store while this one waited.
                     for statement in migration.statements:
                         self._record_store.execute_count(statement)
                     self._record_store.execute_count(
@@ -570,12 +566,17 @@ class SQLiteSessionStore(SessionStore):
             )
 
     def _ensure_column(self, table: str, column: str, ddl_tail: str) -> None:
-        _ensure_store_column(
-            self._record_store,
-            table_name=table,
-            column_name=column,
-            ddl_tail=ddl_tail,
-        )
+        columns = _table_columns(self._record_store, table)
+        if not columns or column in columns:
+            return
+        # Another constructor may repair the column before this lock is acquired.
+        with self._record_store.transaction():
+            _ensure_store_column(
+                self._record_store,
+                table_name=table,
+                column_name=column,
+                ddl_tail=ddl_tail,
+            )
 
     def _bootstrap_record_store_schema(self) -> None:
         with self._lock:
@@ -841,8 +842,10 @@ class SQLiteSessionStore(SessionStore):
     def get_total_turn_count(self, session_id: str) -> int:
         return self._event_store.get_total_turn_count(session_id)
 
-    def get_active_task_plan(self, session_id: str) -> dict[str, Any] | None:
-        return self._event_store.get_active_task_plan(session_id)
+    def get_active_task_plan(
+        self, session_id: str, *, before_id: str | None = None
+    ) -> dict[str, Any] | None:
+        return self._event_store.get_active_task_plan(session_id, before_id=before_id)
 
     def latest_event_seq(self, session_id: str) -> int:
         return self._latest_event_seq(session_id)

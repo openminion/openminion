@@ -31,6 +31,9 @@ There are no close-PR, delete-branch, force-push, or arbitrary GitHub API
 tools. Merge and release actions require exact expected state and explicit
 profile policy.
 
+For the five project actions above that open, update or merge PRs, dispatch
+workflows or create releases, see [replay and recovery](../../../../docs/long-horizon-project-worker.md#repeating-a-github-action).
+
 ## Credentials and endpoint
 
 Set a GitHub personal access token in `GITHUB_TOKEN`. A profile can select a
@@ -97,6 +100,12 @@ profile does not bypass the runtime policy checks.
 Workflow dispatch additionally uses explicit workflow, ref, target, and input
 allowlists. Release creation requires an existing exact tag and verifies its
 target before creation.
+
+For a draft, set `draft=true` on `github.open_pr`. Project approval covers the
+repository, branches, head commit and a digest of the normalized title and
+body. The project reuses the receipt for the same approved draft even if the
+caller supplies a new command ID. An uncertain write requires matching
+readback before it can count as successful.
 
 ## Pull-request review watches
 

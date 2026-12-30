@@ -1,4 +1,5 @@
 from openminion.modules.artifact.models import ImageInputContext
+from openminion.modules.llm.client_call import turn_receipts
 from openminion.modules.llm.schemas import LLMRequest, LLMResponse
 from openminion.modules.memory.surfacing.evidence import (
     MemoryContextSpan,
@@ -343,7 +344,13 @@ class BrainBridgeTurnMixin:
             and hasattr(self._llm_wrapper, "_set_context")
         ):
             self._llm_wrapper._set_context(session_id, turn_id)
-        for api_name in ("session_api", "memory_api", "skill_api", "compress_api"):
+        for api_name in (
+            "session_api",
+            "memory_api",
+            "skill_api",
+            "compress_api",
+            "tool_api",
+        ):
             api = getattr(runner, api_name, None)
             setter = getattr(api, "set_telemetry_context", None)
             if callable(setter):
@@ -582,7 +589,7 @@ class BrainBridgeTurnMixin:
                 message.metadata or {},
                 getattr(self, "_identity_tool_filter", None),
             )
-            with tool_scope, workspace_scope:
+            with tool_scope, workspace_scope, turn_receipts():
                 step_out = await asyncio.to_thread(
                     self._execute_turn,
                     runner=runner,

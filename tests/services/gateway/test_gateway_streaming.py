@@ -2,16 +2,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import logging
 import threading
 import time
+from types import SimpleNamespace
 from unittest import mock
 
+from openminion.base.config import OpenMinionConfig
 from openminion.base.types import Message
+from openminion.modules.brain.diagnostics.usage import llm_usage_scope
 from openminion.modules.brain.streaming import turn_progress_from_llm_stream_event
-from openminion.modules.llm.schemas import LLMStreamEvent
+from openminion.modules.llm.client_call import interrupted_usage, worker_receipt
+from openminion.modules.llm.schemas import LLMResponse, LLMStreamEvent
+from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
+from openminion.modules.runtime.sync import raise_if_cancelled
+from openminion.services.brain.service import BrainBridgeService
 from openminion.services.gateway.streaming import (
     gateway_stream_event_from_turn_chunk,
 )
+from openminion.services.runtime.plugins import PluginRegistry
+from tests._csc_fixtures import _csc_install_default_agent
 from tests.services.gateway._gateway_service_support import GatewayServiceTestCase
 
 
@@ -267,6 +277,69 @@ class GatewayServiceStreamingTests(GatewayServiceTestCase):
         assert approval_calls == ["file.write"]
         assert events[-1].final_message is not None
         assert events[-1].final_message["body"] == "approved=True"
+
+    def test_stream_cancel_reaches_brain_worker(self) -> None:
+        config = OpenMinionConfig()
+        _csc_install_default_agent(config, name="main")
+        bridge = BrainBridgeService(
+            config,
+            PluginRegistry([]),
+            self.provider,
+            logging.getLogger(__name__),
+            home_root=self._tmp.name,
+        )
+        gateway, _ = self._build_gateway(
+            agent=bridge, logger_name=__name__, agent_logger_name=__name__
+        )
+        started = threading.Event()
+        release = threading.Event()
+        finished = threading.Event()
+        steps = []
+        store = SQLiteSessionStore(self.database_path.with_name("usage.db"))
+        sid = store.create_session()
+
+        def execute(**_kwargs) -> None:
+            try:
+                with llm_usage_scope(store, sid, "trace", "run"), interrupted_usage():
+                    response = LLMResponse(ok=False, provider="fixture", model="local")
+                    worker_receipt.get()(("plan", response, "call"))
+                    steps.append("first")
+                    started.set()
+                    assert release.wait(5)
+                    raise_if_cancelled()
+                    steps.append("next")
+            except asyncio.CancelledError:
+                steps.append("cancelled")
+            finally:
+                finished.set()
+
+        async def interrupt() -> None:
+            stream = gateway.handle_message_streaming(
+                channel="console", target="focus", body="wait", deliver=False
+            )
+            pending = asyncio.create_task(_collect_stream(stream))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                (event,) = store.list_events(sid, limit=None)
+                assert event["type"] == "llm.call.failed"
+            finally:
+                store.close()
+                release.set()
+            assert await asyncio.to_thread(finished.wait, 2)
+
+        with (
+            mock.patch.object(
+                bridge,
+                "_prepare_turn",
+                return_value=(SimpleNamespace(), "s", "r", "t", 0.0),
+            ),
+            mock.patch.object(bridge, "_execute_turn", side_effect=execute),
+        ):
+            asyncio.run(interrupt())
+        assert steps == ["first", "cancelled"]
 
     def test_handle_message_streaming_cancels_worker_turn(self) -> None:
         started = threading.Event()

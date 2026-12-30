@@ -95,6 +95,9 @@ class ResolvedContext:
     span_id: str
     ui: "InteractionChannel | None" = None
     wizard_session_id: str | None = None
+    channel: str = ""
+    auth: AuthContext | None = None
+    update_id: int | None = None
 
 
 @dataclass(frozen=True)

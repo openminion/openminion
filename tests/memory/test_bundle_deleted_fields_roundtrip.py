@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from openminion.modules.memory.models import MemoryRecord
+from openminion.modules.memory.models import MemoryNamespace, MemoryRecord
 from openminion.modules.memory.portability.codec import (
     read_bundle_snapshot,
     write_bundle_snapshot,
@@ -136,6 +136,7 @@ def test_audit_fields_persist_through_merger_import(tmp_path) -> None:
     result = merger.import_snapshot(
         reloaded,
         MemoryBundleImportOptions(
+            namespace_allowlist=[MemoryNamespace(agent_id="bundle-src")],
             trust_mode="direct",
             conflict_mode="skip",
             id_mode="preserve",

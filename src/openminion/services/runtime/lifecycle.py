@@ -551,6 +551,7 @@ def _build_telegram_adapter(
         api=api,
         delivery_config=tg_cfg.delivery,
         reply_config=tg_cfg.reply,
+        actions_config=tg_cfg.actions,
     )
     state_store = TelegramPollStateStore(tg_cfg.polling.state_sqlite_path)
     PairingMigrationJob(

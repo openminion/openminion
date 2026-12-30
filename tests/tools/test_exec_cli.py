@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from datetime import datetime, timezone
+from unittest.mock import Mock
+
+import pytest
 
 from typer.testing import CliRunner
 
 from openminion.modules.tool.cli import app
-from openminion.modules.tool.cli.runtime import build_registry
+from openminion.modules.tool.cli.core_commands import _evaluate_policy_explain
+from openminion.modules.tool.cli.runtime import (
+    build_registry,
+    effective_scope,
+    execute_call_payload,
+    parse_call_payload,
+)
 from openminion.modules.tool.contracts.schemas import ResultEnvelope, WorkspaceInfo
 from openminion.modules.tool.runtime.policy import Policy
 from openminion.tools.exec.cli import app as standalone_exec_app
@@ -168,3 +178,68 @@ def test_exec_poll_routes_to_process_poll(monkeypatch, workspace_fixture):
     assert captured["tool"] == "exec.poll"
     assert captured["args"]["session_id"] == "execproc_abcd"
     assert captured["args"]["tail_lines"] == 150
+
+
+@pytest.mark.parametrize("allowlisted", [False, True])
+@pytest.mark.parametrize(
+    "confirm,dry_run,denied,error_code,dispatches",
+    [
+        (False, False, False, "CONFIRM_REQUIRED", 0),
+        (True, True, False, None, 0),
+        (True, False, False, None, 1),
+        (True, False, True, "POLICY_DENIED", 0),
+    ],
+)
+def test_registered_exec_cli_checks_consent_before_dispatch(
+    workspace_fixture, allowlisted, confirm, dry_run, denied, error_code, dispatches
+):
+    workspace, policy_path = workspace_fixture
+    policy = deepcopy(Policy.load(policy_path))
+    policy.raw["exec"]["allowlist"] = ["python3.11"] if allowlisted else []
+    policy.raw["commands"]["deny_exact"] = ["python3.11"] if denied else []
+    policy_path.write_text(json.dumps(policy.raw), encoding="utf-8")
+    registry, statuses = build_registry(policy)
+    handler = Mock(return_value={"status": "ok"})
+    registry.get("exec.run").handler = handler
+    payload = json.dumps(
+        {
+            "tool": "exec.run",
+            "args": {"command": "python3.11 -c 'print(1)'"},
+            "meta": {"dry_run": dry_run},
+        }
+    )
+
+    explained = _evaluate_policy_explain(
+        pol=policy,
+        reg=registry,
+        op_workspace=workspace,
+        payload=payload,
+        scope="POWER_USER",
+        confirm=confirm,
+        parse_call_payload=parse_call_payload,
+        effective_scope=effective_scope,
+    )
+    handler.assert_not_called()
+    result, exit_code = execute_call_payload(
+        payload=payload,
+        policy=policy_path,
+        workspace=workspace,
+        scope="POWER_USER",
+        confirm=confirm,
+        timeout_sec=None,
+        build_registry_fn=lambda _: (registry, statuses),
+    )
+
+    assert explained["allowed"] is (error_code is None)
+    assert result.ok is (error_code is None)
+    assert exit_code == (0 if error_code is None else 1)
+    assert handler.call_count == dispatches
+    if error_code:
+        assert explained["error"]["code"] == error_code
+        assert result.error.code == error_code
+    elif dry_run:
+        assert result.data == {"dry_run": True}
+    else:
+        args, context = handler.call_args.args
+        assert args["command"] == "python3.11 -c 'print(1)'"
+        assert context.confirm is True

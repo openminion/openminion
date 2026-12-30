@@ -101,6 +101,7 @@ _PHASE_HINT_KEYS: dict[str, set[str]] = {
         "style_overrides",
     },
     "judge": {
+        "available_memory_refs",
         "applied_turn_steering",
         "closure_candidate_reason",
         "closure_action_summary",
@@ -115,6 +116,8 @@ _PHASE_HINT_KEYS: dict[str, set[str]] = {
         "style_overrides",
     },
     "reflect": {
+        "user_message_only",
+        "structured_timeout_seconds",
         "command",
         "result",
         "reflection_context_kind",
@@ -125,7 +128,6 @@ _PHASE_HINT_KEYS: dict[str, set[str]] = {
         "reflection_prior_outcomes",
         "reflection_full_step_history",
         "reflection_success_criteria",
-        "structured_timeout_seconds",
         "style_overrides",
     },
     "validate": {
@@ -696,19 +698,14 @@ def _build_runtime_context(
     )
 
 
-def build_context(
+def _turn_context_hints(
     runner: "BrainRunner",
     *,
     state: WorkingState,
     purpose: str,
-    budget: dict[str, Any],
-    hints: dict[str, Any] | None,
-    logger: CanonicalEventLogger,
-    mode_name: str | None = None,
+    hints: dict[str, Any],
 ) -> dict[str, Any]:
-    if runner.context_api is None:
-        return {}
-    hints = _runtime_freshness_hints(state=state, hints=dict(hints or {}))
+    hints = _runtime_freshness_hints(state=state, hints=hints)
     if state.image_input is not None:
         hints["image_input"] = state.image_input.model_dump()
 
@@ -749,22 +746,12 @@ def build_context(
         }
     if purpose == "decide" and continuation_guidance and not latest_user_reply:
         hints["continuation_guidance"] = continuation_guidance
-    active_mode_name = str(
-        mode_name or getattr(state, "active_mode_name", None) or ""
-    ).strip()
-    if active_mode_name:
-        hints["mode_name"] = active_mode_name
     gateway_ctx = str(getattr(state, "gateway_system_context", "") or "").strip()
     if gateway_ctx:
         hints["gateway_system_context"] = gateway_ctx
         hints["gateway_memory_spans"] = state.module_state.get(
             "gateway_memory", {}
         ).get("spans", [])
-    profile = getattr(runner, "profile", None)
-    if getattr(profile, "model_capability_overrides", None):
-        hints["model_capability_overrides"] = profile.model_capability_overrides
-    thinking_hints = _build_thinking_hints(runner, purpose=purpose, hints=hints)
-    hints = thinking_hints | hints
     live_state_overlay = dict(hints.get("live_state_overlay") or {})
     live_state_overlay.update(_improvement_note_overlay(runner, state=state))
     live_state_overlay.update(
@@ -775,6 +762,34 @@ def build_context(
     live_state_overlay.update(_learning_loop_metric_overlay(state, live_state_overlay))
     if live_state_overlay:
         hints["live_state_overlay"] = live_state_overlay
+    return hints
+
+
+def build_context(
+    runner: "BrainRunner",
+    *,
+    state: WorkingState,
+    purpose: str,
+    budget: dict[str, Any],
+    hints: dict[str, Any] | None,
+    logger: CanonicalEventLogger,
+    mode_name: str | None = None,
+) -> dict[str, Any]:
+    if runner.context_api is None:
+        return {}
+    hints = dict(hints or {})
+    active_mode_name = str(
+        mode_name or getattr(state, "active_mode_name", None) or ""
+    ).strip()
+    if active_mode_name:
+        hints["mode_name"] = active_mode_name
+    if not (purpose == "reflect" and hints.get("user_message_only")):
+        hints = _turn_context_hints(runner, state=state, purpose=purpose, hints=hints)
+    profile = getattr(runner, "profile", None)
+    if getattr(profile, "model_capability_overrides", None):
+        hints["model_capability_overrides"] = profile.model_capability_overrides
+    thinking_hints = _build_thinking_hints(runner, purpose=purpose, hints=hints)
+    hints = thinking_hints | hints
     hints.update(_budget_telemetry_overlay(runner, state=state))
 
     dropped_keys = sorted(

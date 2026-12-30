@@ -1,8 +1,8 @@
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 
 from openminion.modules.tool.errors import ToolRuntimeError
 
-from .config import GithubToolProfileConfig
+from .config import GithubToolProfileConfig, profile_config_from_context
 from .constants import (
     GITHUB_POLICY_DENIED_BASE_BRANCH,
     GITHUB_POLICY_DENIED_BRANCH_PREFIX,
@@ -81,6 +81,20 @@ def ensure_base_branch_allowed(
         base_branch=base_branch,
         allowed_base_branches=list(config.allowed_base_branches),
     )
+
+
+def allowed_open_pr(
+    args: Mapping[str, object], ctx: object
+) -> tuple[str, str, str, str]:
+    owner = str(args.get("owner") or "")
+    repo = str(args.get("repo") or "")
+    head = str(args.get("head") or "").strip()
+    base = str(args.get("base") or "").strip()
+    policy = profile_config_from_context(ctx)
+    ensure_repository_allowed(owner=owner, repo=repo, config=policy)
+    ensure_branch_allowed(branch=head, base_branch=base, config=policy)
+    ensure_base_branch_allowed(base_branch=base, config=policy)
+    return owner, repo, head, base
 
 
 def ensure_pr_head_allowed(
@@ -170,8 +184,7 @@ def ensure_workflow_allowed(
         _deny(
             GITHUB_POLICY_DENIED_WORKFLOW_TARGET,
             "GitHub workflow dispatch is not allowed for this target.",
-            target=target,
-            allowed_workflow_targets=list(config.allowed_workflow_targets),
+            input_key="target",
         )
     for key, value in inputs.items():
         if value in config.allowed_workflow_inputs.get(key, ()):
@@ -180,7 +193,6 @@ def ensure_workflow_allowed(
             GITHUB_POLICY_DENIED_WORKFLOW_INPUT,
             "GitHub workflow dispatch input is not allowlisted.",
             input_key=key,
-            input_value=value,
         )
 
 
@@ -204,6 +216,7 @@ def ensure_workflow_ref_allowed(
 
 
 __all__ = [
+    "allowed_open_pr",
     "ensure_repository_allowed",
     "ensure_branch_allowed",
     "ensure_base_branch_allowed",

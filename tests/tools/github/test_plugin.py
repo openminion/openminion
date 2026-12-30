@@ -663,6 +663,9 @@ def test_update_pr_rejects_invalid_provider_results(
 
     monkeypatch.setattr(stub_provider, "read_update_pr", bad_result)
     with pytest.raises(ToolRuntimeError) as preflight_error:
-        read_update_pr({"owner": "o", "repo": "r", "number": 1}, ctx=None)
+        read_update_pr(
+            {"owner": "openminion", "repo": "test-repo-for-agent", "number": 1},
+            ctx=None,
+        )
     assert preflight_error.value.code == "INVALID_RESPONSE"
     assert preflight_error.value.details["reason_code"] == "github_provider_bad_result"

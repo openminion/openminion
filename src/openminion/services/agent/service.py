@@ -680,6 +680,7 @@ class AgentService(AgentTurnFlowMixin):
                     name=name,
                     arguments=dict(getattr(call, "arguments", {}) or {}),
                     source=str(getattr(call, "status", "") or "native"),
+                    depends_on=getattr(call, "depends_on", []),
                 )
             )
 

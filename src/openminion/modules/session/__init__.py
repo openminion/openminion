@@ -1,5 +1,9 @@
 from openminion.base.version import OPENMINION_VERSION
 
+from .constants import (
+    RESPOND_KIND_POLICY_CONFIRMATION_PROMPT,
+    SESSION_EVENT_POLICY_CONFIRMATION_PROMPT,
+)
 from .interfaces import (
     SESSION_INTERFACE_VERSION,
     SessionContextClientAPI,
@@ -11,6 +15,8 @@ from .runtime.continuation import SessionContinuationService
 from .storage.store import PostgresSessionStore, SQLiteSessionStore, SliceLimits
 
 __all__ = [
+    "RESPOND_KIND_POLICY_CONFIRMATION_PROMPT",
+    "SESSION_EVENT_POLICY_CONFIRMATION_PROMPT",
     "SESSION_INTERFACE_VERSION",
     "SessionContextClientAPI",
     "SessionStoreAPI",

@@ -33,6 +33,15 @@ from openminion.modules.tool.registry import ToolRegistry
 from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
 from openminion.tools.github.plugin import register
 from openminion.tools.github.providers import provider_registry, register_provider
+from openminion.tools.github.schemas import GithubUpdatePrArgs
+from openminion.tools.security.review import render_security_review
+from tests.tools.security.test_review_report import (
+    _h_review_report,
+    _initial,
+    _reviewer,
+    _source,
+    audit_context as audit_context,
+)
 
 
 _ARGS = {
@@ -251,6 +260,52 @@ def _command(*, idempotency_key: str = "update-pr-1") -> dict[str, Any]:
     }
 
 
+def test_saved_review_requires_exact_destination_and_body_on_replay(
+    audit_context, tmp_path
+):
+    ctx, revision = audit_context
+    source = _source(ctx, revision)
+    args = _initial(source)
+    args["limitations"] = "token=private-fixture"
+    ref = _h_review_report(args, _reviewer(ctx))["review_ref"]
+    cli_text = render_security_review(ctx.artifactctl, ref) + "\n"
+    body = GithubUpdatePrArgs.model_validate({**_ARGS, "body": cli_text}).body
+    assert body == cli_text.removesuffix("\n")
+    assert ref in body and source in body and "private-fixture" not in body
+    manager = _project_manager(tmp_path)
+    provider = _ProjectGithubProvider()
+    register_provider(provider)
+    scope = github_update_pr_action_scope(**_ARGS, body=body, head_sha=_HEAD_SHA)
+    _issue_grant(manager, scope=scope)
+
+    def send(key, **changes):
+        command = _command(idempotency_key=key)
+        command["args"] = {**_ARGS, "body": cli_text, **changes}
+        return _adapter(tmp_path, manager).execute(
+            command=command, session_id="session-1", trace_id=key
+        )
+
+    assert (
+        send("other-text", body=body + " altered")["error"]["code"] == "POLICY_DENIED"
+    )
+    assert send("other-pr", number=18)["error"]["code"] == "POLICY_DENIED"
+    assert provider.mutation_calls == 0
+    assert render_security_review(ctx.artifactctl, ref) == body
+    assert send("approved")["status"] == "success"
+    assert send("replay")["status"] == "success"
+    assert provider.mutation_calls == 1
+    receipt = load_project_effect_receipt(
+        manager, task_id="task-1", effect_id=f"effect:github.update_pr:{scope}"
+    )
+    assert receipt["body"] == body and receipt["head_sha"] == _HEAD_SHA
+    assert (receipt["owner"], receipt["repo"], receipt["number"]) == (
+        _ARGS["owner"],
+        _ARGS["repo"],
+        17,
+    )
+    manager.close()
+
+
 def test_project_update_pr_persists_effect_after_consuming_exact_grant(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Any,
@@ -325,13 +380,18 @@ def test_project_update_pr_persists_effect_after_consuming_exact_grant(
         "repository_pr_number": 17,
         "project_effect_reconciled": False,
     }
-    replayed = _adapter(tmp_path, manager).execute(
+    manager.close()
+    provider.body = "Changed after the title update"
+    restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    replayed = _adapter(tmp_path, restarted).execute(
         command=_command(idempotency_key="new-command-id"),
         session_id="session-1",
         trace_id="turn-2",
     )
     assert replayed["outputs"]["data"]["reconciled"] is True
+    assert replayed["outputs"]["data"]["body"] == "Original body"
     assert provider.mutation_calls == 1
+    restarted.close()
 
 
 def test_project_update_pr_denies_without_matching_grant(

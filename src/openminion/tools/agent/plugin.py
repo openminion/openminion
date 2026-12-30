@@ -8,6 +8,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from openminion.base.logging import get_logger
 from openminion.modules.artifact.errors import ArtifactCtlError
+from openminion.modules.runtime.sync import is_turn_cancelled
 from openminion.modules.tool.contracts.model_ids import (
     MODEL_AGENT_GET,
     MODEL_AGENT_LIST,
@@ -28,6 +29,8 @@ from openminion.modules.brain.execution.worktree_children import (
     finalize_delegated_worktree,
     load_child_worktree_record,
     reject_child_worktree_artifact,
+    require_child_parent,
+    require_project_cycle_fence,
     save_child_worktree_record,
 )
 from openminion.modules.task import (
@@ -559,6 +562,9 @@ def _handle_code_bearing_delegate(
     artifactctl, repository, verification_commands, verification_timeout = (
         _code_bearing_project_inputs(ctx)
     )
+    fence = require_project_cycle_fence(
+        ctx.task_manager, ctx.project_task_id, ctx.agent_id
+    )
     subtask_id = f"delegate-{uuid4().hex[:12]}"
     lease = allocate_delegated_worktree(
         workspace_root=str(repository),
@@ -580,18 +586,13 @@ def _handle_code_bearing_delegate(
         + hashlib.sha256(item.model_dump_json().encode("utf-8")).hexdigest()
         for item in evidence
     ]
-    session_id = str(
-        getattr(ctx, "session_id", None)
-        or getattr(ctx, "telemetry_session_id", None)
-        or ""
-    ).strip()
     trace_id = str(
         getattr(ctx, "telemetry_turn_id", None) or result.trace_id or subtask_id
     ).strip()
     child_record = finalize_delegated_worktree(
         lease=lease,
         artifactctl=artifactctl,
-        session_id=session_id,
+        session_id=str(ctx.session_id or "").strip(),
         trace_id=trace_id,
         agent_id=args.agent_id,
         status="completed" if passed else "verification_failed",
@@ -601,6 +602,14 @@ def _handle_code_bearing_delegate(
             "evidence": [item.model_dump(mode="json") for item in evidence],
         },
     )
+    if child_record["integration_status"] == "pending_parent_review":
+        child_record.update(
+            parent_agent_id=ctx.agent_id,
+            project_task_id=ctx.project_task_id,
+            cycle_fence=fence,
+            parent_joined=passed and not is_turn_cancelled(),
+        )
+        save_child_worktree_record(artifactctl, child_record)
     child_artifact = {
         "record_alias": child_record.get("record_alias", ""),
         "target_digest": child_record.get("target_digest", ""),
@@ -772,9 +781,10 @@ def _handle_child_artifact_disposition(
                 )
             check_security_repair_files(repair, Path(repair.repository))
         result = accept_child_worktree_artifact(
-            repo_root=str(record.get("repository") or ""),
+            repo_root=record["repository"],
             record=record,
             artifactctl=artifactctl,
+            task_manager=getattr(ctx, "task_manager", None),
             allowed_paths=repair.write_paths if repair is not None else None,
         )
     if result.get("ok") is True:
@@ -869,6 +879,8 @@ def _handle_child_artifact_review(
             },
         )
     receipt = dict(result.outputs["review_receipt"])
+    if record.get("project_task_id"):
+        require_child_parent(ctx, record)
     record["review_receipt"] = receipt
     save_child_worktree_record(artifactctl, record)
     status = "passed" if receipt["passed"] is True else "correction_required"
@@ -907,16 +919,13 @@ def _load_owned_child_record(
             "Child artifact record was not found.",
             {"reason_code": "child_artifact_record_not_found"},
         ) from exc
-    session_id = str(
-        getattr(ctx, "session_id", None)
-        or getattr(ctx, "telemetry_session_id", None)
-        or ""
-    ).strip()
-    if session_id and record.get("session_id") != session_id:
+    require_child_parent(ctx, record)
+    digest = record.get("target_digest")
+    if supplied.get("target_digest", digest) != digest:
         raise ToolRuntimeError(
             "POLICY_DENIED",
-            "Child artifact belongs to a different session.",
-            {"reason_code": "child_artifact_session_mismatch"},
+            "Child artifact does not match the supplied digest.",
+            {"reason_code": "target_digest_mismatch"},
         )
     return cast(dict[str, Any], record)
 

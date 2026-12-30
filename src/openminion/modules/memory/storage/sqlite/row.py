@@ -1,3 +1,5 @@
+"""Decode SQLite memory rows."""
+
 import json
 import sqlite3
 from typing import Any
@@ -89,6 +91,11 @@ def _create_sqlite_candidate_from_row(row: sqlite3.Row) -> MemoryCandidate:
         candidate_id=row["candidate_id"],
         session_id=row["session_id"],
         proposed_scope=row["proposed_scope"],
+        namespace=(
+            MemoryNamespace.from_dict(json.loads(row["namespace_json"]))
+            if row["namespace_json"] is not None
+            else None
+        ),
         type=row["type"],
         key=row["key"],
         title=row["title"],

@@ -18,6 +18,7 @@ from .contracts import (
     AdaptiveToolLoopOutcome,
     AdaptiveToolLoopProfile,
     AdaptiveToolLoopState,
+    invalid_dependency_outcome,
 )
 from .postprocess.evidence_closeout import tool_evidence_closeout_outcome
 
@@ -78,14 +79,14 @@ def _recover_contract_outcome(
         public_mode_tag=public_mode_tag,
     )
     if recovered_status is None:
+        if reason := loop_state.scratchpad.get("submit_output_error"):
+            return invalid_dependency_outcome(
+                profile, loop_state, allowed_tools, reason
+            )
         return None
-    status = str(recovered_status.get("status", "") or "")
-    loop_state.termination_reason = _termination_reason_for_status(status)
-    return AdaptiveToolLoopOutcome(
-        profile_name=profile.profile_name,
-        mode_name=profile.mode_name,
-        termination_reason=loop_state.termination_reason,
-        state=loop_state,
+    return _visible_text_outcome(
+        profile=profile,
+        loop_state=loop_state,
         allowed_tools=allowed_tools,
         final_text=final_text,
         finalization_status=recovered_status,

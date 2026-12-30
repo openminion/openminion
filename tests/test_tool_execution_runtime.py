@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
+
 from openminion.modules.llm.providers.base import ProviderToolCall
 from openminion.modules.tool.base import ToolExecutionContext
 from openminion.modules.tool.registry import ToolRegistry, ToolSpec
@@ -168,6 +170,93 @@ def test_registry_wraps_canonical_args_ctx_toolspec_handler() -> None:
     assert result.data.get("order") == "args_ctx"
     assert len(calls) == 1
     assert isinstance(calls[0][0], dict)
+
+
+@pytest.mark.parametrize("error_type", [ValueError, TypeError])
+@pytest.mark.parametrize("swapped_succeeds", [False, True])
+def test_registry_handler_failure_does_not_repeat_effect(
+    tmp_path, monkeypatch, error_type, swapped_succeeds
+) -> None:
+    from openminion.modules.tool.runtime import registry_toolspec
+
+    artifactctl = _RecordingArtifactCtl()
+    monkeypatch.setattr(
+        registry_toolspec, "create_default_artifactctl", lambda: artifactctl
+    )
+    effect = tmp_path / "effect.txt"
+    received = []
+
+    def handler(arguments, runtime):
+        received.append(arguments)
+        with effect.open("a", encoding="utf-8") as stream:
+            stream.write("effect\n")
+        if swapped_succeeds and not isinstance(arguments, dict):
+            return {"ok": True, "content": "swapped success"}
+        raise error_type("handler failed after write")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="test.effect", args_model=dict, min_scope="READ_ONLY", handler=handler
+        )
+    )
+    result = registry.execute_calls(
+        [ProviderToolCall(name="test.effect", arguments={"value": 1}, id="1")],
+        context=ToolExecutionContext(channel="console", target="test"),
+    ).results[0]
+
+    assert effect.read_text(encoding="utf-8") == "effect\n"
+    assert received == [{"value": 1}]
+    assert not result.ok
+    assert result.error == f"{error_type.__name__}: handler failed after write"
+    assert artifactctl.closed
+
+
+def test_registry_ambiguous_context_first_handler_is_not_retried(tmp_path) -> None:
+    effect = tmp_path / "effect.txt"
+
+    def handler(runtime, payload):
+        with effect.open("a", encoding="utf-8") as stream:
+            stream.write("effect\n")
+        return {"ok": True, "data": {"value": payload["value"]}}
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="test.legacy", args_model=dict, min_scope="READ_ONLY", handler=handler
+        )
+    )
+    result = registry.execute_calls(
+        [ProviderToolCall(name="test.legacy", arguments={"value": 1}, id="1")],
+        context=ToolExecutionContext(channel="console", target="test"),
+    ).results[0]
+
+    assert effect.read_text(encoding="utf-8") == "effect\n"
+    assert not result.ok
+    assert result.error == "TypeError: 'RuntimeContext' object is not subscriptable"
+
+
+def test_registry_ambiguous_async_handler_failure_runs_once() -> None:
+    received = []
+
+    async def handler(arguments, runtime):
+        received.append(arguments)
+        raise ValueError("async handler failed")
+
+    registry = ToolRegistry()
+    registry.register(
+        ToolSpec(
+            name="test.async", args_model=dict, min_scope="READ_ONLY", handler=handler
+        )
+    )
+    result = registry.execute_calls(
+        [ProviderToolCall(name="test.async", arguments={"value": 1}, id="1")],
+        context=ToolExecutionContext(channel="console", target="test"),
+    ).results[0]
+
+    assert received == [{"value": 1}]
+    assert not result.ok
+    assert result.error == "ValueError: async handler failed"
 
 
 def test_registry_toolspec_runtime_durable_artifact_emits_canonical_ref(

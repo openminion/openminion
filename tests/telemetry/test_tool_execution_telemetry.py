@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
+
+import pytest
 
 from openminion.base.config import OTELExporterConfig
 from openminion.modules.telemetry.export.otel import (
@@ -114,6 +117,27 @@ def _context(telemetry: _Telemetry) -> ToolExecutionContext:
         },
         telemetryctl=telemetry,
     )
+
+
+def test_shared_executor_reports_cancelled_call_once(monkeypatch):
+    telemetry = _Telemetry()
+
+    def cancel(arguments, context):
+        raise asyncio.CancelledError("private")
+
+    tool = _SuccessTool()
+    monkeypatch.setattr(tool, "execute", cancel)
+    with pytest.raises(asyncio.CancelledError):
+        ToolRegistry([tool]).execute_calls(
+            [ProviderToolCall(id="cancel-1", name="lookup", arguments={})],
+            context=_context(telemetry),
+        )
+    started, terminal = telemetry.events
+    assert started.event_type == "tool.execution.started"
+    assert terminal.event_type == "tool.execution.failed"
+    assert terminal.data["tool_call_id"] == started.data["tool_call_id"] == "cancel-1"
+    assert terminal.data["status"] == "cancelled"
+    assert "private" not in str(terminal.data)
 
 
 def test_shared_executor_emits_one_normalized_success_lifecycle() -> None:

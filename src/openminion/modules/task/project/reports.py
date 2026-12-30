@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from enum import StrEnum
 from typing import cast
 
@@ -23,8 +24,14 @@ from openminion.modules.task.project.budget import evaluate_continuation_budget
 from openminion.modules.task.project.constants import REPOSITORY_LIFECYCLE_PAYLOAD_KEY
 from openminion.modules.task.project.models import (
     ProjectBudgetCheckResult,
+    ProjectCycleDecision,
     SecurityRepairContext,
 )
+from openminion.modules.task.project.operator import (
+    UNCERTAIN_EFFECT_HINT,
+    inspect_project_checkpoint,
+)
+from openminion.modules.task.project.render import project_effect_lines
 from openminion.modules.task.runtime.lifecycle import (
     ProjectCycleClaim,
     TaskManager,
@@ -93,6 +100,8 @@ class ProjectReport(_StrictReportModel):
     security_repair_baseline: tuple[TestEvidence, ...] = ()
     budget: ProjectBudgetCheckResult | None = None
     next_action: str | None = None
+    completed_effect_refs: tuple[str, ...] = ()
+    uncertain_effect_refs: tuple[str, ...] = ()
     pending_confirmation_command_id: str | None = None
     baseline_comparisons: tuple[ProjectMetricComparison, ...] = ()
     capability_matrix: ProjectCapabilityMatrix | None = None
@@ -146,6 +155,7 @@ def build_project_report_from_task(
     record = task_manager.get_task(task_id)
     if record is None:
         raise KeyError(f"task not found: {task_id}")
+    completed, uncertain = inspect_project_checkpoint(checkpoint, record)
     proof_refs = tuple(
         ref
         for ref in (
@@ -161,28 +171,33 @@ def build_project_report_from_task(
             int, checkpoint.payload.get("plan_revision_count") or 0
         ),
     )
-    project_run = checkpoint.project_run.model_copy(update={"task_state": record.state})
-    if record.state in {
-        TaskLifecycleState.PAUSED,
-        TaskLifecycleState.CANCELLED,
-        TaskLifecycleState.FAILED,
-    }:
-        project_run = project_run.model_copy(
-            update={
-                "status": {
-                    TaskLifecycleState.PAUSED: AutonomyRunStatus.BLOCKED,
-                    TaskLifecycleState.CANCELLED: AutonomyRunStatus.CANCELLED,
-                    TaskLifecycleState.FAILED: AutonomyRunStatus.FAILED,
-                }[record.state],
-            }
-        )
+    status = {
+        TaskLifecycleState.PAUSED: AutonomyRunStatus.BLOCKED,
+        TaskLifecycleState.CANCELLED: AutonomyRunStatus.CANCELLED,
+        TaskLifecycleState.FAILED: AutonomyRunStatus.FAILED,
+    }.get(record.state, checkpoint.project_run.status)
+    project_run = checkpoint.project_run.model_copy(
+        update={"task_state": record.state, "status": status}
+    )
     report = build_project_report(
         project_run,
         metrics=metrics,
         proof_refs=proof_refs,
-        cycle_summaries=project_cycle_summaries(task_manager, task_id=task_id),
+        cycle_summaries=project_cycle_summaries(
+            task_manager, task_id=task_id, project_run=project_run
+        ),
         cycle_claim=task_manager.lifecycle_repository.get_project_cycle_claim(task_id),
     )
+    report.completed_effect_refs = completed
+    report.uncertain_effect_refs = uncertain
+    if record.state in {
+        TaskLifecycleState.DONE,
+        TaskLifecycleState.CANCELLED,
+        TaskLifecycleState.FAILED,
+    }:
+        report.next_action = ProjectCycleDecision.STOP.value
+    elif uncertain:
+        report.next_action = UNCERTAIN_EFFECT_HINT
     lifecycle = checkpoint.payload.get(REPOSITORY_LIFECYCLE_PAYLOAD_KEY)
     if not isinstance(lifecycle, dict):
         return report
@@ -222,7 +237,7 @@ def build_project_report_from_task(
                 TestEvidence.model_validate(item)
                 for item in checkpoint.payload.get("security_repair_baseline", ())
             ),
-            "next_action": resume.get("next_action"),
+            "next_action": report.next_action or resume.get("next_action"),
             "pending_confirmation_command_id": checkpoint.payload.get(
                 "pending_confirmation_command_id"
             ),
@@ -285,6 +300,9 @@ def render_project_report(report: ProjectReport) -> str:
         f"verification_state: {report.project_run.verification_state.value}",
         f"blocker: {report.project_run.blocked_reason or 'none'}",
         f"next_action: {report.next_action or 'unavailable'}",
+        *project_effect_lines(
+            report.completed_effect_refs, report.uncertain_effect_refs
+        ),
         "metrics:",
     ]
     if report.pending_confirmation_command_id:
@@ -308,8 +326,11 @@ def render_project_report(report: ProjectReport) -> str:
             (
                 f"security_source_task: {repair.source_task_id}",
                 f"security_finding: {repair.finding_id}",
+                f"security_report: {repair.report_ref}",
                 f"security_review: {repair.review_ref}",
+                f"base_revision: {repair.base_revision}",
                 f"candidate_workspace: {repair.repository}",
+                f"approved_write_paths: {json.dumps(repair.write_paths)}",
                 "Candidate verification does not resolve the monitored finding; inspect the source task's follow-up review.",
                 "baseline_verification:",
                 *(

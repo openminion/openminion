@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from pathlib import Path
+from unittest.mock import Mock
+
+import pytest
 
 from openminion.api.config import resolve_api_runtime
 from openminion.api.routes.contracts import APIRouteContext
 from openminion.api.routes.tools import handle_request as tools_handle_request
 from openminion.api.runtime import APIRuntime
+from openminion.api.server import dispatch_request
 from openminion.base.config import OpenMinionConfig, save_config
 from openminion.cli.config import resolve_cli_tool_provider_specs_and_dispatch_map
 from openminion.modules.tool.exposure import get_visible_tool_specs_and_dispatch_map
@@ -94,3 +98,37 @@ def test_tool_catalog_is_non_empty_under_module_mode(tmp_path: Path) -> None:
 
 def test_resolve_api_runtime_helper_unused() -> None:
     assert callable(resolve_api_runtime)
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_registered_exec_api_requires_confirmation(tmp_path, confirm):
+    config_path = _write_echo_config(tmp_path)
+    runtime = APIRuntime.from_config_path(str(config_path))
+    handler = Mock(return_value={"status": "ok"})
+    try:
+        assert "cmd.run" not in {row["name"] for row in runtime.tool_inventory_report()}
+        spec = runtime.tools.get("exec.run")
+        assert spec.dangerous is True
+        spec.handler = handler
+        status, payload = dispatch_request(
+            "POST",
+            "/v1/tools/exec.run/run",
+            str(config_path),
+            body={
+                "arguments": {"command": "python3.11 -c 'print(1)'"},
+                "confirm": confirm,
+            },
+            runtime=runtime,
+        )
+        assert int(status) == (200 if confirm else 400)
+        assert payload["ok"] is confirm
+        if confirm:
+            handler.assert_called_once()
+            arguments, context = handler.call_args.args
+            assert arguments["command"] == "python3.11 -c 'print(1)'"
+            assert context.confirm is True
+        else:
+            handler.assert_not_called()
+            assert payload["tool"]["data"]["error_code"] == "CONFIRM_REQUIRED"
+    finally:
+        runtime.close()

@@ -334,7 +334,7 @@ class UserMessageCandidateReport(BaseModel):
 
     session_id: str | None = Field(default=None)
     agent_id: str | None = Field(default=None)
-    items: list[UserMessageCandidateItem] = Field(default_factory=list)
+    items: list[UserMessageCandidateItem]
 
 
 class RemainingPlanContext(BaseModel):

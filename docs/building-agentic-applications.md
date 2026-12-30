@@ -127,6 +127,17 @@ domain state before deciding what to do next.
 cancellation use structured `TurnError` entries. Do not decide success by
 matching prose in `final_text`.
 
+In the built-in Telegram runner, a paired sender with `run.cancel` can send
+`/cancel current` in the same chat or topic. It targets one active turn for
+that sender, session and agent in this process, not queued messages or another
+worker. The acknowledgement means cancellation was requested, not that
+side effects were reversed. `/stop` controls the profile, and `/cancel <run_id>`
+requires a separate run client.
+
+If a non-streaming Brain call is interrupted after the provider returns,
+the last received usage and reported cost are recorded as a failed call.
+A missing cost is unknown, not zero. This is not a provider billing ledger.
+
 ## Identity and idempotency
 
 Keep an application table similar to:
@@ -197,6 +208,15 @@ verify a bundle before installing it. Manifest dependencies are reported but
 not installed. Tool dependencies use `ToolDependencyDecl` and appear in
 readiness reports. Enabling a plugin does not bypass tool exposure, policy,
 scope, or approval.
+
+`ToolDecl` handlers take `(arguments, ctx)`. The same calling contract applies
+to legacy `ToolSpec` handlers. A context-first handler retains that order when
+only its first parameter name contains `ctx` or `context`; otherwise the
+arguments are passed first. Each handler is invoked once. If it raises, its
+failure is reported without retrying with swapped arguments. External
+context-first handlers with ambiguous names such as `(runtime, payload)` must
+switch to arguments-first order or rename the context parameter to `ctx`.
+This does not change the parameters of functions wrapped with `@openminion.tool`.
 
 The entry-point registrar loader in
 `openminion.modules.tool.runtime.plugins` remains compatibility-only. The

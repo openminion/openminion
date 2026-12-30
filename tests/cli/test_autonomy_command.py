@@ -5,7 +5,7 @@ import io
 import json
 import shlex
 import sys
-from contextlib import nullcontext, redirect_stdout
+from contextlib import closing, nullcontext, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -23,6 +23,10 @@ from openminion.cli.commands.autonomy_project import (
     run_project_turn,
 )
 from openminion.cli.parser.base import build_parser
+from openminion.modules.brain.adapters.tool.project_git import (
+    GitRemoteProjectAction,
+    _readback_receipt,
+)
 from openminion.modules.task import (
     AutonomyRunError,
     AutonomyRunStatus,
@@ -38,6 +42,12 @@ from openminion.modules.task import (
 )
 from openminion.modules.task.constants import DEFAULT_INTEGRATED_SQLITE_SUBPATH
 from openminion.modules.task.project import AutonomyLoopConditionKind
+from openminion.modules.task.project.effects import (
+    ProjectEffectRecord,
+    ProjectEffectStatus,
+    save_project_effect_record,
+)
+from openminion.modules.task.project.policy import issue_project_permission_grant
 from openminion.modules.task.plan import TaskPlan, TaskPlanStep
 from openminion.modules.llm.providers.contracts import ProviderError
 from openminion.services.runtime.project_worker import (
@@ -535,6 +545,94 @@ def _seed_project_task(db_path: Path) -> None:
     )
 
 
+@pytest.mark.parametrize(
+    ("changes", "has_receipt"),
+    [
+        pytest.param({"status": "started", "result_ref": None}, False, id="started"),
+        pytest.param({"result_ref": None}, True, id="incomplete"),
+        pytest.param({}, False, id="missing-receipt"),
+        pytest.param({"task_id": "other-task"}, True, id="foreign-task"),
+    ],
+)
+def test_project_status_inspects_effects_without_resuming(
+    tmp_path: Path, changes: dict, has_receipt: bool
+) -> None:
+    db_path = tmp_path / "tasks.db"
+    _seed_project_task(db_path)
+    with closing(TaskManager.for_lifecycle_db(db_path=db_path)) as manager:
+        for branch in ("first", "second"):
+            action = GitRemoteProjectAction(
+                tool_name="git.push",
+                repository="/workspace",
+                remote="origin",
+                source_ref="refs/heads/main",
+                ref=f"refs/heads/{branch}",
+                expected_oid="a" * 40,
+                previous_oid=None,
+            )
+            effect = ProjectEffectRecord(
+                task_id="task-1",
+                effect_id=f"effect:git.push:{branch}",
+                idempotency_key=action.scope,
+                actor_ref="private-actor",
+                capability_ref=action.tool_name,
+                precondition_refs=action.precondition_refs,
+                result_ref=action.result_ref,
+                non_reversible_reason="published",
+                status=ProjectEffectStatus.SUCCEEDED,
+            )
+            receipt = _readback_receipt(
+                action, observed_oid=action.expected_oid, observed_target_oid=None
+            )
+            save_project_effect_record(
+                manager,
+                effect,
+                receipt=receipt if branch == "first" or has_receipt else None,
+            )
+        checkpoint_id, state = manager.get_latest_checkpoint("task-1")
+        state["payload"]["project_effects"]["effect:git.push:second"].update(changes)
+        manager.save_checkpoint("task-1", checkpoint_id, state)
+        issue_project_permission_grant(
+            manager,
+            task_id="task-1",
+            grant_id="private-grant",
+            tool_name="git.push",
+            scope=action.scope,
+            issued_at_ms=1,
+            expires_at_ms=4_000_000_000_000,
+            max_uses=1,
+        )
+        task = manager.get_task("task-1")
+        checkpoint = manager.get_latest_checkpoint("task-1")
+        code, output = _run_project_cli(tmp_path, db_path, "status")
+        assert code == 0
+        inbox = json.loads(output)["operator_inbox"]
+        assert inbox["resume_action"] == "inspect-blocker"
+        assert "do not repeat" in inbox["resume_hint"]
+        assert inbox["completed_effect_refs"] == ["effect:git.push:first"]
+        assert inbox["uncertain_effect_refs"] == ["effect:git.push:second"]
+        command = [*_root_args(tmp_path), "autonomy", "project", "--task-db"]
+        code, shown = _run_cli([*command, str(db_path), "show", "task-1"])
+        assert code == 0
+        assert "completed_effect_refs: effect:git.push:first" in shown
+        assert "uncertain_effect_refs: effect:git.push:second" in shown
+        assert "private-" not in output + shown
+        assert manager.get_task("task-1") == task
+        assert manager.get_latest_checkpoint("task-1") == checkpoint
+
+
+def test_project_status_without_task_session_metadata(tmp_path: Path) -> None:
+    db_path = tmp_path / "tasks.db"
+    _seed_project_task(db_path)
+    with closing(TaskManager.for_lifecycle_db(db_path=db_path)) as manager:
+        metadata = manager.get_task("task-1").metadata
+        del metadata["parent_session_id"]
+        manager.update_task_metadata(task_id="task-1", metadata=metadata)
+    code, output = _run_project_cli(tmp_path, db_path, "status")
+    assert code == 0
+    assert json.loads(output)["operator_inbox"]["resume_action"] == "continue"
+
+
 def test_autonomy_project_operator_controls_use_task_lifecycle_db(
     tmp_path: Path,
 ) -> None:
@@ -778,6 +876,31 @@ def test_autonomy_start_with_verify_command_records_test_evidence(
     assert proof["validation_summary"].endswith("verification commands passed.")
     assert proof["tests_run"][0]["status"] == "passed"
     assert proof["tests_run"][0]["summary"] == "verify ok"
+
+
+def test_invalid_project_config_closes_foreground_run(tmp_path: Path) -> None:
+    config = tmp_path / "broken.json"
+    config.write_text("{", encoding="utf-8")
+    with patch("openminion.cli.commands.autonomy.run_project_turn") as turn:
+        _run_cli(
+            [
+                *_root_args(tmp_path),
+                "--config",
+                str(config),
+                "autonomy",
+                "start",
+                "--goal",
+                "Check configuration",
+                "--verify-command",
+                f"{shlex.quote(sys.executable)} -V",
+                "--json",
+            ]
+        )
+    turn.assert_not_called()
+    store = AutonomyRunStore(root=resolve_autonomy_state_root(tmp_path / "home"))
+    (run,) = store.list_runs()
+    assert run.status == AutonomyRunStatus.FAILED
+    assert Path(run.proof_packet_ref).is_file()
 
 
 def test_autonomy_start_blocks_when_verify_command_fails(tmp_path: Path) -> None:

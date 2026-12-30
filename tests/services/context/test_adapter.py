@@ -232,7 +232,9 @@ class BuildContextCtlMessagesTests(unittest.TestCase):
             def build_pack(self, request):
                 del request
                 return SimpleNamespace(
-                    messages=[SimpleNamespace(role="system", content="identity")]
+                    messages=[
+                        SimpleNamespace(role="system", content="identity", meta={})
+                    ]
                 )
 
             def close(self) -> None:

@@ -7,7 +7,9 @@ from openminion.api.runtime import APIRuntime
 from openminion.base.config.core import resolve_default_agent_id
 from openminion.cli.parser.flags import add_json_output_flag
 from openminion.cli.presentation.json_output import print_json_payload
+from openminion.cli.status.overview import task_dependency_lines
 from openminion.modules.task.surface import (
+    TaskSurface,
     build_task_surface,
     resolve_task_surface_source,
 )
@@ -93,7 +95,7 @@ def run_tasks(args: argparse.Namespace, app: APIRuntime) -> int:
     if bool(getattr(args, "json", False)):
         print_json_payload(payload, sort_keys=False, default=str)
     else:
-        _print_human(action=action, payload=payload)
+        _print_human(action=action, payload=payload, surface=surface)
     return 0 if payload.get("ok") else 1
 
 
@@ -196,7 +198,7 @@ def _task_error_payload(exc: Exception) -> dict[str, Any]:
     return payload
 
 
-def _print_human(*, action: str, payload: dict[str, Any]) -> None:
+def _print_human(*, action: str, payload: dict[str, Any], surface: TaskSurface) -> None:
     if not payload.get("ok"):
         code = str(payload.get("error_code") or "").strip()
         prefix = f"{code}: " if code else ""
@@ -228,8 +230,11 @@ def _print_human(*, action: str, payload: dict[str, Any]) -> None:
                 f"{task.get('id')}: {task.get('title')} "
                 f"type={task.get('task_kind', '-')} "
                 f"schedule={task.get('schedule_summary', '-')} "
-                f"next={due} last={last_run.get('state') or '-'}"
+                f"next={due} last={last_run.get('state') or '-'} "
+                f"state={task['operator_state']}"
             )
+            for line in task_dependency_lines(surface, task):
+                print(line)
         return
     if action.startswith("scheduler-"):
         control = dict(payload.get("scheduler_control") or {})
@@ -245,6 +250,10 @@ def _print_human(*, action: str, payload: dict[str, Any]) -> None:
     task = payload.get("task")
     if isinstance(task, dict):
         _print_task_detail(task, dict(payload.get("scheduler") or {}))
+        if action == "show":
+            print(f"state={task['operator_state']}")
+            for line in task_dependency_lines(surface, task):
+                print(line)
         return
     print(f"Task action {payload.get('action')} completed")
 
@@ -313,7 +322,12 @@ def _print_security_scan(scan: dict[str, Any]) -> None:
     ):
         value = scan[key]
         print(f"  {key}: {value if value is not None else 'unavailable'}")
-    for section in ("last_attempt", "last_successful_evidence"):
+    for section in (
+        "last_attempt",
+        "last_successful_evidence",
+        "repair_handoff",
+        "repair_project",
+    ):
         evidence = scan[section]
         print(f"  {section}: {'unavailable' if evidence is None else ''}")
         if evidence is not None:

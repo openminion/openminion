@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import multiprocessing as mp
+import os
 import shutil
 import subprocess
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
@@ -26,12 +29,14 @@ from openminion.modules.task import (
 from openminion.modules.task.autonomy import build_local_workspace_ref, now_ms
 from openminion.modules.task.project.effects import (
     ProjectEffectStatus,
+    load_project_effect_receipt,
     load_project_effect_record,
 )
 from openminion.modules.task.project.policy import (
     issue_project_permission_grant,
     load_project_policy_state,
 )
+from openminion.modules.task.project.reports import build_project_report_from_task
 from openminion.modules.tool.registry import ToolRegistry
 from openminion.tools.git import register
 
@@ -295,6 +300,23 @@ def test_project_push_denial_then_approved_receipt_and_telemetry(
         and effect.effect_id in checkpoint.project_run.effect_refs
     )
     assert telemetry.operations[-1]["extra"]["project_effect_id"] == effect.effect_id
+    receipts = checkpoint.payload["project_effect_receipts"]
+    receipt = receipts[effect_id]
+    for change in (
+        {"ref": "refs/heads/other"},
+        {"remote_oid": "0" * 40},
+        {"expected_oid": "0" * 40, "remote_oid": "0" * 40},
+        {"previous_remote_oid": "1" * 40},
+        {"source_ref": "refs/heads/other"},
+    ):
+        receipts[effect_id] = {**receipt, **change}
+        manager.save_checkpoint(
+            "task-1", checkpoint.checkpoint_id, checkpoint.model_dump(mode="json")
+        )
+        report = build_project_report_from_task(manager, task_id="task-1")
+        assert report.uncertain_effect_refs == (effect_id,), change
+        assert not report.completed_effect_refs
+        assert "do not repeat" in report.next_action
 
 
 @pytest.mark.skipif(_GIT is None, reason="git binary not on PATH")
@@ -347,75 +369,145 @@ def test_project_push_stops_when_source_moves_after_effect_start(
     assert effect is not None and effect.status == ProjectEffectStatus.FAILED
 
 
+def _record_push_event(witness: Path, event: str) -> None:
+    with witness.open("a", encoding="utf-8") as log:
+        log.write(f"{event} {os.getpid()}\n")
+
+
+def _watch_push(monkeypatch: pytest.MonkeyPatch, witness: Path, barrier: str) -> None:
+    from openminion.tools.git import remote as git_remote
+
+    original = git_remote.run_git
+
+    def observe_push(args, **kwargs):
+        if args[0] != "push":
+            return original(args, **kwargs)
+        _record_push_event(witness, "push")
+        result = original(args, **kwargs)
+        if barrier == "ref":
+            _record_push_event(witness, "ref")
+            os._exit(0)
+        if barrier == "timeout":
+            raise subprocess.TimeoutExpired(args, 30)
+        return result
+
+    monkeypatch.setattr(git_remote, "run_git", observe_push)
+
+
+def _push_before_restart(workspace: Path, args: dict[str, str], barrier: str) -> None:
+    tmp_path = workspace.parent
+    _watch_push(pytest.MonkeyPatch(), tmp_path / "pushes", barrier)
+    manager = _project_manager(tmp_path, workspace)
+    scope = git_push_action_scope(args, _scope_context(workspace))
+    _issue_grant(manager, tool_name="git.push", scope=scope)
+    first = _adapter(workspace, manager).execute(
+        command=_command("git.push", args), session_id="session-1", trace_id="turn-1"
+    )
+    if barrier == "timeout":
+        assert first["error"]["code"] == "GIT_REMOTE_OUTCOME_UNCERTAIN"
+    else:
+        assert barrier == "receipt" and first["status"] == "success"
+    _record_push_event(tmp_path / "pushes", barrier)
+    os._exit(0)
+
+
 @pytest.mark.skipif(_GIT is None, reason="git binary not on PATH")
+@pytest.mark.parametrize(
+    "case", ["timeout", "receipt", "matching-ref", "mismatched-ref"]
+)
 def test_uncertain_project_push_reconciles_after_restart_without_repeat(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    case: str,
 ) -> None:
     monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
-    workspace, _ = _remote_repo(tmp_path)
-    manager = _project_manager(tmp_path, workspace)
+    workspace, remote = _remote_repo(tmp_path)
+    if case == "mismatched-ref":
+        _run(["commit", "-q", "--allow-empty", "-m", "publish"], cwd=workspace)
     args = {
         "remote": "origin",
         "source_ref": "refs/heads/main",
         "target_ref": "refs/heads/main",
     }
     scope = git_push_action_scope(args, _scope_context(workspace))
-    _issue_grant(
-        manager,
-        tool_name="git.push",
-        scope=scope,
+    expected = _run(["rev-parse", "main"], cwd=workspace).stdout.strip()
+    barrier = "ref" if case in {"matching-ref", "mismatched-ref"} else case
+    writer = mp.get_context("spawn").Process(
+        target=_push_before_restart, args=(workspace, args, barrier)
     )
-    command = _command("git.push", args)
-    from openminion.tools.git import remote as git_remote
+    writer.start()
+    writer.join(30)
+    if writer.is_alive():
+        writer.terminate()
+        writer.join(10)
+    assert writer.exitcode == 0
+    assert _run(["rev-parse", "main"], cwd=remote).stdout.strip() == expected
+    if case == "mismatched-ref":
+        _run(["update-ref", "refs/heads/main", "main^", expected], cwd=remote)
 
-    original = git_remote.run_git
-    push_calls = 0
+    witness = tmp_path / "pushes"
+    _watch_push(monkeypatch, witness, "reader")
+    _record_push_event(witness, "reader")
+    with closing(
+        TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    ) as restarted:
+        checkpoint = load_latest_project_checkpoint(restarted, task_id="task-1")
+        assert checkpoint is not None and checkpoint.checkpoint_id == "checkpoint-1"
+        key = {"task_id": "task-1", "effect_id": f"effect:git.push:{scope}"}
+        before = load_project_effect_record(restarted, **key)
+        receipt = load_project_effect_receipt(restarted, **key)
+        assert before is not None
+        if case == "receipt":
+            assert before.status == ProjectEffectStatus.SUCCEEDED
+            assert receipt is not None
+        else:
+            assert before.status == ProjectEffectStatus.STARTED
+            assert receipt is None
 
-    def push_then_timeout(args, **kwargs):
-        nonlocal push_calls
-        result = original(args, **kwargs)
-        if args[0] == "push":
-            push_calls += 1
-            raise subprocess.TimeoutExpired(args, 30)
-        return result
+        task = restarted.get_task("task-1")
+        policy = load_project_policy_state(restarted, task_id="task-1")
+        report = build_project_report_from_task(restarted, task_id="task-1")
+        assert restarted.get_task("task-1") == task
+        assert load_project_policy_state(restarted, task_id="task-1") == policy
+        assert load_latest_project_checkpoint(restarted, task_id="task-1") == checkpoint
+        if case == "receipt":
+            assert report.completed_effect_refs == (before.effect_id,)
+            assert not report.uncertain_effect_refs
+        else:
+            assert report.uncertain_effect_refs == (before.effect_id,)
+            assert not report.completed_effect_refs
+            assert "do not repeat" in report.next_action
 
-    monkeypatch.setattr(git_remote, "run_git", push_then_timeout)
-    first = _adapter(workspace, manager).execute(
-        command=command,
-        session_id="session-1",
-        trace_id="turn-1",
-    )
-    assert first["error"]["code"] == "GIT_REMOTE_OUTCOME_UNCERTAIN"
-    effect_id = f"effect:git.push:{scope}"
-    effect = load_project_effect_record(
-        manager,
-        task_id="task-1",
-        effect_id=effect_id,
-    )
-    assert effect is not None and effect.status == ProjectEffectStatus.STARTED
-    assert push_calls == 1
-    manager.close()
+        resumed_command = _command("git.push", args)
+        resumed_command["idempotency_key"] = "git.push-after-restart"
+        second = _adapter(workspace, restarted).execute(
+            command=resumed_command, session_id="session-1", trace_id="turn-2"
+        )
+        effect = load_project_effect_record(restarted, **key)
+        saved = load_project_effect_receipt(restarted, **key)
+    assert witness.read_text().splitlines() == [
+        f"push {writer.pid}",
+        f"{barrier} {writer.pid}",
+        f"reader {os.getpid()}",
+    ]
+    if case == "mismatched-ref":
+        assert second["error"]["code"] == "GIT_REMOTE_OUTCOME_UNCERTAIN"
+        assert (
+            second["error"]["details"]["reason_code"] == "git_remote_readback_mismatch"
+        )
+        assert effect == before and saved is None
+        return
 
-    monkeypatch.setattr(git_remote, "run_git", original)
-    restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
-    resumed_command = _command("git.push", args)
-    resumed_command["idempotency_key"] = "git.push-after-restart"
-    second = _adapter(workspace, restarted).execute(
-        command=resumed_command,
-        session_id="session-1",
-        trace_id="turn-2",
-    )
     assert second["status"] == "success"
-    assert second["outputs"]["parsed"]["reconciled"] is True
-    assert push_calls == 1
-    effect = load_project_effect_record(
-        restarted,
-        task_id="task-1",
-        effect_id=effect_id,
-    )
+    parsed = second["outputs"]["parsed"]
+    assert parsed["reconciled"] is True
+    assert parsed["repository_action_scope"] == scope
     assert effect is not None and effect.status == ProjectEffectStatus.SUCCEEDED
-    assert effect.verification_refs == ("git.push:readback",)
+    assert saved is not None and saved["remote_oid"] == parsed["remote_oid"] == expected
+    if case == "receipt":
+        assert effect == before and saved == receipt
+    else:
+        assert effect.verification_refs == ("git.push:readback",)
 
 
 @pytest.mark.skipif(_GIT is None, reason="git binary not on PATH")
@@ -460,6 +552,15 @@ def test_project_tag_publication_uses_its_own_grant_and_effect(
         effect_id=effect_id,
     )
     assert effect is not None and effect.capability_ref == "git.tag"
+    report = build_project_report_from_task(manager, task_id="task-1")
+    assert report.completed_effect_refs == (effect_id,)
+    checkpoint_id, state = manager.get_latest_checkpoint("task-1")
+    receipt = state["payload"]["project_effect_receipts"][effect_id]
+    receipt["remote_target_oid"] = "0" * 40
+    manager.save_checkpoint("task-1", checkpoint_id, state)
+    report = build_project_report_from_task(manager, task_id="task-1")
+    assert report.uncertain_effect_refs == (effect_id,)
+    assert not report.completed_effect_refs
 
 
 @pytest.mark.skipif(_GIT is None, reason="git binary not on PATH")

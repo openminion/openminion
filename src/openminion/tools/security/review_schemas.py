@@ -16,15 +16,16 @@ class SecurityFindingDecision(BaseModel):
 
     finding_id: str = Field(pattern=_FINDING_ID_PATTERN)
     decision: Literal["accepted", "rejected", "needs_more_evidence"]
-    rationale: str = Field(min_length=1, max_length=3000)
+    rationale: str = Field(min_length=1, max_length=3000, pattern=r"\S")
     remediation_objective: str | None = Field(
         default=None,
         min_length=1,
         max_length=2000,
+        pattern=r"\S",
         description="Required for accepted decisions; omit for rejected or needs_more_evidence decisions.",
     )
     verification_criteria: (
-        list[Annotated[str, Field(min_length=1, max_length=1000)]] | None
+        list[Annotated[str, Field(min_length=1, max_length=1000, pattern=r"\S")]] | None
     ) = Field(
         default=None,
         min_length=1,
@@ -32,7 +33,7 @@ class SecurityFindingDecision(BaseModel):
         description="Nonempty JSON array required for accepted decisions; omit for rejected or needs_more_evidence decisions.",
     )
     evidence_requests: (
-        list[Annotated[str, Field(min_length=1, max_length=1000)]] | None
+        list[Annotated[str, Field(min_length=1, max_length=1000, pattern=r"\S")]] | None
     ) = Field(
         default=None,
         min_length=1,
@@ -105,6 +106,11 @@ class SecurityInitialReviewArgs(BaseModel):
 
     review_kind: Literal["initial"]
     report_ref: str = Field(pattern=_CANONICAL_REF_PATTERN)
+    prior_review_ref: str | None = Field(
+        default=None,
+        pattern=_CANONICAL_REF_PATTERN,
+        description="For one evidence response, supply the original review and decide only its pending findings against a refreshed report at the same revision.",
+    )
     finding_reviews: list[SecurityFindingDecision] = Field(min_length=1, max_length=200)
     summary: str = Field(min_length=1, max_length=4000)
     limitations: str = Field(default="", max_length=4000)

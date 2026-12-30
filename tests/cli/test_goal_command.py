@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import pytest
+
 from openminion.cli.commands.goal import execute_goal_cli_command
+from openminion.modules.brain import SQLiteGoalRunStepLedger, SQLiteGoalRunStore
 from openminion.modules.brain.schemas import Deliverable, Goal, SuccessCriterion
 from openminion.modules.brain.storage.goals import SQLiteGoalStore
 
@@ -257,9 +260,40 @@ def test_goal_command_run_status_stop_and_replay_e2e(tmp_path, monkeypatch) -> N
         monkeypatch=monkeypatch,
     )
     assert "status=completed" in replayed
+    assert "simulation" in replayed
     assert "turns=2/3" in replayed
     assert "latest_reason=done" in replayed
     assert "goal-run-proofs/proof/" in replayed
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "--project",
+        "--project=p --live satisfied:done",
+        "--replay satisfied:done --project=p",
+    ],
+)
+def test_goal_run_rejects_project_before_mutation(tmp_path, options) -> None:
+    db = tmp_path / "brain.db"
+    goals = SQLiteGoalStore(db)
+    goals.create(_goal("g"))
+    goals.bind_to_session("g", "s")
+    execute_goal_cli_command("/goal run g", session_id="s", db_path=db)
+    runs = SQLiteGoalRunStore(db)
+    current = runs.active_for_session("s")
+    assert current is not None and current.turn_count == 0
+    before = goals.get("g")
+
+    tone, output = execute_goal_cli_command(
+        f"/goal run g {options}", session_id="s", db_path=db
+    )
+
+    assert tone == "error" and "--project" in output
+    assert goals.get("g") == before
+    assert runs.active_for_session("s") == runs.latest_for_session("s") == current
+    assert not SQLiteGoalRunStepLedger(db).list_for_run(current.run_id)
+    assert not list((tmp_path / "goal-run-proofs").rglob("*.json"))
 
 
 def test_goal_command_unknown_subaction_prints_usage(tmp_path, monkeypatch) -> None:

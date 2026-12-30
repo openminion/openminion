@@ -7,7 +7,6 @@ from openminion.modules.llm.client_call import usage_payload_from_response_usage
 from openminion.modules.llm.schemas import LLMResponse
 
 from ....diagnostics.events import CanonicalEventLogger
-from ....retry import call_structured_with_retry
 from ....schemas import UserMessageCandidateReport, WorkingState, new_uuid
 from ...memory.records import _afe_config, _afe_model
 from ...delegation import _runner_delegate
@@ -108,10 +107,8 @@ def _build_afe_config_data(
     initial_confidence = _resolve_initial_confidence(
         config=config, default_confidence=AFE_INITIAL_CONFIDENCE
     )
-    extraction_timeout_seconds = (
-        _resolve_timeout_seconds(config=config, default_timeout=20)
-        if _timeout_is_configured(config)
-        else None
+    extraction_timeout_seconds = _resolve_timeout_seconds(
+        config=config, default_timeout=20
     )
     llm_call_id = new_uuid()
     logger.emit(
@@ -157,29 +154,14 @@ def _resolve_timeout_seconds(*, config: Any, default_timeout: int) -> int:
         return default_timeout
 
 
-def _timeout_is_configured(config: Any) -> bool:
-    """True when ``timeout_seconds`` was set in the config, not left at its default.
-
-    Only an explicit value is sent with the extraction request, so configs that
-    never set it keep the provider's own timeout.
-    """
-    fields_set = getattr(config, "model_fields_set", None)
-    if fields_set is not None:
-        return "timeout_seconds" in fields_set
-    return getattr(config, "timeout_seconds", None) is not None
-
-
 def _afe_hints(
-    *,
-    text: str,
-    max_items: int,
-    llm_call_id: str,
-    extraction_timeout_seconds: int | None,
+    *, text: str, max_items: int, llm_call_id: str, extraction_timeout_seconds: int
 ) -> dict[str, Any]:
-    hints: dict[str, Any] = {
+    return {
         "_llm_call_id": llm_call_id,
         "user_input": text,
-        "afe_user_message": text,
+        "user_message_only": True,
+        "structured_timeout_seconds": extraction_timeout_seconds,
         "style_overrides": {
             "auto_fact_extraction_contract": (
                 "Extract at most "
@@ -199,9 +181,6 @@ def _afe_hints(
             )
         },
     }
-    if extraction_timeout_seconds is not None:
-        hints["structured_timeout_seconds"] = extraction_timeout_seconds
-    return hints
 
 
 def _run_afe_reflection(
@@ -238,8 +217,8 @@ def _run_afe_reflection(
             hints=config_data.hints,
             logger=logger,
         )
-        raw = call_structured_with_retry(
-            runner.llm_api,
+        # The optional retry policy turns malformed reports into successful empty captures.
+        raw = runner.llm_api.call_structured(
             model=config_data.model,
             purpose="reflect",
             context=context,
@@ -247,7 +226,14 @@ def _run_afe_reflection(
             on_response=debit_response,
         )
         state.llm_calls_used += 1
-        return UserMessageCandidateReport.model_validate(raw)
+        report = UserMessageCandidateReport.model_validate(raw)
+        # Storage skips blank items but preserves the original ordinals of valid siblings.
+        if report.items and not any(
+            item.title.strip() and item.content.strip()
+            for item in report.items[: config_data.max_items]
+        ):
+            raise ValueError("No usable automatic capture items")
+        return report
     except Exception as exc:  # noqa: BLE001
         return _emit_afe_skipped(
             logger=logger,

@@ -1,19 +1,35 @@
 from __future__ import annotations
 
+import asyncio
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import subprocess
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
+from openminion.modules.brain.adapters.llm.runtime import LlmctlAdapter
+from openminion.modules.brain.adapters.session import LocalSessionStore
+from openminion.modules.brain.adapters.tool import ToolAdapter
+from openminion.modules.brain.diagnostics.usage import llm_usage_scope
+from openminion.modules.llm.schemas import LLMResponse, UsageInfo
+from openminion.services.brain.post_execution.usage import (
+    collect_llm_call_events,
+    summarize_llm_usage,
+)
+from openminion.modules.runtime.sync import await_with_cancel, raise_if_cancelled
 from openminion.modules.brain.bootstrap.route_catalog import (
     available_routes,
     get_route_descriptor,
 )
 from openminion.modules.brain.bootstrap.resolve import ResolvedActRoute
+from openminion.modules.brain.constants import BRAIN_INTERNAL_MODE_ACT_RESEARCH
+from openminion.modules.brain.execution.dispatch import invoke_decision_direct
 from openminion.modules.brain.execution.loop_contracts import (
     ExecutionContext,
     ExecutionResult,
@@ -23,14 +39,25 @@ from openminion.modules.brain.execution.orchestrate.handler import (
     OrchestrateMode,
 )
 from openminion.modules.brain.execution.orchestrate.parallel import (
+    ContinueOnErrorPolicy,
     EvenSplitBudgetAllocator,
     ParallelExecutionStrategy,
 )
-from openminion.modules.brain.execution.orchestrate.strategies import LLMSynthesizer
-from openminion.modules.brain.execution.orchestrate.strategies import build_child_state
+from openminion.modules.brain.execution.orchestrate.strategies import (
+    HeuristicPromoter,
+    LLMSynthesizer,
+    build_child_state,
+)
+from openminion.modules.brain.execution.targets.delegated.contracts import (
+    DelegatePayload,
+)
+from openminion.modules.brain.execution.targets.delegated.strategies import (
+    DirectStatusMapper,
+)
 from openminion.modules.brain.execution.worktree_children import (
     accept_child_worktree_artifact,
     allocate_child_worktree,
+    bind_joined_worktrees,
     finalize_child_worktree,
     load_child_worktree_record,
 )
@@ -47,13 +74,21 @@ from openminion.modules.brain.schemas import (
     AgentProfile,
     BudgetCounters,
     ExecutionTargetPayload,
+    JobHandle,
     ModeProfileConfig,
     RespondDecision,
+    ToolCommand,
     WorkingState,
     build_intent_execution_states,
     build_sub_intent_id,
 )
 from openminion.modules.brain.schemas.decisions import DecisionAdapter
+from openminion.modules.brain.tools.executor.dispatch import _command_lineage_payload
+from openminion.modules.brain.tools.executor.tool import (
+    _prepared_tool_dispatch,
+    _tool_dispatch_payload,
+    execute_prepared_tool_dispatch,
+)
 from openminion.modules.task import TaskManager
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.services.runtime.a2a_delegate import A2aRuntimeDelegateAdapter
@@ -87,15 +122,20 @@ def _git_repo(tmp_path: Path) -> Path:
     return repo
 
 
-def _record_adapter_review(
+def _child_tool(
+    ctl,
     record: dict[str, Any],
+    mode: str,
     *,
+    agent_id: str = "router-agent",
+    trace_id: str = "trace-decompose",
+    runtime_session_id: str | None = None,
     reviewer_agent_id: str = "readonly-reviewer",
-    verifier_refs: list[str] | None = None,
-) -> None:
-    refs = list(verifier_refs or ["pytest:child-artifact"])
+    **artifact,
+) -> dict[str, Any]:
 
-    def _review_call(**_kwargs):
+    def _review_call(*, command, **_kwargs):
+        assert command["params"]["permission_mode"] == "readonly"
         return {
             "status": "success",
             "outputs": {
@@ -103,27 +143,58 @@ def _record_adapter_review(
                 "findings": [],
                 "passed": True,
                 "target_digest": record["target_digest"],
-                "verifier_refs": refs,
+                "verifier_refs": record["validation"]["verifier_refs"],
             },
         }
 
-    result = A2aRuntimeDelegateAdapter(
-        a2a_call=_review_call,
-        parent_agent_id="parent",
-    ).review_readonly(
-        reviewer_agent_id=reviewer_agent_id,
-        objective="review child artifact",
-        criteria=["no blocking findings"],
-        readable_base_repository=record["repository"],
-        bundle_ref=record["artifact"]["bundle_ref"],
-        target_digest=record["target_digest"],
-        diff=record["diff"],
-        verifier_refs=refs,
-        repository_instructions="AGENTS.md",
-        timeout_seconds=30,
+    adapter = ToolAdapter(
+        workspace_root=Path(record["repository"]),
+        agent_id=agent_id,
+        artifactctl=ctl,
+        agent_query=lambda: [{"agent_id": reviewer_agent_id}],
+        a2a_delegate_api=A2aRuntimeDelegateAdapter(
+            a2a_call=_review_call, parent_agent_id=agent_id
+        ),
     )
-    assert result.ok is True
-    record["review_receipt"] = result.outputs["review_receipt"]
+    args = {
+        "mode": mode,
+        "child_artifact": {"record_alias": record["record_alias"], **artifact},
+    }
+    if mode == "review":
+        args.update(
+            agent_id=reviewer_agent_id,
+            instruction="review child artifact",
+            review_criteria=["no blocking findings"],
+            repository_instructions="AGENTS.md",
+        )
+    state = _state()
+    state.agent_id = agent_id
+    state.trace_id = trace_id
+    state.runtime_session_id = runtime_session_id
+    command = ToolCommand(
+        kind="tool",
+        command_id=mode,
+        idempotency_key=mode,
+        title=mode,
+        tool_name="task.delegate",
+        args=args,
+    )
+    lineage = _command_lineage_payload(state=state, command=command)
+    prepared = _prepared_tool_dispatch(
+        command=command,
+        original_command=command,
+        state=state,
+        tool_name=command.tool_name,
+        lineage=lineage,
+        permission_mode="bypass",
+        payload=_tool_dispatch_payload(
+            command=command, state=state, lineage=lineage, permission_mode="bypass"
+        ),
+    )
+    assert prepared.session_id == state.session_id
+    return execute_prepared_tool_dispatch(
+        SimpleNamespace(tool_api=adapter), prepared
+    ).raw_output
 
 
 def _patch_orchestrate_child_invoke(monkeypatch, fake_invoke) -> None:
@@ -542,6 +613,7 @@ def test_decompose_debits_child_a2a_and_token_usage(monkeypatch) -> None:
     def _fake_invoke(runner, *, state, decision, user_input, logger, depth=0):
         del runner, decision, user_input, logger, depth
         state.budgets_remaining.a2a_calls -= 1
+        state.llm_calls_used += 1
         return _mode_result(state, "child", tokens_used=781)
 
     _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
@@ -549,6 +621,7 @@ def test_decompose_debits_child_a2a_and_token_usage(monkeypatch) -> None:
     result = OrchestrateMode().execute(ctx)
 
     assert ctx.state.budgets_remaining.a2a_calls == 4
+    assert ctx.state.llm_calls_used == 3
     assert ctx.state.budgets_remaining.tokens == 4_438
     assert result.action_result.metrics.tokens_used == 1_562
 
@@ -1057,7 +1130,7 @@ def test_orchestrate_final_child_cancellation_is_not_success(monkeypatch) -> Non
     ("disposition", "expected_invocations", "expected_statuses"),
     [
         ("continue", ["x", "y"], ["failed", "completed"]),
-        ("retry_once", ["x", "retry", "y"], ["completed", "completed"]),
+        ("retry_once", ["x"], ["failed"]),
         ("stop", ["x"], ["failed"]),
     ],
 )
@@ -1067,11 +1140,6 @@ def test_orchestrate_child_failure_dispositions_are_bounded(
     expected_invocations: list[str],
     expected_statuses: list[str],
 ) -> None:
-    reasons = {
-        "continue": ["x", "y"],
-        "retry_once": ["x", "retry", "y"],
-        "stop": ["x"],
-    }[disposition]
     decisions = [
         ActDecision(
             confidence=0.8,
@@ -1080,7 +1148,7 @@ def test_orchestrate_child_failure_dispositions_are_bounded(
             execution_target=ExecutionTargetPayload(kind="local"),
             sub_intents=[reason],
         )
-        for reason in reasons
+        for reason in ("x", "y")
     ]
     ctx, runner, _services = _ctx(
         subtasks=[
@@ -1114,38 +1182,692 @@ def test_orchestrate_child_failure_dispositions_are_bounded(
     )
 
 
-def test_parallel_retry_runs_unexecuted_dependent(monkeypatch) -> None:
-    ctx, _runner, _services = _ctx(
+@pytest.fixture(params=["sequential", "parallel"])
+def orchestration_mode(request) -> OrchestrateMode:
+    if request.param == "parallel":
+        return OrchestrateMode(
+            strategy=ParallelExecutionStrategy(),
+            allocator=EvenSplitBudgetAllocator(),
+        )
+    return OrchestrateMode()
+
+
+@pytest.mark.parametrize("pre_cancelled", [True, False], ids=["before-x", "after-x"])
+def test_parent_stop_prevents_dispatch_recovery_and_synthesis(
+    monkeypatch, orchestration_mode, pre_cancelled: bool
+) -> None:
+    ctx, runner, _services = _ctx(
         subtasks=[
-            {"subtask_id": "x", "goal": "Research X", "suggested_mode": "act"},
-            {
-                "subtask_id": "y",
-                "goal": "Use X",
-                "suggested_mode": "act",
-                "depends_on": ["x"],
-            },
-        ],
-        decisions=[
-            ActDecision(
-                confidence=0.8,
-                reason_code=reason,
-                act_profile="general",
-                execution_target=ExecutionTargetPayload(kind="local"),
-                sub_intents=[reason],
-            )
-            for reason in ("x", "retry", "y")
+            {"subtask_id": "x", "goal": "Read X"},
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
         ],
         failure_decisions=[{"disposition": "retry_once"}],
     )
+    ctx.options.decompose_cancel_requested = pre_cancelled
+    initial_tokens = ctx.state.budgets_remaining.tokens
     invoked: list[str] = []
 
-    def _fake_invoke(runner, *, state, decision, user_input, logger, depth=0):
-        del runner, user_input, logger, depth
-        label = str(getattr(decision, "reason_code", "") or "child")
-        invoked.append(label)
-        return _mode_result(state, label, failed=label == "x")
+    def _fake_invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        ctx.options.decompose_cancel_requested = True
+        return _mode_result(state, state.goal, tokens_used=10)
 
     _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+
+    result = orchestration_mode.execute(ctx)
+
+    assert invoked == ([] if pre_cancelled else ["Read X"])
+    assert runner.llm_api.calls == []
+    assert result.status == "failed"
+    assert initial_tokens - ctx.state.budgets_remaining.tokens == 10 * len(invoked)
+    outputs = result.action_result.outputs
+    assert "child_recovery" not in outputs
+    results = outputs["subtask_results"]
+    assert [(item["subtask_id"], item["status"]) for item in results] == (
+        [("x", "cancelled")]
+        if pre_cancelled
+        else [("x", "completed"), ("y", "cancelled")]
+    )
+    validation = orchestration_mode.validate(ctx)
+    assert validation is not None
+    assert not validation.passed
+    assert not validation.should_retry
+
+
+def _execute_until_runtime_stop(mode, ctx, stop):
+    outcomes = []
+
+    async def run():
+        outcomes.append(mode.execute(ctx).action_result)
+
+    with pytest.raises(RuntimeError, match="Turn cancelled"):
+        asyncio.run(await_with_cancel(run(), timeout_s=5, cancel_event=stop))
+    (outcome,) = outcomes
+    assert outcome.error.code == "orchestrate_cancelled"
+    return outcome
+
+
+@pytest.mark.parametrize("stage", ["decision", "invoke", "completed"])
+def test_runtime_stop_in_child_prevents_next_dispatch(
+    monkeypatch, orchestration_mode, stage
+):
+    ctx, runner, _ = _ctx(
+        subtasks=[
+            {"subtask_id": "x", "goal": "Read X"},
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+        ]
+    )
+    stop = Event()
+    invoked = []
+    initial_tokens = ctx.state.budgets_remaining.tokens
+
+    def interrupt(*, state, **kwargs):
+        state.budgets_remaining.tokens -= 7
+        stop.set()
+        if stage != "completed":
+            raise_if_cancelled()
+
+    def invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        interrupt(state=state)
+        return _mode_result(state, state.goal)
+
+    if stage == "decision":
+        monkeypatch.setattr(runner, "_decide", interrupt)
+    _patch_orchestrate_child_invoke(monkeypatch, invoke)
+
+    outcome = _execute_until_runtime_stop(orchestration_mode, ctx, stop)
+    assert invoked == ([] if stage == "decision" else ["Read X"])
+    assert runner.llm_api.calls == []
+    assert outcome.outputs["subtask_results"][0]["status"] == (
+        "completed" if stage == "completed" else "cancelled"
+    )
+    assert initial_tokens - ctx.state.budgets_remaining.tokens == 7
+
+
+@pytest.mark.parametrize("failed", [True, False], ids=["recovery", "synthesis"])
+def test_runtime_stop_in_parent_call_retains_child(
+    monkeypatch, orchestration_mode, failed
+):
+    ctx, runner, _ = _ctx(
+        subtasks=[
+            {"subtask_id": "x", "goal": "Read X"},
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+        ]
+    )
+    stop = Event()
+
+    def invoke(runner, *, state, **kwargs):
+        return _mode_result(state, state.goal, failed=failed, tokens_used=7)
+
+    def interrupt(**kwargs):
+        runner.llm_api.calls.append(kwargs["purpose"])
+        stop.set()
+        raise_if_cancelled()
+
+    _patch_orchestrate_child_invoke(monkeypatch, invoke)
+    monkeypatch.setattr(runner.llm_api, "call_structured", interrupt)
+    outcome = _execute_until_runtime_stop(orchestration_mode, ctx, stop)
+    assert runner.llm_api.calls == ["act" if failed else "summarize"]
+    children = outcome.outputs["subtask_results"]
+    assert children[0]["status"] == ("failed" if failed else "completed")
+    assert outcome.metrics.tokens_used == (7 if failed else 14)
+
+
+def test_unrelated_child_cancellation_propagates(monkeypatch, orchestration_mode):
+    ctx, _, _ = _ctx(subtasks=[{"goal": "Read X"}, {"goal": "Read Y"}])
+
+    def interrupt(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    _patch_orchestrate_child_invoke(monkeypatch, interrupt)
+    with pytest.raises(asyncio.CancelledError):
+        orchestration_mode.execute(ctx)
+
+
+def test_parent_stop_after_decision_cancels_promoted_task(monkeypatch) -> None:
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Research X",
+                "suggested_mode": BRAIN_INTERNAL_MODE_ACT_RESEARCH,
+            },
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+        ]
+    )
+    decide = runner._decide
+
+    def _decide(**kwargs):
+        decision = decide(**kwargs)
+        ctx.options.decompose_cancel_requested = True
+        return decision
+
+    monkeypatch.setattr(runner, "_decide", _decide)
+    _patch_orchestrate_child_invoke(
+        monkeypatch, lambda *args, **kwargs: pytest.fail("invoked after stop")
+    )
+
+    result = OrchestrateMode(promoter=HeuristicPromoter()).execute(ctx)
+
+    assert result.status == "failed"
+    assert runner.llm_api.calls == []
+    assert list(ctx.state.child_tasks) == ["x"]
+    record = runner.task_manager.get_task(ctx.state.child_tasks["x"])
+    assert record.state == "cancelled"
+    assert record.metadata["progress"]["child_task_result"]["status"] == "cancelled"
+    assert result.action_result.outputs["subtask_results"][0]["status"] == "cancelled"
+
+
+@pytest.mark.parametrize("child_status", ["continue", "done"])
+def test_parent_stop_drains_active_child_and_releases_worktree(
+    monkeypatch, tmp_path, child_status
+) -> None:
+    repo = _git_repo(tmp_path)
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Patch X",
+                "inputs": {"code_bearing": True, "workspace_root": str(repo)},
+            },
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+        ]
+    )
+    runner.tool_api = _WorkspaceWritingToolAPI(repo)
+    before = ctx.state.budgets_remaining.model_copy()
+    invoked: list[str] = []
+
+    def _fake_invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        state.budgets_remaining.ticks -= 1
+        runner.tool_api.execute(
+            command={"tool_name": "file.write", "args": {"value": 1}},
+            session_id=state.session_id,
+            trace_id=state.trace_id,
+        )
+        ctx.options.decompose_cancel_requested = True
+        result = _mode_result(
+            state,
+            "partial",
+            tokens_used=17,
+            outputs={
+                "coding.verifier_verdict": "verified_complete",
+                "coding.verifier_goal_id": "goal-1",
+                "coding.verifier_result_count": 1,
+            },
+        )
+        result.status = child_status
+        return result
+
+    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        runner.artifactctl = ctl
+        result = OrchestrateMode().execute(ctx)
+
+    assert invoked == ["Patch X"]
+    assert runner.llm_api.calls == []
+    assert result.status == "failed"
+    assert result.action_result.outputs["subtask_results"][0]["status"] == (
+        "cancelled" if child_status == "continue" else "completed"
+    )
+    assert ctx.state.budgets_remaining.ticks == before.ticks - 1
+    assert ctx.state.budgets_remaining.tokens == before.tokens - 17
+    assert result.action_result.metrics.tokens_used == 17
+    (record,) = ctx.state.module_state["worktree_children"]["children"]
+    assert record["status"] == ("stopped" if child_status == "continue" else "done")
+    assert record["cleaned_up"] is True
+    assert not Path(record["workspace"]).exists()
+    assert runner.tool_api.workspace_root == repo
+    assert record["validation"]["passed"] is True
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        denied = _child_tool(ctl, record, "accept")
+        assert denied["error"]["details"]["reason_code"] == "missing_review"
+        assert _child_tool(ctl, record, "review")["outputs"]["status"] == "passed"
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        denied = _child_tool(ctl, record, "accept")
+        assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 0\n"
+        assert denied["error"]["code"] == "POLICY_DENIED"
+        assert denied["error"]["details"]["reason_code"] == "child_not_assigned"
+        stored = load_child_worktree_record(ctl, record["record_alias"])
+        assert stored["integration_status"] == "pending_parent_review"
+        assert stored["review_receipt"]["passed"] is True
+        assert ctl.read_bytes(stored["artifact"]["bundle_ref"])
+    assert not _run_git(repo, "status", "--porcelain").stdout
+
+
+@pytest.mark.parametrize("on_retry", [False, True], ids=["initial", "retry"])
+def test_delegated_stop_never_unlocks_dependent(
+    monkeypatch, orchestration_mode, on_retry: bool, tmp_path
+) -> None:
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Read X",
+                "suggested_mode": "execution_target_delegated",
+                "inputs": {"target_agent_id": "agent.reader"},
+            },
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+        ],
+    )
+
+    def receipt(tokens, text):
+        return LLMResponse(
+            ok=True,
+            provider="fixture",
+            model="local",
+            output_text=text,
+            usage=UsageInfo(input_tokens=tokens),
+        )
+
+    client = Mock()
+    responses = [
+        receipt(3, '{"disposition":"retry_once"}'),
+        receipt(11, '{"kind":"delegated"}'),
+        receipt(5, '{"answer":"Job ended."}'),
+    ]
+    client.call.side_effect = responses if on_retry else responses[1:]
+    runner.session_api = LocalSessionStore(tmp_path)
+    runner.llm_api = LlmctlAdapter(client)
+    initial_tokens = ctx.state.budgets_remaining.tokens
+    invoked: list[str] = []
+
+    def _fake_invoke(runner, *, state, decision, **kwargs):
+        invoked.append(state.goal)
+        if on_retry and len(invoked) == 1:
+            return invoke_decision_direct(
+                runner, state=state, decision=decision, **kwargs
+            )
+        state.llm_calls_used += 1
+        runner.llm_api.call_structured(
+            model="local", purpose="act", context={}, schema=ExecutionTargetPayload
+        )
+        state.budgets_remaining.tokens -= 11
+        return DirectStatusMapper().map_job_status(
+            ctx=SimpleNamespace(state=state),
+            payload=DelegatePayload(
+                target_agent_id=decision.target_agent_id, goal=state.goal
+            ),
+            resolved_agent_id=decision.target_agent_id,
+            job_id="job-x",
+            job_status="cancelled",
+            summary="Job ended.",
+        )
+
+    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+
+    with llm_usage_scope(runner.session_api, "s", "trace", "run"):
+        result = orchestration_mode.execute(ctx)
+
+    assert invoked == (["Read X", "Read X"] if on_retry else ["Read X"])
+    assert result.status == "failed"
+    outputs = result.action_result.outputs
+    (child,) = outputs["subtask_results"]
+    assert (child["subtask_id"], child["status"], child["error"]) == (
+        "x",
+        "cancelled",
+        "Job ended.",
+    )
+    assert child["tokens_used"] == result.action_result.metrics.tokens_used == 11
+    assert initial_tokens - ctx.state.budgets_remaining.tokens == 11
+    events = collect_llm_call_events(
+        runner=runner, session_id="s", trace_id="trace", run_id="run"
+    )
+    assert len(events) == client.call.call_count == ctx.state.llm_calls_used
+    assert len(events) == (3 if on_retry else 2)
+    assert summarize_llm_usage(events)["total_tokens_used"] == (19 if on_retry else 16)
+    assert all("cost_usd" not in e["payload"] for e in events)
+    if on_retry:
+        assert outputs["child_recovery"]["outcome"] == "cancelled"
+    else:
+        assert "child_recovery" not in outputs
+    validation = orchestration_mode.validate(ctx)
+    assert not validation.passed
+    assert not validation.should_retry
+
+
+@pytest.mark.parametrize("stop_at", ["failure", "retry_once", "reassign_exact"])
+def test_parent_stop_blocks_child_recovery(monkeypatch, stop_at: str) -> None:
+    recovery = {"disposition": "retry_once"}
+    if stop_at == "reassign_exact":
+        recovery = {"disposition": "reassign_exact", "target_agent_id": "agent.reader"}
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {
+                "subtask_id": "x",
+                "goal": "Read X",
+                "inputs": {"target_agent_id": "agent.missing"},
+            },
+            {"subtask_id": "y", "goal": "Read Y"},
+        ],
+        failure_decisions=[recovery],
+    )
+    runner.agent_registry = {"agent.reader": {"state": "healthy"}}
+    invoked: list[str] = []
+    call_structured = runner.llm_api.call_structured
+
+    def _fake_invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        failed = invoke_decision_direct(runner, state=state, **kwargs)
+        state.budgets_remaining.tokens -= 7
+        ctx.options.decompose_cancel_requested = stop_at == "failure"
+        return failed
+
+    def _stop_after_choice(**kwargs):
+        decision = call_structured(**kwargs)
+        ctx.options.decompose_cancel_requested = True
+        return decision
+
+    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+    monkeypatch.setattr(runner.llm_api, "call_structured", _stop_after_choice)
+
+    result = OrchestrateMode().execute(ctx)
+
+    assert invoked == ["Read X"]
+    assert [call["schema"] for call in runner.llm_api.calls] == (
+        [] if stop_at == "failure" else ["ChildFailureDecision"]
+    )
+    assert result.status == "failed"
+    assert result.action_result.metrics.tokens_used == 7
+    (child,) = result.action_result.outputs["subtask_results"]
+    assert child["status"] == "failed"
+    assert child["error"] == "Unknown delegate target agent: agent.missing"
+
+
+def test_continue_skips_failed_prerequisite_dependents(
+    monkeypatch, orchestration_mode
+) -> None:
+    ctx, runner, _services = _ctx(
+        subtasks=[
+            {"subtask_id": "x", "goal": "Read X"},
+            {"subtask_id": "y", "goal": "Use X", "depends_on": ["x"]},
+            {"subtask_id": "z", "goal": "Read Z"},
+        ],
+        failure_decisions=[{"disposition": "continue"}],
+    )
+    invoked: list[str] = []
+
+    def _fake_invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        return _mode_result(state, state.goal, failed=state.goal == "Read X")
+
+    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
+
+    result = orchestration_mode.execute(ctx)
+
+    assert invoked == ["Read X", "Read Z"]
+    assert result.status == "failed"
+    outputs = result.action_result.outputs
+    assert outputs["child_recovery"]["disposition"] == "continue"
+    assert (
+        sum(call["schema"] == "ChildFailureDecision" for call in runner.llm_api.calls)
+        == 1
+    )
+    results = outputs["subtask_results"]
+    assert [(item["subtask_id"], item["status"]) for item in results] == [
+        ("x", "failed"),
+        ("z", "completed"),
+        ("y", "skipped"),
+    ]
+
+
+def _delegated_pair():
+    return [
+        {
+            "subtask_id": "x",
+            "goal": "Read X",
+            "inputs": {"target_agent_id": "agent.reader"},
+        },
+        {
+            "subtask_id": "y",
+            "goal": "Use X",
+            "inputs": {"target_agent_id": "agent.research"},
+            "depends_on": ["x"],
+        },
+    ]
+
+
+def test_missing_completed_child_cannot_be_replayed_on_continue() -> None:
+    subtasks = _delegated_pair()
+    subtasks[1]["depends_on"] = []
+    ctx, runner, services = _ctx(
+        subtasks=subtasks, failure_decisions=[{"disposition": "continue"}]
+    )
+    runner.agent_registry = {"agent.reader": {"state": "healthy"}}
+
+    class MissingSuccess:
+        def merge(self, *, results, original_order):
+            assert results["x"].result.status == "completed"
+            assert results["y"].result.status == "failed"
+            return [results["y"]]
+
+    mode = OrchestrateMode(
+        strategy=ParallelExecutionStrategy(result_merger=MissingSuccess())
+    )
+    result = mode.execute(ctx)
+
+    assert [call.target_agent_id for call in services.command_calls] == ["agent.reader"]
+    assert result.action_result.error.code == "invalid_subtask_result"
+    assert not mode.validate(ctx).should_retry
+    assert not runner.llm_api.calls
+
+
+@pytest.mark.parametrize("remaining", [0, 1, 2])
+def test_recovery_and_synthesis_share_parent_call_budget(remaining) -> None:
+    ctx, runner, services = _ctx(
+        subtasks=_delegated_pair(),
+        failure_decisions=[
+            {"disposition": "reassign_exact", "target_agent_id": "agent.research"}
+        ],
+    )
+    runner.agent_registry = {"agent.research": {"state": "healthy"}}
+    ctx.state.llm_calls_used = ctx.state.llm_calls_max - remaining
+
+    mode = OrchestrateMode()
+    result = mode.execute(ctx)
+
+    assert [call["schema"] for call in runner.llm_api.calls] == [
+        "ChildFailureDecision",
+        "_SynthesisResponse",
+    ][:remaining]
+    assert ctx.state.llm_calls_used == ctx.state.llm_calls_max
+    if remaining == 2:
+        assert result.status == "done"
+        assert len(services.command_calls) == 2
+    else:
+        assert not services.command_calls
+        assert result.status == "failed"
+        assert result.action_result.error.code == "BUDGET_EXCEEDED"
+        (child,) = result.action_result.outputs["subtask_results"]
+        assert child["status"] == "failed"
+        assert not mode.validate(ctx).should_retry
+
+
+def test_continue_stops_before_exhausted_local_decision(monkeypatch) -> None:
+    ctx, runner, _ = _ctx(
+        subtasks=[_delegated_pair()[0], {"goal": "Z"}, {"goal": "W"}],
+        failure_decisions=[{"disposition": "continue"}],
+    )
+    ctx.state.llm_calls_used = ctx.state.llm_calls_max - 2
+    decisions = []
+    decide = runner._decide
+
+    def local_decision(*, state, **kwargs):
+        decisions.append((state.goal, state.llm_calls_max))
+        state.llm_calls_used += 1
+        return decide(state=state, **kwargs)
+
+    def invoke(runner, *, state, **kwargs):
+        if state.goal == "Read X":
+            return invoke_decision_direct(runner, state=state, **kwargs)
+        return _mode_result(state, state.goal)
+
+    monkeypatch.setattr(runner, "_decide", local_decision)
+    _patch_orchestrate_child_invoke(monkeypatch, invoke)
+    result = OrchestrateMode().execute(ctx)
+
+    assert decisions == [("Z", 1)]
+    assert ctx.state.llm_calls_used == ctx.state.llm_calls_max
+    assert [call["schema"] for call in runner.llm_api.calls] == ["ChildFailureDecision"]
+    assert result.action_result.error.code == "BUDGET_EXCEEDED"
+    children = result.action_result.outputs["subtask_results"]
+    assert [child["goal"] for child in children] == ["Read X", "Z"]
+
+
+@pytest.mark.parametrize(
+    ("remaining", "cancel"), [(0, False), (1, False), (2, False), (2, True)]
+)
+def test_synthesis_retry_respects_remaining_calls(
+    monkeypatch, remaining, cancel
+) -> None:
+    ctx, runner, services = _ctx(subtasks=_delegated_pair())
+    runner.agent_registry = {
+        "agent.reader": {"state": "healthy"},
+        "agent.research": {"state": "healthy"},
+    }
+    initial_calls = ctx.state.llm_calls_max - remaining
+    ctx.state.llm_calls_used = initial_calls
+    call_structured = runner.llm_api.call_structured
+
+    def retry_first(**kwargs):
+        response = call_structured(**kwargs)
+        if len(runner.llm_api.calls) == 1:
+            ctx.options.decompose_cancel_requested = cancel
+            return {"_structured_retryable": True}
+        return response
+
+    monkeypatch.setattr(runner.llm_api, "call_structured", retry_first)
+    mode = OrchestrateMode()
+    result = mode.execute(ctx)
+
+    assert len(services.command_calls) == 2
+    expected_calls = 1 if cancel else remaining
+    assert len(runner.llm_api.calls) == expected_calls
+    assert ctx.state.llm_calls_used == initial_calls + expected_calls
+    assert result.action_result.outputs["completed_subtasks"] == 2
+    if remaining == 2 and not cancel:
+        assert result.status == "done"
+    else:
+        assert result.status == "failed"
+        assert result.action_result.error.code == (
+            "orchestrate_cancelled" if cancel else "BUDGET_EXCEEDED"
+        )
+        validation = mode.validate(ctx)
+        assert not validation.passed
+        assert not validation.should_retry
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        "invalid_target",
+        "parent_budget",
+        "child_budget",
+        "approval",
+        "pending_job",
+        "policy",
+        "uncertain_write",
+    ],
+)
+def test_recovery_requires_safe_dispatch_and_capacity(monkeypatch, blocker) -> None:
+    ctx, runner, services = _ctx(
+        subtasks=_delegated_pair(),
+        failure_decisions=[
+            {"disposition": "reassign_exact", "target_agent_id": "agent.research"}
+        ],
+    )
+    if blocker != "invalid_target":
+        runner.agent_registry = {"agent.research": {"state": "healthy"}}
+    invoked: list[str] = []
+
+    def _invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        if blocker == "uncertain_write":
+            return _mode_result(
+                state, "No receipt", failed=True, outputs={"idempotency_key": "key"}
+            )
+        result = invoke_decision_direct(runner, state=state, **kwargs)
+        if blocker == "parent_budget":
+            ctx.state.budgets_remaining.a2a_calls = 0
+        elif blocker == "child_budget":
+            state.budgets_remaining.tokens = 0
+        elif blocker == "approval":
+            result.status = "waiting_user"
+            state.pending_policy_approval_id = "approval-x"
+        elif blocker == "pending_job":
+            state.pending_jobs = [
+                JobHandle(
+                    task_id="job-x", command_id="x", provider="a2actl", status="running"
+                )
+            ]
+        elif blocker == "policy":
+            result.action_result.status = "blocked"
+        return result
+
+    _patch_orchestrate_child_invoke(monkeypatch, _invoke)
+
+    result = OrchestrateMode().execute(ctx)
+
+    assert invoked == ["Read X"]
+    assert services.command_calls == []
+    assert result.status == "failed"
+    outputs = result.action_result.outputs
+    assert outputs["child_recovery"]["outcome"] == "stopped"
+    (child,) = outputs["subtask_results"]
+    assert (child["subtask_id"], child["status"]) == ("x", "failed")
+
+
+def test_retry_does_not_replay_a_second_failed_child(monkeypatch) -> None:
+    subtasks = _delegated_pair()
+    subtasks[1]["depends_on"] = []
+    ctx, runner, services = _ctx(
+        subtasks=subtasks, failure_decisions=[{"disposition": "retry_once"}]
+    )
+    invoked: list[str] = []
+
+    def _invoke(runner, *, state, **kwargs):
+        invoked.append(state.goal)
+        result = invoke_decision_direct(runner, state=state, **kwargs)
+        if len(invoked) == 2:
+            runner.agent_registry["agent.reader"] = {"state": "healthy"}
+        return result
+
+    _patch_orchestrate_child_invoke(monkeypatch, _invoke)
+
+    result = OrchestrateMode(failure_policy=ContinueOnErrorPolicy()).execute(ctx)
+
+    assert invoked == ["Read X", "Use X", "Read X"]
+    assert [call.target_agent_id for call in services.command_calls] == ["agent.reader"]
+    assert result.status == "failed"
+    children = result.action_result.outputs["subtask_results"]
+    assert [(item["subtask_id"], item["status"]) for item in children] == [
+        ("x", "completed"),
+        ("y", "failed"),
+    ]
+    schemas = [call["schema"] for call in runner.llm_api.calls]
+    assert schemas.count("ChildFailureDecision") == 1
+
+
+def test_parallel_retry_runs_unexecuted_dependent(monkeypatch) -> None:
+    ctx, runner, services = _ctx(
+        subtasks=_delegated_pair(),
+        failure_decisions=[{"disposition": "retry_once"}],
+    )
+    runner.agent_registry = {"agent.research": {"state": "healthy"}}
+    attempts = []
+
+    def _invoke(runner, *, state, **kwargs):
+        attempts.append((state.goal, state.budgets_remaining.tokens))
+        result = invoke_decision_direct(runner, state=state, **kwargs)
+        if len(attempts) == 1:
+            assert result.action_result.error.code == "DELEGATE_TARGET_INVALID"
+            assert not services.command_calls
+            state.budgets_remaining.tokens -= 17
+            runner.agent_registry["agent.reader"] = {"state": "healthy"}
+        return result
+
+    _patch_orchestrate_child_invoke(monkeypatch, _invoke)
     mode = OrchestrateMode(
         strategy=ParallelExecutionStrategy(),
         allocator=EvenSplitBudgetAllocator(),
@@ -1153,53 +1875,38 @@ def test_parallel_retry_runs_unexecuted_dependent(monkeypatch) -> None:
 
     result = mode.execute(ctx)
 
-    assert invoked == ["x", "retry", "y"]
+    assert attempts == [("Read X", 3000), ("Read X", 2983), ("Use X", 3000)]
+    assert [call.target_agent_id for call in services.command_calls] == [
+        "agent.reader",
+        "agent.research",
+    ]
+    assert ctx.state.budgets_remaining.tokens == 5983
+    assert result.action_result.metrics.tokens_used == 17
+    assert result.status == "done"
     assert [
         item["status"] for item in result.action_result.outputs["subtask_results"]
     ] == ["completed", "completed"]
 
 
-def test_orchestrate_reassigns_failed_child_to_one_exact_target(monkeypatch) -> None:
-    ctx, runner, _services = _ctx(
-        subtasks=[
-            {"subtask_id": "x", "goal": "Research X", "suggested_mode": "act"},
-            {"subtask_id": "y", "goal": "Research Y", "suggested_mode": "act"},
-        ],
-        decisions=[
-            ActDecision(
-                confidence=0.8,
-                reason_code="x",
-                act_profile="general",
-                execution_target=ExecutionTargetPayload(kind="local"),
-                sub_intents=["x"],
-            ),
-            ActDecision(
-                confidence=0.8,
-                reason_code="y",
-                act_profile="general",
-                execution_target=ExecutionTargetPayload(kind="local"),
-                sub_intents=["y"],
-            ),
-        ],
+def test_orchestrate_reassigns_failed_child_to_one_exact_target() -> None:
+    ctx, runner, services = _ctx(
+        subtasks=_delegated_pair(),
         failure_decisions=[
             {"disposition": "reassign_exact", "target_agent_id": "agent.research"}
         ],
     )
     runner.agent_registry = {"agent.research": {"state": "healthy"}}
-    invoked: list[str] = []
-
-    def _fake_invoke(runner, *, state, decision, user_input, logger, depth=0):
-        del runner, user_input, logger, depth
-        target = str(getattr(decision, "target_agent_id", "") or "")
-        label = target or str(getattr(decision, "reason_code", "") or "child")
-        invoked.append(label)
-        return _mode_result(state, label, failed=label == "x")
-
-    _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
 
     result = OrchestrateMode().execute(ctx)
 
-    assert invoked == ["x", "agent.research", "y"]
+    assert result.status == "done"
+    commands = [
+        (call.target_agent_id, call.params["goal"]) for call in services.command_calls
+    ]
+    assert commands == [
+        ("agent.research", "Read X"),
+        ("agent.research", "Use X"),
+    ]
     assert result.action_result.outputs["child_recovery"] == {
         "disposition": "reassign_exact",
         "failed_subtask_id": "x",
@@ -1297,9 +2004,11 @@ def test_orchestrate_unknown_delegate_assignment_fails_structurally() -> None:
     assert validation.passed is False
 
 
+@pytest.mark.parametrize("join", ["normal", "swapped", "stopped", "distinct_sessions"])
 def test_orchestrate_code_children_use_isolated_worktrees_and_report_conflict(
     tmp_path,
     monkeypatch,
+    join,
 ) -> None:
     repo = _git_repo(tmp_path)
     decisions = [
@@ -1337,6 +2046,8 @@ def test_orchestrate_code_children_use_isolated_worktrees_and_report_conflict(
     )
     tool_api = _WorkspaceWritingToolAPI(repo)
     runner.tool_api = tool_api
+    if join == "distinct_sessions":
+        ctx.state.runtime_session_id = "focus-session"
     child_profiles: list[tuple[str, str]] = []
 
     def _fake_invoke(runner, *, state, decision, user_input, logger, depth=0):
@@ -1362,10 +2073,41 @@ def test_orchestrate_code_children_use_isolated_worktrees_and_report_conflict(
 
     _patch_orchestrate_child_invoke(monkeypatch, _fake_invoke)
 
+    def swapped(results):
+        left, right = (item.result for item in results)
+        left.child_artifact, right.child_artifact = (
+            right.child_artifact,
+            left.child_artifact,
+        )
+        return [left, right]
+
+    def stop_at_synthesis(**kwargs):
+        ctx.options.decompose_cancel_requested = True
+        return {"answer": "Both children completed."}
+
+    if join == "stopped":
+        monkeypatch.setattr(runner.llm_api, "call_structured", stop_at_synthesis)
     with artifact_ctl(tmp_path / ".openminion") as ctl:
         runner.artifactctl = ctl
-        result = OrchestrateMode().execute(ctx)
+        collector = SimpleNamespace(collect=swapped) if join == "swapped" else None
+        result = OrchestrateMode(collector=collector).execute(ctx)
 
+    if join in {"swapped", "stopped"}:
+        assert result.status == "failed"
+        assert result.action_result.error.code == (
+            "invalid_subtask_result" if join == "swapped" else "orchestrate_cancelled"
+        )
+        children = ctx.state.module_state["worktree_children"]["children"]
+        assert [child["status"] for child in children] == ["done", "done"]
+        with artifact_ctl(tmp_path / ".openminion") as ctl:
+            for child in children:
+                review = _child_tool(ctl, child, "review")
+                assert review["outputs"]["status"] == "passed"
+                denied = _child_tool(ctl, child, "accept")
+                assert denied["error"]["details"]["reason_code"] == "child_not_assigned"
+        assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 0\n"
+        assert not _run_git(repo, "status", "--porcelain").stdout
+        return
     assert result.status == "done"
     seen_worktrees = [call["workspace_root"] for call in tool_api.calls]
     assert len(set(seen_worktrees)) == 2
@@ -1408,6 +2150,50 @@ def test_orchestrate_code_children_use_isolated_worktrees_and_report_conflict(
         item["child_artifact"]["artifact"]["status"] == "stored"
         for item in public_results
     )
+    first, second = bucket["children"]
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        if join == "distinct_sessions":
+            assert ctx.state.session_id != ctx.state.runtime_session_id
+            for mode in ("review", "accept"):
+                output = _child_tool(
+                    ctl, first, mode, runtime_session_id=ctx.state.runtime_session_id
+                )
+                assert output["status"] == "success", output
+            assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 1\n"
+            return
+        for mode in ("review", "reject"):
+            for caller in ({"agent_id": "other-parent"}, {"trace_id": "other-trace"}):
+                denied = _child_tool(ctl, first, mode, **caller)
+                assert denied["status"] != "success", (mode, caller)
+                assert denied["error"]["code"] == "POLICY_DENIED"
+                assert "review_receipt" not in load_child_worktree_record(
+                    ctl, first["record_alias"]
+                )
+                assert load_child_worktree_record(ctl, first["record_alias"]) == first
+        for child in (first, second):
+            assert _child_tool(ctl, child, "review")["outputs"]["status"] == "passed"
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        for override, reason in (
+            ({"record_alias": "a2a-child:missing"}, "child_artifact_record_not_found"),
+            ({"agent_id": "other-parent"}, "child_parent_mismatch"),
+            ({"trace_id": "other-execution"}, "child_parent_mismatch"),
+            ({"target_digest": second["target_digest"]}, "target_digest_mismatch"),
+        ):
+            denied = _child_tool(ctl, first, "accept", **override)
+            assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 0\n", override
+            assert denied["error"]["details"]["reason_code"] == reason
+            assert not _run_git(repo, "status", "--porcelain").stdout
+        accepted = _child_tool(ctl, first, "accept")
+        assert accepted["outputs"]["status"] == "accepted"
+    with artifact_ctl(tmp_path / ".openminion") as ctl:
+        duplicate = _child_tool(ctl, first, "accept")
+        assert (
+            duplicate["error"]["details"]["reason_code"] == "artifact_already_disposed"
+        )
+        conflict = _child_tool(ctl, second, "accept")
+        assert conflict["error"]["details"]["reason_code"] == "dirty_affected_paths"
+    assert _run_git(repo, "show", ":seed.py").stdout == "VALUE = 1\n"
+    assert (repo / "seed.py").read_text(encoding="utf-8") == "VALUE = 1\n"
 
 
 def test_child_worktree_artifact_accept_applies_complete_change_set_after_restart(
@@ -1446,6 +2232,7 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
 
         record = ctx.state.module_state["worktree_children"]["children"][0]
         assert record["session_id"] == "focus-session"
+        bind_joined_worktrees(ctx, [record])
         artifact = record["artifact"]
         assert artifact["status"] == "stored"
         assert artifact["bundle_ref"].startswith("artifact://sha256/")
@@ -1506,6 +2293,7 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
                 corrected_record = ctx.state.module_state["worktree_children"][
                     "children"
                 ][-1]
+                bind_joined_worktrees(ctx, [corrected_record])
                 return {
                     "status": "success",
                     "summary": "correction complete",
@@ -1553,9 +2341,11 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
         review_ctx = SimpleNamespace(
             a2a_delegate_api=seam,
             artifactctl=ctl,
+            agent_id=ctx.state.agent_id,
+            trace_id=ctx.state.trace_id,
             policy=SimpleNamespace(raw={}),
             workspace=repo,
-            session_id=ctx.state.runtime_session_id,
+            session_id=ctx.state.session_id,
             telemetry_session_id=ctx.state.runtime_session_id,
             telemetry_turn_id="turn-review",
             telemetryctl=telemetry,
@@ -1660,7 +2450,10 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
             },
             SimpleNamespace(
                 artifactctl=ctl,
-                session_id=ctx.state.runtime_session_id,
+                session_id=ctx.state.session_id,
+                agent_id=ctx.state.agent_id,
+                trace_id=ctx.state.trace_id,
+                workspace=repo,
                 telemetry_session_id=ctx.state.runtime_session_id,
                 telemetry_turn_id="turn-accept",
                 telemetryctl=telemetry,
@@ -1695,7 +2488,10 @@ def test_child_worktree_artifact_accept_applies_complete_change_set_after_restar
                 },
                 SimpleNamespace(
                     artifactctl=ctl,
-                    session_id=ctx.state.runtime_session_id,
+                    session_id=ctx.state.session_id,
+                    agent_id=ctx.state.agent_id,
+                    trace_id=ctx.state.trace_id,
+                    workspace=repo,
                     telemetry_session_id=ctx.state.runtime_session_id,
                     telemetry_turn_id="turn-duplicate-accept",
                     telemetryctl=telemetry,
@@ -1725,7 +2521,7 @@ def test_child_worktree_artifact_failure_preserves_recoverable_worktree(
     marker.write_text("recover me\n", encoding="utf-8")
     monkeypatch.setattr(
         "openminion.modules.brain.execution.worktree_children._artifactctl_from_context",
-        lambda ctx: (None, False),
+        lambda ctx: nullcontext(None),
     )
     try:
         record = finalize_child_worktree(ctx, lease=lease, status="done")
@@ -1776,6 +2572,9 @@ def test_child_worktree_artifact_reject_leaves_parent_unchanged(tmp_path) -> Non
             SimpleNamespace(
                 artifactctl=ctl,
                 session_id=ctx.state.session_id,
+                agent_id=ctx.state.agent_id,
+                trace_id=ctx.state.trace_id,
+                workspace=repo,
                 telemetryctl=telemetry,
                 telemetry_session_id=ctx.state.session_id,
                 telemetry_turn_id="turn-reject",
@@ -1812,12 +2611,27 @@ def test_child_worktree_artifact_reject_leaves_parent_unchanged(tmp_path) -> Non
                 SimpleNamespace(
                     artifactctl=ctl,
                     session_id=ctx.state.session_id,
+                    agent_id=ctx.state.agent_id,
+                    trace_id=ctx.state.trace_id,
+                    workspace=repo,
                     telemetry_session_id=ctx.state.session_id,
                     telemetry_turn_id="turn-duplicate-reject",
                     telemetryctl=telemetry,
                 ),
             )
         assert duplicate.value.details["reason_code"] == "artifact_already_disposed"
+
+
+def test_project_child_worktree_requires_bound_cycle(tmp_path) -> None:
+    child_state = _state()
+    child_state.resume_task_id_hint = "project-1"
+    subtask = SubtaskSpec(
+        goal="Patch seed",
+        inputs={"code_bearing": True, "workspace_root": str(_git_repo(tmp_path))},
+    )
+    with pytest.raises(ToolRuntimeError) as denied:
+        allocate_child_worktree(subtask=subtask, child_state=child_state)
+    assert denied.value.details["reason_code"] == "child_parent_mismatch"
 
 
 def test_child_worktree_accept_blocks_stale_base_and_dirty_paths(tmp_path) -> None:
@@ -1849,8 +2663,15 @@ def test_child_worktree_accept_blocks_stale_base_and_dirty_paths(tmp_path) -> No
             },
         )
         record = ctx.state.module_state["worktree_children"]["children"][0]
-        _record_adapter_review(record)
+        bind_joined_worktrees(ctx, [record])
+        record["review_receipt"] = _child_tool(ctl, record, "review")["outputs"][
+            "review_receipt"
+        ]
 
+        foreign = accept_child_worktree_artifact(
+            repo_root=tmp_path, record=record, artifactctl=ctl
+        )
+        assert foreign["status"] == "child_parent_mismatch"
         (repo / "seed.py").write_text("dirty\n", encoding="utf-8")
         dirty = accept_child_worktree_artifact(
             repo_root=repo, record=record, artifactctl=ctl
@@ -1899,7 +2720,10 @@ def test_child_worktree_accept_requires_current_review_and_passing_verifier(
             },
         )
         record = ctx.state.module_state["worktree_children"]["children"][0]
-        _record_adapter_review(record, reviewer_agent_id="reviewer-1")
+        bind_joined_worktrees(ctx, [record])
+        record["review_receipt"] = _child_tool(
+            ctl, record, "review", reviewer_agent_id="reviewer-1"
+        )["outputs"]["review_receipt"]
 
         record["review_receipt"]["passed"] = False
         requested_correction = accept_child_worktree_artifact(
@@ -1914,7 +2738,9 @@ def test_child_worktree_accept_requires_current_review_and_passing_verifier(
         )
         assert stale["status"] == "stale_review"
 
-        _record_adapter_review(record, reviewer_agent_id="reviewer-2")
+        record["review_receipt"] = _child_tool(
+            ctl, record, "review", reviewer_agent_id="reviewer-2"
+        )["outputs"]["review_receipt"]
         record["validation"]["passed"] = False
         failed = accept_child_worktree_artifact(
             repo_root=repo, record=record, artifactctl=ctl

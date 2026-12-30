@@ -20,9 +20,10 @@ from openminion.modules.tool.diagnostics.events import (
     structural_result_fields,
 )
 
-from .contracts import AdaptiveToolLoopContext
+from .contracts import AdaptiveToolLoopContext, AdaptiveToolLoopState
 
 _REQUEST_EVENT_IDS_KEY = "tool_transcript.request_event_ids"
+_REQUEST_SCOPE_KEY = "tool_transcript.request_scope"
 _LOG = get_logger(__name__)
 _RECOVERY_STORAGE_ERRORS: tuple[type[Exception], ...] = (
     OSError,
@@ -200,6 +201,13 @@ def _research_invocation_fields(loop_ctx: AdaptiveToolLoopContext) -> dict[str, 
     return {"research_invocation_id": str(invocation_id)} if invocation_id else {}
 
 
+def has_requested_call(
+    loop_state: AdaptiveToolLoopState, turn_scope_id: str | None, ids: list[str]
+) -> bool:
+    scopes = loop_state.scratchpad.get(_REQUEST_SCOPE_KEY, {})
+    return any(scopes.get(call_id) == (turn_scope_id or "") for call_id in ids)
+
+
 def persist_requested_tool_calls(
     loop_ctx: AdaptiveToolLoopContext,
     *,
@@ -212,6 +220,7 @@ def persist_requested_tool_calls(
         return
     structural_only = bool(getattr(loop_ctx, "structural_tool_results", False))
     event_ids = dict(loop_state.scratchpad.get(_REQUEST_EVENT_IDS_KEY, {}))
+    scopes = loop_state.scratchpad.setdefault(_REQUEST_SCOPE_KEY, {})
     for batch_index, call in enumerate(tool_calls):
         call_id = str(call.id or "").strip()
         if not call_id:
@@ -233,6 +242,7 @@ def persist_requested_tool_calls(
             },
             actor_type="agent",
         )
+        scopes[call_id] = turn_scope_id
     loop_state.scratchpad[_REQUEST_EVENT_IDS_KEY] = event_ids
 
 
@@ -243,8 +253,10 @@ def persist_terminal_tool_result(
     turn_scope_id: str,
     tool_call: ToolCall,
     action_result: ActionResult,
+    finalized: bool = False,
 ) -> None:
-    raise_if_cancelled()
+    if not finalized:
+        raise_if_cancelled()
     session_api, session_id = _session_writer(loop_ctx)
     if session_api is None:
         return

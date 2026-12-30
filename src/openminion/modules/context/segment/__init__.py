@@ -28,6 +28,7 @@ from ..schemas import (
     RecentSessionArtifactRef,
     SessionSlice,
 )
+from .evidence import _append_turn_input
 from .render import (
     _SegmentAssemblyRuntime,
     append_evidence_and_turn_input_segments as _append_evidence_and_turn_input_segments,
@@ -80,17 +81,15 @@ def _filter_continuation_duplicate_memory_cards(
     continuation: dict[str, Any] | None,
 ) -> list[MemoryCard]:
     event = continuation if isinstance(continuation, dict) else {}
-    payload = (
-        event.get("continuation") if isinstance(event.get("continuation"), dict) else {}
-    )
+    payload = event.get("continuation")
+    if not isinstance(payload, dict):
+        return memory_cards
     duplicate_ids = {
         str(item) for item in payload.get("memory_refs", []) if str(item).strip()
     }
     summary_ref = str(payload.get("session_work_summary_ref") or "").strip()
     if summary_ref:
         duplicate_ids.add(summary_ref)
-    if not duplicate_ids:
-        return memory_cards
     return [card for card in memory_cards if card.record_id not in duplicate_ids]
 
 
@@ -127,8 +126,6 @@ def assemble_segments(
     estimate_tokens: Callable[[str], int],
     logger: Any | None = None,
 ) -> tuple[list[ContextSegment], dict[str, Any], dict[str, int]]:
-    del recalled_memory_cards
-    del bucket_caps
     runtime = _SegmentAssemblyRuntime(
         budgets=budgets,
         fit_to_budget=fit_to_budget,
@@ -146,6 +143,9 @@ def assemble_segments(
         build_clarify_digest=build_clarify_digest,
         logger=logger,
     )
+    if request.user_message_only:
+        _append_turn_input(runtime, request)
+        return runtime.segments, runtime.bucket_stats, runtime.truncation_stats
     _append_summary_segments(
         runtime,
         request=request,

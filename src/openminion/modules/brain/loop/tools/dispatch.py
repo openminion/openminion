@@ -13,7 +13,7 @@ from .contracts import (
     AdaptiveToolLoopState,
     profile_include_reflect,
 )
-from .parallel import execute_parallel_tool_batch
+from .parallel import execute_dependent_tool_batch, execute_parallel_tool_batch
 from .shortlisting import activate_requestable_tool
 from .telemetry import _accumulate_parallel_telemetry
 
@@ -129,6 +129,24 @@ def _dispatch_tool_batches(
     tool_batch_runner: Any,
     loop_cache: Any,
 ) -> tuple[list[tuple[Any, Any]], frozenset[int], int]:
+    if any(call.depends_on for call in tool_calls):
+        results = execute_dependent_tool_batch(
+            loop_ctx=loop_ctx,
+            loop_state=loop_state,
+            tool_calls=tool_calls,
+            include_reflect=profile_include_reflect(profile),
+            tool_batch_runner=tool_batch_runner,
+        )
+        _accumulate_parallel_telemetry(
+            loop_state,
+            parallel_fan_out_count=0,
+            tool_calls_parallel=0,
+            tool_calls_sequential=sum(
+                not result.dispatch_skipped for _, result in results
+            ),
+        )
+        return results, frozenset(), 0
+
     cached_results: dict[int, Any] = {}
     uncached_tool_calls: list[Any] = []
     for tc_idx, tool_call in enumerate(tool_calls):

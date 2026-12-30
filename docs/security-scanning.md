@@ -96,6 +96,16 @@ report. Findings remain `candidate` or `rejected`, and every report remains
 truncation, `partial` when at least one check is usable and another is not, and
 `blocked` when no check is usable.
 
+Use the saved `report_ref` to read the result even when no candidate was
+recorded or the checks were incomplete.
+
+```bash
+openminion export security-report --report-ref "$REPORT_REF" > report.md
+```
+
+The Markdown shows the reported coverage, truncation, evidence references
+and limitations. An empty report can still have checks that failed or never ran.
+
 ## Independent review and approved repair
 
 An optional `security-reviewer-readonly` profile adds `security.review_report`
@@ -103,6 +113,49 @@ behind the separate `security_review` exposure profile. A different readonly
 agent reviews every candidate in a completed source report, publishing an
 immutable decision artifact and an accepted-only remediation brief. Scanners,
 mutation and delegation remain unavailable to this reviewer.
+
+A reviewer can [respond once to new evidence](../examples/security-reviewer-readonly/README.md#respond-to-an-evidence-request)
+on the same revision. Only pending decisions can change.
+
+Use the `review_ref` returned by `security.review_report` to save a local
+Markdown copy of the decisions, suggested fixes and verification criteria.
+
+```bash
+openminion export security-review --review-ref "$REVIEW_REF" > review.md
+```
+
+Accepted findings appear first, ordered by severity. A source review records a
+decision without establishing runtime reproduction. Follow-up exports separate
+earlier outcomes from new findings and show both revisions. If a linked report
+has expired, the export marks it unavailable and keeps the saved decisions.
+Neither export runs checks, approves repairs or publishes data. Treat copies
+as private project data.
+
+If a project published the initial review in its final cycle, include the
+saved project checks with the task ID from that project.
+
+```bash
+openminion export security-review --review-ref "$REVIEW_REF" --project-task-id "$TASK_ID"
+```
+
+This requires a completed, verified project with the same reviewer, session
+and report. The project must finish clean at the reviewed repository root
+and revision. The commands must match the approved launch and pass in that
+workspace. The export lists approval, checkpoint and check references. It
+omits command text and output. A passing project check does not establish
+reproduction of a finding. If the project evidence is missing or mismatched,
+omit the task ID to read the original review alone.
+
+Manual evidence, review rationale, fix objectives and individual test or
+evidence requests must contain nonblank text. A previously saved report
+with blank manual evidence fails validation when reopened.
+
+To share an accepted candidate separately, request a draft using
+`github.open_pr` with `draft=true`. The project grant binds the repository,
+branches, head commit and normalized title and body. Include the review and
+candidate references in the approved text. An uncertain response requires
+matching readback before the project records success. If delivery is denied
+or unavailable, retain the local review and patch. The reviewer cannot publish.
 
 Follow the [review and repair procedure](../examples/security-reviewer-readonly/README.md)
 for complete evidence loading, one accepted finding per approved project,
@@ -112,6 +165,10 @@ Project launch remains an operator decision. Partial reports cannot enter the
 first review lifecycle, and follow-up does not automatically launch another fix.
 
 ## Prepare a repair from a scheduled scan
+
+Task details show the review handoff and any linked repair and follow-up
+outcome. The repair project report lists the original report, base revision
+and approved write paths. Use the source task's follow-up to check closure.
 
 For an enrolled finite local `code` scan, task detail exposes the latest canonical
 report and a review handoff when it contains candidates. Select one independently

@@ -2,10 +2,21 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterator
+from itertools import islice
 from typing import Any
 
+from openminion.modules.telemetry.debug_usage import (
+    aggregate_debug_usage,
+    completed_usage_calls,
+)
+from openminion.modules.telemetry.usage.coverage import (
+    CACHE_READ_TOKEN_KEYS,
+    CACHE_WRITE_TOKEN_KEYS,
+    observed_token_value,
+)
 from openminion.modules.telemetry.schemas import TelemetryEvent
 from openminion.modules.telemetry.service import TelemetryService
+from openminion.modules.telemetry.trace.metadata import structural_artifact_fields
 from openminion.modules.telemetry.storage.base import (
     TelemetryEventPageRow,
     TelemetryStore,
@@ -23,7 +34,6 @@ _STRUCTURAL_RESULT_FIELDS = (
     "redaction_count",
     "duration_ms",
     "artifact_count",
-    "artifact_refs",
 )
 _TERMINAL_OUTCOMES = {
     "agent.invocation.completed": (1, "completed"),
@@ -41,7 +51,12 @@ def _safe_structural_tool_result(item: dict[str, Any]) -> dict[str, Any] | None:
         "ok": bool(item.get("ok")),
         "verified": bool(item.get("verified")),
         "data": {
-            field: data[field] for field in _STRUCTURAL_RESULT_FIELDS if field in data
+            **{
+                field: data[field]
+                for field in _STRUCTURAL_RESULT_FIELDS
+                if field in data
+            },
+            **structural_artifact_fields(data),
         },
         "error_code": str(item.get("error_code") or ""),
         "call_id": str(item.get("call_id") or ""),
@@ -96,11 +111,13 @@ def safe_event_row(event: TelemetryEvent) -> dict[str, Any]:
     row: dict[str, Any] = {
         "timestamp": event.timestamp,
         "event_type": event.event_type,
+        **structural_artifact_fields(data),
     }
     for field in (
         "status",
         "operation",
         "tool_name",
+        "tool_call_id",
         "model",
         "llm_call_id",
         "duration_ms",
@@ -115,7 +132,6 @@ def safe_event_row(event: TelemetryEvent) -> dict[str, Any]:
         "rejected_count",
         "redaction_count",
         "artifact_count",
-        "artifact_refs",
     ):
         value = data.get(field)
         if value is not None and value != "":
@@ -144,6 +160,26 @@ def safe_event_row(event: TelemetryEvent) -> dict[str, Any]:
         if structural_results:
             row["tool_results"] = structural_results
     return row
+
+
+def read_session_events(
+    service: TelemetryService,
+    session_id: str,
+    *,
+    event_types: tuple[str, ...],
+    limit: int,
+) -> list[TelemetryEvent]:
+    if not session_id:
+        raise ValueError("session_id is required")
+    store = service._store
+    rows = iter_event_rows(
+        store,
+        high_water=store.event_high_water(),
+        session_id=session_id,
+        event_types=event_types,
+    )
+    recent = [row.event for row in islice(rows, limit) if row.timestamp_valid]
+    return recent[::-1]
 
 
 def read_invocation_events(
@@ -197,11 +233,8 @@ def read_safe_invocation_event_rows(
 
 def _aggregate_snapshot_events(events: list[Any]) -> dict[str, Any]:
     totals: dict[str, Any] = {
-        "input_tokens": 0,
-        "output_tokens": 0,
-        "cache_read_tokens": 0,
-        "cache_write_tokens": 0,
-        "cost_usd": 0.0,
+        "cache_read_tokens": None,
+        "cache_write_tokens": None,
         "policy_decisions": {},
         "executions": {},
         "propagation": {"valid": 0, "invalid": 0, "unavailable": 0},
@@ -209,20 +242,6 @@ def _aggregate_snapshot_events(events: list[Any]) -> dict[str, Any]:
     }
     for event in events:
         data = event.data
-        usage = data.get("usage")
-        if isinstance(usage, dict):
-            totals["input_tokens"] += int(
-                usage.get("input_tokens") or usage.get("prompt_tokens") or 0
-            )
-            totals["output_tokens"] += int(
-                usage.get("output_tokens") or usage.get("completion_tokens") or 0
-            )
-            totals["cache_read_tokens"] += int(
-                usage.get("cached_tokens") or usage.get("cache_read_tokens") or 0
-            )
-            totals["cache_write_tokens"] += int(usage.get("cache_creation_tokens") or 0)
-        if data.get("cost_source") and isinstance(data.get("cost_usd"), (int, float)):
-            totals["cost_usd"] += float(data["cost_usd"])
         if event.event_type == "policy.decision":
             decision = str(data.get("decision") or "unknown")
             decisions = totals["policy_decisions"]
@@ -260,7 +279,7 @@ def _aggregate_snapshot_events(events: list[Any]) -> dict[str, Any]:
             if segment["ended_at"] is None
             else max(segment["ended_at"], event.timestamp)
         )
-        if data.get("status"):
+        if not segment["status"] and data.get("status"):
             segment["status"] = str(data["status"])
     return totals
 
@@ -292,6 +311,22 @@ def build_invocation_snapshot(
     )
     aggregates = _aggregate_snapshot_events(events)
     executions = aggregates["executions"]
+    by_execution: dict[str, list[TelemetryEventPageRow]] = {}
+    for row in completed_usage_calls(
+        [r for r in rows if r.timestamp_valid], []
+    ).values():
+        if row.event.execution_id:
+            by_execution.setdefault(row.event.execution_id, []).append(row)
+        metering = row.event.data.get("usage")
+        if isinstance(metering, dict):
+            for keys in (CACHE_READ_TOKEN_KEYS, CACHE_WRITE_TOKEN_KEYS):
+                observed = observed_token_value(metering, keys)
+                if observed.state == "reported":
+                    aggregates[keys[0]] = (aggregates[keys[0]] or 0) + observed.value
+    for key, segment in executions.items():
+        usage = aggregate_debug_usage(by_execution.get(key, []), [])
+        segment["usage"] = usage.to_dict() if usage else None
+    usage = invocation.usage
     policy_decisions = aggregates["policy_decisions"]
     return (
         {
@@ -302,10 +337,13 @@ def build_invocation_snapshot(
             "summary": {
                 "cache_read_tokens": aggregates["cache_read_tokens"],
                 "cache_write_tokens": aggregates["cache_write_tokens"],
-                "cost_usd": round(aggregates["cost_usd"], 12),
+                "cost_usd": float(usage.cost_usd)
+                if usage and usage.cost_usd is not None
+                else None,
                 "duration_ms": invocation.duration_ms or 0,
-                "input_tokens": aggregates["input_tokens"],
-                "output_tokens": aggregates["output_tokens"],
+                "input_tokens": usage.input_tokens if usage else None,
+                "output_tokens": usage.output_tokens if usage else None,
+                "usage_complete": usage.complete if usage else False,
                 "policy_decisions": {
                     key: policy_decisions[key] for key in sorted(policy_decisions)
                 },
@@ -407,6 +445,7 @@ __all__ = [
     "build_invocation_snapshot",
     "iter_event_rows",
     "read_invocation_events",
+    "read_session_events",
     "read_safe_invocation_event_rows",
     "safe_event_row",
     "select_invocation_snapshots",
