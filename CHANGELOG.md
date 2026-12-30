@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- `memctl consolidate` resolves the consolidation model only after the existing
+  eligibility checker admits work. Idle runs report their gate
+  (`NO_RECENT_ROLLOUT`, `IDLE_GATE_NOT_MET`) with exit 1 and no model or provider
+  key; admitted work, including work admitted by `--force`, still requires the
+  model and keeps the `consolidation model unavailable` exit 2. Memory store
+  errors are reported before any provider is built (Refs #969).
+
 - Add `--summary` to `export security-report` and `export security-review`
   for local coverage and decision counts without private prose or identifiers.
   Full exports remain the default.
