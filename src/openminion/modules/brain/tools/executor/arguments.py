@@ -72,12 +72,15 @@ def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) ->
     ):
         return False
     try:
-        inner = model.model_validate(args["arguments"]).model_dump(
-            by_alias=True, exclude_unset=True
-        )
+        parsed = model.model_validate(args["arguments"])
     except (TypeError, ValidationError):
         return False
-    if (args["arguments"] and not inner) or inner.keys() - fields.keys():
+    inner = parsed.model_dump(by_alias=True, exclude_unset=True)
+    if (
+        not isinstance(inner, dict)
+        or parsed.model_extra
+        or (args["arguments"] and not inner)
+    ):
         return False
     command.args = inner
     return True

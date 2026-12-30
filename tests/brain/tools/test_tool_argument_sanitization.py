@@ -9,6 +9,7 @@ from openminion.modules.brain.schemas import PolicyDecision, ToolCommand, Workin
 from openminion.modules.brain.tools.executor.arguments import sanitize_tool_command_args
 from openminion.modules.tool import ToolRegistry
 from openminion.tools.blockchain.plugin import register as register_blockchain_tools
+from openminion.tools.commerce import REGISTRAR as commerce_registrar
 from openminion.tools.exec.plugin import register as register_exec_tools
 from openminion.tools.gws.plugin import register as register_gws_tools
 from openminion.tools.task.plugin import register as register_task_tools
@@ -20,6 +21,7 @@ def runner():
     registry = ToolRegistry()
     register_exec_tools(registry)
     register_blockchain_tools(registry)
+    commerce_registrar.register(registry)
     register_gws_tools(registry)
     register_task_tools(registry)
     register_weather_tools(registry)
@@ -134,6 +136,7 @@ def test_contract_arguments_are_not_a_call_envelope(runner):
         ("exec.list", {"include_exited": True}),
         ("task.list", {"limit": 7}),
         ("weather", {"location": "Tokyo"}),
+        ("commerce.inspect", {"kind": "product", "product_id": "p1"}),
         ("blockchain.inspect", {"action": "chain_summary"}),
         ("blockchain.send_transaction", {"preparation_digest": "sha256:" + "c" * 64}),
     ],
