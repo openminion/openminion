@@ -313,12 +313,11 @@ def published(tmp_path, monkeypatch, op):
         with reopen() as db:
             task = db.get_task("task-1")
             with (
-                patch.object(db, "save_checkpoint", wraps=db.save_checkpoint) as save,
+                checkpoint_writes(db, 0),
                 patch.object(git_runtime, "run_git", wraps=git_runtime.run_git) as git,
             ):
                 report = build_project_report_from_task(db, task_id="task-1")
             git.assert_not_called()
-            save.assert_not_called()
             assert db.get_task("task-1") == task
             assert db.get_latest_checkpoint("task-1") == (cid, checkpoint)
             assert report.completed_effect_refs == ((effect_id,) if confirmed else ())

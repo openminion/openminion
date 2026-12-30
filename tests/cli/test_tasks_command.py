@@ -90,7 +90,7 @@ def project_task(tmp_path):
     turn = ProjectTurnResult(summary="progress", task_plan=plan)
     save_project_run_checkpoint(
         manager,
-        project,
+        initial.project_run,
         checkpoint_id="cp-1",
         payload=plan_checkpoint_payload(initial, turn),
     )
