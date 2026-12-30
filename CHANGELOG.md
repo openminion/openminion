@@ -7,6 +7,8 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+## Current package line - 2026-12-30
+
 - Explain unresolved coding plan steps and retained verification evidence at
   budget closeout, keeping the plan resumable without claiming completion or
   executing more tools. Credit @nooon41 for the report. Refs #1373.
@@ -85,7 +87,7 @@ This file tracks package-facing release notes for `openminion`.
   provider attempts by ID. Hide policy prompt bodies and distinguish reported
   tool results from confirmed execution.
 
-## Current package line - 2026-12-28
+## 0.1.28 - 2026-12-28
 
 - Recheck pending SQLite session migrations after acquiring the existing write
   transaction, so another store's committed migration is not applied twice.
