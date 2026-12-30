@@ -132,7 +132,8 @@ def test_manifest_distinguishes_inspect_from_debug() -> None:
 
     assert inspect.description == BLOCKCHAIN_INSPECT_DESCRIPTION
     assert inspect.description == (
-        "Read blockchain state without signing or sending. For a contract candidate "
+        "Use action chain_summary for the configured network's chain ID and latest "
+        "block height. Read blockchain state without signing or sending. For a contract candidate "
         "discovered through research, first use blockchain.resolve_contract, then use "
         "action resolved_contract_call with its resolution digest. Contract ABI, "
         "balance, bytecode, transaction, and receipt actions use the configured "

@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from types import SimpleNamespace
 
 from openminion.base.config.runtime.tools import (
@@ -25,6 +27,23 @@ def _config(enabled: bool):
         mcp_servers=None,
         tool_selection=None,
     )
+
+
+def test_registrar_exposes_dependency_checks_without_importing_web3() -> None:
+    script = """
+import sys
+sys.modules["web3"] = None
+from openminion.tools.blockchain import REGISTRAR
+from openminion.modules.tool.registry import ToolRegistry
+
+registry = ToolRegistry()
+REGISTRAR.register(registry)
+tools = registry.list()
+assert len(tools) == 5
+for tool in tools.values():
+    assert [dep.dependency_id for dep in tool.dependencies] == ["python:web3"]
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
 
 
 def test_enabled_bootstrap_registers_exact_five_blockchain_tools(tmp_path) -> None:
