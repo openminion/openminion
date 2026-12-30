@@ -433,8 +433,10 @@ starting. Existing host scan calls retain their original trusted-source meaning.
 - `security.scan_image` accepts one Docker-save image archive. It inspects package
   inventory without starting the assessed image or pulling from a registry.
 - `security.evaluate_aws_snapshot` evaluates supplied offline facts for public
-  administrative ingress and unencrypted EBS volumes. Missing resources,
-  collection errors or remaining pages produce partial coverage.
+  administrative ingress and unencrypted EBS volumes. The `limitations` field
+  lists all applicable reasons for partial coverage, including missing
+  records, collection errors and remaining pages. Even 2/2 observed records
+  can be partial when pages remain.
 - `security.export_sarif` exports canonical scan or source-report evidence as
   SARIF 2.1.0. Candidate/rejected interpretation and incomplete execution remain
   visible. Compatibility is validated against the schema only.
@@ -442,6 +444,19 @@ starting. Existing host scan calls retain their original trusted-source meaning.
   target lineage, scanner, worker image and configuration/rules/database.
   It reports exact IDs as added, present or not observed. Different or missing
   provenance produces `not_comparable`; absence never means resolved.
+
+Compare the requested identities in the file with the owner's approved
+inventory. A completed snapshot covering one requested resource can still
+leave a second approved resource unassessed. Verify the origin and capture
+date separately. The evaluator checks UTC format and does no live collection.
+
+For example, keep four questions fixed across two approved snapshots.
+An owner can account for all running builds and document a failed restore.
+Both questions have evidence, even though recovery failed. One of two cloud
+records gives partial coverage. An application report from another environment
+leaves the last question unassessed. If a later snapshot includes a second
+instance with an unmapped build, running-build coverage becomes partial too.
+Keep the earlier result. Its retest cannot establish the new build's status.
 
 Raw archives are opaque, creating-session artifacts: no text extraction, preview
 or retrieval indexing. A fresh session may rescan identical approved archive
