@@ -83,6 +83,7 @@ from .tick.context import (
     _grant_once_from_confirmation,
 )
 from ..tools.executor import execute_action
+from ..tools.executor.arguments import normalize_tool_call_envelope
 from openminion.modules.tool.contracts.model_ids import (  # noqa: PLC0415
     MODEL_TASK_CANCEL,
     MODEL_TASK_DELEGATE,
@@ -214,7 +215,9 @@ def _evaluate_policy_decision(
     outside_repair_scope = isinstance(command, AgentCommand) and security_repair_active(
         runner, state
     )
+    valid_envelope = True
     if isinstance(command, ToolCommand):
+        valid_envelope = normalize_tool_call_envelope(runner, command)
         allowed_tools = security_repair_tool_names(
             getattr(runner, "task_manager", None),
             task_id=state.resume_task_id_hint,
@@ -232,7 +235,11 @@ def _evaluate_policy_decision(
                 )
             )
         )
-    if outside_repair_scope:
+    if not valid_envelope:
+        decision = PolicyDecision(
+            outcome="DENY", explanation="Invalid tool call envelope."
+        )
+    elif outside_repair_scope:
         decision = PolicyDecision(
             outcome="DENY",
             explanation="Command is outside the approved security repair scope.",

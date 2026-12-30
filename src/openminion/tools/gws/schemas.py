@@ -17,7 +17,9 @@ class GwsPaginationArgs(BaseModel):
 
 
 class GwsCallArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    model_config = ConfigDict(
+        extra="forbid", populate_by_name=True, serialize_by_alias=True
+    )
 
     service: str = Field(
         ..., min_length=1, description="Google API service, e.g. drive/gmail/calendar."
