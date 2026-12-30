@@ -10,7 +10,10 @@ from web3 import Web3
 
 import openminion.tools.blockchain.resolution as resolution_module
 from openminion.base.config.env import EnvironmentConfig
-from openminion.tools.blockchain.public_https import PublicHttpsResponse
+from openminion.tools.blockchain.public_https import (
+    PublicHttpsError,
+    PublicHttpsResponse,
+)
 from openminion.tools.blockchain.preparations import (
     SessionRecordError,
     load_resolution_record,
@@ -189,16 +192,25 @@ def test_resolver_schema_is_closed_and_rpc_url_has_no_query() -> None:
     assert resolved.explorer_contract_url.endswith("#code")
 
 
-def test_resolve_contract_verifies_and_persists_canonical_facts(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("rpc_origin", "path"),
+    [("https://rpc.example", ""), ("https://rpc.example:8443", "/private-path")],
+)
+def test_resolve_contract_verifies_and_persists_canonical_facts(
+    tmp_path, rpc_origin: str, path: str
+) -> None:
     transport = FakeHttps()
     context = SimpleNamespace(session_id="session-a", env=_env(tmp_path))
 
-    result = resolve_contract(_args(), context, https_request=transport)
+    result = resolve_contract(
+        _args(rpc_url=rpc_origin + path), context, https_request=transport
+    )
 
     assert result["ok"] is True
+    assert "private-path" not in json.dumps(result)
     record = result["data"]
     assert record["proxy_kind"] == "direct"
-    assert record["rpc_origin"] == "https://rpc.example"
+    assert record["rpc_origin"] == rpc_origin
     assert record["sourcify_origin"] == "https://sourcify.dev"
     assert record["available_function_signatures"] == ["balanceOf(address)"]
     assert "rpc_url" not in record
@@ -218,6 +230,9 @@ def test_resolve_contract_verifies_and_persists_canonical_facts(tmp_path) -> Non
             "stateMutability": "view",
         }
     ]
+    for call in transport.calls:
+        assert call["timeout"] == 15.0
+        assert call["max_body_bytes"] == 2 * 1024 * 1024
     assert [json.loads(call["body"])["method"] for call in transport.calls[:7]] == [
         "eth_chainId",
         "eth_getBlockByNumber",
@@ -242,9 +257,42 @@ def test_resolve_contract_verifies_and_persists_canonical_facts(tmp_path) -> Non
         validator=validate_resolution_record,
         digester=resolution_digest,
     )
-    assert stored["rpc_url"] == "https://rpc.example/"
+    assert stored["rpc_url"] == transport.calls[0]["url"] == rpc_origin + (path or "/")
     assert stored["sourcify_target_url"] == transport.calls[-1]["url"]
     assert stored["resolution_digest"] == record["resolution_digest"]
+
+
+@pytest.mark.parametrize(
+    ("method", "reason", "expected_error"),
+    [
+        ("POST", "FORBIDDEN_DESTINATION", "ENDPOINT_FORBIDDEN"),
+        ("POST", "PEER_MISMATCH", "ENDPOINT_FORBIDDEN"),
+        ("POST", "INVALID_URL", "ENDPOINT_FORBIDDEN"),
+        ("POST", "TIMEOUT", "RPC_UNAVAILABLE"),
+        ("GET", "TIMEOUT", "METADATA_UNAVAILABLE"),
+    ],
+)
+def test_resolve_contract_maps_transport_errors_without_exposing_rpc_path(
+    tmp_path, method: str, reason: str, expected_error: str
+) -> None:
+    transport = FakeHttps()
+
+    def request(url: str, **kwargs: Any) -> PublicHttpsResponse:
+        if kwargs["method"] == method:
+            raise PublicHttpsError(reason)
+        return transport(url, **kwargs)
+
+    result = resolve_contract(
+        _args(rpc_url="https://rpc.example:8443/private-path"),
+        SimpleNamespace(session_id="session-a", env=_env(tmp_path)),
+        https_request=request,
+    )
+
+    assert result["ok"] is False
+    assert result["error"]["code"] == expected_error
+    assert result["error"]["details"]["reason"] == reason
+    assert result["error"]["retryable"] is False
+    assert "private-path" not in json.dumps(result)
 
 
 def test_resolution_digest_excludes_display_only_sources(tmp_path) -> None:

@@ -70,6 +70,9 @@ This file tracks package-facing release notes for `openminion`.
   transaction and receipt evidence. Check simulation observations for drift
   and allow local calldata and revert decoding without an RPC configuration.
   Add offline blockchain development guidance without adding wallet authority.
+- Keep session commands and blockchain tool discovery usable without Web3.py.
+  Enabled tools report the missing dependency before execution. The inspection
+  tool now names the action for reading the chain ID and block height.
 
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.

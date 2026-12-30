@@ -19,7 +19,8 @@ from .runtime import inspect_blockchain, prepare_transaction, send_transaction
 from .schemas import InspectArgs, PrepareArgs, SendPreparedTransactionArgs
 
 BLOCKCHAIN_INSPECT_DESCRIPTION = (
-    "Read blockchain state without signing or sending. For a contract candidate "
+    "Use action chain_summary for the configured network's chain ID and latest "
+    "block height. Read blockchain state without signing or sending. For a contract candidate "
     "discovered through research, first use blockchain.resolve_contract, then use "
     "action resolved_contract_call with its resolution digest. Contract ABI, balance, "
     "bytecode, transaction, and receipt actions use the configured network. When "
