@@ -81,6 +81,7 @@ def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) ->
         or parsed.model_extra
         or args["arguments"].keys() - inner.keys()
         or (fields and inner.keys() - fields.keys())
+        or inner != parsed.model_dump(by_alias=True, exclude_unset=True)
     ):
         return False
     command.args = inner

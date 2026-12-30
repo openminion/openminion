@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from openminion.modules.brain.runner.delegates import _approve_delegate
 from openminion.modules.brain.schemas import PolicyDecision, ToolCommand, WorkingState
@@ -107,6 +107,20 @@ def test_invalid_registered_args_cannot_be_filtered_into_valid_defaults(
     assert command.args == args
 
 
+def test_wrapped_nested_alias_cannot_revert_to_default_after_policy(runner):
+    class Filter(BaseModel):
+        min_total: int = Field(default=0, alias="minTotal")
+
+    class Search(BaseModel):
+        query: Filter
+
+    runner.tool_api.registry = {"search": SimpleNamespace(args_model=Search)}
+    args = {"name": "search", "arguments": {"query": {"minTotal": 7}}}
+    command = ToolCommand(title="search", tool_name="search", args=args)
+    assert _approve(runner, command, args).disposition == "policy_denied"
+    assert command.args == args
+
+
 def test_preapproved_invalid_send_cannot_be_filtered_into_latest(runner):
     name = "blockchain.send_transaction"
     args = {"name": name, "arguments": {"preparation_digest": "bad"}}
@@ -152,14 +166,18 @@ def test_policy_and_dispatch_see_the_same_unwrapped_arguments(runner, name, args
     assert removed == []
 
 
-@pytest.mark.parametrize("wrapped", [False, True])
-def test_tool_preserves_published_json_alias(runner, wrapped):
+def test_tool_preserves_published_json_alias(runner):
     args = {"service": "drive", "method": "list", "json": {"fields": "id"}}
     command = ToolCommand(
         title="list",
         tool_name="gws.call",
-        args={"name": "gws.call", "arguments": args} if wrapped else args,
+        args={"name": "gws.call", "arguments": args},
     )
+    if "serialize_by_alias" not in ConfigDict.__annotations__:
+        assert _approve(runner, command, command.args).disposition == "policy_denied"
+        return
+    direct = ToolCommand(title="list", tool_name="gws.call", args=args)
+    assert sanitize_tool_command_args(runner, command=direct)[0]["json"] == args["json"]
     approved = _approve(runner, command, args)
     sanitized, removed = sanitize_tool_command_args(runner, command=approved)
     assert sanitized["json"] == args["json"]
