@@ -305,15 +305,17 @@ def test_retry_policy_writes_structured_retry_sidecar(
     )
 
 
-def test_structured_response_callback_observes_each_retry_outside_domain_payload() -> (
-    None
-):
+def test_structured_response_callback_observes_each_retry_outside_domain_payload(
+    tmp_path,
+) -> None:
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     from pydantic import BaseModel, ConfigDict
 
     from openminion.modules.brain.adapters.llm import LlmctlAdapter
+    from openminion.modules.brain.adapters.session import LocalSessionStore
+    from openminion.modules.brain.diagnostics.usage import llm_usage_scope
     from openminion.modules.llm.schemas import LLMResponse, UsageInfo
 
     class Report(BaseModel):
@@ -332,14 +334,19 @@ def test_structured_response_callback_observes_each_retry_outside_domain_payload
     ]
     observed = []
     client = SimpleNamespace(call=Mock(side_effect=responses))
-    result = call_structured_with_retry(
-        LlmctlAdapter(client),
-        model="test",
-        purpose="reflect",
-        context={},
-        schema=Report,
-        on_response=observed.append,
-    )
+    session = LocalSessionStore(tmp_path)
+    with llm_usage_scope(session, "s", "trace", "run"):
+        result = call_structured_with_retry(
+            LlmctlAdapter(client),
+            model="test",
+            purpose="reflect",
+            context={"hints": {"_llm_call_id": "original"}},
+            schema=Report,
+            on_response=observed.append,
+        )
+    first, retry = session.list_events("s")
+    assert first["payload"]["llm_call_id"] == "original"
+    assert retry["payload"]["llm_call_id"] != "original"
     assert client.call.call_count == 2
     assert observed == responses
     assert result == {"count": 1}

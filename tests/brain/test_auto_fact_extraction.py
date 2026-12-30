@@ -554,6 +554,13 @@ def test_afe_usage_survives_user_input_interpretation(tmp_path, reset_policy) ->
         )
 
     assert client.call.call_count == 1
+    call_id = client.call.call_args.args[0].metadata["llm_call_id"]
+    assert [
+        payload["llm_call_id"]
+        for kind, payload, _ in logger.events
+        if kind == "llm.call.started"
+    ] == [call_id]
+    assert canonical_events[0]["payload"]["llm_call_id"] == call_id
     assert state.budgets_remaining.tokens == 2300
     assert state.llm_calls_used == (0 if reset_policy == "mission_start" else 1)
     assert state.phase == "INTERPRET"

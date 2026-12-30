@@ -404,13 +404,3 @@ def move_current_input_last(messages: list[Message], user_input: str | None) -> 
         messages.append(
             Message(role="user", content=user_input, meta={"block_kind": "turn_input"})
         )
-
-
-def emit_entry_call_started(
-    logger: Any, state: Any, call_id: str, model: str | None
-) -> None:
-    logger.emit(
-        "llm.call.started",
-        {"llm_call_id": call_id, "purpose": "entry", "model": model},
-        trace_id=state.trace_id,
-    )

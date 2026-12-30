@@ -88,17 +88,20 @@ def _evaluate_closure(tmp: Path, client: _JudgeClient) -> ClosureJudgment:
     )
     state = runner._load_or_init_state("closure-verdict")
     state.goal = "Check order A-104"
-    return runner._evaluate_turn_closure(
-        state=state,
-        action_result=ActionResult(
-            command_id="cmd-act-loop",
-            status="success",
-            summary=_GROUNDED_ANSWER,
-            outputs={},
-        ),
-        logger=MagicMock(),
-        completion_reason="act_adaptive_final_text",
-    )
+    try:
+        return runner._evaluate_turn_closure(
+            state=state,
+            action_result=ActionResult(
+                command_id="cmd-act-loop",
+                status="success",
+                summary=_GROUNDED_ANSWER,
+                outputs={},
+            ),
+            logger=MagicMock(),
+            completion_reason="act_adaptive_final_text",
+        )
+    finally:
+        assert not runner._call_order_tracker
 
 
 @pytest.mark.parametrize(

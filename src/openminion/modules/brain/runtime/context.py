@@ -15,7 +15,7 @@ from openminion.modules.brain.runtime.reasoning import (
 
 from ..bootstrap.freshness_classify import build_freshness_hints
 from ..bootstrap.route_catalog import get_route_descriptor
-from ..diagnostics.events import CanonicalEventLogger
+from ..diagnostics.events import CanonicalEventLogger, emit_call_started
 from ..execution.mission import mission_is_active
 from ..schemas import BudgetTelemetryBlock, BudgetTelemetryConfig, LearningLoopMetric
 from ..schemas import WorkingState, iso_now
@@ -846,6 +846,17 @@ def build_context(
                     },
                     trace_id=state.trace_id,
                     status="warning",
+                )
+        elif purpose == "act" and hints.get("canonical_tool_replay"):
+            # Native actions get their first request ID from the built pack.
+            if call_id := manifest_payload.get("llm_call_id"):
+                models = runner.profile.llm_profiles
+                emit_call_started(
+                    logger,
+                    state,
+                    call_id,
+                    purpose,
+                    models.act_model or models.decide_model,
                 )
         logger.emit(
             "context.manifest.created",

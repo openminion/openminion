@@ -42,8 +42,10 @@ def llm_usage_scope(
             usage_recorder.reset(token)
 
 
-def record_llm_response(*, purpose: str, response: LLMResponse) -> None:
+def record_llm_response(
+    *, purpose: str, response: LLMResponse, call_id: str = ""
+) -> None:
     record = usage_recorder.get()
     # Entry owns its completion event, including manifest and routing metrics.
     if record is not None and purpose != "entry":
-        record(purpose, response, "", response.ok)
+        record(purpose, response, call_id, response.ok)
