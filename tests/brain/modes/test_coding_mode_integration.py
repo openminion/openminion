@@ -3207,6 +3207,7 @@ def test_coding_missing_sandbox_preserves_checkpoint_and_rechecks_next_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from contextlib import closing
+    from copy import deepcopy
 
     from openminion.modules.brain.adapters.tool.runtime import ToolAdapter
     from openminion.modules.brain.execution.validation import normalize_execution_result
@@ -3217,6 +3218,7 @@ def test_coding_missing_sandbox_preserves_checkpoint_and_rechecks_next_turn(
     state = _state(tool_calls=10)
     payload = _coding_resume_payload()
     payload["coding_plan"]["requires_file_change"] = False
+    expected_plan = deepcopy(payload["coding_plan"])
     payload["scratchpad"]["coding.verifier_candidates"] = {}
     payload["scratchpad"].pop("coding.last_verifier_candidate", None)
     state.module_state["coding"] = payload
@@ -3288,10 +3290,8 @@ def test_coding_missing_sandbox_preserves_checkpoint_and_rechecks_next_turn(
             assert len(executor.calls) == turn + 1
             assert state.pending_confirmation_command is None
             assert state.pending_policy_approval_id is None
-            assert state.module_state["coding"]["coding_plan"] == payload["coding_plan"]
-            assert (
-                state.task_backed_resume_state["coding_plan"] == payload["coding_plan"]
-            )
+            assert state.module_state["coding"]["coding_plan"] == expected_plan
+            assert state.task_backed_resume_state["coding_plan"] == expected_plan
             assert saved_file.read_text(encoding="utf-8") == "value = 1\n"
             assert any(
                 "waiting for user input" in status.get("detail_text", "")
