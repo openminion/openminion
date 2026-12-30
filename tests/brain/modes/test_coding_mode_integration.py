@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
 import json
@@ -66,7 +67,13 @@ from openminion.modules.brain.tools.executor.command_executor import (
     RunnerCommandExecutor,
 )
 from openminion.modules.brain.tools.executor import CommandExecutionOutcome
-from openminion.modules.llm.schemas import LLMRequest, LLMResponse, ToolCall
+from openminion.modules.llm.schemas import LLMRequest, LLMResponse, ToolCall, UsageInfo
+from openminion.modules.session import SQLiteSessionStore
+from openminion.modules.brain.execution.worktree_children import child_verifier_evidence
+from openminion.modules.brain.runtime.reconciliation import (
+    apply_plan_reconciliation_to_judgment,
+    evaluate_plan_reconciliation,
+)
 from openminion.modules.llm.transcript import validate_tool_transcript
 from openminion.services.runtime.turn_input import TurnInputIntent, TurnInputQueue
 from openminion.modules.tool.errors import ToolRuntimeError
@@ -1974,6 +1981,249 @@ def test_coding_verifier_verdict_rejects_non_enum_values() -> None:
         coerce_coding_verifier_verdict("done")
 
 
+@pytest.mark.parametrize(
+    ("phase", "evidence"),
+    [
+        ("explore", kind)
+        for kind in ("bound", "unbound", "mismatched", "stale", "pending", "no_goal")
+    ]
+    + [("implement", "bound"), ("verify", "bound")],
+)
+def test_coding_budget_closeout_preserves_unresolved_plan(
+    tmp_path: Path,
+    phase: str,
+    evidence: str,
+) -> None:
+    state = _state(tokens=19644)
+    goal = _coding_verifier_goal()
+    phases = ["explore", "plan", "implement", "verify"]
+    plan = {
+        "goal": "Repair and verify the module",
+        "phases": [{"name": name} for name in phases[phases.index(phase) :]],
+        "current_phase": phase,
+        "verifier_goal": goal.model_dump(mode="json")
+        if evidence != "no_goal"
+        else None,
+    }
+    write = ToolCall(
+        id="write",
+        name="file.write",
+        arguments={"path": "src/auth.py", "content": "value = 1\n"},
+    )
+    calls = _bound_verification_tool_calls()
+    if evidence == "unbound":
+        calls = [
+            ToolCall(
+                id="unrelated", name="exec.run", arguments={"argv": ["python", "-V"]}
+            )
+        ]
+    elif evidence == "mismatched":
+        for call in calls:
+            call.arguments["verification_target_id"] = "another-target"
+    if phase != "verify":
+        calls.insert(0, write)
+    if evidence == "stale":
+        calls.append(
+            ToolCall(
+                id="later-write",
+                name="file.write",
+                arguments={"path": "src/auth.py", "content": "value = 2\n"},
+            )
+        )
+    executor = _FakeCommandExecutor(
+        outcomes=[
+            CommandExecutionOutcome(
+                approved_command=ToolCommand(
+                    command_id=call.id,
+                    title=call.name,
+                    tool_name=call.name,
+                    args=call.arguments,
+                    verification_target_kind=call.arguments.get(
+                        "verification_target_kind"
+                    ),
+                    verification_target_id=call.arguments.get("verification_target_id"),
+                ),
+                action_result=ActionResult(
+                    command_id=call.id,
+                    status="success",
+                    summary="operation completed",
+                    outputs=(
+                        {"status": "running", "session_id": "verification-1"}
+                        if evidence == "pending" and call.id == "tc-verify-criterion"
+                        else {"path": "src/auth.py"}
+                        if call.name == "file.write"
+                        else {"exit_code": 0, "stdout": "test passed"}
+                    ),
+                    artifact_refs=[ArtifactRef(ref="runtime://verification.txt")],
+                ),
+            )
+            for call in calls
+        ]
+    )
+    client = _FakeLLMClient(
+        responses=[
+            _plan_response(json.dumps(plan)),
+            LLMResponse(
+                ok=True,
+                provider="fake",
+                model="fake-model",
+                tool_calls=calls,
+                finish_reason="tool_calls",
+                usage=UsageInfo(
+                    input_tokens=11000, output_tokens=186, total_tokens=11186
+                ),
+            ),
+        ]
+    )
+    with closing(SQLiteSessionStore(tmp_path / "sessions.db")) as store:
+        store.create_session(
+            session_id=state.session_id, initial_agent_id=state.agent_id
+        )
+        store.append_event(
+            state.session_id,
+            "task_plan.declared",
+            {
+                "plan": {
+                    "plan_id": "plan-1",
+                    "objective": plan["goal"],
+                    "root_goal_id": goal.goal_id,
+                    "criterion_ids": ["criterion-1"],
+                    "steps": [
+                        {
+                            "step_id": "verify",
+                            "description": "Verify the change",
+                            "status": "pending",
+                        },
+                        {
+                            "step_id": "deliver",
+                            "description": "Deliver the result",
+                            "status": "pending",
+                        },
+                    ],
+                }
+            },
+        )
+        active_plan = store.get_active_task_plan(state.session_id)
+        services = _FakeServices(
+            runner=SimpleNamespace(
+                tool_api=SimpleNamespace(), session_api=store, turn_input_queue=None
+            ),
+            closure_disposition="continue",
+        )
+
+        judgments = []
+
+        def evaluate_closure(**kwargs):
+            action = kwargs["action_result"]
+            assert action.outputs["coding.verifier_verdict"] in {
+                "verified_blocked",
+                "verification_unbound",
+            }
+            judgment = ClosureJudgment(
+                satisfied=True, next_action="close", final_answer="Done"
+            )
+            judgment = apply_plan_reconciliation_to_judgment(
+                judgment,
+                evaluate_plan_reconciliation(
+                    store.get_active_task_plan(state.session_id)
+                ),
+                state=state,
+            )
+            judgments.append(judgment)
+            return judgment
+
+        services.evaluate_turn_closure = MagicMock(side_effect=evaluate_closure)
+        mode = CodingMode()
+        result = mode.execute(_ctx(client, executor, state=state, services=services))
+        assert result.status == "waiting_user"
+        assert result.action_result.error.code == "coding_budget_exhausted"
+        assert "unresolved plan steps: verify, deliver" in result.message
+        assert "Completion is not confirmed" in result.message
+        assert child_verifier_evidence(result) == {}
+        assert store.get_active_task_plan(state.session_id) == active_plan
+        assert not store.list_events(state.session_id, event_type="task_plan.completed")
+        assert not store.list_events(
+            state.session_id, event_type="task_plan.step_completed"
+        )
+        assert len(client.calls) == 2
+        assert len(executor.calls) == len(calls)
+        assert state.budgets_remaining.tokens == 8458
+        assert state.budgets_remaining.tool_calls == 10 - len(calls)
+        services.evaluate_turn_closure.assert_called_once()
+        assert len(judgments) == 1
+        assert judgments[0].next_action == "continue"
+        assert judgments[0].final_answer is None
+        assert not judgments[0].satisfied
+        if evidence == "bound":
+            assert (
+                "Recorded verification passed for: criterion-1, deliverable-1."
+                in result.message
+            )
+            assert result.action_result.outputs["coding.verifier_result_count"] == 2
+        elif evidence == "no_goal":
+            assert "Verification unavailable: no typed goal is bound." in result.message
+        else:
+            assert (
+                "Missing current verification evidence for: criterion:criterion-1, deliverable:deliverable-1."
+                in result.message
+            )
+            assert "Recorded verification passed" not in result.message
+        if evidence == "pending":
+            assert "Verification is still running." in result.message
+            assert mode._loop_state.scratchpad["coding.pending_verifier_sessions"]
+        store.put_working_state(
+            state.session_id, state_inline=state.model_dump(mode="json")
+        )
+    with closing(SQLiteSessionStore(tmp_path / "sessions.db")) as reopened:
+        restored = WorkingState.model_validate(
+            reopened.get_latest_working_state(state.session_id)["state_inline"]
+        )
+        assert reopened.get_active_task_plan(state.session_id) == active_plan
+        assert (
+            restored.module_state["coding"]["scratchpad"]["coding.verifier_verdict"]
+            == result.action_result.outputs["coding.verifier_verdict"]
+        )
+        assert (
+            restored.module_state["coding"]["coding_plan"]["current_phase"]
+            == mode._coding_plan.current_phase
+        )
+
+
+@pytest.mark.parametrize("later_success", [False, True])
+def test_coding_incomplete_plan_summary_preserves_verifier_failure(
+    later_success: bool,
+) -> None:
+    mode = CodingMode()
+    mode.restore_state(_coding_resume_payload())
+    candidates = mode._bound_verifier_candidates()
+    command, successful = candidates[0]
+    failed = successful.model_copy(
+        update={"status": "failed", "summary": "tests failed"}
+    )
+    mode._record_verifier_candidate(command, failed)
+    if later_success:
+        mode._record_verifier_candidate(command, successful)
+    mode._loop_state.scratchpad["adaptive.tool_results"] = [
+        {"call_id": item.command_id, "tool_name": item.tool_name, "ok": True}
+        for item, _result in candidates
+    ]
+    ctx = _ctx(_FakeLLMClient(), _FakeCommandExecutor())
+
+    summary = mode._incomplete_plan_verification_summary(ctx)
+
+    assert "An earlier verification failure remains unresolved." in summary
+    assert (
+        mode._loop_state.scratchpad["coding.unresolved_verifier_failure"][
+            "action_result"
+        ]["status"]
+        == "failed"
+    )
+    assert mode._loop_state.scratchpad["coding.verifier_verdict"] == "verified_blocked"
+    assert mode._coding_plan.current_phase == "verify"
+    if not later_success:
+        assert "Verification failed for: criterion-1." in summary
+
+
 def test_coding_verifier_closes_confirmed_work_when_budget_is_exhausted() -> None:
     criterion_command = ToolCommand(
         title="Run tests",
@@ -3206,12 +3456,10 @@ def test_coding_loop_stops_on_needs_user() -> None:
 def test_coding_missing_sandbox_preserves_checkpoint_and_rechecks_next_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from contextlib import closing
     from copy import deepcopy
 
     from openminion.modules.brain.adapters.tool.runtime import ToolAdapter
     from openminion.modules.brain.execution.validation import normalize_execution_result
-    from openminion.modules.session import SQLiteSessionStore
 
     saved_file = tmp_path / "parser.py"
     saved_file.write_text("value = 1\n", encoding="utf-8")
