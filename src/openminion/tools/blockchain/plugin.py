@@ -28,9 +28,10 @@ BLOCKCHAIN_INSPECT_DESCRIPTION = (
     "decoding."
 )
 BLOCKCHAIN_DEBUG_DESCRIPTION = (
-    "Simulate EVM calls and decode calldata, revert data, or events from one "
-    "transaction receipt on the configured blockchain. Read-only; never signs or "
-    "sends. Not for receipt status; use blockchain.inspect with action receipt."
+    "Decode EVM calldata or revert data offline. Simulating a call or decoding "
+    "events from one transaction receipt requires a configured network. Read-only; "
+    "never signs or sends. For receipt status, use blockchain.inspect with action "
+    "receipt."
 )
 BLOCKCHAIN_PREPARE_DESCRIPTION = (
     "Prepare but do not send an unsigned transaction or contract write. For a "

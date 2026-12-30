@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import ANY, Mock, call
 
 import hashlib
 
@@ -25,6 +26,12 @@ from openminion.tools.blockchain.schema_types import EventAbi, FunctionAbi
 ADDRESS = Web3.to_checksum_address("0x" + "11" * 20)
 OTHER = Web3.to_checksum_address("0x" + "22" * 20)
 TX_HASH = "0x" + "aa" * 32
+SIMULATION = {
+    "action": "simulate_call",
+    "from_address": ADDRESS,
+    "to_address": OTHER,
+    "data": "0x",
+}
 
 
 class _SecretService:
@@ -96,43 +103,17 @@ class _UnavailableWeb3(_Web3):
         self.eth = _UnavailableChainId()
 
 
-def _context() -> SimpleNamespace:
+def _context(*, network: bool = True, enabled: bool = True) -> SimpleNamespace:
+    blockchain: dict[str, Any] = {"enabled": enabled, "writes_enabled": False}
+    if network:
+        blockchain.update(rpc_url="http://127.0.0.1:8545", chain_id=31337)
     return SimpleNamespace(
         secret_service=_SecretService(),
         policy_authorization=None,
         policy=SimpleNamespace(
-            raw={
-                "context_metadata": {
-                    "runtime_tools": {
-                        "blockchain": {
-                            "enabled": True,
-                            "rpc_url": "http://127.0.0.1:8545",
-                            "chain_id": 31337,
-                            "writes_enabled": False,
-                        }
-                    }
-                }
-            }
+            raw={"context_metadata": {"runtime_tools": {"blockchain": blockchain}}}
         ),
     )
-
-
-def test_configured_debug_requires_the_optional_network_pair() -> None:
-    context = _context()
-    blockchain = context.policy.raw["context_metadata"]["runtime_tools"]["blockchain"]
-    blockchain.pop("rpc_url")
-    blockchain.pop("chain_id")
-
-    result = debug_blockchain(
-        {"action": "decode_revert", "data": "0x"}, context, web3=_Web3()
-    )
-
-    assert result["error"] == {
-        "code": "FEATURE_UNAVAILABLE",
-        "message": "Configured blockchain network is unavailable.",
-        "retryable": False,
-        "details": {"feature": "configured_blockchain_network"},
-    }
 
 
 def _function() -> FunctionAbi:
@@ -170,6 +151,23 @@ def _event() -> EventAbi:
     )
 
 
+def _event_receipt(client: _Web3, event_abi: EventAbi) -> dict[str, Any]:
+    indexed_address = "0x" + client.codec.encode(["address"], [ADDRESS]).hex()
+    return {
+        "transactionHash": bytes.fromhex(TX_HASH[2:]),
+        "blockNumber": 8,
+        "logs": [
+            {
+                "transactionHash": "0x" + "AA" * 32,
+                "address": OTHER,
+                "logIndex": 3,
+                "topics": [event_topic(event_abi, client), indexed_address],
+                "data": "0x" + client.codec.encode(["uint256"], [14]).hex(),
+            }
+        ],
+    }
+
+
 def test_debug_decode_calldata_preserves_ordered_tuple_values() -> None:
     client = _Web3()
     function = _function()
@@ -194,38 +192,50 @@ def test_debug_decode_calldata_preserves_ordered_tuple_values() -> None:
     }
 
 
-def test_debug_local_decoders_do_not_require_rpc() -> None:
+def test_debug_local_decoders_do_not_require_rpc(monkeypatch) -> None:
+    def reject_rpc(*args, **kwargs):
+        pytest.fail("local decoding must not use RPC")
+
+    monkeypatch.setattr("openminion.tools.blockchain.debug._client", reject_rpc)
+    monkeypatch.setattr("web3.manager.RequestManager.request_blocking", reject_rpc)
     function = _function()
     data = encode_function_call(Web3(), function, [[ADDRESS, 7]])
+    calldata_args = {
+        "action": "decode_calldata",
+        "function_abi": function.model_dump(mode="json"),
+        "data": data,
+    }
+    revert_args = {"action": "decode_revert", "data": "0x"}
+    calldata = debug_blockchain(calldata_args, _context(network=False))
+    revert = debug_blockchain(revert_args, _context(network=False))
 
-    calldata = debug_blockchain(
-        {
-            "action": "decode_calldata",
-            "function_abi": function.model_dump(mode="json"),
-            "data": data,
-        },
-        _context(),
-    )
-    revert = debug_blockchain(
-        {"action": "decode_revert", "data": "0x"},
-        _context(),
-    )
-
+    assert calldata == debug_blockchain(calldata_args, _context())
+    assert revert == debug_blockchain(revert_args, _context())
     assert calldata["arguments"] == [[ADDRESS, "7"]]
     assert revert["revert"] == {"kind": "unknown", "raw_data": "0x"}
+    for args in (calldata_args, revert_args):
+        disabled = debug_blockchain(args, _context(network=False, enabled=False))
+        assert disabled["error"]["code"] == "FEATURE_DISABLED"
+
+
+def test_simulation_and_events_still_require_the_configured_network() -> None:
+    events = {
+        "action": "transaction_events",
+        "transaction_hash": TX_HASH,
+        "event_abi": _event().model_dump(mode="json"),
+    }
+    for args in (SIMULATION, events):
+        result = debug_blockchain(args, _context(network=False), web3=_Web3())
+        assert result["error"] == {
+            "code": "FEATURE_UNAVAILABLE",
+            "message": "Configured blockchain network is unavailable.",
+            "retryable": False,
+            "details": {"feature": "configured_blockchain_network"},
+        }
 
 
 def test_debug_chain_id_failure_uses_action_specific_rpc_operation() -> None:
-    simulation = debug_blockchain(
-        {
-            "action": "simulate_call",
-            "from_address": ADDRESS,
-            "to_address": OTHER,
-            "data": "0x",
-        },
-        _context(),
-        web3=_UnavailableWeb3(),
-    )
+    simulation = debug_blockchain(SIMULATION, _context(), web3=_UnavailableWeb3())
     events = debug_blockchain(
         {
             "action": "transaction_events",
@@ -294,6 +304,80 @@ def test_debug_decodes_standard_panic_custom_and_unknown_reverts() -> None:
     assert results[3] == {"kind": "unknown", "raw_data": "0x"}
 
 
+@pytest.mark.parametrize("identifier", ["latest", "safe", "finalized", "7", "pending"])
+def test_simulation_pins_both_operations_unless_pending(identifier) -> None:
+    client = _Web3()
+    head = 7
+
+    def get_block(block):
+        nonlocal head
+        number = block if isinstance(block, int) else head
+        head += 1
+        return {"number": number, "hash": bytes([number]) * 32}
+
+    eth = Mock(chain_id=31337)
+    eth.get_block.side_effect = get_block
+    eth.call.return_value = b""
+    eth.estimate_gas.return_value = 21000
+    client.eth = eth
+    result = debug_blockchain(
+        {**SIMULATION, "block_identifier": identifier}, _context(), web3=client
+    )
+
+    pending = identifier == "pending"
+    if pending:
+        assert eth.method_calls == [
+            call.call(ANY, "pending"),
+            call.estimate_gas(ANY, "pending"),
+        ]
+    else:
+        assert eth.method_calls == [
+            call.get_block(7 if identifier == "7" else identifier),
+            call.call(ANY, 7),
+            call.estimate_gas(ANY, 7),
+            call.get_block(7),
+        ]
+    assert result["data"]["block_identifier"] == identifier
+    assert result["data"]["resolved_block_number"] == (None if pending else "7")
+    assert result["data"]["resolved_block_hash"] == (
+        None if pending else "0x" + "07" * 32
+    )
+
+
+@pytest.mark.parametrize(
+    "observations",
+    [
+        [{"number": 8, "hash": b"a" * 32}],
+        [{"number": 7, "hash": None}],
+        [{"number": 7, "hash": b"short"}],
+        [{"number": 7, "hash": b"a" * 32}, {"number": 7, "hash": b"b" * 32}],
+        [{"number": 7, "hash": b"a" * 32}, Web3Exception("private provider text")],
+    ],
+)
+def test_simulation_rejects_unverified_block_identity(observations) -> None:
+    client = _Web3()
+    client.eth.get_block = Mock(side_effect=observations)
+    result = debug_blockchain(
+        {**SIMULATION, "block_identifier": "7"}, _context(), web3=client
+    )
+    assert result["error"]["code"] == "RPC_UNAVAILABLE"
+    assert result["error"]["details"] == {"operation": "simulate"}
+    assert "private provider text" not in str(result)
+
+
+def test_simulation_does_not_attribute_a_revert_to_a_replaced_block() -> None:
+    client = _Web3()
+    client.eth.get_block = Mock(
+        side_effect=[{"number": 7, "hash": value * 32} for value in (b"a", b"b")]
+    )
+    client.eth.call_error = ContractLogicError("private provider text")
+    result = debug_blockchain(
+        {**SIMULATION, "block_identifier": "latest"}, _context(), web3=client
+    )
+    assert result["error"]["code"] == "RPC_UNAVAILABLE"
+    assert "private provider text" not in str(result)
+
+
 def test_debug_simulation_success_and_structured_no_data_revert() -> None:
     client = _Web3()
     client.eth.call_result = client.codec.encode(["uint256"], [14])
@@ -318,16 +402,7 @@ def test_debug_simulation_success_and_structured_no_data_revert() -> None:
     assert success["data"]["resolved_block_hash"] == "0x" + "33" * 32
 
     client.eth.call_error = ContractLogicError("private provider text")
-    reverted = debug_blockchain(
-        {
-            "action": "simulate_call",
-            "from_address": ADDRESS,
-            "to_address": OTHER,
-            "data": "0x",
-        },
-        _context(),
-        web3=client,
-    )
+    reverted = debug_blockchain(SIMULATION, _context(), web3=client)
     assert reverted["error"]["code"] == "SIMULATION_REVERTED"
     assert reverted["error"]["details"]["revert"] == {
         "kind": "data_unavailable",
@@ -340,20 +415,39 @@ def test_debug_separates_transport_failure_from_revert() -> None:
     client = _Web3()
     client.eth.call_error = Web3Exception("private provider text")
 
-    result = debug_blockchain(
-        {
-            "action": "simulate_call",
-            "from_address": ADDRESS,
-            "to_address": OTHER,
-            "data": "0x",
-        },
-        _context(),
-        web3=client,
-    )
+    result = debug_blockchain(SIMULATION, _context(), web3=client)
 
     assert result["error"]["code"] == "RPC_UNAVAILABLE"
     assert result["error"]["details"] == {"operation": "simulate"}
     assert "private provider text" not in str(result)
+
+
+@pytest.mark.parametrize("source", ["transaction", "receipt", "log"])
+@pytest.mark.parametrize("invalid_hash", [None, "0x" + "bb" * 32])
+def test_transaction_events_rejects_unverified_identity(source, invalid_hash) -> None:
+    client = _Web3()
+    event_abi = _event()
+    client.eth.receipt = _event_receipt(client, event_abi)
+    if source == "transaction":
+        client.eth.transaction = {"hash": invalid_hash}
+        client.eth.receipt = None
+    elif source == "receipt":
+        client.eth.receipt["transactionHash"] = invalid_hash
+        client.eth.receipt["logs"] = []
+    else:
+        client.eth.receipt["logs"][0]["transactionHash"] = invalid_hash
+
+    result = debug_blockchain(
+        {
+            "action": "transaction_events",
+            "transaction_hash": TX_HASH,
+            "event_abi": event_abi.model_dump(mode="json"),
+        },
+        _context(),
+        web3=client,
+    )
+    assert result["error"]["code"] == "RPC_UNAVAILABLE"
+    assert result["error"]["details"] == {"operation": "receipt"}
 
 
 def test_transaction_events_distinguishes_unknown_pending_and_decodes_receipt() -> None:
@@ -373,18 +467,7 @@ def test_transaction_events_distinguishes_unknown_pending_and_decodes_receipt() 
     assert pending["error"]["code"] == "RECEIPT_PENDING"
     assert pending["error"]["details"]["accepted"] is True
 
-    indexed_address = "0x" + client.codec.encode(["address"], [ADDRESS]).hex()
-    client.eth.receipt = {
-        "blockNumber": 8,
-        "logs": [
-            {
-                "address": OTHER,
-                "logIndex": 3,
-                "topics": [event_topic(event_abi, client), indexed_address],
-                "data": "0x" + client.codec.encode(["uint256"], [14]).hex(),
-            }
-        ],
-    }
+    client.eth.receipt = _event_receipt(client, event_abi)
     result = debug_blockchain(base, _context(), web3=client)
 
     assert result["event_signature"] == "Swap(address,uint256)"
@@ -414,9 +497,11 @@ def test_transaction_event_limit_is_not_silently_truncated() -> None:
     client = _Web3()
     event_abi = _event()
     client.eth.receipt = {
+        "transactionHash": TX_HASH,
         "blockNumber": 8,
         "logs": [
             {
+                "transactionHash": TX_HASH,
                 "address": OTHER,
                 "logIndex": index,
                 "topics": [event_topic(event_abi, client)],
@@ -474,18 +559,7 @@ def test_registered_direct_debug_invokes_all_four_actions(
 ) -> None:
     client = _Web3()
     event_abi = _event()
-    indexed_address = "0x" + client.codec.encode(["address"], [ADDRESS]).hex()
-    client.eth.receipt = {
-        "blockNumber": 8,
-        "logs": [
-            {
-                "address": OTHER,
-                "logIndex": 3,
-                "topics": [event_topic(event_abi, client), indexed_address],
-                "data": "0x" + client.codec.encode(["uint256"], [14]).hex(),
-            }
-        ],
-    }
+    client.eth.receipt = _event_receipt(client, event_abi)
     monkeypatch.setattr(
         "openminion.tools.blockchain.debug._client", lambda _url: client
     )
@@ -566,7 +640,7 @@ def test_debug_rejects_unknown_action_and_never_resolves_secret() -> None:
 def test_debug_request_limit_rejects_without_copying_raw_data() -> None:
     result = debug_blockchain(
         {"action": "decode_revert", "data": "0x" + "aa" * 33000},
-        _context(),
+        _context(network=False),
         web3=_Web3(),
     )
 
@@ -621,18 +695,8 @@ def test_debug_result_limit_replaces_large_provider_revert() -> None:
 def test_event_decode_failure_identifies_the_exact_log() -> None:
     client = _Web3()
     event_abi = _event()
-    indexed_address = "0x" + client.codec.encode(["address"], [ADDRESS]).hex()
-    client.eth.receipt = {
-        "blockNumber": 8,
-        "logs": [
-            {
-                "address": OTHER,
-                "logIndex": 9,
-                "topics": [event_topic(event_abi, client), indexed_address],
-                "data": "0x01",
-            }
-        ],
-    }
+    client.eth.receipt = _event_receipt(client, event_abi)
+    client.eth.receipt["logs"][0].update(logIndex=9, data="0x01")
 
     result = debug_blockchain(
         {

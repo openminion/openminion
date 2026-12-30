@@ -73,7 +73,22 @@ def _rpc(operation: str, call: Callable[[], Any]) -> Any:
 def _client(rpc_url: str) -> Any:
     from web3 import HTTPProvider, Web3
 
-    return Web3(HTTPProvider(rpc_url))
+    provider = HTTPProvider(rpc_url, request_kwargs={"allow_redirects": False})
+    # A transport retry would reuse a consumed approval. Keep read retries.
+    retries = provider.exception_retry_configuration
+    retries.method_allowlist = [
+        method
+        for method in retries.method_allowlist
+        if method != "eth_sendRawTransaction"
+    ]
+    return Web3(provider)
+
+
+def _matches_hash(value: Any, expected: str) -> bool:
+    return (
+        isinstance(value, (bytes, str))
+        and web3_hex_data(value).lower() == expected.lower()
+    )
 
 
 def _chain_id(web3: Any, expected_chain_id: int) -> int:
@@ -151,6 +166,8 @@ def _inspect_data(request: Any, client: Any, chain_id: int) -> dict[str, Any]:
             "chain_read",
             lambda: client.eth.get_transaction(request.transaction_hash),
         )
+        if not _matches_hash(transaction.get("hash"), request.transaction_hash):
+            raise _RpcFailure("chain_read")
         to_address = transaction.get("to")
         return {
             "chain_id": chain_id,
@@ -613,51 +630,6 @@ def _validate_send_state(
     return rpc_transaction, stale_fields
 
 
-def _receipt_terminal(
-    context: Any,
-    config: Any,
-    request: Any,
-    transaction: Mapping[str, Any],
-    transaction_hash: str,
-    receipt: Mapping[str, Any],
-) -> dict[str, Any]:
-    receipt_data = _receipt_from_mapping(
-        int(config.chain_id), transaction_hash, receipt
-    )
-    if int(receipt["status"]) == 0:
-        result = {
-            **_error(
-                "TRANSACTION_REVERTED",
-                "Transaction was mined and reverted.",
-                {
-                    "transaction_hash": transaction_hash,
-                    "block_number": str(receipt["blockNumber"]),
-                    "receipt_status": 0,
-                },
-            ),
-            "receipt": receipt_data,
-        }
-        state = "reverted"
-    else:
-        result = {
-            "ok": True,
-            "state": "succeeded",
-            "transaction_hash": transaction_hash,
-            "receipt": receipt_data,
-            "preparation_digest": request.preparation_digest,
-        }
-        state = "succeeded"
-    return _send_terminal(
-        context,
-        transaction,
-        request.preparation_digest,
-        state,
-        result,
-        transaction_hash=transaction_hash,
-        broadcast_attempts=1,
-    )
-
-
 def _submit_transaction(
     context: Any,
     config: Any,
@@ -675,8 +647,10 @@ def _submit_transaction(
     raw_transaction = signed.raw_transaction
     transaction_hash = web3_hex_data(client.keccak(raw_transaction))
     try:
-        submitted_hash = web3_hex_data(client.eth.send_raw_transaction(raw_transaction))
+        submitted_hash = client.eth.send_raw_transaction(raw_transaction)
     except (OSError, ValueError, Web3Exception):
+        submitted_hash = None
+    if not _matches_hash(submitted_hash, transaction_hash):
         return _send_terminal(
             context,
             transaction,
@@ -692,17 +666,20 @@ def _submit_transaction(
         )
     try:
         receipt = client.eth.wait_for_transaction_receipt(
-            submitted_hash,
+            transaction_hash,
             timeout=config.receipt_timeout_seconds,
+        )
+        receipt_data = _receipt_from_mapping(
+            int(config.chain_id), transaction_hash, receipt
         )
     except TimeExhausted:
         result = _error(
             "RECEIPT_PENDING",
             "Transaction was accepted but is not yet mined.",
-            {"transaction_hash": submitted_hash, "accepted": True},
+            {"transaction_hash": transaction_hash, "accepted": True},
         )
         state = "pending"
-    except (OSError, ValueError, Web3Exception):
+    except (_RpcFailure, OSError, ValueError, Web3Exception):
         result = _error(
             "RPC_UNAVAILABLE",
             "Blockchain RPC operation failed.",
@@ -710,16 +687,26 @@ def _submit_transaction(
         )
         state = "pending"
     else:
-        return _receipt_terminal(
-            context, config, request, transaction, submitted_hash, receipt
-        )
+        state = receipt_data["state"]
+        result = {"ok": True}
+        if state == "reverted":
+            result = _error(
+                "TRANSACTION_REVERTED",
+                "Transaction was mined and reverted.",
+                {
+                    "transaction_hash": transaction_hash,
+                    "block_number": receipt_data["block_number"],
+                    "receipt_status": 0,
+                },
+            )
+        result["receipt"] = receipt_data
     return _send_terminal(
         context,
         transaction,
         request.preparation_digest,
         state,
         result,
-        transaction_hash=submitted_hash,
+        transaction_hash=transaction_hash,
         broadcast_attempts=1,
     )
 
@@ -977,7 +964,19 @@ def _receipt_from_mapping(
     transaction_hash: str,
     receipt: Mapping[str, Any],
 ) -> dict[str, Any]:
-    status = int(receipt["status"])
+    if not isinstance(receipt, Mapping):
+        raise _RpcFailure("receipt")
+    status = receipt.get("status")
+    if (
+        not _matches_hash(receipt.get("transactionHash"), transaction_hash)
+        or type(status) is not int
+        or status not in (0, 1)
+        or any(
+            type(receipt.get(key)) is not int or receipt[key] < 0
+            for key in ("blockNumber", "gasUsed", "effectiveGasPrice")
+        )
+    ):
+        raise _RpcFailure("receipt")
     return {
         "chain_id": chain_id,
         "transaction_hash": transaction_hash,
