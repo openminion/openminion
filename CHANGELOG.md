@@ -60,6 +60,11 @@ This file tracks package-facing release notes for `openminion`.
   an allowed absolute path. Permission and containment rules remain unchanged.
   Credit to @cipoklean for the report and proposal. Refs #1328, #1196.
 
+- Stop automatic retries of configured EVM submissions and reject mismatched
+  transaction and receipt evidence. Check simulation observations for drift
+  and allow local calldata and revert decoding without an RPC configuration.
+  Add offline blockchain development guidance without adding wallet authority.
+
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.
 

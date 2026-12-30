@@ -142,9 +142,10 @@ def test_manifest_distinguishes_inspect_from_debug() -> None:
     )
     assert debug.description == BLOCKCHAIN_DEBUG_DESCRIPTION
     assert debug.description == (
-        "Simulate EVM calls and decode calldata, revert data, or events from one "
-        "transaction receipt on the configured blockchain. Read-only; never signs "
-        "or sends. Not for receipt status; use blockchain.inspect with action receipt."
+        "Decode EVM calldata or revert data offline. Simulating a call or decoding "
+        "events from one transaction receipt requires a configured network. Read-only; "
+        "never signs or sends. For receipt status, use blockchain.inspect with action "
+        "receipt."
     )
     assert resolve.description == BLOCKCHAIN_RESOLVE_DESCRIPTION
     assert resolve.description == (

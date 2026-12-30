@@ -144,6 +144,8 @@ def test_shared_renderer_shows_ordered_tuple_call_facts() -> None:
 
     assert preview.call is not None
     assert preview.call.function_signature == "swap((address,uint256))"
+    assert "Value (wei): 0" in rendered
+    assert "Maximum total fee (wei): 100000" in rendered
     assert preview.call.function_args == [["0x" + "33" * 20, "7"]]
     assert "Function: swap((address,uint256))" in rendered
     assert 'Arguments: [["0x3333333333333333333333333333333333333333","7"]]' in rendered
