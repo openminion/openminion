@@ -35,10 +35,16 @@ from openminion.modules.tool import build_default_tool_registry
 from openminion.modules.tool.diagnostics.events import structural_tool_result
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.services.runtime.project_worker import ProjectWorker
+from openminion.tools.security.plugin import _h_review_report
 from openminion.tools.security.review import render_security_review
 from tests._csc_fixtures import _csc_install_default_agent
 from tests.tools.security.test_audit_report import audit_context as audit_context
-from tests.tools.security.test_review_report import _initial, _source
+from tests.tools.security.test_review_report import (
+    _initial,
+    _reviewer,
+    _rewrite,
+    _source,
+)
 
 
 def test_review_failure_and_cancellation_keep_diagnostics_private(
@@ -140,6 +146,47 @@ def test_review_failure_and_cancellation_keep_diagnostics_private(
         "private-model-canary",
     ):
         assert canary not in contents and canary not in str(rows)
+
+
+def test_summary_export_is_local_and_excludes_project_proof(
+    audit_context, tmp_path, capsys
+):
+    ctx, revision = audit_context
+    source = _source(ctx, revision)
+    ref = _h_review_report(_initial(source), _reviewer(ctx))["review_ref"]
+    mismatch = _rewrite(ctx, ref, lambda p: p.update(assessment_id="private-marker"))
+    config = OpenMinionConfig()
+    _csc_install_default_agent(config, provider="echo")
+    path = str(tmp_path / "config.json")
+    save_config(config, path)
+    parser = build_parser(selected_command="export")
+    export = [
+        "--config",
+        path,
+        "export",
+        "security-review",
+        "--summary",
+        "--review-ref",
+    ]
+    with pytest.raises(SystemExit) as conflict:
+        parser.parse_args([*export, ref, "--project-task-id", "project"])
+    assert conflict.value.code == 2
+    assert "--project-task-id" in capsys.readouterr().err
+
+    service = TelemetryService(str(tmp_path / "cas" / "telemetry" / "telemetry.db"))
+    try:
+        before = asyncio.run(service.get_event_high_water())
+        command = parser.parse_args([*export, ref])
+        assert command.handler(command) == 0
+        assert "Decisions: 1 accepted" in capsys.readouterr().out
+        command.review_ref = mismatch
+        assert command.handler(command) == 1
+        captured = capsys.readouterr()
+        assert not captured.out
+        assert captured.err == "Security review unavailable or invalid.\n"
+        assert asyncio.run(service.get_event_high_water()) == before
+    finally:
+        service.close_sync()
 
 
 @pytest.fixture(params=[("autonomy", False), ("focus", False), ("focus", True)])

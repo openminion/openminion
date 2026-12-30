@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-29
+Last updated: 2026-12-30
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -13,6 +13,10 @@ This file tracks package-facing release notes for `openminion`.
   key; admitted work, including work admitted by `--force`, still requires the
   model and keeps the `consolidation model unavailable` exit 2. Memory store
   errors are reported before any provider is built (Refs #969).
+
+- Add `--summary` to `export security-report` and `export security-review`
+  for local coverage and decision counts without private prose or identifiers.
+  Full exports remain the default.
 
 - Recheck missing SQLite session compatibility columns under the existing write
   transaction so competing stores do not add the same column twice. Preserve
