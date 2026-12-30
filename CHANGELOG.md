@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Require an explicit `--sqlite <file>` for SQLite `storage verify` and
+  `storage migrate`, including `--plan` and `--verify`. Omitted or empty paths
+  now exit 1 before opening storage instead of selecting a file named
+  `:memory:`. PostgreSQL selection and explicit filenames are unchanged; these
+  commands operate on the supplied file, not the whole home.
+  Credit @bilal-feroz for the report, proposal and regression scenarios.
+  Refs #1322, #1098.
+
 - Explain unresolved coding plan steps and retained verification evidence at
   budget closeout, keeping the plan resumable without claiming completion or
   executing more tools. Credit @nooon41 for the report. Refs #1373.
