@@ -12,9 +12,9 @@ This file tracks package-facing release notes for `openminion`.
   setting for structured output instead of forcing it off. Explicit off,
   detailed and per-request settings are unchanged.
 
-- Correlate closure judgments, automatic fact extraction and native action
-  contexts with their model usage. Closure judgments now register before
-  context assembly and retire on success or failure.
+- Correlate closure judgments, automatic fact extraction, native actions and
+  freshness classification with their model usage. Closure judgments now
+  register before context assembly and retire on success or failure.
 
 - Reject malformed blockchain preparation references before selecting a
   transaction for approval. Empty requests still select the latest preparation
