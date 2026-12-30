@@ -1,5 +1,6 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
+from http.client import BadStatusLine
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -37,12 +38,9 @@ def _assert_execution_events(telemetry, dispatch):
     assert "private-" not in str(calls)
 
 
-@pytest.fixture(params=_ACTIONS)
-def replay(request, tmp_path, monkeypatch):
+@contextmanager
+def _publication(tmp_path, monkeypatch, action, variant=None):
     monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
-    action, variant = (
-        request.param if isinstance(request.param, tuple) else (request.param, None)
-    )
     tool = f"github.{action}"
     provider_registry().reset()
     if action in {"dispatch_workflow", "create_release"}:
@@ -89,6 +87,72 @@ def replay(request, tmp_path, monkeypatch):
         counter = "mutation_calls"
     register_provider(provider)
     try:
+        yield manager, provider, adapter, command, counter
+    finally:
+        manager.close()
+        provider_registry().reset()
+
+
+def _spare_grant(manager, tool):
+    (grant,) = load_project_policy_state(manager, task_id="task-1").grants
+    issue_project_permission_grant(
+        manager,
+        task_id="task-1",
+        grant_id="spare",
+        tool_name=tool,
+        scope=grant.scope,
+        expires_at_ms=grant.expires_at_ms,
+        max_uses=1,
+        destructive_allowed=grant.destructive_allowed,
+    )
+
+
+@pytest.mark.parametrize("action", _ACTIONS)
+@pytest.mark.parametrize("failure", [TimeoutError, ConnectionResetError, BadStatusLine])
+def test_transport_loss_after_publication(tmp_path, monkeypatch, action, failure):
+    with _publication(tmp_path, monkeypatch, action) as setup:
+        manager, provider, adapter, command, counter = setup
+        send = getattr(provider, action)
+
+        def lose_reply(**kwargs):
+            send(**kwargs)
+            raise failure("private-transport")
+
+        with patch.object(provider, action, side_effect=lose_reply):
+            first = adapter(tmp_path, manager).execute(
+                command=command, session_id="session-1", trace_id="lost"
+            )
+        assert getattr(provider, counter) == 1
+        assert "private-transport" not in str(first)
+        _spare_grant(manager, f"github.{action}")
+        if action == "open_pr":
+            provider.readback = opening._open_pr_result()
+        manager.close()
+
+        with closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as db:
+            payload = db.get_latest_checkpoint("task-1")[1]["payload"]
+            (record,) = payload["project_effects"].values()
+            assert record["status"] == "started"
+            assert first["error"]["details"]["reason_code"] == "github_api_unreachable"
+            with patch.object(provider, action, wraps=send) as retry:
+                result = adapter(tmp_path, db).execute(
+                    command=command, session_id="session-1", trace_id="recover"
+                )
+            retry.assert_not_called()
+            assert result["status"] == "success", result
+            assert getattr(provider, counter) == 1
+            grants = load_project_policy_state(db, task_id="task-1").grants
+            assert [grant.uses for grant in grants] == [1, 0]
+
+
+@pytest.fixture(params=_ACTIONS)
+def replay(request, tmp_path, monkeypatch):
+    action, variant = (
+        request.param if isinstance(request.param, tuple) else (request.param, None)
+    )
+    tool = f"github.{action}"
+    with _publication(tmp_path, monkeypatch, action, variant) as setup:
+        manager, provider, adapter, command, counter = setup
         telemetry = opening._Telemetry()
         telemetry.emit_canonical_event = Mock()
         first = adapter(tmp_path, manager, telemetry=telemetry).execute(
@@ -99,17 +163,7 @@ def replay(request, tmp_path, monkeypatch):
         assert getattr(provider, counter) == 1
         if action == "open_pr":
             provider.readback = opening._open_pr_result()
-        (grant,) = load_project_policy_state(manager, task_id="task-1").grants
-        issue_project_permission_grant(
-            manager,
-            task_id="task-1",
-            grant_id="spare",
-            tool_name=tool,
-            scope=grant.scope,
-            expires_at_ms=grant.expires_at_ms,
-            max_uses=1,
-            destructive_allowed=grant.destructive_allowed,
-        )
+        _spare_grant(manager, tool)
         cid, checkpoint = manager.get_latest_checkpoint("task-1")
         payload = checkpoint["payload"]
         (key,) = payload["project_effects"]
@@ -241,9 +295,6 @@ def replay(request, tmp_path, monkeypatch):
         elif variant == "started":
             _unfinished(payload, key)
         yield payload, key, provider, repeat, inspect
-    finally:
-        manager.close()
-        provider_registry().reset()
 
 
 def _deny(manager, tool):
