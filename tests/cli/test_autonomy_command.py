@@ -2274,6 +2274,56 @@ def test_security_project_arguments_are_explicit_and_complete(tmp_path):
         )
 
 
+def test_unattended_resume_recovers_unprojected_interruption(tmp_path):
+    from openminion.cli.commands.autonomy_project import resume_project_run
+    from openminion.modules.task.project.progress import (
+        record_project_cycle_interruption,
+    )
+    from tests.services.runtime.test_project_worker import _project
+
+    store, manager, run = _project(tmp_path)
+    with closing(manager):
+        before = load_latest_project_checkpoint(manager, task_id=run.task_id)
+        selectors = run.execution_selectors.model_copy(
+            update={"verification_commands": ("false",)}
+        )
+        run = run.model_copy(
+            update={
+                "checkpoint_id": before.checkpoint_id,
+                "execution_selectors": selectors,
+            }
+        )
+        store.save(run)
+        claim = manager.lifecycle_repository.acquire_project_cycle_claim(
+            task_id=run.task_id,
+            owner_id="worker",
+            expected_checkpoint_id=before.checkpoint_id,
+        )
+        with (
+            patch.object(store, "save", side_effect=OSError("interrupted")),
+            pytest.raises(OSError, match="interrupted"),
+        ):
+            record_project_cycle_interruption(
+                task_manager=manager,
+                autonomy_store=store,
+                run=run,
+                checkpoint=before,
+                claim=claim,
+                error=RuntimeError("stopped"),
+                triggering_cron_job_id=None,
+            )
+        manager.lifecycle_repository.release_project_cycle_claim(claim)
+        latest = load_latest_project_checkpoint(manager, task_id=run.task_id)
+        assert latest.expected_checkpoint_id == run.checkpoint_id
+        recovered = resume_project_run(
+            manager, store, run, workspace=tmp_path, waiver=None
+        )
+        assert recovered.checkpoint_id == latest.checkpoint_id
+        assert recovered.status == AutonomyRunStatus.BLOCKED
+        assert manager.get_task(run.task_id).state == TaskLifecycleState.PAUSED
+        assert manager.get_linked_cron_job(run.task_id) is None
+
+
 def test_autonomy_resume_keeps_missing_checkpoint_blocked(tmp_path):
     from openminion.cli.commands.autonomy_project import resume_project_run
 

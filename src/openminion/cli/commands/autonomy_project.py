@@ -49,6 +49,7 @@ from openminion.modules.task.project import (
     validate_project_verifier,
 )
 from openminion.modules.task.project import checkpoints as project_checkpoints
+from openminion.modules.task.project import progress as project_progress
 from openminion.modules.task.project.turn import project_turn_result_from_response
 from openminion.modules.task.project.models import SecurityRepairContext
 from openminion.services.runtime.project_worker import (
@@ -402,6 +403,7 @@ def resume_project_run(
                 message="Durable project state is missing from the configured task store.",
             ),
         )
+    project = checkpoint.project_run
     resumed_checkpoint = None
     if checkpoint.payload.get("proof_recovery_failed"):
         payload = dict(checkpoint.payload)
@@ -418,24 +420,38 @@ def resume_project_run(
             ),
             payload=payload,
         )
+    elif (
+        run.checkpoint_id is not None
+        and checkpoint.expected_checkpoint_id == run.checkpoint_id
+        and project.autonomy_run_id == run.run_id
+        and project.task_id == run.task_id
+        and project.session_id == run.session_id
+        and project.goal_id == run.goal_id
+    ):
+        if project.status == AutonomyRunStatus.BLOCKED:
+            task = manager.get_task(project.task_id)
+            if task is None or task.state == TaskLifecycleState.CANCELLED:
+                raise StaleProjectCycleClaim("project is no longer resumable")
+            recovered = project_progress.recover_terminal_checkpoint(
+                task_manager=manager,
+                autonomy_store=store,
+                run=run,
+                checkpoint=checkpoint,
+                cycle_summaries=project_checkpoints.project_cycle_summaries(
+                    manager, task_id=project.task_id
+                ),
+                workspace=workspace,
+            )
+            if recovered is not None:
+                return recovered[0]
+        elif project.status == AutonomyRunStatus.RUNNING:
+            resumed_checkpoint = checkpoint
     running = store.transition(
         run.run_id,
         status=AutonomyRunStatus.RUNNING,
         phase=AutonomyRunPhase.EXECUTE,
         operator_summary="Autonomy run resumed.",
     )
-    project = checkpoint.project_run
-    if (
-        resumed_checkpoint is None
-        and running.checkpoint_id is not None
-        and checkpoint.expected_checkpoint_id == running.checkpoint_id
-        and project.status == AutonomyRunStatus.RUNNING
-        and project.autonomy_run_id == running.run_id
-        and project.task_id == running.task_id
-        and project.session_id == running.session_id
-        and project.goal_id == running.goal_id
-    ):
-        resumed_checkpoint = checkpoint
     if resumed_checkpoint is not None:
         running = running.model_copy(
             update={
