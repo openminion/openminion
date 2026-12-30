@@ -7,6 +7,14 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Reject malformed blockchain preparation references before selecting a
+  transaction for approval. Empty requests still select the latest preparation
+  in the current session.
+- Unwrap a repeated tool name and arguments object before policy review only
+  when the registered schema preserves the supplied inputs. Reject ambiguous
+  wrappers instead of applying defaults. Preserve the published GWS `json`
+  argument during dispatch with Pydantic 2.11 or later.
+
 ## Current package line - 2026-12-30
 
 - Require an explicit `--sqlite <file>` for SQLite `storage verify` and

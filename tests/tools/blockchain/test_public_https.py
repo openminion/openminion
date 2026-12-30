@@ -78,6 +78,7 @@ class _Connection:
 
 def _request(
     *,
+    url: str = "https://example.com/rpc?fields=abi",
     answers: list[tuple] | None = None,
     connection: _Connection | None = None,
     **kwargs,
@@ -99,7 +100,7 @@ def _request(
         return active_connection
 
     result = request_public_https(
-        "https://example.com/rpc?fields=abi",
+        url,
         resolver=resolver,
         connection_factory=connection_factory,
         **kwargs,
@@ -145,7 +146,7 @@ def test_public_https_post_preserves_fixed_internal_headers() -> None:
 )
 def test_public_https_rejects_invalid_endpoint_shape(url: str) -> None:
     with pytest.raises(PublicHttpsError) as excinfo:
-        request_public_https(url)
+        _request(url=url)
 
     assert excinfo.value.code == "INVALID_URL"
 
@@ -334,11 +335,11 @@ def test_public_https_enforces_one_deadline_across_response_reads(
 
 def test_public_https_rejects_invalid_method_and_bounds_without_network() -> None:
     with pytest.raises(PublicHttpsError, match="METHOD_NOT_ALLOWED"):
-        request_public_https("https://example.com", method="PUT")
+        _request(method="PUT")
     with pytest.raises(PublicHttpsError, match="INVALID_BOUND"):
-        request_public_https("https://example.com", timeout=0)
+        _request(timeout=0)
     with pytest.raises(PublicHttpsError, match="INVALID_BOUND"):
-        request_public_https("https://example.com", max_body_bytes=0)
+        _request(max_body_bytes=0)
 
 
 class _RawSocket:
