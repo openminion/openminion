@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Send Ollama schema requests without a conflicting tool-call instruction.
+  For the minimal agent or capability profile, let Ollama choose its thinking
+  setting for structured output instead of forcing it off. Explicit off,
+  detailed and per-request settings are unchanged.
+
 - Reject malformed blockchain preparation references before selecting a
   transaction for approval. Empty requests still select the latest preparation
   in the current session.

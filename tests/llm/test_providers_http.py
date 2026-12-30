@@ -2570,6 +2570,7 @@ class ProviderHTTPTests(unittest.TestCase):
             if item.get("role") == "system"
         ]
         combined_instruction = "\n".join(instruction_messages)
+        self.assertNotIn("submit_output", combined_instruction)
         self.assertIn("Allowed keys: mode, respond_kind", combined_instruction)
         self.assertIn(
             "Required keys: mode, respond_kind, confidence, reason_code.",
@@ -2588,6 +2589,42 @@ class ProviderHTTPTests(unittest.TestCase):
             ),
             True,
         )
+
+    def test_ollama_schema_requests_keep_explicit_thinking_controls(self) -> None:
+        provider = OllamaProvider()
+        request = LLMRequest.model_validate(
+            {
+                "messages": [{"role": "user", "content": "Check the result"}],
+                "tools": [
+                    {"name": "submit_output", "input_schema": {"type": "object"}}
+                ],
+            }
+        )
+        response = {"message": {"content": "{}"}}
+        for profile, source, expected in (
+            ("minimal", "agent_runtime", None),
+            ("minimal", "capability_definition", None),
+            ("minimal", "invocation_override", False),
+            ("off", "agent_runtime", False),
+            ("detailed", "agent_runtime", True),
+        ):
+            request.metadata = {
+                "thinking_reasoning_profile": profile,
+                "thinking_source_layer": source,
+            }
+            with (
+                self.subTest(profile=profile, source=source),
+                patch(
+                    "openminion.modules.llm.providers.ollama.adapter._http_json_post",
+                    return_value=response,
+                ) as post,
+            ):
+                provider.complete(request, {"model": "local"})
+                payload = post.call_args.kwargs["payload"]
+                if expected is None:
+                    self.assertNotIn("think", payload)
+                else:
+                    self.assertIs(payload["think"], expected)
 
     def test_ollama_hybrid_sends_native_tools_and_parses_native_tool_calls(
         self,
