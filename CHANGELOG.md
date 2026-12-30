@@ -7,6 +7,10 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Explain unresolved coding plan steps and retained verification evidence at
+  budget closeout, keeping the plan resumable without claiming completion or
+  executing more tools. Credit @nooon41 for the report. Refs #1373.
+
 - Add `--summary` to `export security-report` and `export security-review`
   for local coverage and decision counts without private prose or identifiers.
   Full exports remain the default.
