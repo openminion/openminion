@@ -5,7 +5,7 @@ import hashlib
 import json
 from typing import Any, cast
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from .abi import (
     abi_selector,
@@ -25,11 +25,13 @@ from .runtime import (
     _chain_id,
     _client,
     _error,
+    _matches_hash,
 )
-from .schema_types import AbiParameter, ErrorAbi, web3_hex_data
+from .schema_types import AbiParameter, ErrorAbi, TransactionHash, web3_hex_data
 
 MAX_DEBUG_BYTES = 65536
 MAX_TRANSACTION_EVENTS = 100
+_BLOCK_HASH = TypeAdapter(TransactionHash)
 
 
 def _size(value: Mapping[str, Any]) -> int:
@@ -85,16 +87,22 @@ def _decode_error(
     )
 
 
-def _debug_block_identity(
-    client: Any, block_identifier: str
-) -> tuple[str | None, str | None]:
-    if block_identifier == "pending":
-        return None, None
-    value: str | int = (
-        int(block_identifier) if block_identifier.isdecimal() else block_identifier
-    )
-    block = client.eth.get_block(value)
-    return str(int(block["number"])), web3_hex_data(block["hash"]).lower()
+def _debug_block_identity(client: Any, identifier: str | int) -> tuple[int, str]:
+    if isinstance(identifier, str) and identifier.isdecimal():
+        identifier = int(identifier)
+    block = client.eth.get_block(identifier)
+    if not isinstance(block, Mapping):
+        raise _RpcFailure("simulate")
+    number = block.get("number")
+    block_hash = block.get("hash")
+    if (
+        type(number) is not int
+        or number < 0
+        or (isinstance(identifier, int) and number != identifier)
+        or not isinstance(block_hash, (bytes, str))
+    ):
+        raise _RpcFailure("simulate")
+    return number, _BLOCK_HASH.validate_python(web3_hex_data(block_hash)).lower()
 
 
 def _simulate(request: Any, client: Any, chain_id: int) -> dict[str, Any]:
@@ -117,18 +125,23 @@ def _simulate(request: Any, client: Any, chain_id: int) -> dict[str, Any]:
         "data": data,
         "value": int(request.value_wei),
     }
-    block: str | int = (
-        int(request.block_identifier)
-        if request.block_identifier.isdecimal()
-        else request.block_identifier
-    )
+    block = request.block_identifier
+    pinned = None
+    revert = None
     try:
-        return_data = client.eth.call(transaction, block)
-        gas_estimate = client.eth.estimate_gas(transaction, block)
-        resolved_number, resolved_hash = _debug_block_identity(
-            client, request.block_identifier
-        )
-    except ContractLogicError as exc:
+        if block != "pending":
+            pinned = _debug_block_identity(client, block)
+            block = pinned[0]
+        try:
+            return_data = client.eth.call(transaction, block)
+            gas_estimate = client.eth.estimate_gas(transaction, block)
+        except ContractLogicError as exc:
+            revert = exc
+        if pinned is not None and _debug_block_identity(client, block) != pinned:
+            raise _RpcFailure("simulate")
+    except (OSError, ValueError, Web3Exception) as exc:
+        raise _RpcFailure("simulate") from exc
+    if revert is not None:
         return _error(
             "SIMULATION_REVERTED",
             "Transaction simulation reverted.",
@@ -136,17 +149,11 @@ def _simulate(request: Any, client: Any, chain_id: int) -> dict[str, Any]:
                 "stage": "debug",
                 "revert": decode_revert_fact(
                     client,
-                    revert_data_from_exception(exc),
+                    revert_data_from_exception(revert),
                     cast(Sequence[ErrorAbi], request.error_abis),
                 ),
                 "broadcast_attempted": False,
             },
-        )
-    except (OSError, ValueError, Web3Exception):
-        return _error(
-            "RPC_UNAVAILABLE",
-            "Blockchain RPC operation failed.",
-            {"operation": "simulate"},
         )
     decoded_returns = None
     if request.function_abi is not None and request.function_abi.outputs:
@@ -165,8 +172,8 @@ def _simulate(request: Any, client: Any, chain_id: int) -> dict[str, Any]:
         "data": {
             "chain_id": str(chain_id),
             "block_identifier": request.block_identifier,
-            "resolved_block_number": resolved_number,
-            "resolved_block_hash": resolved_hash,
+            "resolved_block_number": str(block) if pinned else None,
+            "resolved_block_hash": pinned[1] if pinned else None,
             "return_data": web3_hex_data(return_data).lower(),
             "gas_estimate": str(int(gas_estimate)),
             "decoded_returns": decoded_returns,
@@ -239,7 +246,9 @@ def _transaction_events(request: Any, client: Any, chain_id: int) -> dict[str, A
     from web3.exceptions import TransactionNotFound, Web3Exception
 
     try:
-        client.eth.get_transaction(request.transaction_hash)
+        transaction = client.eth.get_transaction(request.transaction_hash)
+        if not _matches_hash(transaction.get("hash"), request.transaction_hash):
+            raise _RpcFailure("receipt")
     except TransactionNotFound:
         return _error(
             "TRANSACTION_NOT_FOUND",
@@ -249,12 +258,8 @@ def _transaction_events(request: Any, client: Any, chain_id: int) -> dict[str, A
                 "transaction_hash": request.transaction_hash,
             },
         )
-    except (OSError, ValueError, Web3Exception):
-        return _error(
-            "RPC_UNAVAILABLE",
-            "Blockchain RPC operation failed.",
-            {"operation": "receipt"},
-        )
+    except (OSError, ValueError, Web3Exception) as exc:
+        raise _RpcFailure("receipt") from exc
     try:
         receipt = client.eth.get_transaction_receipt(request.transaction_hash)
     except TransactionNotFound:
@@ -263,12 +268,10 @@ def _transaction_events(request: Any, client: Any, chain_id: int) -> dict[str, A
             "Transaction was accepted but is not yet mined.",
             {"transaction_hash": request.transaction_hash, "accepted": True},
         )
-    except (OSError, ValueError, Web3Exception):
-        return _error(
-            "RPC_UNAVAILABLE",
-            "Blockchain RPC operation failed.",
-            {"operation": "receipt"},
-        )
+    except (OSError, ValueError, Web3Exception) as exc:
+        raise _RpcFailure("receipt") from exc
+    if not _matches_hash(receipt.get("transactionHash"), request.transaction_hash):
+        raise _RpcFailure("receipt")
     signature = abi_signature(request.event_abi)
     topic_zero = event_topic(request.event_abi, client).lower()
     contract_address = (
@@ -276,16 +279,18 @@ def _transaction_events(request: Any, client: Any, chain_id: int) -> dict[str, A
         if request.contract_address is not None
         else None
     )
-    matching = [
-        log
-        for log in receipt["logs"]
-        if log.get("topics")
-        and web3_hex_data(log["topics"][0]).lower() == topic_zero
-        and (
+    matching = []
+    for log in receipt["logs"]:
+        if not _matches_hash(log.get("transactionHash"), request.transaction_hash):
+            raise _RpcFailure("receipt")
+        topics = log.get("topics")
+        if not topics or web3_hex_data(topics[0]).lower() != topic_zero:
+            continue
+        if (
             contract_address is None
             or client.to_checksum_address(log["address"]) == contract_address
-        )
-    ]
+        ):
+            matching.append(log)
     if len(matching) > MAX_TRANSACTION_EVENTS:
         return _error(
             "RESULT_LIMIT_EXCEEDED",
@@ -341,14 +346,6 @@ def debug_blockchain(
                 {"feature": "blockchain"},
             )
         )
-    if not config.rpc_url or config.chain_id is None:
-        return _bounded(
-            _error(
-                "FEATURE_UNAVAILABLE",
-                "Configured blockchain network is unavailable.",
-                {"feature": "configured_blockchain_network"},
-            )
-        )
     try:
         request = DEBUG_REQUEST_ADAPTER.validate_python(dict(args))
     except ValidationError:
@@ -387,9 +384,21 @@ def debug_blockchain(
         )
         return _bounded(result)
 
+    if not config.rpc_url or config.chain_id is None:
+        return _bounded(
+            _error(
+                "FEATURE_UNAVAILABLE",
+                "Configured blockchain network is unavailable.",
+                {"feature": "configured_blockchain_network"},
+            )
+        )
     client = web3 or _client(config.rpc_url)
     try:
-        chain_id = _chain_id(client, cast(int, config.chain_id))
+        chain_id = _chain_id(client, config.chain_id)
+        if request.action == "simulate_call":
+            result = _simulate(request, client, chain_id)
+        else:
+            result = _transaction_events(request, client, chain_id)
     except _ChainMismatch as exc:
         return _bounded(
             _error(
@@ -414,8 +423,4 @@ def debug_blockchain(
             )
         )
 
-    if request.action == "simulate_call":
-        result = _simulate(request, client, chain_id)
-    else:
-        result = _transaction_events(request, client, chain_id)
     return _bounded(result)

@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Stop automatic retries of configured EVM submissions and reject mismatched
+  transaction and receipt evidence. Check simulation observations for drift
+  and allow local calldata and revert decoding without an RPC configuration.
+  Add offline blockchain development guidance without adding wallet authority.
+
 - Recheck missing SQLite session compatibility columns under the existing write
   transaction so competing stores do not add the same column twice. Preserve
   legacy rows, migration history and read-only access when repair is unnecessary.
