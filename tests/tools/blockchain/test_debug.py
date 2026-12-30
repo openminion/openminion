@@ -9,7 +9,12 @@ import hashlib
 import pytest
 from pydantic import ValidationError
 from web3 import Web3
-from web3.exceptions import ContractLogicError, TransactionNotFound, Web3Exception
+from web3.exceptions import (
+    ContractLogicError,
+    TransactionNotFound,
+    Web3Exception,
+    Web3RPCError,
+)
 
 from openminion.base.config.runtime.tools import (
     BlockchainToolRuntimeConfig,
@@ -411,15 +416,29 @@ def test_debug_simulation_success_and_structured_no_data_revert() -> None:
     assert "private provider text" not in str(reverted)
 
 
-def test_debug_separates_transport_failure_from_revert() -> None:
+@pytest.mark.parametrize(
+    "failure",
+    [
+        Web3Exception("private provider text"),
+        TimeoutError("private provider text"),
+        Web3RPCError(
+            "private provider text",
+            rpc_response={"error": {"code": -32000, "message": "private node data"}},
+        ),
+    ],
+)
+def test_debug_separates_transport_failure_from_revert(failure: Exception) -> None:
     client = _Web3()
-    client.eth.call_error = Web3Exception("private provider text")
+    client.eth.call = Mock(side_effect=failure)
 
-    result = debug_blockchain(SIMULATION, _context(), web3=client)
+    result = debug_blockchain(
+        {**SIMULATION, "block_identifier": "7"}, _context(), web3=client
+    )
 
+    client.eth.call.assert_called_once_with(ANY, 7)
     assert result["error"]["code"] == "RPC_UNAVAILABLE"
     assert result["error"]["details"] == {"operation": "simulate"}
-    assert "private provider text" not in str(result)
+    assert "private" not in str(result)
 
 
 @pytest.mark.parametrize("source", ["transaction", "receipt", "log"])
