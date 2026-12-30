@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from ...constants import BRAIN_COMMAND_KIND_TOOL
 from ...schemas.commands import Command, ToolCommand
@@ -58,19 +58,12 @@ def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) ->
     if not envelope_keys:
         return True
     model = RunnerToolCatalog(runner).get_tool_args_model(command.tool_name)
-    validate = getattr(model, "model_validate", None)
-    if not callable(validate):
+    if not isinstance(model, type) or not issubclass(model, BaseModel):
         return True
 
-    def validated(payload: dict[str, Any]) -> dict[str, Any] | None:
-        try:
-            return validate(payload).model_dump(by_alias=True, exclude_unset=True)
-        except (TypeError, ValidationError):
-            return None
-
-    # A permissive model can silently ignore the wrapper and return defaults.
-    native = validated(args)
-    if native is not None and envelope_keys <= native.keys():
+    # Extra fields can be silently ignored or retained without being native inputs.
+    fields = model.model_json_schema().get("properties", {})
+    if envelope_keys.issubset(fields) and ("name" not in args or "name" in fields):
         return True
     if (
         args.keys() != {"name", "arguments"}
@@ -78,8 +71,13 @@ def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) ->
         or not isinstance(args["arguments"], dict)
     ):
         return False
-    inner = validated(args["arguments"])
-    if inner is None or (args["arguments"] and not inner):
+    try:
+        inner = model.model_validate(args["arguments"]).model_dump(
+            by_alias=True, exclude_unset=True
+        )
+    except (TypeError, ValidationError):
+        return False
+    if (args["arguments"] and not inner) or inner.keys() - fields.keys():
         return False
     command.args = inner
     return True

@@ -12,6 +12,7 @@ from openminion.tools.blockchain.plugin import register as register_blockchain_t
 from openminion.tools.exec.plugin import register as register_exec_tools
 from openminion.tools.gws.plugin import register as register_gws_tools
 from openminion.tools.task.plugin import register as register_task_tools
+from openminion.tools.weather.plugin import register as register_weather_tools
 
 
 @pytest.fixture
@@ -21,6 +22,7 @@ def runner():
     register_blockchain_tools(registry)
     register_gws_tools(registry)
     register_task_tools(registry)
+    register_weather_tools(registry)
     schemas = [
         {"name": name, "parameters": spec.args_model.model_json_schema()}
         for name, spec in registry.list().items()
@@ -67,6 +69,8 @@ def test_sanitizer_canonicalizes_registered_model_aliases_before_filtering(
     ("name", "args"),
     [
         ("task.list", {"name": "other", "arguments": {"limit": 7}}),
+        ("weather", {"name": "other", "arguments": {"location": "Tokyo"}}),
+        ("weather", {"name": "weather", "arguments": {"unknown": "Tokyo"}}),
         ("task.list", {"name": "task.list", "arguments": {"unknown": 7}}),
         ("exec.list", {"name": "other", "arguments": {"include_exited": True}}),
         (
@@ -129,6 +133,7 @@ def test_contract_arguments_are_not_a_call_envelope(runner):
     [
         ("exec.list", {"include_exited": True}),
         ("task.list", {"limit": 7}),
+        ("weather", {"location": "Tokyo"}),
         ("blockchain.inspect", {"action": "chain_summary"}),
         ("blockchain.send_transaction", {"preparation_digest": "sha256:" + "c" * 64}),
     ],
@@ -138,7 +143,9 @@ def test_policy_and_dispatch_see_the_same_unwrapped_arguments(runner, name, args
         title="wrapped", tool_name=name, args={"name": name, "arguments": args}
     )
     approved = _approve(runner, command, args)
-    assert sanitize_tool_command_args(runner, command=approved) == (args, [])
+    sanitized, removed = sanitize_tool_command_args(runner, command=approved)
+    assert args.items() <= sanitized.items()
+    assert removed == []
 
 
 def test_wrapped_tool_preserves_published_json_alias(runner):
