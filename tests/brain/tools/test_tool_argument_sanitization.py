@@ -107,9 +107,12 @@ def test_invalid_registered_args_cannot_be_filtered_into_valid_defaults(
     assert command.args == args
 
 
-def test_wrapped_nested_alias_cannot_revert_to_default_after_policy(runner):
+@pytest.mark.parametrize(
+    "alias", [{"alias": "minTotal"}, {"validation_alias": "minTotal"}]
+)
+def test_wrapped_nested_alias_cannot_revert_to_default_after_policy(runner, alias):
     class Filter(BaseModel):
-        min_total: int = Field(default=0, alias="minTotal")
+        min_total: int = Field(default=0, **alias)
 
     class Search(BaseModel):
         query: Filter

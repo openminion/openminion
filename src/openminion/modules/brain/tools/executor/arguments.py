@@ -71,17 +71,15 @@ def normalize_tool_call_envelope(runner: "BrainRunner", command: ToolCommand) ->
         or not isinstance(args["arguments"], dict)
     ):
         return False
+    inner = args["arguments"]
     try:
-        parsed = model.model_validate(args["arguments"])
+        parsed = model.model_validate(inner)
     except (TypeError, ValidationError):
         return False
-    inner = parsed.model_dump(exclude_unset=True)
+    # Unwrap only; a renamed or ignored input could become a default at dispatch.
     if (
-        not isinstance(inner, dict)
-        or parsed.model_extra
-        or args["arguments"].keys() - inner.keys()
-        or (fields and inner.keys() - fields.keys())
-        or inner != parsed.model_dump(by_alias=True, exclude_unset=True)
+        parsed.model_extra
+        or parsed.model_dump(mode="json", exclude_unset=True) != inner
     ):
         return False
     command.args = inner
