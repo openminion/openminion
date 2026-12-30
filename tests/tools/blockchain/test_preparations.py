@@ -166,6 +166,7 @@ def test_invalid_reference_never_selects_latest_preparation(tmp_path) -> None:
     )
     assert resolve_prepared_transaction({}, session_id="session-a", env=env) == latest
     for malformed in (
+        {"raw": "not a JSON reference"},
         {"name": "blockchain.send_transaction", "arguments": reference},
         {
             "tool_calls": [

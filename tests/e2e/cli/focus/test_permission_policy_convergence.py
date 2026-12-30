@@ -558,10 +558,8 @@ def test_provider_free_focus_permission_journey(
                 exact_session,
                 FocusScenario(
                     scenario_id="oppc-full-exact",
-                    prompt=(
-                        "tool blockchain.send_transaction for the deterministic "
-                        "exact-approval floor check"
-                    ),
+                    prompt="tool blockchain.send_transaction "
+                    + json.dumps({"preparation_digest": preparation_digest_value}),
                     expected_markers=("Confirmation denied. The action was not run.",),
                     requires_approval=True,
                     approval_reply="no",
