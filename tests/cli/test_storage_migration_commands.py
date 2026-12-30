@@ -469,3 +469,136 @@ class TestStorageRestore:
             run_storage_restore(args)
 
         mock_runner.restore.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "command", [["verify"], ["migrate"], ["migrate", "--plan"], ["migrate", "--verify"]]
+)
+@pytest.mark.parametrize("sqlite_args", [[], ["--sqlite", ""]])
+@pytest.mark.parametrize("json_args", [[], ["--json"]])
+def test_missing_sqlite_target_refuses_before_storage(
+    tmp_path, monkeypatch, capsys, command, sqlite_args, json_args
+):
+    from openminion.cli.main import main
+
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "existing.db"
+    _write_healthy_db(db)
+    before = db.read_bytes()
+    with (
+        patch("openminion.cli.commands.storage._make_runner") as make_runner,
+        patch(
+            "openminion.cli.commands.storage._build_storage_telemetry_hook"
+        ) as telemetry,
+        pytest.raises(SystemExit) as exc,
+    ):
+        main(["storage", *command, *sqlite_args, *json_args])
+
+    assert exc.value.code == f"--sqlite is required for SQLite {command[0]}"
+    make_runner.assert_not_called()
+    telemetry.assert_not_called()
+    assert capsys.readouterr().out == ""
+    assert db.read_bytes() == before
+    assert {p.name for p in tmp_path.iterdir() if p.is_file()} == {"existing.db"}
+
+
+@pytest.mark.parametrize("command", ["verify", "migrate"])
+@pytest.mark.parametrize("filename", [" ", "relative.db", "absolute"])
+def test_explicit_sqlite_target_is_forwarded_unchanged(tmp_path, command, filename):
+    from openminion.cli.main import main
+
+    sqlite_path = str(tmp_path / "absolute.db") if filename == "absolute" else filename
+    with (
+        patch("openminion.cli.commands.storage._make_runner") as make_runner,
+        patch("openminion.cli.commands.storage._build_storage_telemetry_hook"),
+    ):
+        assert (
+            main(["storage", command, "--sqlite", sqlite_path, "--module", "session"])
+            == 0
+        )
+
+    assert make_runner.call_count == 1
+    assert make_runner.call_args.args == ("session", sqlite_path)
+    assert make_runner.call_args.kwargs["backend_type"] == "sqlite"
+    assert make_runner.call_args.kwargs["engine"] is None
+
+
+@pytest.mark.parametrize("command", ["verify", "migrate"])
+@pytest.mark.parametrize("backend_args", [[], ["--backend", "postgres"]])
+@pytest.mark.parametrize("json_args", [[], ["--json"]])
+def test_postgres_target_does_not_require_sqlite(
+    capsys, command, backend_args, json_args
+):
+    from openminion.cli.main import main
+
+    url = "postgresql://localhost/test"
+    with (
+        patch("openminion.cli.commands.storage._make_runner") as make_runner,
+        patch("openminion.cli.commands.storage._get_postgres_engine") as get_engine,
+        patch("openminion.cli.commands.storage._build_storage_telemetry_hook"),
+    ):
+        runner = make_runner.return_value
+        runner.verify.return_value.ok = True
+        runner.migrate.return_value.success = True
+        assert (
+            main(
+                [
+                    "storage",
+                    command,
+                    *backend_args,
+                    "--postgres-url",
+                    url,
+                    "--module",
+                    "session",
+                    *json_args,
+                ]
+            )
+            == 0
+        )
+
+    get_engine.assert_called_once_with(url)
+    assert make_runner.call_count == 1
+    assert make_runner.call_args.kwargs["backend_type"] == "postgres"
+    assert make_runner.call_args.kwargs["engine"] is get_engine.return_value
+    get_engine.return_value.dispose.assert_called_once_with()
+    output = capsys.readouterr().out
+    if json_args:
+        row = (
+            {
+                "module_id": "session",
+                "status": "passed",
+                "report": str(runner.verify.return_value),
+            }
+            if command == "verify"
+            else {"module_id": "session", "status": "ok", "success": True}
+        )
+        assert json.loads(output) == {"modules": [row]}
+    else:
+        assert output == (
+            "  pass  session\n" if command == "verify" else "  ok  session\n"
+        )
+
+
+@pytest.mark.parametrize("command", ["verify", "migrate"])
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--backend", "postgres"], "--postgres-url is required for Postgres backend"),
+        (["--module", "unknown"], "Unknown module: 'unknown'."),
+    ],
+)
+def test_storage_target_keeps_existing_argument_errors(command, args, message):
+    from openminion.cli.main import main
+
+    with (
+        patch("openminion.cli.commands.storage._make_runner") as make_runner,
+        patch(
+            "openminion.cli.commands.storage._build_storage_telemetry_hook"
+        ) as telemetry,
+        pytest.raises(SystemExit) as exc,
+    ):
+        main(["storage", command, *args])
+
+    assert str(exc.value.code).startswith(message)
+    make_runner.assert_not_called()
+    telemetry.assert_not_called()
