@@ -174,10 +174,16 @@ def evaluate(snapshot: AwsSnapshot, input_ref: str) -> dict[str, Any]:
             )
     requested = len(snapshot.requested_group_ids) + len(snapshot.requested_volume_ids)
     observed = len(snapshot.security_groups) + len(snapshot.volumes)
-    partial = bool(
-        requested != observed
-        or snapshot.collection_errors
-        or snapshot.pagination_remaining
+    reasons = []
+    if requested != observed:
+        reasons.append("Requested records are missing.")
+    if snapshot.collection_errors:
+        reasons.append("The supplied collection reported errors.")
+    if snapshot.pagination_remaining:
+        reasons.append("Collection is incomplete because pages remain.")
+    limitations = (
+        "Coverage is limited to the supplied request. Collection origin and "
+        "freshness are unverified. No live collection or reachability proof."
     )
     return {
         "schema_version": "aws-security-assessment/v1",
@@ -186,11 +192,11 @@ def evaluate(snapshot: AwsSnapshot, input_ref: str) -> dict[str, Any]:
         "account_id": snapshot.caller_account_id,
         "region": snapshot.region,
         "captured_at": snapshot.captured_at.isoformat(),
-        "status": "partial" if partial else "completed",
+        "status": "partial" if reasons else "completed",
         "review_status": "unreviewed",
         "coverage": {"requested": requested, "observed": observed},
         "candidates": candidates,
-        "limitations": "Offline supplied facts; no live account collection or reachability proof.",
+        "limitations": " ".join([limitations, *reasons]),
     }
 
 
