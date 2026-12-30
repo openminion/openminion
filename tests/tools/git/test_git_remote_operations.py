@@ -163,7 +163,6 @@ def test_push_denies_non_fast_forward(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(_GIT is None, reason="git binary not on PATH")
 def test_missing_remote_and_authentication_failures_are_typed(
-    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     local, _ = _remote_repo(tmp_path)
@@ -174,17 +173,16 @@ def test_missing_remote_and_authentication_failures_are_typed(
         )
     assert missing.value.code == GIT_REMOTE_NOT_FOUND
 
-    denied_ssh = tmp_path / "denied-ssh"
-    denied_ssh.write_text(
+    denied = tmp_path / "denied-upload-pack"
+    denied.write_text(
         "#!/bin/sh\necho 'Permission denied (publickey).' >&2\nexit 255\n",
         encoding="utf-8",
     )
-    denied_ssh.chmod(0o700)
-    _run(["remote", "add", "denied", "ssh://example.invalid/repo"], cwd=local)
-    monkeypatch.setenv("GIT_SSH_COMMAND", str(denied_ssh))
+    denied.chmod(0o700)
+    _run(["config", "remote.origin.uploadpack", str(denied)], cwd=local)
     with pytest.raises(ToolRuntimeError) as auth:
         _h_fetch(
-            {"remote": "denied", "ref": "refs/heads/main"},
+            {"remote": "origin", "ref": "refs/heads/main"},
             _ctx(local),
         )
     assert auth.value.code == GIT_AUTH_FAILED

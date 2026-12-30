@@ -155,7 +155,7 @@ def build_project_report_from_task(
     record = task_manager.get_task(task_id)
     if record is None:
         raise KeyError(f"task not found: {task_id}")
-    completed, uncertain = inspect_project_checkpoint(checkpoint, record)
+    run, completed, uncertain = inspect_project_checkpoint(checkpoint, record)
     proof_refs = tuple(
         ref
         for ref in (
@@ -176,9 +176,7 @@ def build_project_report_from_task(
         TaskLifecycleState.CANCELLED: AutonomyRunStatus.CANCELLED,
         TaskLifecycleState.FAILED: AutonomyRunStatus.FAILED,
     }.get(record.state, checkpoint.project_run.status)
-    project_run = checkpoint.project_run.model_copy(
-        update={"task_state": record.state, "status": status}
-    )
+    project_run = run.model_copy(update={"task_state": record.state, "status": status})
     report = build_project_report(
         project_run,
         metrics=metrics,
