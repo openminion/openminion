@@ -1,3 +1,5 @@
+"""Adaptive tool-result processing and terminal outcomes."""
+
 from __future__ import annotations
 
 from typing import Any, NamedTuple
@@ -377,7 +379,7 @@ def execute_iteration_results(
                 loop_ctx,
                 profile=profile,
                 loop_state=loop_state,
-                detail_text=f"{public_mode_tag} waiting for approval",
+                detail_text=f"{public_mode_tag} waiting for user input",
                 mode_state="needs_user",
                 termination_reason=ADAPTIVE_TERM_NEEDS_USER,
             )

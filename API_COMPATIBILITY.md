@@ -108,6 +108,16 @@ continue to use their existing runtime error envelopes.
 
 ### Application turn contract
 
+Unreleased: when `exec.run` preflight finds no configured sandbox and host
+execution is disabled, the brain tool adapter returns `needs_user` with the
+existing `SANDBOX_UNAVAILABLE` error. Coding mode returns `waiting_user` and
+retains its checkpoint instead of attempting model-driven command recovery.
+Clients should display the operator guidance rather than retry automatically
+or treat the turn as complete. This is not an approval request; a later turn
+rechecks availability and still enforces the ordinary execution permissions.
+Errors after a configured runner starts and ordinary command failures retain
+their existing behavior.
+
 `APIRuntime.submit_turn()` accepts the documented application fields in
 `docs/building-agentic-applications.md`. The handle's stream schema is
 `openminion.turn-stream.v1`. Known kinds are `status`, `approval`, and

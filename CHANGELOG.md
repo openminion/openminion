@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Stop a coding attempt when `exec.run` preflight finds no configured sandbox
+  and host execution is disabled. Preserve `SANDBOX_UNAVAILABLE`, saved work
+  and the coding checkpoint while returning `waiting_user`; a later turn
+  checks availability again. Configured-runner failures and command test
+  failures retain their existing outcomes. Credit @nooon41. Refs #1372, #1379.
+
 - Explain missing records, collection errors and remaining pages in offline
   AWS assessments. Coverage reflects only the supplied request. Collection
   origin and freshness remain unverified.
