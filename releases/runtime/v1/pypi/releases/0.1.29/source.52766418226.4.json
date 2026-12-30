@@ -1,0 +1,22 @@
+{
+  "channel": "stable",
+  "desktop_compatibility": null,
+  "distribution": "pypi",
+  "product": "openminion",
+  "promotion_status": "promoted",
+  "published_at": "2026-12-30T15:40:54Z",
+  "pypi": {
+    "filename": "openminion-0.1.29-py3-none-any.whl",
+    "package": "openminion",
+    "requires_python": ">=3.11",
+    "sha256": "6c767dbc2cd1cc722f7ce499f54e7a11e360d6b33bd65937287f1381b1c2474c",
+    "size_bytes": 4983389,
+    "url": "https://files.pythonhosted.org/packages/4d/da/cc4f84770eef99b3bde34f6fa9dc71f4a093b1f839e1d4937d6901aaea47/openminion-0.1.29-py3-none-any.whl",
+    "version": "0.1.29"
+  },
+  "release_id": "source.52766418226.4",
+  "release_notes_url": "https://github.com/openminion/openminion/releases/tag/v0.1.29",
+  "runtime_version": "0.1.29",
+  "schema_version": 1,
+  "source_commit": "81c2b602ef30ec630a1d437e692ef2e57dcb0078"
+}
