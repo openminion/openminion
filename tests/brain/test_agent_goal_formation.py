@@ -429,25 +429,35 @@ def test_normalize_goal_declaration_has_no_text_trailer_fallback() -> None:
 # ── Live wiring: normalizer is in the runtime pipeline ───────────────────────
 
 
-def test_normalize_goal_declaration_wired_into_runtime_pipeline() -> None:
-    from pathlib import Path
+@pytest.mark.parametrize("method", ["call", "complete"])
+def test_normalize_goal_declaration_wired_into_runtime_pipeline(method: str) -> None:
+    from unittest.mock import Mock
 
-    runtime_py = (
-        Path(__file__).resolve().parents[2]
-        / "src"
-        / "openminion"
-        / "modules"
-        / "brain"
-        / "loop"
-        / "tools"
-        / "runtime.py"
+    from openminion.modules.brain.loop.tools.runtime import (
+        DefaultAdaptiveToolLoopLLMRuntime,
+        TYPED_SIGNAL_SOURCE_STRUCTURED_FIELD,
     )
-    text = runtime_py.read_text(encoding="utf-8")
-    invocation_count = text.count("_normalize_goal_declaration_response(response)")
-    assert invocation_count >= 2, (
-        f"goal_declaration normalizer must be wired into both "
-        f"`.call()` and `.complete()` response chains in runtime.py; "
-        f"found {invocation_count} invocations"
+    from openminion.modules.llm.schemas import LLMResponse, Message
+
+    response = LLMResponse(
+        ok=True,
+        provider="echo",
+        model="m",
+        goal_declaration={
+            "goal": "X",
+            "trigger": "Y",
+            "priority": "low",
+            "action_type": "watch",
+        },
+    )
+    client = SimpleNamespace(**{method: Mock(return_value=response)})
+    result = DefaultAdaptiveToolLoopLLMRuntime(client).complete(
+        messages=[Message(role="user", content="Check status")], tools=[], model="m"
+    )
+    assert result.goal_declaration["goal"] == "X"
+    assert (
+        result.telemetry["typed_signal_sources"]["goal_declaration"]
+        == TYPED_SIGNAL_SOURCE_STRUCTURED_FIELD
     )
 
 
