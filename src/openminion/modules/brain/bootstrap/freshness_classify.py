@@ -11,8 +11,8 @@ from ..schemas import (
     FreshnessDiagnostics,
     FreshnessObligations,
     iso_now,
-    new_uuid,
 )
+from ..schemas.base import new_uuid
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..diagnostics.events import CanonicalEventLogger
