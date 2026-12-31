@@ -948,3 +948,42 @@ def test_security_schedule_context_survives_managed_ingress():
     assert metadata["security_scan_context"] == '{"revision":"admitted"}'
     assert metadata["workspace_root"] == "/approved/source"
     assert metadata["permission_mode"] == "readonly"
+
+
+def test_submit_turn_payload_generates_session_id_when_omitted() -> None:
+    runtime = _RuntimeStub()
+
+    handle = submit_turn_payload(
+        runtime=runtime,
+        payload={"message": "hello without explicit session"},
+    )
+
+    assert len(runtime.runtime_manager.requests) == 1
+    assert handle.trace_id
+    assert runtime.runtime_manager.requests[0].session_id.strip()
+
+
+def test_managed_turn_preserves_payload_target_and_falls_back_to_user() -> None:
+    runtime = _RuntimeStub()
+
+    explicit_target = runtime_turn_request_from_manager_request(
+        runtime=runtime,
+        request=build_manager_turn_request(
+            {"message": "hello", "session_id": "s-target", "target": "room-ops"},
+            default_agent_id="main",
+        ),
+    )
+    user_fallback = runtime_turn_request_from_manager_request(
+        runtime=runtime,
+        request=build_manager_turn_request(
+            {"message": "hello", "session_id": "s-user", "user": "alice"},
+            default_agent_id="main",
+        ),
+    )
+
+    assert explicit_target.target == "room-ops"
+    assert (
+        explicit_target.inbound_metadata is None
+        or "target" not in explicit_target.inbound_metadata
+    )
+    assert user_fallback.target == "alice"
