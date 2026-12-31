@@ -7,15 +7,21 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Send `brain.auto_fact_extraction.timeout_seconds` with the extraction request
-  only when it is configured. When it is omitted, the provider's own timeout
-  applies, as in 0.1.28; 0.1.29 sent the 20-second default. Unrelated `brain`
-  overrides do not count as configuring it. Refs #1293, #634.
+- Preserve a future one-shot schedule when an early poll selects its stored
+  timestamp. The existing UTC write path retains the due instant and
+  microseconds, so it can still run after restart. This does not change
+  mixed-timestamp ordering or migrate stored schedules. Credit @faust-dark
+  for the report and scheduling work. Refs #1329, #655, #701.
 
 - Send Ollama schema requests without a conflicting tool-call instruction.
   For the minimal agent or capability profile, let Ollama choose its thinking
   setting for structured output instead of forcing it off. Explicit off,
   detailed and per-request settings are unchanged.
+
+- Send `brain.auto_fact_extraction.timeout_seconds` with the extraction request
+  only when it is configured. When it is omitted, the provider's own timeout
+  applies, as in 0.1.28; 0.1.29 sent the 20-second default. Unrelated `brain`
+  overrides do not count as configuring it. Refs #1293, #634.
 
 - Reject malformed blockchain preparation references before selecting a
   transaction for approval. Empty requests still select the latest preparation
