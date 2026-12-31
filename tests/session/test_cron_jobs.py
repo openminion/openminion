@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import sqlite3
 
 import pytest
 
@@ -140,6 +141,81 @@ def test_one_shot_delete_after_run_and_disable_modes(
     assert disabled_job is not None
     assert disabled_job["enabled"] is False
     assert disabled_job["next_due_at"] is None
+
+
+@pytest.mark.parametrize("misfire_policy", ["skip", "run_once", "catch_up(max=3)"])
+@pytest.mark.parametrize(
+    "due_at",
+    ["2030-01-01T00:30:00.100001-02:00", "2030-01-01T02:30:00.100001+00:00"],
+)
+def test_future_one_shot_survives_early_poll_and_reopen(
+    store: SQLiteSessionStore, tmp_path: Path, misfire_policy: str, due_at: str
+) -> None:
+    due = to_iso_utc(parse_iso_datetime(due_at))
+    job_id = store.add_cron_job(
+        name="future-one-shot",
+        schedule={"kind": "at", "at": due_at},
+        payload={"kind": "systemEvent", "event_text": "Reminder"},
+        misfire_policy=misfire_policy,
+        delete_after_run=False,
+    )
+    store.set_cron_job_enabled(job_id, True, next_due_at_override=due_at)
+    before = store.get_cron_job(job_id)
+    assert before is not None
+    early = "2030-01-01T02:30:00.100000+00:00"
+
+    assert store.enqueue_due_cron_runs("daemon", now_iso=early) == []
+    after = store.get_cron_job(job_id)
+    assert after is not None
+    assert after == {**before, "next_due_at": due, "updated_at": after["updated_at"]}
+    assert store.list_cron_runs(job_id=job_id) == []
+    store.close()
+
+    reopened = SQLiteSessionStore(tmp_path / "sessctl-cron.db")
+    try:
+        assert reopened.get_cron_job(job_id) == after
+        queued = reopened.enqueue_due_cron_runs("daemon", now_iso=due)
+        assert len(queued) == 1
+        assert queued[0]["job_id"] == job_id
+        assert queued[0]["due_at"] == due
+        assert reopened.enqueue_due_cron_runs("daemon", now_iso=due) == []
+        acquired = reopened.acquire_cron_runs("daemon", now_iso=due)
+        assert [run["run_id"] for run in acquired] == [queued[0]["run_id"]]
+        reopened.finish_cron_run(queued[0]["run_id"], state="finished", summary="done")
+        assert reopened.enqueue_due_cron_runs("daemon", now_iso=due) == []
+        finished_job = reopened.get_cron_job(job_id)
+        assert finished_job is not None
+        assert finished_job["next_due_at"] is None
+        assert finished_job["enabled"] is False
+        runs = reopened.list_cron_runs(job_id=job_id)
+        assert len(runs) == 1
+        assert runs[0]["state"] == "finished"
+    finally:
+        reopened.close()
+
+
+def test_early_poll_write_failure_preserves_future_job(
+    store: SQLiteSessionStore,
+) -> None:
+    due_at = "2030-01-01T00:30:00-02:00"
+    job_id = store.add_cron_job(
+        name="future-one-shot",
+        schedule={"kind": "at", "at": due_at},
+        payload={"kind": "systemEvent", "event_text": "Reminder"},
+    )
+    store.set_cron_job_enabled(job_id, True, next_due_at_override=due_at)
+    before = store.get_cron_job(job_id)
+    store._conn.execute(
+        "CREATE TRIGGER reject_due_update AFTER UPDATE OF next_due_at ON cron_jobs "
+        "BEGIN SELECT RAISE(ABORT, 'due write refused'); END"
+    )
+    store._conn.commit()
+
+    with pytest.raises(sqlite3.IntegrityError, match="due write refused"):
+        store.enqueue_due_cron_runs("daemon", now_iso="2030-01-01T01:00:00+00:00")
+
+    assert store.get_cron_job(job_id) == before
+    assert store.list_cron_runs(job_id=job_id) == []
 
 
 def test_misfire_skip_enqueues_only_latest_recent_occurrence(

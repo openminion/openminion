@@ -50,6 +50,60 @@ def _open_postgres_session_store(tmp_path: Path):
     return sqlalchemy, admin_engine, engine, schema_name, store
 
 
+@pytest.mark.parametrize("misfire_policy", ["skip", "run_once", "catch_up(max=3)"])
+def test_postgres_future_one_shot_survives_early_poll_and_reopen(
+    tmp_path: Path, misfire_policy: str
+) -> None:
+    due_at = "2030-01-01T00:30:00.100001-02:00"
+    due_utc = "2030-01-01T02:30:00.100001+00:00"
+    with open_postgres_record_store("future_cron") as (record_store, _schema):
+        store = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        try:
+            job_id = store.add_cron_job(
+                name="future-one-shot",
+                schedule={"kind": "at", "at": due_at},
+                payload={"kind": "systemEvent", "event_text": "Reminder"},
+                misfire_policy=misfire_policy,
+                delete_after_run=False,
+            )
+            store.set_cron_job_enabled(job_id, True, next_due_at_override=due_at)
+            before = store.get_cron_job(job_id)
+            assert before is not None
+            assert (
+                store.enqueue_due_cron_runs(
+                    "daemon", now_iso="2030-01-01T02:30:00.100000+00:00"
+                )
+                == []
+            )
+            after = store.get_cron_job(job_id)
+            assert after is not None
+            assert after == {
+                **before,
+                "next_due_at": due_utc,
+                "updated_at": after["updated_at"],
+            }
+            assert store.list_cron_runs(job_id=job_id) == []
+        finally:
+            store.close()
+
+        reopened = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        try:
+            assert reopened.get_cron_job(job_id) == after
+            queued = reopened.enqueue_due_cron_runs("daemon", now_iso=due_utc)
+            assert len(queued) == 1
+            assert queued[0]["job_id"] == job_id
+            assert queued[0]["due_at"] == due_utc
+            assert reopened.enqueue_due_cron_runs("daemon", now_iso=due_utc) == []
+            assert reopened.get_cron_job(job_id)["next_due_at"] is None
+            assert len(reopened.list_cron_runs(job_id=job_id)) == 1
+        finally:
+            reopened.close()
+
+
 @pytest.mark.postgres
 def test_postgres_session_store_core_lifecycle_round_trip(tmp_path: Path) -> None:
     sqlalchemy, admin_engine, engine, schema_name, store = _open_postgres_session_store(
