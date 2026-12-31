@@ -72,7 +72,10 @@ over `resume=True`. SDK releases that have no `resume` parameter on
 `Agent.run()` continue a thread only through `thread_id` or the CLI `--resume`
 flag.
 `tools=None` keeps the configured default tool exposure; `tools=[]` disables
-application and orchestration tools for the turn. Explicit `handoffs` add their
+application and orchestration tools for the turn. The same distinction applies
+to `subagent(parent, ...)`: omitting `tools` keeps the default exposure, so
+pass `tools=[]` when a child such as a reviewer must be explicitly tool-free
+(see `examples/sdk/delegation.py`). Explicit `handoffs` add their
 transfer tools to the list. Forced tool requests do not override an empty
 allowlist. Internal structured-output schemas may still be used for runtime
 reasoning; they cannot dispatch application tools.

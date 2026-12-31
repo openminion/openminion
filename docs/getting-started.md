@@ -238,6 +238,14 @@ local configuration, storage, session, and CLI plumbing only; it does not call
 a model. `openminion status readiness` therefore reports `overall=demo` for
 that configuration instead of claiming provider readiness.
 
+The echo provider is a deterministic development fixture: it emits the last
+user text back as ordinary string output and emits no tool calls, so
+`forced_tools` cannot make it dispatch a tool. It also does not generate a
+schema-conforming answer on demand. With `output_type` set, the echoed text
+is validated like any other model output: nonconforming text fails with
+`AgentOutputValidationError`, while a valid JSON message that already
+satisfies the declared output model can still validate.
+
 Setup shows the three identities that matter during first run:
 
 1. provider, such as OpenAI, Anthropic, OpenRouter, Ollama, MiniMax,
