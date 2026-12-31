@@ -8,6 +8,7 @@ from openminion.tools.file.backends import (
     InMemoryStorageBackend,
     LocalStorageBackend,
 )
+from openminion.tools.file.constants import FILE_SEARCH_MAX_READ_BYTES
 
 
 @pytest.fixture(params=["local", "memory"])
@@ -186,3 +187,49 @@ def test_search_excludes_denied_descendants(backend, tmp_path):
     )
     assert result.count == 1
     assert result.matches[0].path.endswith("public.py")
+
+
+_OVERSIZED = "needle\n" + "x" * FILE_SEARCH_MAX_READ_BYTES
+
+
+@pytest.mark.parametrize("extra,count,truncated", [(0, 1, False), (1, 0, True)])
+def test_search_size_boundary_is_truthful(tmp_path, extra, count, truncated):
+    text = "needle\n".ljust(FILE_SEARCH_MAX_READ_BYTES + extra, "x")
+    (tmp_path / "a.txt").write_bytes(text.encode())
+    result = LocalStorageBackend(tmp_path).search(str(tmp_path), query="needle")
+    assert (result.count, result.scanned_files) == (count, count)
+    assert result.truncated is truncated
+
+
+def test_search_continues_past_an_oversized_file(tmp_path, monkeypatch):
+    (tmp_path / "a.txt").write_bytes(_OVERSIZED.encode())
+    (tmp_path / "b.txt").write_bytes(b"needle\n")
+    (tmp_path / "c.txt").write_bytes(b"needle\n")
+    monkeypatch.setattr(
+        "openminion.tools.file.backends.local.os.walk",
+        lambda target: [(str(target), [], ["a.txt", "b.txt", "c.txt"])],
+    )
+    backend = LocalStorageBackend(tmp_path)
+    result = backend.search(str(tmp_path), query="needle")
+    assert [Path(match.path).name for match in result.matches] == ["b.txt", "c.txt"]
+    assert result.scanned_files == 2
+    assert result.truncated
+    limited = backend.search(str(tmp_path), query="needle", max_matches=1)
+    assert [Path(match.path).name for match in limited.matches] == ["b.txt"]
+    assert limited.truncated
+
+
+def test_search_intended_exclusions_are_not_truncation(tmp_path):
+    (tmp_path / "a.txt").write_bytes(b"needle\n")
+    (tmp_path / "other.log").write_bytes(_OVERSIZED.encode())
+    (tmp_path / ".hidden.txt").write_bytes(_OVERSIZED.encode())
+    (tmp_path / "denied.txt").write_bytes(_OVERSIZED.encode())
+    (tmp_path / "binary.txt").write_bytes(b"\x00" + _OVERSIZED.encode())
+    result = LocalStorageBackend(tmp_path).search(
+        str(tmp_path),
+        query="needle",
+        file_glob="*.txt",
+        path_filter=lambda path: not path.endswith("denied.txt"),
+    )
+    assert result.count == 1
+    assert not result.truncated

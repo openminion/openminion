@@ -539,6 +539,7 @@ class LocalStorageBackend:
         matches: list[SearchMatch] = []
         scanned_files = 0
         truncated = False
+        skipped_oversized = False
         try:
             for root, dirs, files in os.walk(target):
                 if not include_hidden:
@@ -563,9 +564,10 @@ class LocalStorageBackend:
                         raw = candidate.read_bytes()
                     except OSError:
                         continue
-                    if len(raw) > FILE_SEARCH_MAX_READ_BYTES:
-                        continue
                     if b"\x00" in raw:
+                        continue
+                    if len(raw) > FILE_SEARCH_MAX_READ_BYTES:
+                        skipped_oversized = True
                         continue
                     if scanned_files >= FILE_SEARCH_MAX_SCANNED_FILES:
                         truncated = True
@@ -603,7 +605,7 @@ class LocalStorageBackend:
             matches=matches,
             count=len(matches),
             scanned_files=scanned_files,
-            truncated=truncated,
+            truncated=truncated or skipped_oversized,
         )
 
     def edit(
