@@ -427,6 +427,36 @@ class TestDebugE2EParity(unittest.TestCase):
                 "MOLR-03: clean OK status should report legacy_blocked=False",
             )
 
+    def test_debug_timeline_resolves_runtime_session_id(self):
+        from openminion.cli.commands.debug.cli import _debug_timeline
+        from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "sessions.db"
+            store = SQLiteSessionStore(db_path)
+            brain_session_id = store.create_session(
+                session_id="probe-session::conv:probe-session:abc"
+            )
+            store.append_event(
+                brain_session_id,
+                event_type="brain.step",
+                payload={"step": "inspect"},
+            )
+            store.close()
+            args = Namespace(
+                session_id="probe-session",
+                run_id="",
+                limit=500,
+                json=True,
+                db_path=str(db_path),
+            )
+            with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                self.assertEqual(_debug_timeline(args), 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertTrue(payload["ok"])
+            self.assertEqual(payload["session_id"], "probe-session")
+            self.assertEqual(payload["event_count"], 1)
+
     def test_debug_trace_hides_thinking_by_default(self):
         from openminion.cli.commands.debug.cli import _debug_trace
 

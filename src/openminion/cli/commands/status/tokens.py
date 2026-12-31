@@ -3,7 +3,10 @@ from dataclasses import replace
 from typing import Any
 
 from openminion.base.config import OpenMinionConfig
-from openminion.cli.commands.status.session_store import build_status_session_store
+from openminion.cli.commands.status.session_store import (
+    build_status_session_store,
+    resolve_status_session_id,
+)
 from openminion.cli.commands.status.token_report import (
     format_token_rollup,
     format_token_summary,
@@ -117,18 +120,26 @@ def run_tokens_status(args: Any, *, config: OpenMinionConfig) -> int:
             if store.get_session(summary.session_id) is None:
                 raise RuntimeError(f"Session '{summary.session_id}' was not found.")
         else:
-            session_id = _resolve_session_id(args, store)
+            requested_or_latest = _resolve_session_id(args, store)
+            session_id = (
+                resolve_status_session_id(store, requested_or_latest)
+                if requested_session_id
+                else requested_or_latest
+            )
             session = store.get_session(session_id)
             if session is None:
-                raise RuntimeError(f"Session '{session_id}' was not found.")
+                raise RuntimeError(
+                    f"Session '{requested_session_id or session_id}' was not found."
+                )
             event_session_id = usage_event_session_id(session)
+            display_session_id = requested_session_id or session_id
             if not run_id:
                 summary = replace(
                     service.get_session_token_usage(
                         event_session_id,
                         event_limit=event_limit,
                     ),
-                    session_id=session_id,
+                    session_id=display_session_id,
                 )
             else:
                 summary = service.get_run_token_usage(run_id, event_limit=event_limit)
@@ -136,9 +147,10 @@ def run_tokens_status(args: Any, *, config: OpenMinionConfig) -> int:
                     raise RuntimeError(f"Run '{run_id}' was not found.")
                 if summary.session_id != event_session_id:
                     raise RuntimeError(
-                        f"Run '{run_id}' does not belong to session '{session_id}'."
+                        f"Run '{run_id}' does not belong to session "
+                        f"'{display_session_id}'."
                     )
-                summary = replace(summary, session_id=session_id)
+                summary = replace(summary, session_id=display_session_id)
         cost = (
             service.get_run_turn_cost(run_id, event_limit=event_limit)
             if run_id

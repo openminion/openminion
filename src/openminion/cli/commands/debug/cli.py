@@ -316,11 +316,15 @@ def _debug_timeline(args: Any) -> int:
         print(f"Error: Session database not found at {db_path}", file=sys.stderr)
         return 1
 
+    from openminion.cli.commands.status.session_store import (
+        resolve_status_session_id,
+    )
     from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 
     store = SQLiteSessionStore(db_path)
     try:
-        raw_events = store.list_events(session_id, limit=limit * 2)
+        event_session_id = resolve_status_session_id(store, session_id)
+        raw_events = store.list_events(event_session_id, limit=limit * 2)
     except Exception as exc:
         print(f"Error querying events: {exc}", file=sys.stderr)
         return 1
