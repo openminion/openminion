@@ -12,6 +12,7 @@ Use it as the main starter surface for:
 6. graph viewer fixtures.
 7. Python SDK recipes.
 8. provider setup and switching recipes.
+9. remote MCP server recipes.
 
 ## Family Map
 
@@ -117,6 +118,15 @@ Provider setup and verification commands live under:
 These recipes keep credentials in environment variables and use the same
 provider-neutral Python program after setup.
 
+### 9. Remote MCP recipes
+
+Named remote MCP server recipes live under:
+
+1. `examples/mcp/`
+
+Start with `examples/mcp/floo/` for a Streamable HTTP server wired into an
+agent profile with bearer auth held in the secret service.
+
 ## Naming Contract
 
 1. Contract-owned uppercase bundle paths remain uppercase:
@@ -130,6 +140,7 @@ provider-neutral Python program after setup.
    filename sprawl.
 7. Python SDK programs stay under `examples/sdk/`.
 8. Provider-specific setup guidance stays under `examples/providers/`.
+9. Named remote MCP recipes stay under `examples/mcp/<name>/`.
 
 ## Canonical Paths
 
