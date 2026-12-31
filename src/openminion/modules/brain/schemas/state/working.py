@@ -400,6 +400,7 @@ class StepOutput(BaseModel):
     # Transient, non-serialized: the accepted answer's termination. Keeping it a
     # private attribute leaves the StepOutput schema unchanged.
     _accepted_finish_reason: str = PrivateAttr(default="")
+    _task_context_wait_reason: str = PrivateAttr(default="")
 
     session_id: str = Field(..., min_length=1)
     status: WorkingStatus

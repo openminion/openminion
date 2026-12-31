@@ -988,10 +988,71 @@ def test_initial_verbatim_capacity_failure_has_its_own_reason(
         assert state.resolved_task_context.objective_kind == "verbatim"
         return
     assert result.reason_code == reason and result.respond_kind == "clarify"
+    assert result._task_context_wait_reason == reason
     capacity = reason == "task_context_capacity_exceeded"
     assert events == [{"reason": reason if capacity else "invalid_or_missing_update"}]
     assert (f"it has {size:,} characters" in result.question) == capacity
     assert state.resolved_task_context is task and state.task_context_needs_update
+
+
+def test_recovery_only_rejection_is_not_an_admitted_wait():
+    from openminion.modules.brain.loop.context.task_entry import (
+        apply_entry_task_context,
+        entry_task_preflight,
+    )
+
+    def reject(recovery_only):
+        state = SimpleNamespace(
+            resolved_task_context=None, task_context_needs_update=False, trace_id="r"
+        )
+        return apply_entry_task_context(
+            state,
+            _tool_response("research", {"sub_intents": []}),
+            user_input="x" * (TASK_CONTEXT_MAX_CHARS + 1),
+            clarify=False,
+            logger=SimpleNamespace(emit=lambda *_args, **_kwargs: None),
+            recovery_only=recovery_only,
+        )
+
+    admitted, recovery = reject(False), reject(True)
+    assert recovery.reason_code == admitted.reason_code
+    assert recovery.question == admitted.question
+    assert admitted._task_context_wait_reason == "task_context_capacity_exceeded"
+    assert recovery._task_context_wait_reason == ""
+
+    pending = SimpleNamespace(
+        task_context_needs_update=True, resolved_task_context=None
+    )
+    required = entry_task_preflight(pending, has_new_input=False)
+    assert required._task_context_wait_reason == "task_context_update_required"
+    assert entry_task_preflight(pending, has_new_input=True) is None
+
+
+def test_invalid_update_wait_reports_once_and_is_not_inferred_after_restart(h):
+    sid = "wait-reason"
+    h.initialize(sid)
+    first = "Compare ALPHA and BETA"
+    h.plan(sid, ["Filename?"])
+    for response in list(h.provider.responses[sid])[:2]:
+        response.tool_calls[0].arguments["task_update"] = delta(
+            0, first, operation="start", objective=first
+        )
+    asked = h.send(sid, first, "waiting_user")
+    assert asked._task_context_wait_reason == ""
+    events = []
+    h.provider.entry_session = sid
+    result = h.runner.step(
+        session_id=sid, user_input="result.json", progress_callback=events.append
+    )
+    assert result.status == "waiting_user"
+    assert result._task_context_wait_reason == "invalid_task_context_update"
+    assert events and all(
+        "invalid_task_context_update" not in event.model_dump_json() for event in events
+    )
+    h.restart()
+    resumed = h.runner.step(session_id=sid, user_input=None)
+    assert resumed.status == "waiting_user"
+    assert resumed._task_context_wait_reason == ""
 
 
 def test_execution_keeps_latest_verbatim_input_even_when_delta_omits_a_detail():

@@ -45,6 +45,7 @@ class ModeServices(Protocol):
         action_result: ActionResult | None = None,
         kind: RespondKindLiteral = RESPOND_KIND_ASSISTANT,
         accepted_finish_reason: str = "",
+        task_context_wait_reason: str = "",
     ) -> StepOutput: ...
 
     def direct_response(

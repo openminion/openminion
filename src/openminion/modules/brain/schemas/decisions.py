@@ -813,6 +813,8 @@ class RespondDecision(_DecisionBase):
     )
     respond_kind: RespondKind
     answer: str = ""
+    # Set only by an admitted task entry producer; never model-authored.
+    _task_context_wait_reason: str = PrivateAttr(default="")
 
 
 class ActDecision(_DecisionBase):
