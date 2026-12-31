@@ -28,11 +28,17 @@ signer remains the only write identity.
 
 ## Install
 
-Install the optional Web3.py dependency:
+With blockchain disabled, the tools are absent. If enabled without Web3.py,
+the tools are listed with a missing `python:web3` dependency. Install the
+extra in the environment running OpenMinion before calling them:
 
 ```bash
 python -m pip install 'openminion[blockchain]'
 ```
+
+For a configured network, call `blockchain.inspect` with
+`{"action":"chain_summary"}` to verify the chain ID and latest block height
+without a signer.
 
 ## Configure autonomous read-only access
 
@@ -125,8 +131,9 @@ Prepare and simulate, but do not send, 1 wei to 0x... on the configured EVM bloc
 ```
 
 The result contains the complete normalized transaction, optional call context,
-and preparation digest. A later send uses the latest preparation in the current
-session by default; pass its digest only when selecting an earlier preparation.
+and preparation digest. Pass `preparation_digest` to select that exact
+preparation. An empty request selects the latest preparation in the current
+session. An invalid reference is rejected before the approval preview.
 OpenMinion resolves the exact prepared payload before requesting a one-time
 `yes` or `no` decision. Approval is consumed before current chain state is
 checked, so a stale preparation requires a new prepare-and-approve cycle.

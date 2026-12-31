@@ -260,14 +260,30 @@ def test_allow_once_resolution_is_idempotent_and_consumed_once(tmp_path: Path) -
 def test_deny_resolution_is_idempotent_and_opposite_action_fails(
     tmp_path: Path,
 ) -> None:
-    ctl = _ctl(tmp_path / "policy.db")
+    db_path = tmp_path / "policy.db"
+    ctl = _ctl(db_path)
     try:
         pending = _check(ctl)
         assert ctl.resolve_confirmation(pending.approval_id or "", "deny") is None
+    finally:
+        ctl.close()
+
+    ctl = _ctl(db_path)
+    try:
         assert ctl.resolve_confirmation(pending.approval_id or "", "deny") is None
         with pytest.raises(PolicyControlError) as captured:
             ctl.resolve_confirmation(pending.approval_id or "", "allow_once")
         assert captured.value.code == "PENDING_CONFIRMATION_ALREADY_RESOLVED"
+
+        assert pending.invocation_hash
+        grant = ctl.resolve_matching_active_grant_for_use(
+            subject_id="operator-1",
+            tool="blockchain",
+            method="send_transaction",
+            invocation_hash=pending.invocation_hash,
+            session_id="session-1",
+        )
+        assert grant is None
 
         retried = _check(ctl)
         assert retried.decision == "REQUIRE_CONFIRM"
