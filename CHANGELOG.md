@@ -252,6 +252,9 @@ This file tracks package-facing release notes for `openminion`.
   preserving unknowns and excluding matched status-only failure receipts.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
+- Add `AgentRunResult.brain_status`, a convenience projection of
+  `metadata["brain_status"]` for `run()` and `run_stream()`; `run_state` is
+  unchanged (Refs #1207).
 
 ## 0.1.27 - 2026-12-14
 

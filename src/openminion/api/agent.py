@@ -62,6 +62,7 @@ class AgentRunResult(Generic[OutputT]):
     metadata: dict[str, Any] = field(default_factory=dict)
     stats: dict[str, Any] = field(default_factory=dict)
     thread_id: str | None = None
+    brain_status: str | None = None
 
 
 class Agent(Generic[InputT, OutputT]):
@@ -418,6 +419,7 @@ class Agent(Generic[InputT, OutputT]):
             metadata=dict(metadata_value),
             stats=dict(stats_value),
             thread_id=str(metadata_value.get("thread_id") or "").strip() or None,
+            brain_status=str(metadata_value.get("brain_status") or "").strip() or None,
         )
 
     def run(
