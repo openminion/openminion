@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Preserve a future one-shot schedule when an early poll selects its stored
+  timestamp. The existing UTC write path retains the due instant and
+  microseconds, so it can still run after restart. This does not change
+  mixed-timestamp ordering or migrate stored schedules. Credit @faust-dark
+  for the report and scheduling work. Refs #1329, #655, #701.
+
 - Send Ollama schema requests without a conflicting tool-call instruction.
   For the minimal agent or capability profile, let Ollama choose its thinking
   setting for structured output instead of forcing it off. Explicit off,
