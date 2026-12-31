@@ -157,6 +157,7 @@ class LifecycleService:
                 logger=plugin_logger,
                 on_before_activate=on_before_activate,
                 event_sink=self._event_sink,
+                home_root=self._home_root,
             )
         except PluginActivationError as error:
             self._emit_plugin_activation_error(error)
