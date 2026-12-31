@@ -927,7 +927,18 @@ class RuntimeSessionStoreLifecycle:
         if current is None:
             raise ValueError(f"Session not found: {session_id}")
         now = utc_now_iso()
-        expiration = (expires_at or now).strip() or now
+        raw_expiration = str(expires_at or "").strip()
+        if raw_expiration:
+            try:
+                datetime.fromisoformat(raw_expiration)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid expires_at timestamp: {raw_expiration!r}. "
+                    "Expected an ISO-8601 date or datetime."
+                ) from exc
+            expiration = raw_expiration
+        else:
+            expiration = now
         updated = self.update_session_lifecycle(
             session_id=session_id,
             status="closed",

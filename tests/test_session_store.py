@@ -1751,6 +1751,31 @@ class SessionStoreTests(unittest.TestCase):
                 session_id=session.id,
             )
 
+    def test_expire_session_rejects_invalid_expires_at_without_mutation(self) -> None:
+        session = self.store.resolve_session(
+            agent_id="main", channel="console", target="expire-invalid"
+        )
+        with self.assertRaisesRegex(ValueError, "Invalid expires_at"):
+            self.store.expire_session(
+                session_id=session.id,
+                expires_at="not-a-date",
+                reason="ttl",
+            )
+
+        current = self.store.get_session(session.id)
+        assert current is not None
+        self.assertEqual(current.status, "active")
+        self.assertIsNone(current.expires_at)
+        self.assertIsNone(current.closed_at)
+        self.assertEqual(
+            self.store.list_events(
+                session_id=session.id,
+                limit=10,
+                event_type_prefix="session.expired",
+            ),
+            [],
+        )
+
     def test_set_session_status_rejects_invalid_status(self) -> None:
         session = self.store.resolve_session(
             agent_id="main", channel="console", target="bad-status"
