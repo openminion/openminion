@@ -42,6 +42,19 @@ def _plugin_root(args: Any) -> Path:
     return resolve_services_plugin_paths(None)[0]
 
 
+def _validate_plugin_root(root: Path) -> None:
+    discovery_roots = resolve_services_plugin_paths(None)
+    resolved_root = root.resolve()
+    if any(resolved_root.is_relative_to(item.resolve()) for item in discovery_roots):
+        return
+    checked = ", ".join(str(item) for item in discovery_roots) or "(none)"
+    raise RuntimeError(
+        f"Plugin root {resolved_root} is not in a plugin discovery path "
+        f"({checked}). Set OPENMINION_PLUGIN_PATHS to include this root or "
+        "install into an existing discovery path."
+    )
+
+
 def _source_plugin(path: str, *, verify_checksums: bool = True) -> DiscoveredPlugin:
     source = Path(path).expanduser().resolve()
     root = source if source.is_dir() else source.parent
@@ -204,6 +217,7 @@ def _validate_install_identity(root: Path, plugin: DiscoveredPlugin) -> None:
 def install_plugin(args: Any) -> int:
     source_plugin = _source_plugin(args.source)
     root = _plugin_root(args)
+    _validate_plugin_root(root)
     root.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".openminion-plugin-stage-", dir=root.parent) as raw:
         stage_root = Path(raw)
