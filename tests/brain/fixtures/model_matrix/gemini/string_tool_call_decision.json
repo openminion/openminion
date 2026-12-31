@@ -2,7 +2,7 @@
   "positive": true,
   "response": {
     "provider": "openrouter",
-    "model": "google/gemini-2.5-pro",
+    "model": "google/gemini-4-neon",
     "session_id": "gemini-string-tool-call",
     "tool_calls": [
       {

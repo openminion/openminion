@@ -422,7 +422,7 @@ class LocalSessionStoreTests(unittest.TestCase):
     ) -> None:
         response = SimpleNamespace(
             provider="openrouter",
-            model="google/gemini-2.5-pro",
+            model="google/gemini-4-neon",
             session_id="default",
             tool_calls=[
                 SimpleNamespace(
