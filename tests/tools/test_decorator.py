@@ -511,3 +511,59 @@ def test_decorator_handler_accepts_nested_alias_model_mappings() -> None:
     assert report.tool_decl.handler({"inner": {"external": 2}, "label": "x"}) == (
         "2:none:x"
     )
+
+
+def test_min_scope_typo_is_rejected_at_decoration() -> None:
+    # Issue #1105: a casing-correct typo must fail loudly, not fall through
+    # to the generic write classification.
+    with pytest.raises(ValueError, match="invalid min_scope 'READ_ONLYY'"):
+        @tool(min_scope="READ_ONLYY", idempotent=True)
+        def t(x: str) -> str:
+            """Doc."""
+            return x
+
+
+def test_min_scope_is_normalized_to_uppercase() -> None:
+    @tool(min_scope="read_only", idempotent=True)
+    def t(x: str) -> str:
+        """Doc."""
+        return x
+
+    assert t.tool_decl.min_scope == "READ_ONLY"
+
+
+def test_min_scope_none_and_valid_values_are_accepted() -> None:
+    @tool(idempotent=True)
+    def t_default(x: str) -> str:
+        """Doc."""
+        return x
+
+    @tool(min_scope="WRITE_SAFE")
+    def t_write(x: str) -> str:
+        """Doc."""
+        return x
+
+    assert t_default.tool_decl.min_scope is None
+    assert t_write.tool_decl.min_scope == "WRITE_SAFE"
+
+
+def test_min_scope_empty_string_is_rejected_with_family_default_hint() -> None:
+    # "" previously fell through to the generic write classification at policy
+    # time; rejecting it visibly is the point of #1105. The error points to the
+    # family default (WRITE_SAFE) for authors who meant "no explicit scope".
+    with pytest.raises(ValueError, match="family default"):
+        @tool(min_scope="", idempotent=True)
+        def t(x: str) -> str:
+            """Doc."""
+            return x
+
+
+def test_min_scope_omitted_keeps_family_default_path() -> None:
+    @tool(idempotent=True)
+    def t(x: str) -> str:
+        """Doc."""
+        return x
+
+    fam = t.tool_family_spec()
+    assert t.tool_decl.min_scope is None
+    assert fam.min_scope_default == "WRITE_SAFE"
