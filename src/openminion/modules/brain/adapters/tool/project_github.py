@@ -20,17 +20,21 @@ from openminion.modules.task.project.effects import (
 from openminion.modules.task.project.github import (
     github_effect_id,
     github_open_pr_action_scope,
+    github_success_consistent,
     open_pr_display_id,
     open_pr_preconditions,
     pull_result_ref,
+    workflow_request_bound,
 )
 from openminion.modules.task.project.policy import (
-    consume_project_permission_grant,
     evaluate_project_permission,
+    load_project_policy_state,
+    project_tool_denied,
 )
 from openminion.modules.tool import RuntimeContext, ToolSpec
 from openminion.modules.task.project.models import (
     ProjectCheckpoint,
+    ProjectPolicyState,
     ProjectPermissionCheckResult,
 )
 from openminion.modules.tool.diagnostics.events import (
@@ -57,7 +61,7 @@ from .results import run_tool_spec, tool_result_envelope
 @dataclass(frozen=True)
 class GithubOpenPrProjectEffect:
     task_id: str
-    project_run_id: str
+    checkpoint: ProjectCheckpoint
     scope: str
     effect: ProjectEffectRecord
     head_sha: str
@@ -65,7 +69,7 @@ class GithubOpenPrProjectEffect:
     def facts(self) -> dict[str, Any]:
         return {
             "project_task_id": self.task_id,
-            "project_run_id": self.project_run_id,
+            "project_run_id": self.checkpoint.project_run.project_run_id,
             "project_permission_grant_id": self.effect.approval_ref,
             "project_effect_id": open_pr_display_id(self.effect.effect_id, self.scope),
             "project_effect_status": self.effect.status.value,
@@ -74,7 +78,9 @@ class GithubOpenPrProjectEffect:
         }
 
 
-def _require_project_checkpoint(task_manager: Any, task_id: str) -> ProjectCheckpoint:
+def _require_project_checkpoint(
+    task_manager: Any, task_id: str, ctx: RuntimeContext
+) -> tuple[ProjectCheckpoint, ProjectPolicyState | None]:
     checkpoint = load_latest_project_checkpoint(task_manager, task_id=task_id)
     if checkpoint is None:
         raise ToolRuntimeError(
@@ -82,7 +88,22 @@ def _require_project_checkpoint(task_manager: Any, task_id: str) -> ProjectCheck
             "Project tool execution requires a current project checkpoint.",
             {"reason_code": "project_checkpoint_missing", "project_task_id": task_id},
         )
-    return checkpoint
+    policy = load_project_policy_state(task_manager, task_id=task_id)
+    if project_tool_denied(policy, ctx.tool_name):
+        emit_tool_invoke_operation_for_context(
+            ctx=ctx,
+            operation="blocked_by_policy",
+            tool_name=ctx.tool_name,
+            status="error",
+            error_code="POLICY_DENIED",
+            extra={"project_task_id": task_id, "project_permission_decision": "denied"},
+        )
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Tool is denied by project policy.",
+            {"reason_code": "denied"},
+        )
+    return checkpoint, policy
 
 
 def github_replay_effect(
@@ -108,6 +129,8 @@ def github_replay_effect(
         raise _identity_mismatch() from None
     if effect is None:
         return None
+    if "status" not in effect.model_fields_set:
+        raise _identity_mismatch()
 
     replay = evaluate_project_effect_replay(
         effect, idempotency_key=idempotency_key, precondition_refs=precondition_refs
@@ -119,6 +142,8 @@ def github_replay_effect(
             {"reason_code": replay.reason, "project_task_id": task_id},
         )
     if effect.status == ProjectEffectStatus.SUCCEEDED:
+        if not github_success_consistent(effect):
+            raise _unsupported_status()
         return effect
 
     receipt = checkpoint_effect_receipt(checkpoint, effect_id)
@@ -126,21 +151,30 @@ def github_replay_effect(
         tool_name == TOOL_GITHUB_DISPATCH_WORKFLOW
         and effect.status == ProjectEffectStatus.STARTED
         and receipt is not None
+        and receipt.get("provider_id") == DEFAULT_GITHUB_PROVIDER_ID
         and receipt.get("match") in ("ambiguous", "not_found")
         and receipt.get("run_id") is None
-        and not receipt.get("run")
+        and receipt.get("run") == {}
+        and workflow_request_bound(effect, receipt)
     )
     if (
         effect.status not in (ProjectEffectStatus.STARTED, ProjectEffectStatus.FAILED)
         or effect.result_ref is not None
+        or effect.rollback_ref is not None
+        or effect.non_reversible_reason is not None
+        or effect.verification_refs
         or (receipt is not None and not pending_workflow)
     ):
-        raise ToolRuntimeError(
-            "INTERNAL_ERROR",
-            "The stored GitHub action cannot be resumed in this state.",
-            {"reason_code": "project_effect_status_unsupported"},
-        )
+        raise _unsupported_status()
     return effect if effect.status == ProjectEffectStatus.STARTED else None
+
+
+def _unsupported_status() -> ToolRuntimeError:
+    return ToolRuntimeError(
+        "INTERNAL_ERROR",
+        "The stored GitHub action cannot be resumed in this state.",
+        {"reason_code": "project_effect_status_unsupported"},
+    )
 
 
 def _identity_mismatch() -> ToolRuntimeError:
@@ -274,7 +308,7 @@ def begin_github_open_pr_project_effect(
     args: Mapping[str, Any],
     ctx: Any,
 ) -> GithubOpenPrProjectEffect:
-    checkpoint = _require_project_checkpoint(task_manager, task_id)
+    checkpoint, policy = _require_project_checkpoint(task_manager, task_id, ctx)
     head_sha, scope, action_key, effect_id, precondition_refs = (
         _open_pr_effect_identity(args, ctx, idempotency_key)
     )
@@ -323,16 +357,17 @@ def begin_github_open_pr_project_effect(
             precondition_refs=precondition_refs,
             approval_ref=permission.grant_id,
         )
-        save_project_effect_record(task_manager, effect)
-        consume_project_permission_grant(
+        save_project_effect_record(
             task_manager,
-            task_id=task_id,
-            grant_id=str(permission.grant_id or ""),
+            effect,
+            checkpoint=checkpoint,
+            permission=permission,
+            preflight=policy,
         )
 
     started = GithubOpenPrProjectEffect(
         task_id=task_id,
-        project_run_id=checkpoint.project_run.project_run_id,
+        checkpoint=checkpoint,
         scope=scope,
         effect=effect,
         head_sha=head_sha,
@@ -355,10 +390,12 @@ def complete_github_open_pr_project_effect(
     ctx: Any,
 ) -> dict[str, Any]:
     receipt = _open_pr_receipt(result)
-    terminal = _save_open_pr_success(task_manager, started.effect, receipt)
+    terminal = _save_open_pr_success(
+        task_manager, started.checkpoint, started.effect, receipt
+    )
     completed = GithubOpenPrProjectEffect(
         task_id=started.task_id,
-        project_run_id=started.project_run_id,
+        checkpoint=started.checkpoint,
         scope=started.scope,
         effect=terminal,
         head_sha=started.head_sha,
@@ -442,24 +479,16 @@ def fail_github_open_pr_project_effect(
     error: ToolRuntimeError,
     ctx: Any,
 ) -> dict[str, Any]:
-    status_code = error.details.get("status_code")
-    uncertain = (
-        _is_uncertain_github_error(error)
-        or error.code == "INVALID_RESPONSE"
-        or error.details.get("provider_error_code") == "INVALID_RESPONSE"
-        or (
-            error.details.get("reason_code") == "github_api_error"
-            and isinstance(status_code, int)
-            and 500 <= status_code < 600
-        )
-    )
+    uncertain = _is_uncertain_github_error(error)
     effect = started.effect
     if not uncertain:
         effect = effect.model_copy(update={"status": ProjectEffectStatus.FAILED})
-        save_project_effect_record(task_manager, effect)
+        save_project_effect_record(
+            task_manager, effect, checkpoint=started.checkpoint, started=started.effect
+        )
     current = GithubOpenPrProjectEffect(
         task_id=started.task_id,
-        project_run_id=started.project_run_id,
+        checkpoint=started.checkpoint,
         scope=started.scope,
         effect=effect,
         head_sha=started.head_sha,
@@ -495,29 +524,14 @@ def finalize_github_open_pr_project_result(
         )
         return result
 
-    raw_error = result.get("error")
-    error = raw_error if isinstance(raw_error, Mapping) else {}
-    raw_details = error.get("details")
-    failure_details = dict(raw_details) if isinstance(raw_details, Mapping) else {}
-    failure_details["provider_error_code"] = str(error.get("code") or "")
-    failure = ToolRuntimeError(
-        "UPSTREAM_ERROR",
-        str(result.get("summary") or "GitHub pull request failed"),
-        failure_details,
-    )
+    failure = _github_result_error(result, "GitHub pull request failed")
     facts = fail_github_open_pr_project_effect(
-        task_manager,
-        started,
-        error=failure,
-        ctx=ctx,
+        task_manager, started, error=failure, ctx=ctx
     )
+    raw_error = result.get("error")
     if isinstance(raw_error, dict):
-        raw_error["code"] = "UPSTREAM_ERROR"
-        raw_error["details"] = {
-            **(dict(raw_details) if isinstance(raw_details, Mapping) else {}),
-            "provider_error_code": failure_details["provider_error_code"],
-            **facts,
-        }
+        raw_error["code"] = failure.code
+        raw_error["details"] = {**failure.details, **facts}
     return result
 
 
@@ -547,7 +561,9 @@ def _reuse_or_reconcile_open_pr_effect(
             )
         require_open_pr_result(result, args, head_sha)
         receipt = _open_pr_receipt(result)
-        existing = _save_open_pr_success(task_manager, existing, receipt, readback=True)
+        existing = _save_open_pr_success(
+            task_manager, checkpoint, existing, receipt, readback=True
+        )
     else:
         receipt = completed_github_receipt(checkpoint, existing)
         if not open_pr_matches(
@@ -564,6 +580,7 @@ def _reuse_or_reconcile_open_pr_effect(
 
 def _save_open_pr_success(
     task_manager: Any,
+    checkpoint: ProjectCheckpoint,
     effect: ProjectEffectRecord,
     receipt: Mapping[str, Any],
     *,
@@ -581,7 +598,13 @@ def _save_open_pr_success(
             ),
         }
     )
-    return save_project_effect_record(task_manager, terminal, receipt=receipt)
+    return save_project_effect_record(
+        task_manager,
+        terminal,
+        checkpoint=checkpoint,
+        started=None if readback else effect,
+        receipt=receipt,
+    )
 
 
 def _open_pr_receipt(result: Mapping[str, Any]) -> dict[str, Any]:
@@ -619,9 +642,40 @@ def _with_project_facts(
     return enriched
 
 
-def _is_uncertain_github_error(error: BaseException) -> bool:
-    return isinstance(error, ToolRuntimeError) and (
+def _github_result_error(result: Mapping[str, Any], message: str) -> ToolRuntimeError:
+    raw_error = result.get("error")
+    error = raw_error if isinstance(raw_error, Mapping) else {}
+    raw_details = error.get("details")
+    details = dict(raw_details) if isinstance(raw_details, Mapping) else {}
+    code = error.get("code")
+    if code == "INVALID_RESPONSE" or not details.get("provider_error_code"):
+        details["provider_error_code"] = code
+    return ToolRuntimeError("UPSTREAM_ERROR", message, details)
+
+
+def _github_failure_details(error: ToolRuntimeError) -> dict[str, Any]:
+    details = error.details
+    safe = {
+        key: details[key]
+        for key in ("reason_code", "provider_error_code")
+        if isinstance(details.get(key), str)
+    }
+    if type(details.get("status_code")) is int:
+        safe["status_code"] = details["status_code"]
+    return safe
+
+
+def _is_uncertain_github_error(error: ToolRuntimeError) -> bool:
+    status_code = error.details.get("status_code")
+    return (
         error.details.get("reason_code") == "github_api_unreachable"
+        or error.code == "INVALID_RESPONSE"
+        or error.details.get("provider_error_code") == "INVALID_RESPONSE"
+        or (
+            error.details.get("reason_code") == "github_api_error"
+            and isinstance(status_code, int)
+            and 500 <= status_code < 600
+        )
     )
 
 

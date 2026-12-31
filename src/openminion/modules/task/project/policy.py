@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
@@ -231,7 +231,11 @@ def load_project_policy_state(
     record = task_manager.get_task(task_id)
     if record is None:
         raise KeyError(f"task not found: {task_id}")
-    raw = record.metadata.get(_PROJECT_POLICY_METADATA_KEY)
+    return policy_from_metadata(record.metadata)
+
+
+def policy_from_metadata(metadata: Mapping[str, Any]) -> ProjectPolicyState | None:
+    raw = metadata.get(_PROJECT_POLICY_METADATA_KEY)
     if raw is None:
         return None
     if not isinstance(raw, dict):
@@ -243,17 +247,43 @@ def save_project_policy_state(
     task_manager: TaskManager,
     policy_state: ProjectPolicyState,
 ) -> ProjectPolicyState:
-    record = task_manager.get_task(policy_state.task_id)
-    if record is None:
-        raise KeyError(f"task not found: {policy_state.task_id}")
-    metadata = dict(record.metadata)
-    refreshed = policy_state.model_copy(update={"updated_at_ms": now_ms()})
-    metadata[_PROJECT_POLICY_METADATA_KEY] = refreshed.model_dump(mode="json")
-    task_manager.update_task_metadata(
-        task_id=policy_state.task_id,
-        metadata=metadata,
+    def replace(current: ProjectPolicyState) -> ProjectPolicyState:
+        if current.updated_at_ms != policy_state.updated_at_ms:
+            raise ValueError("project policy changed")
+        return policy_state
+
+    return _mutate_policy(
+        task_manager, policy_state.task_id, replace, initial=policy_state
     )
-    return refreshed
+
+
+def _store_policy(metadata: dict[str, Any], state: ProjectPolicyState) -> None:
+    if state.project_run_id != metadata.get("project_run_id"):
+        raise ValueError("project policy belongs to a different run")
+    refreshed = state.model_copy(
+        update={"updated_at_ms": max(now_ms(), state.updated_at_ms + 1)}
+    )
+    metadata[_PROJECT_POLICY_METADATA_KEY] = refreshed.model_dump(mode="json")
+
+
+def _mutate_policy(
+    task_manager: TaskManager,
+    task_id: str,
+    change: Callable[[ProjectPolicyState], ProjectPolicyState],
+    *,
+    initial: ProjectPolicyState | None = None,
+) -> ProjectPolicyState:
+    def mutate(metadata: dict[str, Any]) -> dict[str, Any]:
+        state = policy_from_metadata(metadata)
+        if state is None:
+            state = initial or build_project_policy_state(task_manager, task_id=task_id)
+        _store_policy(metadata, change(state))
+        return metadata
+
+    record = task_manager.mutate_task_metadata(task_id=task_id, mutate=mutate)
+    return ProjectPolicyState.model_validate(
+        record.metadata[_PROJECT_POLICY_METADATA_KEY]
+    )
 
 
 def build_project_policy_state(
@@ -292,9 +322,6 @@ def issue_project_permission_grant(
     reason: str | None = None,
     issued_at_ms: int | None = None,
 ) -> ProjectPolicyState:
-    state = load_project_policy_state(task_manager, task_id=task_id)
-    if state is None:
-        state = build_project_policy_state(task_manager, task_id=task_id)
     issued = now_ms() if issued_at_ms is None else int(issued_at_ms)
     grant = ProjectPermissionGrant(
         grant_id=grant_id,
@@ -306,13 +333,14 @@ def issue_project_permission_grant(
         max_uses=max_uses,
         reason=str(reason or "").strip() or None,
     )
-    grants = tuple(
-        existing for existing in state.grants if existing.grant_id != grant.grant_id
-    ) + (grant,)
-    return save_project_policy_state(
-        task_manager,
-        state.model_copy(update={"grants": grants}),
-    )
+
+    def issue(state: ProjectPolicyState) -> ProjectPolicyState:
+        grants = tuple(
+            existing for existing in state.grants if existing.grant_id != grant.grant_id
+        ) + (grant,)
+        return state.model_copy(update={"grants": grants})
+
+    return _mutate_policy(task_manager, task_id, issue)
 
 
 def project_tool_denied(state: ProjectPolicyState | None, tool_name: str) -> bool:
@@ -332,11 +360,27 @@ def evaluate_project_permission(
     destructive: bool = False,
     at_ms: int | None = None,
 ) -> ProjectPermissionCheckResult:
+    return _check_permission(
+        load_project_policy_state(task_manager, task_id=task_id),
+        tool_name,
+        scope,
+        destructive=destructive,
+        at_ms=at_ms,
+    )
+
+
+def _check_permission(
+    state: ProjectPolicyState | None,
+    tool_name: str,
+    scope: str,
+    *,
+    destructive: bool = False,
+    at_ms: int | None = None,
+) -> ProjectPermissionCheckResult:
     normalized_tool = _normalize_project_tool_name(tool_name)
     normalized_scope = str(scope or "").strip()
     if not normalized_scope:
         raise ValueError("scope is required")
-    state = load_project_policy_state(task_manager, task_id=task_id)
     if state is None:
         return ProjectPermissionCheckResult(
             decision=ProjectPermissionDecision.APPROVAL_REQUIRED,
@@ -353,9 +397,8 @@ def evaluate_project_permission(
         )
 
     now = now_ms() if at_ms is None else int(at_ms)
-    for grant in reversed(state.grants):
-        if grant.tool_name != normalized_tool or grant.scope != normalized_scope:
-            continue
+    grant = _matching_grant(state, normalized_tool, normalized_scope)
+    if grant is not None:
         if now >= grant.expires_at_ms:
             return ProjectPermissionCheckResult(
                 decision=ProjectPermissionDecision.EXPIRED,
@@ -409,9 +452,51 @@ def consume_project_permission_grant(
     task_id: str,
     grant_id: str,
 ) -> ProjectPolicyState:
-    state = load_project_policy_state(task_manager, task_id=task_id)
-    if state is None:
-        raise KeyError(f"project policy state not found: {task_id}")
+    return _mutate_policy(task_manager, task_id, lambda state: _debit(state, grant_id))
+
+
+def debit_project_permission(
+    record: TaskLifecycleRecord,
+    permission: ProjectPermissionCheckResult,
+    preflight: ProjectPolicyState | None,
+) -> ProjectPermissionGrant:
+    state = policy_from_metadata(record.metadata)
+    tool, scope = permission.tool_name, permission.scope
+    current = _check_permission(state, tool, scope)
+    grant = _matching_grant(state, tool, scope) if state else None
+    if (
+        current != permission
+        or not current.allowed
+        or not current.grant_id
+        or state is None
+        or preflight is None
+        or grant is None
+        or not grant.covers_use(_matching_grant(preflight, tool, scope))
+    ):
+        raise ToolRuntimeError(
+            "POLICY_DENIED",
+            "Project permission changed.",
+            {"reason_code": "project_permission_changed"},
+        )
+    debited = _debit(state, current.grant_id)
+    _store_policy(record.metadata, debited)
+    return next(grant for grant in debited.grants if grant.grant_id == current.grant_id)
+
+
+def _matching_grant(
+    state: ProjectPolicyState, tool: str, scope: str
+) -> ProjectPermissionGrant | None:
+    return next(
+        (
+            grant
+            for grant in reversed(state.grants)
+            if grant.tool_name == tool and grant.scope == scope
+        ),
+        None,
+    )
+
+
+def _debit(state: ProjectPolicyState, grant_id: str) -> ProjectPolicyState:
     grants: list[ProjectPermissionGrant] = []
     found = False
     for grant in state.grants:
@@ -424,10 +509,7 @@ def consume_project_permission_grant(
         grants.append(grant.model_copy(update={"uses": grant.uses + 1}))
     if not found:
         raise KeyError(f"project permission grant not found: {grant_id}")
-    return save_project_policy_state(
-        task_manager,
-        state.model_copy(update={"grants": tuple(grants)}),
-    )
+    return state.model_copy(update={"grants": tuple(grants)})
 
 
 def _normalize_project_tool_name(tool_name: str) -> str:

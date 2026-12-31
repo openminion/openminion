@@ -377,7 +377,6 @@ def emit_tool_invoke_operation_for_context(
 @contextmanager
 def track_tool_cancellation(ctx: Any, tool_name: str, call_id: str) -> Iterator[None]:
     try:
-        raise_if_cancelled()
         yield
         raise_if_cancelled()
     except asyncio.CancelledError:

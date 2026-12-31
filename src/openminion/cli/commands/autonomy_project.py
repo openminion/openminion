@@ -43,13 +43,18 @@ from openminion.modules.task.constants import (
 )
 from openminion.modules.task.project import (
     AutonomyLoopConditionKind,
+    StaleProjectCycleClaim,
     build_project_run_projection,
     save_project_run_checkpoint,
     validate_project_verifier,
 )
 from openminion.modules.task.project import checkpoints as project_checkpoints
+from openminion.modules.task.project import progress as project_progress
 from openminion.modules.task.project.turn import project_turn_result_from_response
-from openminion.modules.task.project.models import SecurityRepairContext
+from openminion.modules.task.project.models import (
+    ProjectCheckpoint,
+    SecurityRepairContext,
+)
 from openminion.services.runtime.project_worker import (
     ProjectTurnRequest,
     ProjectTurnResult,
@@ -358,6 +363,24 @@ def resume_project_task(
     return None
 
 
+def _resume_proof_recovery(
+    manager: TaskManager, checkpoint: ProjectCheckpoint
+) -> ProjectCheckpoint:
+    project = checkpoint.project_run
+    payload = dict(checkpoint.payload)
+    payload.pop("proof_recovery_failed")
+    payload.pop("error", None)
+    payload["decision_reason"] = "terminal_proof_recovery_resumed"
+    timestamp = now_ms()
+    return project_checkpoints.advance_project_checkpoint(
+        manager,
+        project.model_copy(update={"updated_at_ms": timestamp}),
+        expected_checkpoint_id=checkpoint.checkpoint_id,
+        checkpoint_id=f"{project.project_run_id}:proof-recovery-resumed:{timestamp}",
+        payload=payload,
+    )
+
+
 def resume_project_run(
     manager: TaskManager,
     store: AutonomyRunStore,
@@ -401,21 +424,36 @@ def resume_project_run(
                 message="Durable project state is missing from the configured task store.",
             ),
         )
+    project = checkpoint.project_run
     resumed_checkpoint = None
     if checkpoint.payload.get("proof_recovery_failed"):
-        payload = dict(checkpoint.payload)
-        payload.pop("proof_recovery_failed", None)
-        payload.pop("error", None)
-        payload["decision_reason"] = "terminal_proof_recovery_resumed"
-        resumed_checkpoint = save_project_run_checkpoint(
-            manager,
-            checkpoint.project_run.model_copy(update={"updated_at_ms": now_ms()}),
-            checkpoint_id=(
-                f"{checkpoint.project_run.project_run_id}:proof-recovery-resumed:"
-                f"{now_ms()}"
-            ),
-            payload=payload,
-        )
+        resumed_checkpoint = _resume_proof_recovery(manager, checkpoint)
+    elif (
+        run.checkpoint_id is not None
+        and checkpoint.expected_checkpoint_id == run.checkpoint_id
+        and project.autonomy_run_id == run.run_id
+        and project.task_id == run.task_id
+        and project.session_id == run.session_id
+        and project.goal_id == run.goal_id
+    ):
+        if project.status == AutonomyRunStatus.BLOCKED:
+            task = manager.get_task(project.task_id)
+            if task is None or task.state == TaskLifecycleState.CANCELLED:
+                raise StaleProjectCycleClaim("project is no longer resumable")
+            recovered = project_progress.recover_terminal_checkpoint(
+                task_manager=manager,
+                autonomy_store=store,
+                run=run,
+                checkpoint=checkpoint,
+                cycle_summaries=project_checkpoints.project_cycle_summaries(
+                    manager, task_id=project.task_id
+                ),
+                workspace=workspace,
+            )
+            if recovered is not None:
+                return recovered[0]
+        elif project.status == AutonomyRunStatus.RUNNING:
+            resumed_checkpoint = checkpoint
     running = store.transition(
         run.run_id,
         status=AutonomyRunStatus.RUNNING,
@@ -593,13 +631,19 @@ def schedule_project_wake(
     cycle_interval_seconds: int = 1,
 ) -> AutonomyRun:
     assert run.task_id is not None
-    task = manager.get_task(run.task_id)
     checkpoint = project_checkpoints.load_latest_project_checkpoint(
         manager, task_id=run.task_id
     )
-    linked_job_id = str(task.metadata.get("linked_cron_job_id") or "") if task else ""
+    if (
+        checkpoint is None
+        or checkpoint.checkpoint_id != run.checkpoint_id
+        or checkpoint.project_run.autonomy_run_id != run.run_id
+    ):
+        raise StaleProjectCycleClaim("project checkpoint is no longer current")
+    project = checkpoint.project_run
+    linked_job_id = project_checkpoints.project_wake_link(manager, project)
     existing_job = cron_store.get_cron_job(linked_job_id) if linked_job_id else None
-    if existing_job is not None:
+    if linked_job_id and existing_job is not None:
         payload = existing_job["payload"]
         if (
             payload.get("kind") != "projectCycle"
@@ -610,12 +654,9 @@ def schedule_project_wake(
         job_id = linked_job_id
     else:
         job_id = (
-            checkpoint.project_run.next_wake_job_id
-            if checkpoint is not None and checkpoint.project_run.next_wake_job_id
-            else f"prun_{run.run_id}:wake:{checkpoint.project_run.committed_cycle_count if checkpoint else 0}"
+            project.next_wake_job_id
+            or f"prun_{run.run_id}:wake:{project.committed_cycle_count}"
         )
-    prior_metadata = dict(task.metadata) if task is not None else None
-    if existing_job is None:
         cron_store.add_cron_job(
             name=f"Project cycle {run.run_id}",
             schedule={
@@ -641,11 +682,12 @@ def schedule_project_wake(
             max_concurrency=1,
             job_id=job_id,
         )
+    linked = False
     try:
-        if task is not None:
-            metadata = dict(task.metadata)
-            metadata["linked_cron_job_id"] = job_id
-            manager.update_task_metadata(task_id=run.task_id, metadata=metadata)
+        project_checkpoints.link_project_wake(
+            manager, project, previous_job_id=linked_job_id, job_id=job_id
+        )
+        linked = True
         scheduled = run.model_copy(
             update={
                 "continuation_policy": run.continuation_policy.model_copy(
@@ -663,12 +705,30 @@ def schedule_project_wake(
     except (OSError, RuntimeError, ValueError, sqlite3.Error):
         if existing_job is None:
             cron_store.delete_cron_job(job_id)
-        if prior_metadata is not None:
-            manager.update_task_metadata(
-                task_id=run.task_id,
-                metadata=prior_metadata,
+        if linked and linked_job_id != job_id:
+            _unlink_project_wake(
+                manager, run.task_id, job_id, previous_job_id=linked_job_id
             )
         raise
+
+
+def _unlink_project_wake(
+    manager: TaskManager,
+    task_id: str,
+    job_id: str,
+    *,
+    previous_job_id: str | None = None,
+) -> None:
+    def unlink(metadata: dict[str, Any]) -> dict[str, Any]:
+        if metadata.get("linked_cron_job_id") == job_id:
+            metadata.pop("linked_cron_job_id")
+            if previous_job_id:
+                task = manager.get_task(task_id)
+                if task and task.state == TaskLifecycleState.ACTIVE:
+                    metadata["linked_cron_job_id"] = previous_job_id
+        return metadata
+
+    manager.mutate_task_metadata(task_id=task_id, mutate=unlink)
 
 
 def cancel_project_task_wake(
@@ -680,12 +740,12 @@ def cancel_project_task_wake(
     task = manager.get_task(run.task_id)
     if task is None:
         return
-    linked_job_id = str(task.metadata.get("linked_cron_job_id") or "").strip()
     if task.state in {TaskLifecycleState.ACTIVE, TaskLifecycleState.PAUSED}:
-        manager.lifecycle_repository.transition(
+        task = manager.lifecycle_repository.transition(
             task_id=run.task_id,
             to_state=TaskLifecycleState.CANCELLED,
         )
+    linked_job_id = str(task.metadata.get("linked_cron_job_id") or "").strip()
     if not linked_job_id:
         return
     cron_store = configured_cron_store(
@@ -696,14 +756,7 @@ def cancel_project_task_wake(
         cron_store.delete_cron_job(linked_job_id)
     finally:
         cron_store.close()
-    manager.update_task_metadata(
-        task_id=run.task_id,
-        metadata={
-            key: value
-            for key, value in task.metadata.items()
-            if key != "linked_cron_job_id"
-        },
-    )
+    _unlink_project_wake(manager, run.task_id, linked_job_id)
 
 
 def configured_cron_store(

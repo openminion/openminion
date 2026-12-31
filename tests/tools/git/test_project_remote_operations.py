@@ -13,6 +13,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from tests.tools.project_effects import checkpoint_writes
+
 from openminion.modules.brain.adapters.tool import ToolAdapter
 from openminion.modules.brain.adapters.tool.project_git import (
     git_push_action_scope,
@@ -219,7 +221,7 @@ def _turn(workspace, manager, command, turn, *, dispatch=False, saves=0, pushes=
     policy = load_project_policy_state(manager, task_id="task-1")
     with (
         patch.object(spec, "handler", wraps=spec.handler) as handler,
-        patch.object(manager, "save_checkpoint", wraps=manager.save_checkpoint) as save,
+        checkpoint_writes(manager, saves),
         patch.object(git_remote, "run_git", wraps=git_remote.run_git) as git,
         patch.object(git_runtime, "run_git", wraps=git_runtime.run_git) as lookup,
     ):
@@ -229,11 +231,10 @@ def _turn(workspace, manager, command, turn, *, dispatch=False, saves=0, pushes=
     uses = sum(g.uses for g in grants) - sum(g.uses for g in policy.grants)
     events = [call.args[2] for call in telemetry.emit_canonical_event.call_args_list]
     success = result["status"] == "success"
-    assert (handler.call_count, sent, uses, save.call_count) == (
+    assert (handler.call_count, sent, uses) == (
         dispatch,
         dispatch if pushes is None else pushes,
         dispatch,
-        saves,
     )
     assert (
         events.count("tool.execution.started"),
@@ -312,12 +313,11 @@ def published(tmp_path, monkeypatch, op):
         with reopen() as db:
             task = db.get_task("task-1")
             with (
-                patch.object(db, "save_checkpoint", wraps=db.save_checkpoint) as save,
+                checkpoint_writes(db, 0),
                 patch.object(git_runtime, "run_git", wraps=git_runtime.run_git) as git,
             ):
                 report = build_project_report_from_task(db, task_id="task-1")
             git.assert_not_called()
-            save.assert_not_called()
             assert db.get_task("task-1") == task
             assert db.get_latest_checkpoint("task-1") == (cid, checkpoint)
             assert report.completed_effect_refs == ((effect_id,) if confirmed else ())

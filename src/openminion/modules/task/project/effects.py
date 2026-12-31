@@ -5,14 +5,25 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any, Mapping
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
 from openminion.modules.task.runtime.lifecycle import TaskManager
 from openminion.modules.tool.contracts.model_ids import MODEL_GIT_PUSH, MODEL_GIT_TAG
 
 from .checkpoints import load_latest_project_checkpoint
 from .github import github_effect_confirmed
-from .models import ProjectCheckpoint
+from ..runtime.lifecycle_models import (
+    StaleProjectCycleClaim,
+    TaskLifecycleState,
+    current_project_cycle_claim,
+)
+from .models import (
+    ProjectCheckpoint,
+    ProjectPermissionCheckResult,
+    ProjectPermissionGrant,
+    ProjectPolicyState,
+)
+from .policy import debit_project_permission, policy_from_metadata, project_tool_denied
 
 
 _PROJECT_EFFECTS_PAYLOAD_KEY = "project_effects"
@@ -36,6 +47,9 @@ class ProjectEffectReplayDecision(StrEnum):
 
 class ProjectEffectRecord(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+    # Only the admitting handler can finalize. Reopened records require readback.
+    _admitted_grant: ProjectPermissionGrant | None = PrivateAttr(default=None)
 
     effect_id: str = Field(min_length=1)
     task_id: str = Field(min_length=1)
@@ -359,43 +373,131 @@ def project_effect_checkpoint_payload(
     }
 
 
+def carry_project_effects(
+    previous: Mapping[str, Any], successor: Mapping[str, Any]
+) -> dict[str, Any]:
+    prior = ProjectCheckpoint.model_validate(previous)
+    following = ProjectCheckpoint.model_validate(successor)
+    old, new = prior.project_run, following.project_run
+    if (old.task_id, old.project_run_id) != (new.task_id, new.project_run_id):
+        raise StaleProjectCycleClaim("project run changed")
+    for key in new.effect_refs:
+        proposed = checkpoint_effect_record(following, key)
+        saved = checkpoint_effect_record(prior, key)
+        if (
+            proposed
+            and saved
+            and (
+                proposed.task_id != saved.task_id
+                or proposed.actor_ref != saved.actor_ref
+                or proposed.capability_ref != saved.capability_ref
+                or proposed.idempotency_key != saved.idempotency_key
+                or proposed.precondition_refs != saved.precondition_refs
+            )
+        ):
+            raise StaleProjectCycleClaim("project effect binding changed")
+    new.effect_refs = tuple(dict.fromkeys((*old.effect_refs, *new.effect_refs)))
+    for name, entries in project_effect_checkpoint_payload(prior).items():
+        proposed_entries = following.payload.get(name, {})
+        if not isinstance(entries, Mapping) or not isinstance(
+            proposed_entries, Mapping
+        ):
+            raise StaleProjectCycleClaim("invalid project effect index")
+        following.payload[name] = {**proposed_entries, **entries}
+    return following.model_dump(mode="json")
+
+
 def save_project_effect_record(
     task_manager: TaskManager,
     effect: ProjectEffectRecord,
     *,
+    checkpoint: ProjectCheckpoint | None = None,
+    permission: ProjectPermissionCheckResult | None = None,
+    preflight: ProjectPolicyState | None = None,
+    started: ProjectEffectRecord | None = None,
     receipt: Mapping[str, Any] | None = None,
 ) -> ProjectEffectRecord:
-    checkpoint = load_latest_project_checkpoint(task_manager, task_id=effect.task_id)
+    task_id = effect.task_id
+    key = effect.effect_id
     if checkpoint is None:
-        raise KeyError(f"project checkpoint not found: {effect.task_id}")
+        checkpoint = load_latest_project_checkpoint(task_manager, task_id=task_id)
+        if checkpoint is None:
+            raise KeyError(f"project checkpoint not found: {task_id}")
 
-    payload = dict(checkpoint.payload)
-    raw_effects = payload.get(_PROJECT_EFFECTS_PAYLOAD_KEY)
-    effects = dict(raw_effects) if isinstance(raw_effects, Mapping) else {}
-    effects[effect.effect_id] = effect.model_dump(mode="json")
-    payload[_PROJECT_EFFECTS_PAYLOAD_KEY] = effects
-    if receipt is not None:
-        raw_receipts = payload.get(_PROJECT_EFFECT_RECEIPTS_PAYLOAD_KEY)
-        receipts = dict(raw_receipts) if isinstance(raw_receipts, Mapping) else {}
-        receipts[effect.effect_id] = dict(receipt)
-        payload[_PROJECT_EFFECT_RECEIPTS_PAYLOAD_KEY] = receipts
+    repo = task_manager.lifecycle_repository
+    claim = current_project_cycle_claim()
+    admitted = started._admitted_grant if started else None
+    if started:
+        started._admitted_grant = None
+    reservation = None
+    with repo.edit_project_effect(task_id, checkpoint.checkpoint_id, claim) as (
+        task,
+        state,
+    ):
+        current = ProjectCheckpoint.model_validate(state)
+        run = current.project_run
+        if (
+            current.checkpoint_id != checkpoint.checkpoint_id
+            or run.task_id != task_id
+            or run.project_run_id != checkpoint.project_run.project_run_id
+            or run.project_run_id != task.metadata.get("project_run_id")
+        ):
+            raise StaleProjectCycleClaim("project run changed")
 
-    effect_refs = tuple(
-        dict.fromkeys((*checkpoint.project_run.effect_refs, effect.effect_id))
-    )
-    updated = checkpoint.model_copy(
-        update={
-            "project_run": checkpoint.project_run.model_copy(
-                update={"effect_refs": effect_refs}
-            ),
-            "payload": payload,
-        }
-    )
-    task_manager.save_checkpoint(
-        effect.task_id,
-        checkpoint.checkpoint_id,
-        updated.model_dump(mode="json"),
-    )
+        if claim:
+            session_id = task.metadata.get("parent_session_id") or task.metadata.get(
+                "session_id"
+            )
+            if (
+                not session_id
+                or session_id != run.session_id
+                or run.session_id != checkpoint.project_run.session_id
+                or effect.actor_ref != f"agent:{task.agent_id}"
+            ):
+                raise StaleProjectCycleClaim("project session changed")
+
+        saved = checkpoint_effect_record(current, key)
+        prior = started or checkpoint_effect_record(checkpoint, key)
+        expected_receipt = (
+            None if started else checkpoint_effect_receipt(checkpoint, key)
+        )
+        if (
+            saved != prior
+            or (saved is not None and "status" not in saved.model_fields_set)
+            or (key in run.effect_refs) != (prior is not None)
+            or checkpoint_effect_receipt(current, key) != expected_receipt
+        ):
+            raise StaleProjectCycleClaim("project effect changed")
+        if permission is not None:
+            if (
+                task.state != TaskLifecycleState.ACTIVE
+                and not (claim and task.state == TaskLifecycleState.PAUSED)
+            ) or (task.agent_id and effect.actor_ref != f"agent:{task.agent_id}"):
+                raise StaleProjectCycleClaim("project task cannot start a write")
+            if prior and prior.status != ProjectEffectStatus.FAILED:
+                raise StaleProjectCycleClaim("project action already admitted")
+            reservation = debit_project_permission(task, permission, preflight)
+        else:
+            policy = policy_from_metadata(task.metadata)
+            if started:
+                if not policy or not any(
+                    grant.covers_use(admitted) for grant in policy.grants
+                ):
+                    raise StaleProjectCycleClaim("project approval changed")
+            elif project_tool_denied(policy, effect.capability_ref):
+                raise StaleProjectCycleClaim("project action denied")
+
+        payload = state["payload"]
+        payload.setdefault(_PROJECT_EFFECTS_PAYLOAD_KEY, {})[key] = effect.model_dump(
+            mode="json"
+        )
+        if receipt is not None:
+            payload.setdefault(_PROJECT_EFFECT_RECEIPTS_PAYLOAD_KEY, {})[key] = dict(
+                receipt
+            )
+        if key not in run.effect_refs:
+            state["project_run"]["effect_refs"] = [*run.effect_refs, key]
+    effect._admitted_grant = reservation
     return effect
 
 

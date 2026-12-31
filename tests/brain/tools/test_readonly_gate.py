@@ -1,10 +1,25 @@
 from __future__ import annotations
 
+from contextlib import closing
 from types import SimpleNamespace
+from unittest.mock import patch
 from typing import Any
 
 import pytest
 
+from tests.tools.github import test_project_open_pr as opening
+from openminion.modules.brain.execution.validation import normalize_execution_result
+from openminion.modules.brain.loop.tools.parallel import _execute_prepared_sub_batch
+from openminion.modules.brain.tools.executor.tool import (
+    execute_prepared_tool_dispatch,
+    prepare_tool_dispatch,
+)
+from openminion.modules.task.runtime.lifecycle_models import (
+    StaleProjectCycleClaim,
+    current_project_cycle_claim,
+    project_cycle_scope,
+)
+from openminion.tools.github.providers import provider_registry, register_provider
 from openminion.modules.brain.constants import (
     BRAIN_ACTION_STATUS_BLOCKED,
     BRAIN_ACTION_STATUS_FAILED,
@@ -76,6 +91,146 @@ def _make_runner() -> SimpleNamespace:
     )
 
 
+def dispatch_project_pr(adapter, *, task_id, session_id, agent_id):
+    state = _make_state(permission_mode="bypass")
+    state.runtime_session_id = session_id
+    state.agent_id = agent_id
+    state.resume_task_id_hint = task_id
+    command = ToolCommand(
+        title="Publish",
+        tool_name="github.open_pr",
+        args=opening._ARGS,
+        idempotency_key="open-pr-1",
+    )
+    runner = _make_runner()
+    runner.tool_api = adapter
+    runner._normalize_execution_result = normalize_execution_result
+    result, _ = execute_action_dispatch(
+        runner,
+        state=state,
+        command=command,
+        logger=SimpleNamespace(emit=lambda *a, **k: None),
+        sanitize_tool_command_args=lambda runner, command: (command.args, []),
+        execute_action_fn=None,
+    )
+    return result
+
+
+@pytest.mark.parametrize(
+    "fault", ["released", "session", "agent", "missing_task", "stale_save"]
+)
+def test_project_publication_requires_invoking_cycle(tmp_path, monkeypatch, fault):
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    provider = opening._ProjectGithubProvider()
+    register_provider(provider)
+    try:
+        with closing(opening._project_manager(tmp_path)) as manager:
+            opening._issue_grant(manager)
+            adapter = opening._adapter(tmp_path, manager)
+            repository = manager.lifecycle_repository
+            claim = repository.acquire_project_cycle_claim(
+                task_id="task-1",
+                owner_id="private-owner",
+                expected_checkpoint_id="checkpoint-1",
+            )
+            if fault == "released":
+                repository.release_project_cycle_claim(claim)
+            with project_cycle_scope(None if fault == "released" else claim):
+                if fault == "stale_save":
+                    with patch(
+                        "openminion.modules.brain.adapters.tool.runtime.execute_github_open_pr_project_effect",
+                        side_effect=StaleProjectCycleClaim(claim.owner_id),
+                    ):
+                        result = dispatch_project_pr(
+                            adapter,
+                            task_id="task-1",
+                            session_id="session-1",
+                            agent_id="agent-1",
+                        )
+                else:
+                    result = dispatch_project_pr(
+                        adapter,
+                        task_id=None if fault == "missing_task" else "task-1",
+                        session_id="foreign" if fault == "session" else "session-1",
+                        agent_id="foreign" if fault == "agent" else "agent-1",
+                    )
+            assert provider.mutation_calls == 0
+            assert result.error.code == "POLICY_DENIED"
+            assert claim.owner_id not in str(result)
+            if fault == "released":
+                direct = adapter.execute(
+                    command=opening._command(),
+                    session_id="session-1",
+                    trace_id="direct",
+                )
+                assert direct["status"] == "success"
+                assert provider.mutation_calls == 1
+    finally:
+        provider_registry().reset()
+
+
+def test_parallel_prepared_project_dispatch_keeps_restriction_after_release(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    with closing(opening._project_manager(tmp_path)) as manager:
+        opening._issue_grant(manager)
+        claim = manager.lifecycle_repository.acquire_project_cycle_claim(
+            task_id="task-1",
+            owner_id="private-owner",
+            expected_checkpoint_id="checkpoint-1",
+        )
+        state = _make_state(permission_mode="bypass")
+        state.agent_id = "agent-1"
+        state.runtime_session_id = "session-1"
+        state.resume_task_id_hint = "task-1"
+        runner = _make_runner()
+        runner.tool_api = opening._adapter(tmp_path, manager)
+        commands = [
+            ToolCommand(
+                title="Publish", tool_name=" github.open_pr ", args=opening._ARGS
+            )
+            for _ in range(2)
+        ]
+        with project_cycle_scope(claim):
+            prepared = {
+                i: prepare_tool_dispatch(
+                    runner,
+                    state=state,
+                    command=command,
+                    original_command=command,
+                    logger=SimpleNamespace(emit=lambda *a, **k: None),
+                )
+                for i, command in enumerate(commands)
+            }
+        manager.lifecycle_repository.release_project_cycle_claim(claim)
+        assert claim.owner_id not in str(prepared)
+
+        def execute(prepared_dispatch):
+            result = execute_prepared_tool_dispatch(runner, prepared_dispatch)
+            return current_project_cycle_claim(), result.raw_output
+
+        loop = SimpleNamespace(
+            execute_prepared_tool_dispatch=execute,
+            finalize_tool_result=lambda prepared_dispatch, raw_result: raw_result,
+        )
+        with patch(
+            "openminion.modules.brain.adapters.tool.runtime.execute_github_open_pr_project_effect"
+        ) as write:
+            for binding in (None, claim):
+                with project_cycle_scope(binding):
+                    results = _execute_prepared_sub_batch(
+                        loop_ctx=loop,
+                        tool_calls=commands,
+                        prepared_by_index=prepared,
+                        sub_batch=[0, 1],
+                    )
+                for _, (seen, result) in results.values():
+                    assert seen is binding
+                    assert result["error"]["code"] == "POLICY_DENIED"
+            write.assert_not_called()
+
+
 @pytest.mark.parametrize("base_mode", ["ask", "readonly"])
 @pytest.mark.parametrize("project_task_id", [None, "project-task-1"])
 def test_tool_lineage_carries_runtime_session_into_tool_metadata(
@@ -92,7 +247,10 @@ def test_tool_lineage_carries_runtime_session_into_tool_metadata(
     command = _make_command(tool_name="task.schedule")
     payload: dict[str, Any] = {
         "meta": {
-            "orchestration": {"project_task_id": "stale-model-input"},
+            "orchestration": {
+                "project_task_id": "stale-model-input",
+                "project_cycle_required": False,
+            },
             "permission_overrides": {"exec.run": "bypass"},
             "base_permission_mode": "bypass",
         }
@@ -106,6 +264,9 @@ def test_tool_lineage_carries_runtime_session_into_tool_metadata(
     assert payload["meta"]["orchestration"]["brain_session_id"] == "s-readonly-gate"
     assert payload["meta"]["orchestration"]["task_backed_task_id"] == "internal-task-1"
     assert payload["meta"]["orchestration"].get("project_task_id") == project_task_id
+    assert payload["meta"]["orchestration"].get("project_cycle_required") is (
+        True if project_task_id else None
+    )
     assert payload["meta"]["permission_overrides"] == {"file.write": "bypass"}
     assert payload["meta"]["base_permission_mode"] == base_mode
 

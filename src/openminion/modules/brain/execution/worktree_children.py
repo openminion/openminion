@@ -7,14 +7,11 @@ import json
 import subprocess
 import tempfile
 from contextlib import contextmanager
-from contextvars import ContextVar
 import copy
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, cast
 
-from openminion.base.time import utc_now
 from openminion.modules.brain.execution.child_tasks import SubtaskResult, SubtaskSpec
 from openminion.modules.brain.execution.loop_contracts import ExecutionContext
 from openminion.modules.brain.loop.services import runner_from_context
@@ -25,18 +22,18 @@ from openminion.modules.brain.loop.strategies.coding.verification import (
 from openminion.modules.brain.schemas import WorkingState
 from openminion.modules.runtime.sync import is_turn_cancelled
 from openminion.modules.task.project.policy import code_bearing_project_inputs
+from openminion.modules.task.project import (
+    current_project_cycle_claim,
+    project_cycle_scope as project_child_scope,
+)
 from openminion.modules.tool.errors import ToolRuntimeError
 
 if TYPE_CHECKING:
     from openminion.modules.task import TaskManager
-    from openminion.modules.task.runtime.lifecycle import ProjectCycleClaim
     from openminion.modules.tool.runtime import RuntimeContext
 
 _MODULE_STATE_KEY = "worktree_children"
 _CHILD_STATE_KEY = "worktree_child"
-_cycle_claim: ContextVar[ProjectCycleClaim | None] = ContextVar(
-    "worktree_project_claim", default=None
-)
 
 
 @dataclass(slots=True)
@@ -348,36 +345,17 @@ def _record_conflicts(bucket: dict[str, Any]) -> None:
     ]
 
 
-@contextmanager
-def project_child_scope(claim: ProjectCycleClaim) -> Iterator[None]:
-    token = _cycle_claim.set(claim)
-    try:
-        yield
-    finally:
-        _cycle_claim.reset(token)
-
-
 def project_cycle_fence(
     manager: TaskManager | None, project_id: str, agent_id: str | None
 ) -> int | None:
-    claim = _cycle_claim.get()
+    claim = current_project_cycle_claim()
     if manager is None or claim is None or claim.task_id != project_id or not agent_id:
         return None
     task = manager.get_task(project_id)
     if task is None or task.state != "active" or task.agent_id != agent_id:
         return None
-    fence: int = claim.fence_token
-    current: ProjectCycleClaim | None = (
-        manager.lifecycle_repository.get_project_cycle_claim(claim.task_id)
-    )
-    if (
-        current is None
-        or current.owner_id != claim.owner_id
-        or current.fence_token != fence
-        or datetime.fromisoformat(current.expires_at) <= utc_now()
-    ):
-        return None
-    return fence
+    current = manager.lifecycle_repository.get_project_cycle_claim(claim.task_id)
+    return claim.fence_token if claim.matches_live(current) else None
 
 
 def require_project_cycle_fence(
@@ -813,6 +791,7 @@ __all__ = [
     "finalize_child_worktree",
     "finalize_delegated_worktree",
     "load_child_worktree_record",
+    "project_child_scope",
     "reject_child_worktree_artifact",
     "save_child_worktree_record",
 ]

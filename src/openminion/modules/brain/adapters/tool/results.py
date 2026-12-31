@@ -4,7 +4,7 @@ import time
 from collections.abc import Mapping
 from typing import Any, cast
 
-from openminion.modules.runtime.sync import run_async_compat
+from openminion.modules.runtime.sync import raise_if_cancelled, run_async_compat
 from openminion.base.config.env import resolve_environment_config
 from openminion.base.logging import get_logger
 from openminion.modules.brain.constants import (
@@ -168,6 +168,7 @@ def run_tool_spec(
     background_write_authorized: bool,
     tool_name: str,
 ) -> dict[str, Any]:
+    raise_if_cancelled()
     event_payload = {"tool_call_id": context.tool_call_id, "tool_name": tool_name}
     emit_tool_execution_event(
         ctx=context,

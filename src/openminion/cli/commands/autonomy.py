@@ -59,6 +59,7 @@ from openminion.modules.task.autonomy import (
 )
 from openminion.modules.task.project import (
     ProjectControlAction,
+    StaleProjectCycleClaim,
     ProjectCycleClaimUnavailable,
     ProjectCycleDecision,
     ProjectOperatorInboxItem,
@@ -362,23 +363,27 @@ def _execute_project(
             claim_ttl_seconds=project_cycle_claim_ttl_seconds(run),
         )
         result = worker.run(run.run_id, max_cycles=remaining)
-    except ProjectCycleClaimUnavailable:
-        return ProjectWorkerResult(
-            run=store.require(run.run_id),
-            project_run=checkpoint.project_run,
-            decision=ProjectCycleDecision.CONTINUE,
-            verification=(),
-        )
     except Exception as exc:
         current = store.require(run.run_id)
+        lost_claim = isinstance(
+            exc, (ProjectCycleClaimUnavailable, StaleProjectCycleClaim)
+        ) or isinstance(exc.__cause__, StaleProjectCycleClaim)
         checkpoint = load_latest_project_checkpoint(manager, task_id=str(run.task_id))
-        if current.status == AutonomyRunStatus.BLOCKED and checkpoint is not None:
+        if checkpoint is None:
+            raise RuntimeError(
+                "project checkpoint missing after worker failure"
+            ) from exc
+        if lost_claim or current.status == AutonomyRunStatus.BLOCKED:
             return ProjectWorkerResult(
                 run=current,
                 project_run=checkpoint.project_run,
-                decision=ProjectCycleDecision.BLOCKED,
+                decision=ProjectCycleDecision.CONTINUE
+                if lost_claim
+                else ProjectCycleDecision.BLOCKED,
                 verification=(),
             )
+        if checkpoint.checkpoint_id != current.checkpoint_id:
+            raise
         error_info = error_info_from_exception(exc, default_code=type(exc).__name__)
         failed = store.transition(
             run.run_id,
@@ -401,17 +406,14 @@ def _execute_project(
                 task_id=run.task_id or "",
             ),
         )
-        checkpoint = load_latest_project_checkpoint(manager, task_id=str(run.task_id))
-        if checkpoint is None:
-            raise RuntimeError(
-                "project checkpoint missing after worker failure"
-            ) from exc
         return ProjectWorkerResult(
             run=store.require(run.run_id),
             project_run=checkpoint.project_run,
             decision=ProjectCycleDecision.BLOCKED,
             verification=(),
         )
+    if result.run.status == AutonomyRunStatus.CANCELLED:
+        return result
     return _finalize_project_result(args, store, manager, result)
 
 
@@ -454,10 +456,7 @@ def _finalize_project_result(
             if normalized_reason.startswith("VERIFICATION_")
             else f"PROJECT_{normalized_reason}"
         )
-        error = AutonomyRunError(
-            code=code,
-            message=reason,
-        )
+        error = AutonomyRunError(code=code, message=reason)
         run = run.model_copy(update={"last_error": error})
         store.save(run)
     if result.decision != ProjectCycleDecision.CONTINUE:
@@ -498,13 +497,7 @@ def _finalize_project_result(
             ),
         )
         run = store.require(run.run_id)
-    return ProjectWorkerResult(
-        run=run,
-        project_run=result.project_run,
-        decision=result.decision,
-        verification=result.verification,
-        reconciled_only=result.reconciled_only,
-    )
+    return replace(result, run=run)
 
 
 def _write_terminal_output(

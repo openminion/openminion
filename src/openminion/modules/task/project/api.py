@@ -9,7 +9,13 @@ from .checkpoints import (
     resume_project_run_from_latest_checkpoint,
     save_project_run_checkpoint,
 )
-from ..runtime.lifecycle import ProjectCycleClaimUnavailable
+from ..runtime.lifecycle_models import (
+    ProjectCycleClaim,
+    ProjectCycleClaimUnavailable,
+    StaleProjectCycleClaim,
+    current_project_cycle_claim,
+    project_cycle_scope,
+)
 from .budget import evaluate_project_budget
 from .control import apply_project_control, build_project_control_result
 from .effects import (
@@ -97,7 +103,11 @@ __all__ = [
     "ProjectBudgetPolicy",
     "ProjectCheckpoint",
     "ProjectCycleDecision",
+    "ProjectCycleClaim",
     "ProjectCycleClaimUnavailable",
+    "StaleProjectCycleClaim",
+    "current_project_cycle_claim",
+    "project_cycle_scope",
     "ProjectCycleRecord",
     "ProjectEffectRecord",
     "ProjectEffectReplayDecision",

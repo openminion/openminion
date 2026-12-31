@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import io
 import json
 import shlex
 import sys
 from contextlib import closing, nullcontext, redirect_stdout
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from threading import get_ident
 from unittest.mock import patch
 from types import SimpleNamespace
 
 import pytest
 
+from tests._csc_fixtures import _csc_install_default_agent
+from tests.brain.tools.test_readonly_gate import dispatch_project_pr
+from tests.tools.github import test_project_open_pr as opening
+from openminion.base.config import OpenMinionConfig
+from openminion.modules.task.runtime.lifecycle_models import current_project_cycle_claim
 from tests.tools.security.test_audit_report import audit_context as audit_context
 from tests.tools.security.test_repair_preflight import (
     repair_admission as repair_admission,
@@ -22,6 +30,7 @@ from openminion.cli.main import main
 from openminion.cli.commands.autonomy_project import (
     apply_resume_overrides,
     run_project_turn,
+    schedule_project_wake,
 )
 from openminion.cli.parser.base import build_parser
 from openminion.modules.brain.adapters.tool.project_git import (
@@ -42,7 +51,10 @@ from openminion.modules.task import (
     ProjectCycleDecision,
 )
 from openminion.modules.task.constants import DEFAULT_INTEGRATED_SQLITE_SUBPATH
-from openminion.modules.task.project import AutonomyLoopConditionKind
+from openminion.modules.task.project import (
+    AutonomyLoopConditionKind,
+    StaleProjectCycleClaim,
+)
 from openminion.modules.task.project.effects import (
     ProjectEffectRecord,
     ProjectEffectStatus,
@@ -170,6 +182,134 @@ def test_autonomy_parser_rejects_unconfigured_project_domains() -> None:
                     domain,
                 ]
             )
+
+
+def test_foreground_project_claim_reaches_gateway_dispatch(tmp_path):
+    config = OpenMinionConfig()
+    _csc_install_default_agent(config, name="agent-1")
+    provider = opening._ProjectGithubProvider()
+    observed = []
+
+    async def run_once(*, session_id, inbound_metadata):
+        task_id = inbound_metadata["linked_task_id"]
+        with closing(
+            TaskManager.for_lifecycle_db(
+                db_path=tmp_path / "data" / DEFAULT_INTEGRATED_SQLITE_SUBPATH
+            )
+        ) as manager:
+            issue_project_permission_grant(
+                manager,
+                task_id=task_id,
+                grant_id="approval",
+                tool_name="github.open_pr",
+                scope=opening._scope(),
+                expires_at_ms=opening.now_ms() + 60_000,
+                max_uses=1,
+            )
+            result = dispatch_project_pr(
+                opening._adapter(tmp_path, manager),
+                task_id=task_id,
+                session_id=session_id,
+                agent_id="agent-1",
+            )
+            observed.append(
+                (get_ident(), current_project_cycle_claim(), result, inbound_metadata)
+            )
+        return SimpleNamespace(body="published", metadata={})
+
+    runtime = SimpleNamespace(
+        config=config,
+        sessions=SimpleNamespace(get_session=lambda _: None),
+        resolve_gateway=lambda agent, overrides: SimpleNamespace(run_once=run_once),
+        close=lambda: None,
+    )
+
+    async def start():
+        return _run_cli(
+            [
+                *_root_args(tmp_path),
+                "autonomy",
+                "start",
+                "--goal",
+                "publish",
+                "--agent",
+                "agent-1",
+                "--workspace",
+                str(tmp_path),
+                "--max-iterations",
+                "1",
+                "--verify-command",
+                "true",
+                "--json",
+            ]
+        )
+
+    opening.register_provider(provider)
+    try:
+        with patch(
+            "openminion.api.turns.APIRuntime.from_config_path", return_value=runtime
+        ):
+            _, output = asyncio.run(start())
+    finally:
+        opening.provider_registry().reset()
+    run = json.loads(output)["run"]
+    assert len(observed) == 1, run
+    thread, claim, result, metadata = observed[0]
+    assert thread != get_ident()
+    assert claim.task_id == run["task_id"]
+    assert claim.owner_id not in str(metadata)
+    assert result.status == "success", result
+    assert provider.mutation_calls == 1
+    assert current_project_cycle_claim() is None
+
+
+@pytest.mark.parametrize("failure", [False, True])
+def test_foreground_lost_claim_does_not_fail_successor(tmp_path, monkeypatch, failure):
+    db = tmp_path / "data" / DEFAULT_INTEGRATED_SQLITE_SUBPATH
+    successors = []
+
+    def take_over(*args, **kwargs):
+        claim = current_project_cycle_claim()
+        with closing(TaskManager.for_lifecycle_db(db_path=db)) as other:
+            successors.append(
+                other.lifecycle_repository.acquire_project_cycle_claim(
+                    task_id=claim.task_id,
+                    owner_id="successor",
+                    expected_checkpoint_id=claim.expected_checkpoint_id,
+                    now=datetime.fromisoformat(claim.expires_at),
+                )
+            )
+        if failure:
+            raise RuntimeError("turn failed after takeover")
+        return ProjectTurnResult(summary="superseded")
+
+    monkeypatch.setattr("openminion.cli.commands.autonomy.run_project_turn", take_over)
+    _, output = _run_cli(
+        [
+            *_root_args(tmp_path),
+            "autonomy",
+            "start",
+            "--goal",
+            "work",
+            "--workspace",
+            str(tmp_path),
+            "--verify-command",
+            "true",
+            "--json",
+        ]
+    )
+    run = json.loads(output)["run"]
+    assert run["status"] == "running" and not run["proof_packet_ref"]
+    (successor,) = successors
+    with closing(TaskManager.for_lifecycle_db(db_path=db)) as reader:
+        assert (
+            reader.lifecycle_repository.get_project_cycle_claim(run["task_id"])
+            == successor
+        )
+        assert (
+            reader.get_latest_checkpoint(run["task_id"])[0]
+            == successor.expected_checkpoint_id
+        )
 
 
 def test_direct_start_persists_goal_and_success_criteria(tmp_path: Path) -> None:
@@ -1860,6 +2000,61 @@ def test_unattended_autonomy_schedules_one_cycle_and_cancel_removes_it(
     assert cron_store.jobs == {}
 
 
+def test_unattended_resume_after_run_projection_save_failure(tmp_path):
+    save = AutonomyRunStore.save
+    failed = []
+
+    def fail_projection(store, run):
+        if run.operator_summary == "first cycle":
+            failed.append(run.checkpoint_id)
+            raise OSError("run projection unavailable")
+        save(store, run)
+
+    args = [*_root_args(tmp_path), "autonomy"]
+    with patch.object(AutonomyRunStore, "save", fail_projection):
+        _run_cli(
+            [
+                *args,
+                "start",
+                "--goal",
+                "resume interrupted work",
+                "--workspace",
+                str(tmp_path),
+                "--replay-response",
+                "first cycle",
+                "--verify-command",
+                "false",
+                "--max-iterations",
+                "3",
+                "--json",
+            ]
+        )
+    store = AutonomyRunStore(root=resolve_autonomy_state_root(tmp_path / "home"))
+    (run,) = store.list_runs()
+    db = tmp_path / "data" / DEFAULT_INTEGRATED_SQLITE_SUBPATH
+    with closing(TaskManager.for_lifecycle_db(db_path=db)) as manager:
+        checkpoint = load_latest_project_checkpoint(manager, task_id=run.task_id)
+        with pytest.raises(StaleProjectCycleClaim, match="no longer current"):
+            schedule_project_wake(
+                cron_store=None, store=store, manager=manager, run=run
+            )
+    assert failed == [checkpoint.checkpoint_id]
+    assert checkpoint.expected_checkpoint_id == run.checkpoint_id
+    assert checkpoint.next_wake_job_id
+
+    with (
+        patch("openminion.cli.commands.autonomy.ensure_project_daemon_ready"),
+        patch("openminion.cli.commands.autonomy_project.configured_cron_store") as cron,
+    ):
+        code, output = _run_cli([*args, "resume", run.run_id, "--unattended", "--json"])
+    assert code == 0
+    assert json.loads(output)["run"]["checkpoint_id"] == checkpoint.checkpoint_id
+    assert store.require(run.run_id).checkpoint_id == checkpoint.checkpoint_id
+    add_job = cron.return_value.add_cron_job
+    add_job.assert_called_once()
+    assert add_job.call_args.kwargs["job_id"] == checkpoint.next_wake_job_id
+
+
 def test_unattended_start_daemon_failure_precedes_durable_launch(
     tmp_path: Path,
     monkeypatch,
@@ -2077,6 +2272,56 @@ def test_security_project_arguments_are_explicit_and_complete(tmp_path):
             workspace_boundary=tmp_path,
             config_ref=None,
         )
+
+
+def test_unattended_resume_recovers_unprojected_interruption(tmp_path):
+    from openminion.cli.commands.autonomy_project import resume_project_run
+    from openminion.modules.task.project.progress import (
+        record_project_cycle_interruption,
+    )
+    from tests.services.runtime.test_project_worker import _project
+
+    store, manager, run = _project(tmp_path)
+    with closing(manager):
+        before = load_latest_project_checkpoint(manager, task_id=run.task_id)
+        selectors = run.execution_selectors.model_copy(
+            update={"verification_commands": ("false",)}
+        )
+        run = run.model_copy(
+            update={
+                "checkpoint_id": before.checkpoint_id,
+                "execution_selectors": selectors,
+            }
+        )
+        store.save(run)
+        claim = manager.lifecycle_repository.acquire_project_cycle_claim(
+            task_id=run.task_id,
+            owner_id="worker",
+            expected_checkpoint_id=before.checkpoint_id,
+        )
+        with (
+            patch.object(store, "save", side_effect=OSError("interrupted")),
+            pytest.raises(OSError, match="interrupted"),
+        ):
+            record_project_cycle_interruption(
+                task_manager=manager,
+                autonomy_store=store,
+                run=run,
+                checkpoint=before,
+                claim=claim,
+                error=RuntimeError("stopped"),
+                triggering_cron_job_id=None,
+            )
+        manager.lifecycle_repository.release_project_cycle_claim(claim)
+        latest = load_latest_project_checkpoint(manager, task_id=run.task_id)
+        assert latest.expected_checkpoint_id == run.checkpoint_id
+        recovered = resume_project_run(
+            manager, store, run, workspace=tmp_path, waiver=None
+        )
+        assert recovered.checkpoint_id == latest.checkpoint_id
+        assert recovered.status == AutonomyRunStatus.BLOCKED
+        assert manager.get_task(run.task_id).state == TaskLifecycleState.PAUSED
+        assert manager.get_linked_cron_job(run.task_id) is None
 
 
 def test_autonomy_resume_keeps_missing_checkpoint_blocked(tmp_path):

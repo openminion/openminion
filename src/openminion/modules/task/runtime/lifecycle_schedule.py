@@ -611,18 +611,19 @@ class TaskManagerScheduleMixin:
         )
 
     def _cleanup_linked_cron_job(self, *, task_id: str) -> None:
-        record = self.get_task(task_id)
-        if record is None:
+        job_id = self.get_linked_cron_job(task_id)
+        if job_id is None:
             return
-        metadata = dict(record.metadata)
-        linked_cron_job_id = str(metadata.get("linked_cron_job_id") or "").strip()
-        if not linked_cron_job_id:
-            return
+
+        def unlink(metadata: dict[str, Any]) -> dict[str, Any]:
+            if str(metadata.get("linked_cron_job_id") or "").strip() == job_id:
+                metadata.pop("linked_cron_job_id")
+            return metadata
+
         try:
-            self.delete_scheduled_job(linked_cron_job_id)
+            self.delete_scheduled_job(job_id)
         finally:
-            metadata.pop("linked_cron_job_id", None)
-            self.update_task_metadata(task_id=task_id, metadata=metadata)
+            self.mutate_task_metadata(task_id=task_id, mutate=unlink)
 
 
 def _project_security_scan_outcome(metadata, output, run_id, run_state, cron_job_id):

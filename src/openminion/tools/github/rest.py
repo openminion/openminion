@@ -1,6 +1,7 @@
 import io
 import json
 from collections.abc import Mapping
+from http.client import HTTPException
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -570,7 +571,9 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
         )
         if not isinstance(row, Mapping):
             raise _protocol_error("github.merge_pr expected an object response")
-        if row.get("merged") is not True:
+        if not isinstance(row.get("merged"), bool):
+            raise _protocol_error("github.merge_pr expected a boolean merged result")
+        if not row["merged"]:
             raise ToolRuntimeError(
                 "UPSTREAM_ERROR",
                 "GitHub did not merge the pull request.",
@@ -816,16 +819,16 @@ class GithubRestProvider(GithubWorkflowRestOperations, GithubReleaseRestOperatio
                     "body_excerpt": body_excerpt[:200],
                 },
             ) from exc
-        except URLError as exc:
+        except (OSError, HTTPException) as exc:
+            detail = ""
+            if not getattr(ctx, "project_task_id", ""):
+                if not isinstance(exc, URLError):
+                    raise
+                detail = str(exc.reason)
             raise ToolRuntimeError(
                 "UPSTREAM_ERROR",
                 "GitHub REST API request failed.",
-                {
-                    "reason_code": "github_api_unreachable",
-                    "detail": ""
-                    if getattr(ctx, "project_task_id", "")
-                    else str(exc.reason),
-                },
+                {"reason_code": "github_api_unreachable", "detail": detail},
             ) from exc
         return bytes(raw).decode("utf-8", errors="replace")
 

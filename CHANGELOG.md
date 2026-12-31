@@ -20,6 +20,10 @@ This file tracks package-facing release notes for `openminion`.
   wrappers instead of applying defaults. Preserve the published GWS `json`
   argument during dispatch with Pydantic 2.11 or later.
 
+- Prevent overlapping project cycles from publishing the same Git or GitHub
+  action. A pending action and its permission use now commit together.
+  Check the remote outcome of interrupted work before retrying.
+
 ## Current package line - 2026-12-30
 
 - Require an explicit `--sqlite <file>` for SQLite `storage verify` and

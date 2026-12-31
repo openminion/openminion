@@ -54,7 +54,11 @@ class GithubWorkflowRestOperations:
             method="POST",
             body={"ref": ref, "inputs": inputs},
         )
-        readback = self.list_workflow_runs(args=args, ctx=ctx)
+        try:
+            readback = self.list_workflow_runs(args=args, ctx=ctx)
+        except ToolRuntimeError as exc:
+            exc.details["workflow_dispatched"] = True
+            raise
         data = dict(readback["data"])
         data.update({"target": inputs["target"], "dispatched": True})
         return {"ok": True, "data": data, "source": {"provider_id": self.provider_id}}

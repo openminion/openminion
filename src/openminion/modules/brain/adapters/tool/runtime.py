@@ -3,6 +3,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, Mapping
 
@@ -10,6 +11,10 @@ from openminion.base.config import resolve_data_root, resolve_home_root
 from openminion.base.config.env import resolve_environment_config
 from openminion.modules.artifact.refs import create_default_artifactctl
 from openminion.modules.runtime.sync import raise_if_cancelled
+from openminion.modules.task.project import (
+    StaleProjectCycleClaim,
+    current_project_cycle_claim,
+)
 from openminion.modules.brain.constants import (
     BRAIN_ACTION_STATUS_NEEDS_USER,
     BRAIN_ACTION_STATUS_SUCCESS,
@@ -698,10 +703,30 @@ class ToolAdapter:
             validated_args=validated_args,
             ctx=ctx,
             spec=spec,
-            project_task_id=project_task_id,
+            orchestration=orchestration_metadata,
             replay_confirmed=replay_confirmed,
             background_write_authorized=background_write_authorized,
             start_time=start_time,
+        )
+
+    def _check_project_cycle(
+        self, task_id: str, orchestration: Mapping[str, Any], session_id: str | None
+    ) -> None:
+        claim = current_project_cycle_claim()
+        required = orchestration.get("project_cycle_required")
+        if claim is None and not required:
+            return
+        if claim is None or not task_id or self.task_manager is None:
+            raise StaleProjectCycleClaim("Missing invoking project cycle")
+        if required:
+            if orchestration.get("agent_id") != self.agent_id:
+                raise StaleProjectCycleClaim("Brain agent mismatch")
+            session_id = orchestration.get("runtime_session_id")
+        claim.require_publication_binding(
+            self.task_manager.get_task(task_id),
+            self.task_manager.lifecycle_repository.get_project_cycle_claim(task_id),
+            self.agent_id,
+            session_id,
         )
 
     def _invoke_validated_tool(
@@ -711,7 +736,7 @@ class ToolAdapter:
         validated_args: dict[str, Any],
         ctx: RuntimeContext,
         spec: ToolSpec,
-        project_task_id: str,
+        orchestration: Mapping[str, Any],
         replay_confirmed: bool,
         background_write_authorized: bool,
         start_time: float,
@@ -721,23 +746,20 @@ class ToolAdapter:
             validated_args = authorize_exact_tool_call(
                 validated_args, ctx, self.policy_ctl, spec=spec
             )
-            if tool_name == "github.open_pr" and project_task_id:
-                return execute_github_open_pr_project_effect(
-                    task_manager=self.task_manager,
-                    task_id=project_task_id,
-                    idempotency_key=str(command.get("idempotency_key") or ""),
-                    actor_ref=f"agent:{self.agent_id}",
-                    args=validated_args,
-                    ctx=ctx,
-                    spec=spec,
-                    start_time=start_time,
-                    background_write_authorized=background_write_authorized,
-                )
+            task_id = ctx.project_task_id
             github_effect = _PROJECT_GITHUB_EFFECTS.get(tool_name)
-            if github_effect is not None and project_task_id:
+            if tool_name == "github.open_pr":
+                github_effect = partial(
+                    execute_github_open_pr_project_effect,
+                    idempotency_key=str(command.get("idempotency_key") or ""),
+                )
+            git_publication = is_git_remote_project_action(tool_name, validated_args)
+            if github_effect or git_publication:
+                self._check_project_cycle(task_id, orchestration, ctx.session_id)
+            if github_effect and task_id:
                 return github_effect(
                     task_manager=self.task_manager,
-                    task_id=project_task_id,
+                    task_id=task_id,
                     actor_ref=f"agent:{self.agent_id}",
                     args=validated_args,
                     ctx=ctx,
@@ -751,16 +773,8 @@ class ToolAdapter:
                     "Release-only GitHub actions require an approved project.",
                     {"reason_code": "github_release_project_required"},
                 )
-            if is_git_remote_project_action(tool_name, validated_args):
-                return self._invoke_project_git_effect(
-                    validated_args=validated_args,
-                    ctx=ctx,
-                    spec=spec,
-                    project_task_id=project_task_id,
-                    start_time=start_time,
-                    background_write_authorized=background_write_authorized,
-                )
-            return run_tool_spec(
+            invoke = partial(
+                run_tool_spec,
                 spec=spec,
                 validated_args=validated_args,
                 context=ctx,
@@ -768,7 +782,16 @@ class ToolAdapter:
                 background_write_authorized=background_write_authorized,
                 tool_name=tool_name,
             )
-        except ToolRuntimeError as exc:
+            if not git_publication:
+                return invoke()
+            return self._invoke_project_git_effect(
+                validated_args, ctx, invoke, start_time, background_write_authorized
+            )
+        except (StaleProjectCycleClaim, ToolRuntimeError) as exc:
+            if isinstance(exc, StaleProjectCycleClaim):
+                exc = ToolRuntimeError(
+                    "POLICY_DENIED", "Project cycle authority is missing or stale."
+                )
             requires_confirm = _is_confirm_required_code(exc.code)
             if requires_confirm and not replay_confirmed:
                 details = dict(exc.details or {})
@@ -807,14 +830,13 @@ class ToolAdapter:
 
     def _invoke_project_git_effect(
         self,
-        *,
         validated_args: dict[str, Any],
         ctx: RuntimeContext,
-        spec: ToolSpec,
-        project_task_id: str,
-        background_write_authorized: bool,
+        invoke: Callable[[], dict[str, Any]],
         start_time: float,
+        background_write_authorized: bool,
     ) -> dict[str, Any]:
+        project_task_id = ctx.project_task_id
         if not project_task_id:
             raise ToolRuntimeError(
                 "POLICY_DENIED",
@@ -839,14 +861,7 @@ class ToolAdapter:
             actor_ref=f"agent:{self.agent_id}",
             args=validated_args,
             ctx=ctx,
-            invoke=lambda: run_tool_spec(
-                spec=spec,
-                validated_args=validated_args,
-                context=ctx,
-                start_time=start_time,
-                background_write_authorized=background_write_authorized,
-                tool_name=ctx.tool_name,
-            ),
+            invoke=invoke,
         )
 
     def _resolve_registry_tool(self, tool_name: str) -> tuple[str, Any, Any]:

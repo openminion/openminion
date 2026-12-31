@@ -3,6 +3,7 @@ import json
 from contextlib import closing
 from pathlib import Path
 from threading import Event
+from unittest.mock import patch
 
 import pytest
 
@@ -107,12 +108,21 @@ def test_review_failure_and_cancellation_keep_diagnostics_private(
         cancel = Event()
         cancel.set()
         with turn_cancellation_scope(cancel), pytest.raises(asyncio.CancelledError):
+            review(source, "before-entry")
+        with (
+            patch(
+                "openminion.tools.security.plugin.publish_security_review",
+                side_effect=asyncio.CancelledError,
+            ),
+            pytest.raises(asyncio.CancelledError),
+        ):
             review(source, "cancel")
         rows = read_safe_invocation_event_rows(service, "review")
         snapshot, _ = build_invocation_snapshot(service, "review")
     finally:
         service.close_sync()
 
+    assert not any(r.get("tool_call_id") == "before-entry" for r in rows)
     terminal = [r for r in rows if r["event_type"] == "tool.execution.failed"]
     assert [(r["tool_call_id"], r["status"], r["error_code"]) for r in terminal] == [
         ("self", "failed", "POLICY_DENIED"),

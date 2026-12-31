@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any
 from uuid import uuid4
 
 from openminion.base.logging import format_structured_event, get_logger
@@ -37,7 +38,9 @@ from openminion.modules.task.constants import DEFAULT_INTEGRATED_SQLITE_SUBPATH
 from openminion.modules.task.scheduling import CronError
 from openminion.modules.task.project import (
     AutonomyLoopConditionKind,
-    ProjectDomainVerificationStatus,
+    ProjectCycleClaim,
+    ProjectCycleClaimUnavailable,
+    StaleProjectCycleClaim,
     ProjectTurnRequest,
     ProjectTurnResult,
     commit_project_run_checkpoint,
@@ -63,16 +66,18 @@ from openminion.modules.task.project import (
 from openminion.modules.task.project.verification import project_verification_refs
 from openminion.modules.task.project import policy as project_policy
 from openminion.modules.task.project import progress as project_progress
-from openminion.modules.task.project.models import SecurityRepairContext
+from openminion.modules.task.project.models import (
+    ProjectBudgetCheckResult,
+    SecurityRepairContext,
+)
 from openminion.modules.task.project.verification import (
     check_security_repair_baseline,
     check_security_repair_files,
+    ProjectVerificationClosure,
+    project_verification_scope,
 )
 from openminion.services.runtime.routine_context import ToolRegistryPreTurnContext
 from openminion.tools.github.interfaces import TOOL_GITHUB_FETCH_CHECKS
-
-if TYPE_CHECKING:
-    from openminion.modules.task.runtime.lifecycle import ProjectCycleClaim
 
 _LOGGER = get_logger("project_worker")
 
@@ -158,8 +163,7 @@ class _CycleEvaluation:
     cycle_id: str
     turn: ProjectTurnResult
     verification: tuple[TestEvidence, ...]
-    closure_status: ProjectDomainVerificationStatus
-    closure_payload: dict[str, object]
+    closure: ProjectVerificationClosure
     next_milestone: str | None
     decision: ProjectCycleDecision
     status: AutonomyRunStatus
@@ -168,6 +172,10 @@ class _CycleEvaluation:
     replan_count: int
     reason: str
     cycle_limit: int
+
+
+def _merge_refs(existing: tuple[str, ...], added: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(dict.fromkeys(existing + added))
 
 
 class ProjectWorker:
@@ -220,29 +228,47 @@ class ProjectWorker:
         triggering_cron_job_id: str | None = None,
     ) -> ProjectWorkerResult:
         run, checkpoint, task = self._load_cycle(run_id)
-        terminal = self._terminal_checkpoint_result(run, checkpoint)
-        if terminal is not None:
-            return terminal
-        run = project_progress.reconcile_run_projection(
-            run,
-            checkpoint.project_run,
-            autonomy_store=self._autonomy_store,
-        )
-        reconciled = self._reconciled_cron_cycle(
-            run,
-            checkpoint,
-            triggering_cron_job_id=triggering_cron_job_id,
-        )
-        if reconciled is not None:
-            return reconciled
+        if (
+            task.state != TaskLifecycleState.CANCELLED
+            or checkpoint.project_run.status == AutonomyRunStatus.CANCELLED
+        ):
+            terminal = self._terminal_checkpoint_result(run, checkpoint)
+            if terminal is not None:
+                return terminal
         inactive = self._inactive_task_result(
-            run,
-            checkpoint,
-            task,
-            triggering_cron_job_id=triggering_cron_job_id,
+            run, checkpoint, task, triggering_cron_job_id=triggering_cron_job_id
         )
         if inactive is not None:
             return inactive
+        run = project_progress.reconcile_run_projection(
+            run, checkpoint.project_run, autonomy_store=self._autonomy_store
+        )
+        reconciled = self._reconciled_cron_cycle(
+            run, checkpoint, triggering_cron_job_id=triggering_cron_job_id
+        )
+        if reconciled is not None:
+            return reconciled
+        try:
+            return self._run_active_cycle(run, checkpoint, task, triggering_cron_job_id)
+        except StaleProjectCycleClaim:
+            run, latest, task = self._load_cycle(run_id)
+            if latest.checkpoint_id != checkpoint.checkpoint_id:
+                raise
+            # A cancelled check settles under its own claim after the prior release.
+            stopped = self._inactive_task_result(
+                run, latest, task, triggering_cron_job_id=triggering_cron_job_id
+            )
+            if stopped is None:
+                raise
+            return stopped
+
+    def _run_active_cycle(
+        self,
+        run: AutonomyRun,
+        checkpoint: ProjectCheckpoint,
+        task: TaskLifecycleRecord,
+        triggering_cron_job_id: str | None,
+    ) -> ProjectWorkerResult:
         if run.execution_selectors.verification_domain not in {"coding", "research"}:
             blocked = project_progress.block_unconfigured_project_domain(
                 task_manager=self._task_manager,
@@ -256,7 +282,6 @@ class ProjectWorker:
                 decision=ProjectCycleDecision.BLOCKED,
                 verification=(),
             )
-        check_events: tuple[dict[str, object], ...] = ()
         checkpoint, check_event, waiting = project_progress.observe_repository_checks(
             run,
             checkpoint,
@@ -268,8 +293,6 @@ class ProjectWorker:
             triggering_cron_job_id=triggering_cron_job_id,
             task_state=task.state,
         )
-        observed_checkpoint = checkpoint if check_event is not None else None
-        check_events = (check_event,) if check_event is not None else ()
         if check_event is not None:
             if check_event["overall_result"] == "expired":
                 return self._terminal_repository_check_result(
@@ -285,7 +308,7 @@ class ProjectWorker:
                     project_run=committed.project_run,
                     decision=ProjectCycleDecision.CONTINUE,
                     verification=(),
-                    check_events=check_events,
+                    check_events=(check_event,),
                 )
         metrics = project_cp.repository_lifecycle_metrics(checkpoint)
         budget = evaluate_continuation_budget(
@@ -295,121 +318,141 @@ class ProjectWorker:
             wall_clock_ms=max(0, now_ms() - run.created_at_ms),
             tool_calls=metrics["tool_call_count"],
         )
-        depleted = next(
-            (key for key, remaining in budget.remaining.items() if remaining == 0),
-            None,
-        )
-        if not budget.allowed or depleted is not None:
+        if not budget.allowed or 0 in budget.remaining.values():
             return self._budget_blocked(run, checkpoint.project_run)
-        return self._run_claimed_cycle_with_recovery(
+        return self._run_claimed_cycle(
             run=run,
             checkpoint=checkpoint,
-            observed_checkpoint=observed_checkpoint,
-            task=task,
-            cycle_number=checkpoint.project_run.committed_cycle_count + 1,
-            triggering_cron_job_id=triggering_cron_job_id,
-            check_events=check_events,
-            project_tool_calls_remaining=budget.remaining.get("tool_calls"),
-            cycle_limit=budget.limits["iterations"],
-        )
-
-    def _run_claimed_cycle_with_recovery(
-        self,
-        *,
-        run: AutonomyRun,
-        checkpoint: ProjectCheckpoint,
-        observed_checkpoint: ProjectCheckpoint | None,
-        task: TaskLifecycleRecord,
-        cycle_number: int,
-        triggering_cron_job_id: str | None,
-        check_events: tuple[dict[str, object], ...],
-        project_tool_calls_remaining: int | None,
-        cycle_limit: int,
-    ) -> ProjectWorkerResult:
-        claim = self._task_manager.lifecycle_repository.acquire_project_cycle_claim(
             task_id=task.task_id,
-            owner_id=self._owner_id,
-            expected_checkpoint_id=checkpoint.checkpoint_id,
-            ttl_seconds=self._claim_ttl_seconds,
+            check_event=check_event,
+            budget=budget,
+            triggering_cron_job_id=triggering_cron_job_id,
         )
-        try:
-            current_task = self._task_manager.get_task(task.task_id)
-            if current_task is None:
-                raise KeyError(f"task not found: {task.task_id}")
-            inactive = self._inactive_task_result(
-                run,
-                checkpoint,
-                current_task,
-                triggering_cron_job_id=triggering_cron_job_id,
-            )
-            if inactive is not None:
-                return inactive
-            repair = (
-                SecurityRepairContext.model_validate(
-                    checkpoint.payload["security_repair"]
-                )
-                if checkpoint.payload.get("security_repair") is not None
-                else None
-            )
-            if repair is not None:
-                check_security_repair_baseline(checkpoint)
-                check_security_repair_files(
-                    repair, project_workspace(run.workspace_ref)
-                )
-            return self._run_claimed_cycle(
-                run=run,
-                checkpoint=checkpoint,
-                observed_checkpoint=observed_checkpoint,
-                task=current_task,
-                claim=claim,
-                cycle_number=cycle_number,
-                triggering_cron_job_id=triggering_cron_job_id,
-                check_events=check_events,
-                project_tool_calls_remaining=project_tool_calls_remaining,
-                cycle_limit=cycle_limit,
-            )
-        except (CronError, OSError, RuntimeError, ValueError) as exc:
-            project_progress.record_project_cycle_interruption_if_current(
-                task_manager=self._task_manager,
-                autonomy_store=self._autonomy_store,
-                run=run,
-                checkpoint=checkpoint,
-                claim=claim,
-                error=exc,
-                triggering_cron_job_id=triggering_cron_job_id,
-            )
-            raise
-        finally:
-            self._task_manager.lifecycle_repository.release_project_cycle_claim(claim)
 
     def _run_claimed_cycle(
         self,
         *,
         run: AutonomyRun,
         checkpoint: ProjectCheckpoint,
+        task_id: str,
+        check_event: dict[str, object] | None,
+        budget: ProjectBudgetCheckResult,
+        triggering_cron_job_id: str | None,
+    ) -> ProjectWorkerResult:
+        repository = self._task_manager.lifecycle_repository
+        claim = repository.acquire_project_cycle_claim(
+            task_id=task_id,
+            owner_id=self._owner_id,
+            expected_checkpoint_id=checkpoint.checkpoint_id,
+            ttl_seconds=self._claim_ttl_seconds,
+        )
+        try:
+            current_task = self._task_manager.get_task(task_id)
+            if current_task is None:
+                raise KeyError(f"task not found: {task_id}")
+            if current_task.state != TaskLifecycleState.ACTIVE:
+                raise StaleProjectCycleClaim("Project is no longer active")
+            if checkpoint.payload.get("security_repair") is not None:
+                repair = SecurityRepairContext.model_validate(
+                    checkpoint.payload["security_repair"]
+                )
+                check_security_repair_baseline(checkpoint)
+                check_security_repair_files(
+                    repair, project_workspace(run.workspace_ref)
+                )
+            guidance, revision = project_checkpoint_guidance(
+                current_task.metadata, checkpoint
+            )
+            evaluation = self._evaluate_cycle(
+                run,
+                checkpoint,
+                claim=claim,
+                operator_guidance=guidance,
+                cycle_number=checkpoint.project_run.committed_cycle_count + 1,
+                project_tool_calls_remaining=budget.remaining.get("tool_calls"),
+                cycle_limit=budget.limits["iterations"],
+            )
+            committed, evaluation, next_event = self._commit_cycle(
+                run=run,
+                observed_checkpoint=checkpoint if check_event is not None else None,
+                task=current_task,
+                claim=claim,
+                evaluation=evaluation,
+                guidance_revision=revision,
+                triggering_cron_job_id=triggering_cron_job_id,
+                check_event=check_event,
+            )
+        except (StaleProjectCycleClaim, ProjectCycleClaimUnavailable):
+            raise
+        except (CronError, OSError, RuntimeError, ValueError) as exc:
+            try:
+                self._check_cycle(claim)
+                project_progress.record_project_cycle_interruption_if_current(
+                    task_manager=self._task_manager,
+                    autonomy_store=self._autonomy_store,
+                    run=run,
+                    checkpoint=checkpoint,
+                    claim=claim,
+                    error=exc,
+                    triggering_cron_job_id=triggering_cron_job_id,
+                )
+            except StaleProjectCycleClaim as stale:
+                current = self._task_manager.get_task(claim.task_id)
+                if (
+                    current is not None
+                    and current.state == TaskLifecycleState.CANCELLED
+                ):
+                    raise
+                raise exc from stale
+            raise
+        else:
+            return self._finalize_cycle(
+                run,
+                evaluation,
+                committed=committed,
+                check_events=tuple(
+                    event for event in (check_event, next_event) if event is not None
+                ),
+            )
+        finally:
+            with suppress(StaleProjectCycleClaim):
+                repository.release_project_cycle_claim(claim)
+
+    def _check_cycle(
+        self, claim: ProjectCycleClaim, *, starting: bool = False
+    ) -> ProjectCheckpoint:
+        task = self._task_manager.get_task(claim.task_id)
+        latest = load_latest_project_checkpoint(
+            self._task_manager, task_id=claim.task_id
+        )
+        current = self._task_manager.lifecycle_repository.get_project_cycle_claim(
+            claim.task_id
+        )
+        if (
+            task is None
+            or task.state not in {TaskLifecycleState.ACTIVE, TaskLifecycleState.PAUSED}
+            or latest is None
+            or latest.checkpoint_id != claim.expected_checkpoint_id
+            or not claim.matches_live(current)
+        ):
+            raise StaleProjectCycleClaim("Project cycle is no longer current")
+        if starting and task.state == TaskLifecycleState.PAUSED:
+            raise StaleProjectCycleClaim("Project is paused")
+        return latest
+
+    def _commit_cycle(
+        self,
+        *,
+        run: AutonomyRun,
         observed_checkpoint: ProjectCheckpoint | None,
         task: TaskLifecycleRecord,
         claim: ProjectCycleClaim,
-        cycle_number: int,
+        evaluation: _CycleEvaluation,
+        guidance_revision: int,
         triggering_cron_job_id: str | None,
-        check_events: tuple[dict[str, object], ...],
-        project_tool_calls_remaining: int | None,
-        cycle_limit: int,
-    ) -> ProjectWorkerResult:
-        guidance = project_checkpoint_guidance(task.metadata, checkpoint)
-        evaluation = self._evaluate_cycle(
-            run,
-            checkpoint,
-            claim=claim,
-            operator_guidance=guidance[0],
-            cycle_number=cycle_number,
-            project_tool_calls_remaining=project_tool_calls_remaining,
-            cycle_limit=cycle_limit,
-        )
-        checkpoint = cast(
-            ProjectCheckpoint,
-            load_latest_project_checkpoint(self._task_manager, task_id=task.task_id),
-        )
+        check_event: dict[str, object] | None,
+    ) -> tuple[ProjectCheckpoint, _CycleEvaluation, dict[str, object] | None]:
+        checkpoint = self._check_cycle(claim)
         checkpoint, next_check_event = project_progress.begin_next_repository_check(
             checkpoint,
             observed_checkpoint=observed_checkpoint,
@@ -424,11 +467,7 @@ class ProjectWorker:
                 verification_state=ProjectVerificationState.IN_PROGRESS,
                 reason="waiting_for_checks",
             )
-            check_events = (*check_events, next_check_event)
-        elif observed_checkpoint is not None and (
-            project_cp.repository_check_facts(observed_checkpoint)["overall_result"]
-            == "failure"
-        ):
+        elif check_event is not None and check_event["overall_result"] == "failure":
             evaluation = replace(
                 evaluation,
                 decision=ProjectCycleDecision.BLOCKED,
@@ -468,20 +507,14 @@ class ProjectWorker:
                 ),
                 decision=evaluation.decision,
                 verification=evaluation.verification,
-                verification_closure=evaluation.closure_payload,
+                verification_closure=evaluation.closure.model_dump(mode="json"),
                 decision_reason=evaluation.reason,
                 replan_count=evaluation.replan_count,
                 waiting_for_checks=next_check_event is not None,
-                operator_guidance_consumed_revision=guidance[1],
+                operator_guidance_consumed_revision=guidance_revision,
             ),
         )
-        return self._finalize_cycle(
-            run,
-            updated_project,
-            evaluation,
-            committed=committed,
-            check_events=check_events,
-        )
+        return committed, evaluation, next_check_event
 
     def _terminal_repository_check_result(
         self,
@@ -501,15 +534,10 @@ class ProjectWorker:
             triggering_cron_job_id=triggering_cron_job_id,
             outcome=outcome,
         )
-        decision = (
-            ProjectCycleDecision.STOP
-            if outcome == "cancelled"
-            else ProjectCycleDecision.BLOCKED
-        )
         return ProjectWorkerResult(
             run=updated_run,
             project_run=committed.project_run,
-            decision=decision,
+            decision=project_progress.checkpoint_decision(committed.payload),
             verification=(),
             check_events=(project_cp.repository_check_event(committed),),
         )
@@ -521,8 +549,7 @@ class ProjectWorker:
         if not run.task_id:
             raise ValueError("autonomy run is missing task_id")
         checkpoint = load_latest_project_checkpoint(
-            self._task_manager,
-            task_id=run.task_id,
+            self._task_manager, task_id=run.task_id
         )
         if checkpoint is None:
             raise ValueError("project worker requires an initial checkpoint")
@@ -567,19 +594,13 @@ class ProjectWorker:
         *,
         triggering_cron_job_id: str | None,
     ) -> ProjectWorkerResult | None:
-        expected_check_wake = (
-            checkpoint.project_run.next_wake_job_id
-            if project_cp.repository_check_request(checkpoint) is not None
-            else None
-        )
-        stale_check_wake = (
-            expected_check_wake is not None
-            and expected_check_wake != triggering_cron_job_id
-        )
-        if not triggering_cron_job_id and not stale_check_wake:
-            return None
-        delivered = checkpoint.triggering_cron_job_id == triggering_cron_job_id
-        if not delivered and not stale_check_wake:
+        expected = checkpoint.project_run.next_wake_job_id
+        if not triggering_cron_job_id:
+            if not expected or project_cp.repository_check_request(checkpoint) is None:
+                return None
+        elif triggering_cron_job_id != checkpoint.triggering_cron_job_id and (
+            not expected or triggering_cron_job_id == expected
+        ):
             return None
         return ProjectWorkerResult(
             run=run,
@@ -621,16 +642,17 @@ class ProjectWorker:
                 outcome="cancelled",
                 triggering_cron_job_id=triggering_cron_job_id,
             )
-        terminal_run = run.model_copy(
-            update={
-                "status": terminal_status,
-                "phase": AutonomyRunPhase.CLOSED,
-                "updated_at_ms": now_ms(),
-            }
-        )
-        self._autonomy_store.save(terminal_run)
+        if run.status != terminal_status or run.phase != AutonomyRunPhase.CLOSED:
+            run = run.model_copy(
+                update={
+                    "status": terminal_status,
+                    "phase": AutonomyRunPhase.CLOSED,
+                    "updated_at_ms": now_ms(),
+                }
+            )
+            self._autonomy_store.save(run)
         return ProjectWorkerResult(
-            run=terminal_run,
+            run=run,
             project_run=checkpoint.project_run,
             decision=(
                 ProjectCycleDecision.BLOCKED
@@ -706,12 +728,15 @@ class ProjectWorker:
             project_tool_calls_remaining=project_tool_calls_remaining,
             plan_revision_required=revision_required,
         )
+        self._check_cycle(claim, starting=True)
         self._log_cycle("project.cycle.started", run, project_run, cycle_id=cycle_id)
         with project_child_scope(claim):
             turn_result = self._turn(request)
-        verification = self._verify_turn(
-            checkpoint, turn_result, revision_required=revision_required
-        )
+        self._check_cycle(claim)
+        with project_verification_scope(lambda: self._check_cycle(claim)):
+            verification = self._verify_turn(
+                checkpoint, turn_result, revision_required=revision_required
+            )
         closure = evaluate_project_turn_verification(run, turn_result, verification)
         raw_replan_count = checkpoint.payload.get("replan_count", 0)
         previous_replans = raw_replan_count if isinstance(raw_replan_count, int) else 0
@@ -746,8 +771,7 @@ class ProjectWorker:
             cycle_id=cycle_id,
             turn=turn_result,
             verification=verification,
-            closure_status=closure.status,
-            closure_payload=closure.model_dump(mode="json"),
+            closure=closure,
             next_milestone=next_milestone,
             decision=decision,
             status=status,
@@ -768,6 +792,7 @@ class ProjectWorker:
         triggering_cron_job_id: str | None,
     ) -> ProjectRun:
         project_run = checkpoint.project_run
+        turn = evaluation.turn
         next_wake_job_id = (
             f"{project_run.project_run_id}:wake:{project_run.committed_cycle_count + 1}"
             if evaluation.decision == ProjectCycleDecision.CONTINUE
@@ -799,23 +824,15 @@ class ProjectWorker:
                 "task_state": task.state,
                 "committed_cycle_count": project_run.committed_cycle_count + 1,
                 "cycle_limit": evaluation.cycle_limit,
-                "progress_refs": tuple(
-                    dict.fromkeys(
-                        (*project_run.progress_refs, *evaluation.turn.evidence_refs)
-                    )
+                "progress_refs": _merge_refs(
+                    project_run.progress_refs, turn.evidence_refs
                 ),
-                "artifact_refs": tuple(
-                    dict.fromkeys(
-                        (*project_run.artifact_refs, *evaluation.turn.artifact_refs)
-                    )
+                "artifact_refs": _merge_refs(
+                    project_run.artifact_refs, turn.artifact_refs
                 ),
-                "effect_refs": tuple(
-                    dict.fromkeys(
-                        (*project_run.effect_refs, *evaluation.turn.effect_refs)
-                    )
-                ),
-                "verifier_refs": tuple(
-                    dict.fromkeys((*project_run.verifier_refs, *validation_refs))
+                "effect_refs": _merge_refs(project_run.effect_refs, turn.effect_refs),
+                "verifier_refs": _merge_refs(
+                    project_run.verifier_refs, validation_refs
                 ),
                 "triggering_cron_job_id": triggering_cron_job_id,
                 "next_wake_job_id": next_wake_job_id,
@@ -826,12 +843,12 @@ class ProjectWorker:
     def _finalize_cycle(
         self,
         run: AutonomyRun,
-        project_run: ProjectRun,
         evaluation: _CycleEvaluation,
         *,
         committed: ProjectCheckpoint,
         check_events: tuple[dict[str, object], ...] = (),
     ) -> ProjectWorkerResult:
+        project_run = committed.project_run
         operator_summary = evaluation.turn.summary
         if (
             evaluation.status == AutonomyRunStatus.COMPLETED
@@ -887,7 +904,7 @@ class ProjectWorker:
             project_run,
             cycle_id=evaluation.cycle_id,
             decision=evaluation.decision.value,
-            verification=evaluation.closure_status.value,
+            verification=evaluation.closure.status.value,
         )
         return ProjectWorkerResult(
             run=updated_run,

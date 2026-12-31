@@ -164,7 +164,22 @@ def _dispatch(
     method_name = _PROVIDER_RESOLVERS[tool_name]
     provider = resolve_github_provider()
     method: Callable[..., Mapping[str, Any]] = getattr(provider, method_name)
-    result = method(args=dict(args), ctx=ctx)
+    try:
+        result = method(args=dict(args), ctx=ctx)
+    except (OSError, HTTPException):
+        if not getattr(ctx, "project_task_id", "") or tool_name not in {
+            TOOL_GITHUB_OPEN_PR,
+            TOOL_GITHUB_UPDATE_PR,
+            TOOL_GITHUB_MERGE_PR,
+            TOOL_GITHUB_DISPATCH_WORKFLOW,
+            TOOL_GITHUB_CREATE_RELEASE,
+        }:
+            raise
+        raise ToolRuntimeError(
+            "UPSTREAM_ERROR",
+            "GitHub publication could not be confirmed.",
+            {"reason_code": "github_api_unreachable"},
+        ) from None
     return _validated_provider_result(tool_name, result)
 
 
@@ -199,12 +214,6 @@ def _h_open_pr(args: dict[str, Any], ctx: Any) -> dict[str, Any]:
 
     try:
         result = _dispatch(TOOL_GITHUB_OPEN_PR, args, ctx)
-    except (OSError, HTTPException):
-        raise ToolRuntimeError(
-            "UPSTREAM_ERROR",
-            "GitHub pull request could not be confirmed.",
-            {"reason_code": "github_api_unreachable"},
-        ) from None
     except ToolRuntimeError as exc:
         if exc.code == "POLICY_DENIED":
             raise

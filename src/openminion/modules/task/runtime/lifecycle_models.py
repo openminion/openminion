@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import json
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol, runtime_checkable
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+
+from openminion.base.time import utc_now
 
 
 @runtime_checkable
@@ -181,6 +186,56 @@ class ProjectCycleClaim:
     expected_checkpoint_id: str | None
     expires_at: str
 
+    def matches_live(self, current: ProjectCycleClaim | None) -> bool:
+        return (
+            current is not None
+            and current.task_id == self.task_id
+            and current.owner_id == self.owner_id
+            and current.fence_token == self.fence_token
+            and current.expected_checkpoint_id == self.expected_checkpoint_id
+            and datetime.fromisoformat(current.expires_at) > utc_now()
+        )
+
+    def require_publication_binding(
+        self,
+        task: TaskLifecycleRecord | None,
+        current: ProjectCycleClaim | None,
+        agent_id: str,
+        session_id: str | None,
+    ) -> None:
+        if (
+            task is None
+            or task.task_id != self.task_id
+            or task.state in _TERMINAL_TASK_STATES
+            or task.agent_id != agent_id
+            or not session_id
+            or session_id
+            != (
+                task.metadata.get("parent_session_id")
+                or task.metadata.get("session_id")
+            )
+            or not self.matches_live(current)
+        ):
+            raise StaleProjectCycleClaim("Project publication binding changed")
+
+
+_cycle_claim: ContextVar[ProjectCycleClaim | None] = ContextVar(
+    "project_cycle_claim", default=None
+)
+
+
+def current_project_cycle_claim() -> ProjectCycleClaim | None:
+    return _cycle_claim.get()
+
+
+@contextmanager
+def project_cycle_scope(claim: ProjectCycleClaim | None) -> Iterator[None]:
+    token = _cycle_claim.set(claim)
+    try:
+        yield
+    finally:
+        _cycle_claim.reset(token)
+
 
 class ProjectCycleClaimUnavailable(RuntimeError):
     """Raised when another live project cycle owns the expected checkpoint."""
@@ -272,4 +327,6 @@ __all__ = [
     "_load_state_blob",
     "_new_task_id",
     "_normalize_task_state",
+    "current_project_cycle_claim",
+    "project_cycle_scope",
 ]

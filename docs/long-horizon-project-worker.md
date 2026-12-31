@@ -112,6 +112,29 @@ further action. Do the same for missing or conflicting receipts. Do not clear
 history or change the open-PR key to bypass the check: a new key names a
 different action. A known refusal still requires current authorization to retry.
 
+## Overlapping cycles and interrupted writes
+
+For workers sharing one local task database, one cycle owns a project at
+a time. A competing wake cannot borrow that ownership. Pause lets the
+current cycle finish and stops the next one. Cancellation blocks new
+publications and verification commands; it cannot recall an action already
+admitted. An in-flight result can still be recorded for its original pending
+action without restarting the project.
+
+For Git pushes, remote tag publication and the five GitHub writes above,
+OpenMinion saves the pending action and spends its grant together before
+entering the handler. A pending record does **not** prove the request was
+sent. If the worker stops, check project status and the remote operation.
+Status reads do not query the provider. Repeating the same action explicitly
+can confirm an exact match; an inconclusive lookup leaves it pending without
+another send or a refund. Only a known refusal can start a fresh authorized
+attempt. A project denial also blocks recovery through the tool.
+
+Stop old workers before upgrading. Do not share a database between old and
+new workers. To roll back, pause work, let admitted calls settle and preserve
+the database. Reconcile unresolved actions before restarting. An older
+worker cannot enforce these ownership checks.
+
 ## Claim Boundary
 
 The project-worker path is suitable for alpha testing and contributor

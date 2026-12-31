@@ -12,7 +12,7 @@ from openminion.modules.task.project.effects import (
     ProjectEffectStatus,
     save_project_effect_record,
 )
-from openminion.modules.task.project.models import ProjectCheckpoint
+from openminion.modules.task.project.models import ProjectCheckpoint, ProjectPolicyState
 from openminion.modules.task.project.github import (
     github_effect_id,
     merge_pr_preconditions,
@@ -20,7 +20,6 @@ from openminion.modules.task.project.github import (
     github_merge_pr_action_scope,
 )
 from openminion.modules.task.project.policy import (
-    consume_project_permission_grant,
     evaluate_project_permission,
 )
 from openminion.modules.tool import RuntimeContext, ToolSpec
@@ -37,6 +36,7 @@ from openminion.tools.github.pull_requests import (
 )
 
 from .project_github import (
+    _github_result_error,
     _is_uncertain_github_error,
     _raise_github_policy_denial,
     _require_project_checkpoint,
@@ -113,7 +113,7 @@ def _begin_github_merge_pr_project_effect(
     args: Mapping[str, Any],
     ctx: Any,
 ) -> GithubMergePrProjectEffect:
-    checkpoint = _require_project_checkpoint(task_manager, task_id)
+    checkpoint, policy = _require_project_checkpoint(task_manager, task_id, ctx)
     scope, action_key, effect_id, preconditions = _merge_identity(args)
     owner = str(args.get("owner") or "")
     repo = str(args.get("repo") or "")
@@ -152,6 +152,7 @@ def _begin_github_merge_pr_project_effect(
         ctx.github_merge_pr_checks = checks
         effect = _authorize_github_merge_pr_project_effect(
             task_manager,
+            policy=policy,
             task_id=task_id,
             checkpoint=checkpoint,
             effect_id=effect_id,
@@ -264,7 +265,13 @@ def _finalize_github_merge_pr_project_result(
     ):
         receipt = _merge_pr_receipt(outputs, started)
         effect = _succeeded_merge_effect(started.effect, receipt)
-        save_project_effect_record(task_manager, effect, receipt=receipt)
+        save_project_effect_record(
+            task_manager,
+            effect,
+            checkpoint=started.checkpoint,
+            started=started.effect,
+            receipt=receipt,
+        )
         completed = _effect_state(started, effect)
         emit_tool_invoke_operation_for_context(
             ctx=ctx,
@@ -274,35 +281,19 @@ def _finalize_github_merge_pr_project_result(
         )
         result["outputs"] = _with_project_facts(outputs, completed.facts())
         return result
+    failure = _github_result_error(result, "GitHub pull-request merge failed")
+    facts = _record_merge_pr_failure(task_manager, started, error=failure, ctx=ctx)
     raw_error = result.get("error")
-    error = raw_error if isinstance(raw_error, Mapping) else {}
-    raw_details = error.get("details")
-    details = dict(raw_details) if isinstance(raw_details, Mapping) else {}
-    provider_code = str(error.get("code") or "")
-    failure = ToolRuntimeError(
-        "UPSTREAM_ERROR",
-        str(result.get("summary") or "GitHub pull-request merge failed"),
-        {**details, "provider_error_code": provider_code},
-    )
-    failure_facts = _record_merge_pr_failure(
-        task_manager,
-        started,
-        error=failure,
-        ctx=ctx,
-    )
     if isinstance(raw_error, dict):
-        raw_error["code"] = "UPSTREAM_ERROR"
-        raw_error["details"] = {
-            **details,
-            "provider_error_code": provider_code,
-            **failure_facts,
-        }
+        raw_error["code"] = failure.code
+        raw_error["details"] = {**failure.details, **facts}
     return result
 
 
 def _authorize_github_merge_pr_project_effect(
     task_manager: Any,
     *,
+    policy: ProjectPolicyState | None,
     task_id: str,
     checkpoint: ProjectCheckpoint,
     effect_id: str,
@@ -340,11 +331,12 @@ def _authorize_github_merge_pr_project_effect(
         precondition_refs=preconditions,
         approval_ref=permission.grant_id,
     )
-    save_project_effect_record(task_manager, effect)
-    consume_project_permission_grant(
+    save_project_effect_record(
         task_manager,
-        task_id=task_id,
-        grant_id=str(permission.grant_id or ""),
+        effect,
+        checkpoint=checkpoint,
+        permission=permission,
+        preflight=policy,
     )
     return effect
 
@@ -373,7 +365,9 @@ def _resume_github_merge_pr_project_effect(
             )
         receipt = _merge_pr_receipt(preflight, started, readback=True)
         existing = _succeeded_merge_effect(existing, receipt, readback=True)
-        save_project_effect_record(task_manager, existing, receipt=receipt)
+        save_project_effect_record(
+            task_manager, existing, checkpoint=started.checkpoint, receipt=receipt
+        )
         started = _effect_state(started, existing)
     else:
         receipt = completed_github_receipt(started.checkpoint, existing)
@@ -388,14 +382,16 @@ def _record_merge_pr_failure(
     task_manager: Any,
     started: GithubMergePrProjectEffect,
     *,
-    error: BaseException,
+    error: ToolRuntimeError,
     ctx: Any,
 ) -> dict[str, Any]:
-    uncertain = _merge_failure_is_uncertain(error)
+    uncertain = _is_uncertain_github_error(error)
     effect = started.effect
     if not uncertain:
         effect = effect.model_copy(update={"status": ProjectEffectStatus.FAILED})
-        save_project_effect_record(task_manager, effect)
+        save_project_effect_record(
+            task_manager, effect, checkpoint=started.checkpoint, started=started.effect
+        )
     failed = _effect_state(started, effect)
     facts = {**failed.facts(), "project_effect_uncertain": uncertain}
     emit_tool_invoke_operation_for_context(
@@ -409,24 +405,6 @@ def _record_merge_pr_failure(
         extra=facts,
     )
     return facts
-
-
-def _merge_failure_is_uncertain(error: BaseException) -> bool:
-    if _is_uncertain_github_error(error):
-        return True
-    if not isinstance(error, ToolRuntimeError):
-        return False
-    provider_code = str(error.details.get("provider_error_code") or "")
-    status_code = error.details.get("status_code")
-    return (
-        error.code == "INVALID_RESPONSE"
-        or provider_code == "INVALID_RESPONSE"
-        or (
-            error.details.get("reason_code") == "github_api_error"
-            and isinstance(status_code, int)
-            and 500 <= status_code < 600
-        )
-    )
 
 
 def _effect_state(

@@ -2,9 +2,13 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from contextlib import closing
 from dataclasses import dataclass, field
+from http.client import BadStatusLine, IncompleteRead
+from io import BytesIO
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 import pytest
 
@@ -39,6 +43,7 @@ from openminion.tools.github.constants import DEFAULT_GITHUB_PROVIDER_ID
 from openminion.tools.github.plugin import register
 from openminion.tools.github.providers import provider_registry, register_provider
 
+from ..project_effects import checkpoint_writes
 from . import test_release_provider as rest
 
 
@@ -290,7 +295,7 @@ def _command(tool: str, args: Mapping[str, Any], command_id: str) -> dict[str, A
     }
 
 
-def _grant(manager: TaskManager, tool: str, scope: str) -> None:
+def _grant(manager: TaskManager, tool: str, scope: str, *, max_uses: int = 1) -> None:
     issued = now_ms()
     issue_project_permission_grant(
         manager,
@@ -300,7 +305,7 @@ def _grant(manager: TaskManager, tool: str, scope: str) -> None:
         scope=scope,
         issued_at_ms=issued,
         expires_at_ms=issued + 60_000,
-        max_uses=1,
+        max_uses=max_uses,
     )
 
 
@@ -331,6 +336,20 @@ def _approved_action(
     return command, checkpoint
 
 
+def test_checkpoint_writes_count_commits_only(tmp_path):
+    with closing(_manager(tmp_path)) as manager:
+        cid, checkpoint = manager.get_latest_checkpoint("task-1")
+        conn = manager.lifecycle_repository._conn
+        update = "UPDATE task_checkpoints SET state_json = state_json"
+        with checkpoint_writes(manager, 0):
+            conn.execute(update)
+            conn.rollback()
+        with checkpoint_writes(manager, 2):
+            manager.save_checkpoint("task-1", cid, checkpoint)
+            with conn:
+                conn.execute(update)
+
+
 def _replay_after_restart(
     tmp_path: Any,
     manager: TaskManager,
@@ -345,15 +364,13 @@ def _replay_after_restart(
     restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
     try:
         adapter = _adapter(tmp_path, restarted, telemetry, github_policy=github_policy)
-        with patch.object(
-            restarted, "save_checkpoint", wraps=restarted.save_checkpoint
-        ) as save:
+        with checkpoint_writes(restarted, 0):
             result = adapter.execute(
                 command=command, session_id="session-1", trace_id="turn-2"
             )
         assert result["status"] == "error"
-        assert save.call_count == 0
-        assert restarted.get_checkpoint("task-1", "checkpoint-1") == checkpoint
+        with closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as db:
+            assert db.get_checkpoint("task-1", "checkpoint-1") == checkpoint
         return result["error"]
     finally:
         restarted.close()
@@ -661,6 +678,35 @@ def test_workflow_uncertainty_never_repeats_dispatch(
     assert provider.workflow_mutations == 1
 
 
+def test_foreign_pending_receipt_is_not_saved(monkeypatch, tmp_path):
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    provider = _Provider()
+    provider.workflow_match = "ambiguous"
+    register_provider(provider)
+    tool = "github.dispatch_workflow"
+    scope = github_workflow_action_scope(_WORKFLOW_ARGS)
+    response = provider._workflow_result(_WORKFLOW_ARGS)
+    response["source"]["provider_id"] = "foreign"
+    with closing(_manager(tmp_path)) as manager:
+        _grant(manager, tool, scope)
+        with patch.object(
+            provider, "dispatch_workflow", return_value=response
+        ) as write:
+            result = _adapter(tmp_path, manager).execute(
+                command=_command(tool, _WORKFLOW_ARGS, "dispatch"),
+                session_id="session-1",
+                trace_id="dispatch",
+            )
+        write.assert_called_once()
+        assert result["error"]["code"] == "INVALID_RESPONSE"
+        assert result["error"]["details"]["project_effect_uncertain"] is True
+    with closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as db:
+        payload = db.get_latest_checkpoint("task-1")[1]["payload"]
+        key = _effect(tool, scope)
+        assert payload["project_effects"][key]["status"] == "started"
+        assert key not in payload.get("project_effect_receipts", {})
+
+
 def test_workflow_started_reconciles_after_restart_without_repeat(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Any
 ) -> None:
@@ -688,6 +734,213 @@ def test_workflow_started_reconciles_after_restart_without_repeat(
     assert result["outputs"]["data"]["reconciled"] is True
     assert provider.workflow_mutations == 1
     assert telemetry.operations[-1]["extra"]["project_effect_reconciled"] is True
+
+
+@pytest.mark.parametrize(
+    "status", [403, 404, 422, ConnectionResetError(), BadStatusLine("private")]
+)
+def test_workflow_lookup_refusal_after_dispatch(monkeypatch, tmp_path, status):
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    register_provider(rest.GithubRestProvider())
+    tool = "github.dispatch_workflow"
+    command = _command(tool, _WORKFLOW_ARGS, "dispatch")
+    scope = github_workflow_action_scope(_WORKFLOW_ARGS)
+    responses = [
+        BytesIO(),
+        HTTPError("https://example.invalid", status, "private", {}, BytesIO())
+        if isinstance(status, int)
+        else status,
+        BytesIO(b'{"workflow_runs": []}'),
+    ]
+    with (
+        patch("openminion.tools.github.rest.require_github_pat", return_value="test"),
+        patch("openminion.tools.github.rest.urlopen", side_effect=responses) as send,
+    ):
+        with closing(_manager(tmp_path)) as manager:
+            _grant(manager, tool, scope, max_uses=2)
+            first = _adapter(tmp_path, manager).execute(
+                command=command, session_id="session-1", trace_id="dispatch"
+            )
+        with closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as db:
+            second = _adapter(tmp_path, db).execute(
+                command=command, session_id="session-1", trace_id="lookup"
+            )
+            (grant,) = load_project_policy_state(db, task_id="task-1").grants
+            assert grant.uses == 1
+        methods = [call.args[0].method for call in send.call_args_list]
+        assert methods == ["POST", "GET", "GET"]
+        if isinstance(status, int):
+            assert first["error"]["details"]["status_code"] == status
+        for result in (first, second):
+            assert result["error"]["details"]["project_effect_uncertain"] is True
+
+
+@pytest.mark.parametrize(
+    "failure", [TimeoutError("private"), IncompleteRead(b"private")]
+)
+def test_interrupted_release_response(monkeypatch, tmp_path, failure):
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    provider = rest.GithubRestProvider()
+    register_provider(provider)
+    tool = "github.create_release"
+    scope = github_release_action_scope(_RELEASE_ARGS)
+    with (
+        closing(_manager(tmp_path)) as manager,
+        patch.object(provider, "read_release", _Provider().read_release),
+        patch("openminion.tools.github.rest.require_github_pat", return_value="test"),
+        patch("openminion.tools.github.rest.urlopen") as send,
+    ):
+        send.return_value.__enter__.return_value.read.side_effect = failure
+        _grant(manager, tool, scope)
+        result = _adapter(tmp_path, manager).execute(
+            command=_command(tool, _RELEASE_ARGS, "release"),
+            session_id="session-1",
+            trace_id="release",
+        )
+        send.assert_called_once()
+        assert send.call_args.args[0].method == "POST"
+        details = result["error"]["details"]
+        assert details["project_effect_uncertain"] is True
+        assert details["reason_code"] == "github_api_unreachable"
+        assert "private" not in str(result)
+        effect = load_project_effect_record(
+            manager, task_id="task-1", effect_id=_effect(tool, scope)
+        )
+        assert effect is not None and effect.status == ProjectEffectStatus.STARTED
+
+
+@pytest.mark.parametrize(
+    "action,args,scope",
+    [
+        (
+            "dispatch_workflow",
+            _WORKFLOW_ARGS,
+            github_workflow_action_scope(_WORKFLOW_ARGS),
+        ),
+        ("create_release", _RELEASE_ARGS, github_release_action_scope(_RELEASE_ARGS)),
+    ],
+    ids=["workflow", "release"],
+)
+@pytest.mark.parametrize("raised", [True, False], ids=["raised", "returned"])
+@pytest.mark.parametrize(
+    "code,details,uncertain",
+    [
+        (
+            "UPSTREAM_ERROR",
+            {"reason_code": "github_api_error", "status_code": 503},
+            True,
+        ),
+        ("INVALID_RESPONSE", {"reason_code": "github_provider_bad_result"}, True),
+        ("UPSTREAM_ERROR", {"provider_error_code": "INVALID_RESPONSE"}, True),
+        ("UPSTREAM_ERROR", {"reason_code": "github_api_unreachable"}, True),
+        (
+            "UPSTREAM_ERROR",
+            {"reason_code": "github_api_error", "status_code": 422},
+            False,
+        ),
+    ],
+    ids=["503", "invalid", "nested-invalid", "unreachable", "422"],
+)
+def test_provider_failure_after_restart(
+    monkeypatch, tmp_path, action, args, scope, raised, code, details, uncertain
+):
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    provider = _Provider()
+    register_provider(provider)
+    tool = f"github.{action}"
+    command = _command(tool, args, "publish")
+    key = _effect(tool, scope)
+    path = tmp_path / "tasks.db"
+    telemetry = _Telemetry()
+    telemetry.emit_canonical_event = Mock()
+    raw_details = {**details, "body_excerpt": "private-body", "other": "private-data"}
+    with closing(_manager(tmp_path)) as manager:
+        _grant(manager, tool, scope)
+        with patch.object(provider, action) as write:
+            if raised:
+                write.side_effect = ToolRuntimeError(
+                    code, "private-message", raw_details
+                )
+            else:
+                write.return_value = {
+                    "ok": False,
+                    "content": "private-content",
+                    "data": {"raw": "private-output"},
+                    "error": {
+                        "code": code,
+                        "message": "private-message",
+                        "details": raw_details,
+                    },
+                }
+            first = _adapter(tmp_path, manager, telemetry).execute(
+                command=command, session_id="session-1", trace_id="publish"
+            )
+        write.assert_called_once()
+        error = first["error"]
+        assert error["code"] == (code if raised else "UPSTREAM_ERROR")
+        assert error["details"]["project_effect_uncertain"] is uncertain
+        if not raised:
+            assert error["details"]["provider_error_code"] == details.get(
+                "provider_error_code", code
+            )
+        assert details.items() <= error["details"].items()
+        events = telemetry.emit_canonical_event.call_args_list
+        assert events and telemetry.operations
+        assert "private-" not in str((first, telemetry.operations, events))
+        issue_project_permission_grant(
+            manager,
+            task_id="task-1",
+            tool_name=tool,
+            scope=scope,
+            grant_id="spare",
+            max_uses=1,
+            expires_at_ms=now_ms() + 60_000,
+        )
+
+    with (
+        closing(TaskManager.for_lifecycle_db(db_path=path)) as db,
+        patch.object(provider, action, wraps=getattr(provider, action)) as retry,
+    ):
+        before = db.get_latest_checkpoint("task-1")
+        payload = before[1]["payload"]
+        assert payload["project_effects"][key]["status"] == (
+            "started" if uncertain else "failed"
+        )
+        assert key not in payload.get("project_effect_receipts", {})
+        adapter = _adapter(tmp_path, db)
+        if uncertain:
+            provider.workflow_match = "not_found"
+            with checkpoint_writes(db, 0):
+                unresolved = adapter.execute(
+                    command=command, session_id="session-1", trace_id="absent"
+                )
+                assert unresolved["error"]["code"] == "UPSTREAM_ERROR"
+                provider.workflow_match = "exact"
+                provider.workflow_run_overrides["request_id"] = "other"
+                provider.release = {**_RELEASE_ARGS, "release_id": 17, "notes": "other"}
+                conflict = adapter.execute(
+                    command=command, session_id="session-1", trace_id="conflict"
+                )
+                assert conflict["error"]["code"] == "INVALID_RESPONSE"
+            assert db.get_latest_checkpoint("task-1") == before
+            provider.workflow_run_overrides.clear()
+            provider.release["notes"] = _RELEASE_ARGS["notes"]
+        with checkpoint_writes(db, 1 if uncertain else 2):
+            result = adapter.execute(
+                command=command, session_id="session-1", trace_id="exact-or-retry"
+            )
+        assert result["status"] == "success", result
+        assert retry.call_count == int(not uncertain)
+        assert provider.workflow_mutations + provider.release_mutations == int(
+            not uncertain
+        )
+
+    with closing(TaskManager.for_lifecycle_db(db_path=path)) as db:
+        grants = load_project_policy_state(db, task_id="task-1").grants
+        assert [grant.uses for grant in grants] == [1, int(not uncertain)]
+        payload = db.get_latest_checkpoint("task-1")[1]["payload"]
+        assert payload["project_effects"][key]["status"] == "succeeded"
+        assert key in payload["project_effect_receipts"]
 
 
 def test_workflow_5xx_reconciles_after_restart_without_repeat(

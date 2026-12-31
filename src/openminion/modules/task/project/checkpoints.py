@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import cast
+from datetime import datetime, timezone
+from typing import Any, cast
 
 from openminion.modules.task.autonomy import (
     AutonomyRun,
@@ -18,6 +19,7 @@ from openminion.modules.task.plan import (
 )
 from openminion.modules.task.runtime.lifecycle import (
     ProjectCycleClaim,
+    StaleProjectCycleClaim,
     TaskLifecycleRecord,
     TaskLifecycleState,
     TaskManager,
@@ -673,14 +675,6 @@ def link_project_run_to_task(
     task_manager: TaskManager,
     project_run: ProjectRun,
 ) -> TaskLifecycleRecord:
-    record = task_manager.get_task(project_run.task_id)
-    if record is None:
-        raise KeyError(f"task not found: {project_run.task_id}")
-    if (
-        record.state not in _OPEN_PROJECT_TASK_STATES
-        and record.state != project_run.task_state
-    ):
-        raise ValueError("project run task state does not match its lifecycle task")
     existing = find_open_project_worker(
         task_manager,
         project_run_id=project_run.project_run_id,
@@ -692,21 +686,67 @@ def link_project_run_to_task(
             f"{project_run.project_run_id} on task {existing.task_id}"
         )
 
-    metadata = dict(record.metadata)
-    metadata.update(
-        {
-            "project_run_id": project_run.project_run_id,
-            "autonomy_run_id": project_run.autonomy_run_id,
-            "goal_id": project_run.goal_id,
-            "project_status": project_run.status.value,
-            "project_phase": project_run.phase.value,
-            "verification_state": project_run.verification_state.value,
-        }
+    def link(metadata: dict[str, Any]) -> dict[str, Any]:
+        record = task_manager.get_task(project_run.task_id)
+        if record is None:
+            raise KeyError(f"task not found: {project_run.task_id}")
+        if metadata.get("project_run_id") not in {None, project_run.project_run_id}:
+            raise StaleProjectCycleClaim("project run changed")
+        current_id = metadata.get("last_checkpoint_id")
+        if current_id and project_run.last_checkpoint_id != current_id:
+            raise StaleProjectCycleClaim("project checkpoint superseded")
+        if (
+            record.state not in _OPEN_PROJECT_TASK_STATES
+            and record.state != project_run.task_state
+        ):
+            if current_id:
+                raise StaleProjectCycleClaim("project task stopped")
+            raise ValueError("project run task state does not match its lifecycle task")
+        metadata.update(
+            project_run_id=project_run.project_run_id,
+            autonomy_run_id=project_run.autonomy_run_id,
+            goal_id=project_run.goal_id,
+            project_status=project_run.status.value,
+            project_phase=project_run.phase.value,
+            verification_state=project_run.verification_state.value,
+        )
+        return metadata
+
+    return task_manager.mutate_task_metadata(task_id=project_run.task_id, mutate=link)
+
+
+def project_wake_link(task_manager: TaskManager, project_run: ProjectRun) -> str | None:
+    task = task_manager.get_task(project_run.task_id)
+    if (
+        task is None
+        or task.state != TaskLifecycleState.ACTIVE
+        or task.metadata.get("project_run_id") != project_run.project_run_id
+        or task.metadata.get("last_checkpoint_id") != project_run.last_checkpoint_id
+    ):
+        raise StaleProjectCycleClaim("project wake is no longer current")
+    claim = task_manager.lifecycle_repository.get_project_cycle_claim(
+        project_run.task_id
     )
-    return task_manager.update_task_metadata(
-        task_id=project_run.task_id,
-        metadata=metadata,
-    )
+    if claim and datetime.fromisoformat(claim.expires_at) > datetime.now(timezone.utc):
+        raise StaleProjectCycleClaim("project cycle already claimed")
+    return str(task.metadata.get("linked_cron_job_id") or "").strip() or None
+
+
+def link_project_wake(
+    task_manager: TaskManager,
+    project_run: ProjectRun,
+    *,
+    previous_job_id: str | None,
+    job_id: str,
+) -> None:
+    def link(metadata: dict[str, Any]) -> dict[str, Any]:
+        current = project_wake_link(task_manager, project_run)
+        if current not in {previous_job_id, job_id}:
+            raise StaleProjectCycleClaim("project wake link changed")
+        metadata["linked_cron_job_id"] = job_id
+        return metadata
+
+    task_manager.mutate_task_metadata(task_id=project_run.task_id, mutate=link)
 
 
 def save_project_run_checkpoint(
@@ -732,6 +772,32 @@ def save_project_run_checkpoint(
     return checkpoint
 
 
+def advance_project_checkpoint(
+    task_manager: TaskManager,
+    project_run: ProjectRun,
+    *,
+    expected_checkpoint_id: str | None,
+    checkpoint_id: str,
+    payload: dict[str, object],
+) -> ProjectCheckpoint:
+    repository = task_manager.lifecycle_repository
+    claim = repository.acquire_project_cycle_claim(
+        task_id=project_run.task_id,
+        owner_id=f"checkpoint:{project_run.project_run_id}",
+        expected_checkpoint_id=expected_checkpoint_id,
+    )
+    try:
+        return commit_project_run_checkpoint(
+            task_manager,
+            project_run,
+            claim=claim,
+            checkpoint_id=checkpoint_id,
+            payload=payload,
+        )
+    finally:
+        repository.release_project_cycle_claim(claim)
+
+
 def commit_project_run_checkpoint(
     task_manager: TaskManager,
     project_run: ProjectRun,
@@ -752,11 +818,12 @@ def commit_project_run_checkpoint(
         triggering_cron_job_id=triggering_cron_job_id,
         next_wake_job_id=next_wake_job_id,
     )
-    task_manager.lifecycle_repository.commit_project_cycle_checkpoint(
+    state = task_manager.lifecycle_repository.commit_project_cycle_checkpoint(
         claim,
         checkpoint_id=checkpoint_id,
         state=checkpoint.model_dump(mode="json"),
     )
+    checkpoint = ProjectCheckpoint.model_validate(state)
     link_project_run_to_task(task_manager, checkpoint.project_run)
     return checkpoint
 
@@ -809,13 +876,15 @@ def resume_project_run_from_latest_checkpoint(
     checkpoint = load_latest_project_checkpoint(task_manager, task_id=task_id)
     if checkpoint is None:
         raise KeyError(f"project checkpoint not found: {task_id}")
-    record = task_manager.get_task(task_id)
-    if record is None:
-        raise KeyError(f"task not found: {task_id}")
-    metadata = dict(record.metadata)
-    metadata["resume_count"] = int(metadata.get("resume_count") or 0) + 1
-    metadata["last_resume_checkpoint_id"] = checkpoint.checkpoint_id
-    task_manager.update_task_metadata(task_id=task_id, metadata=metadata)
+
+    def resume(metadata: dict[str, Any]) -> dict[str, Any]:
+        if metadata.get("last_checkpoint_id") != checkpoint.checkpoint_id:
+            raise StaleProjectCycleClaim("project checkpoint superseded")
+        metadata["resume_count"] = int(metadata.get("resume_count") or 0) + 1
+        metadata["last_resume_checkpoint_id"] = checkpoint.checkpoint_id
+        return metadata
+
+    task_manager.mutate_task_metadata(task_id=task_id, mutate=resume)
     return checkpoint.project_run
 
 
@@ -857,9 +926,13 @@ def record_project_cycle(
     checkpoint_payload: dict[str, object] = {"cycle": record.model_dump(mode="json")}
     if payload:
         checkpoint_payload["payload"] = dict(payload)
-    save_project_run_checkpoint(
+    latest = task_manager.get_latest_checkpoint(project_run.task_id)
+    if latest is None:
+        link_project_run_to_task(task_manager, project_run)
+    advance_project_checkpoint(
         task_manager,
         project_run,
+        expected_checkpoint_id=project_run.last_checkpoint_id if latest else None,
         checkpoint_id=effective_checkpoint_id,
         payload=checkpoint_payload,
     )
@@ -884,6 +957,7 @@ def replay_project_cycles(
 
 
 __all__ = [
+    "advance_project_checkpoint",
     "advance_repository_lifecycle_payload",
     "begin_repository_check_observation",
     "build_project_run_projection",
@@ -893,8 +967,10 @@ __all__ = [
     "find_open_project_worker",
     "initial_repository_lifecycle_payload",
     "link_project_run_to_task",
+    "link_project_wake",
     "load_latest_project_checkpoint",
     "project_cycle_summaries",
+    "project_wake_link",
     "record_project_cycle",
     "record_repository_check_result",
     "record_repository_check_terminal",

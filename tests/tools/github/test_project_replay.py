@@ -1,5 +1,6 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
+from http.client import BadStatusLine
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
@@ -10,12 +11,15 @@ from openminion.modules.task import TaskManager
 from openminion.modules.task.project.effects import ProjectEffectRecord
 from openminion.modules.task.project.github import github_effect_confirmed
 from openminion.modules.task.project.policy import (
+    consume_project_permission_grant,
     issue_project_permission_grant,
     load_project_policy_state,
+    save_project_policy_state,
 )
 from openminion.modules.task.project.reports import build_project_report_from_task
 from openminion.tools.github.providers import provider_registry, register_provider
 
+from ..project_effects import checkpoint_writes
 from . import test_project_merge_pr as merge
 from . import test_project_open_pr as opening
 from . import test_project_release_actions as release
@@ -34,12 +38,9 @@ def _assert_execution_events(telemetry, dispatch):
     assert "private-" not in str(calls)
 
 
-@pytest.fixture(params=_ACTIONS)
-def replay(request, tmp_path, monkeypatch):
+@contextmanager
+def _publication(tmp_path, monkeypatch, action, variant=None):
     monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
-    action, variant = (
-        request.param if isinstance(request.param, tuple) else (request.param, None)
-    )
     tool = f"github.{action}"
     provider_registry().reset()
     if action in {"dispatch_workflow", "create_release"}:
@@ -86,6 +87,72 @@ def replay(request, tmp_path, monkeypatch):
         counter = "mutation_calls"
     register_provider(provider)
     try:
+        yield manager, provider, adapter, command, counter
+    finally:
+        manager.close()
+        provider_registry().reset()
+
+
+def _spare_grant(manager, tool):
+    (grant,) = load_project_policy_state(manager, task_id="task-1").grants
+    issue_project_permission_grant(
+        manager,
+        task_id="task-1",
+        grant_id="spare",
+        tool_name=tool,
+        scope=grant.scope,
+        expires_at_ms=grant.expires_at_ms,
+        max_uses=1,
+        destructive_allowed=grant.destructive_allowed,
+    )
+
+
+@pytest.mark.parametrize("action", _ACTIONS)
+@pytest.mark.parametrize("failure", [TimeoutError, ConnectionResetError, BadStatusLine])
+def test_transport_loss_after_publication(tmp_path, monkeypatch, action, failure):
+    with _publication(tmp_path, monkeypatch, action) as setup:
+        manager, provider, adapter, command, counter = setup
+        send = getattr(provider, action)
+
+        def lose_reply(**kwargs):
+            send(**kwargs)
+            raise failure("private-transport")
+
+        with patch.object(provider, action, side_effect=lose_reply):
+            first = adapter(tmp_path, manager).execute(
+                command=command, session_id="session-1", trace_id="lost"
+            )
+        assert getattr(provider, counter) == 1
+        assert "private-transport" not in str(first)
+        _spare_grant(manager, f"github.{action}")
+        if action == "open_pr":
+            provider.readback = opening._open_pr_result()
+        manager.close()
+
+        with closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as db:
+            payload = db.get_latest_checkpoint("task-1")[1]["payload"]
+            (record,) = payload["project_effects"].values()
+            assert record["status"] == "started"
+            assert first["error"]["details"]["reason_code"] == "github_api_unreachable"
+            with patch.object(provider, action, wraps=send) as retry:
+                result = adapter(tmp_path, db).execute(
+                    command=command, session_id="session-1", trace_id="recover"
+                )
+            retry.assert_not_called()
+            assert result["status"] == "success", result
+            assert getattr(provider, counter) == 1
+            grants = load_project_policy_state(db, task_id="task-1").grants
+            assert [grant.uses for grant in grants] == [1, 0]
+
+
+@pytest.fixture(params=_ACTIONS)
+def replay(request, tmp_path, monkeypatch):
+    action, variant = (
+        request.param if isinstance(request.param, tuple) else (request.param, None)
+    )
+    tool = f"github.{action}"
+    with _publication(tmp_path, monkeypatch, action, variant) as setup:
+        manager, provider, adapter, command, counter = setup
         telemetry = opening._Telemetry()
         telemetry.emit_canonical_event = Mock()
         first = adapter(tmp_path, manager, telemetry=telemetry).execute(
@@ -96,17 +163,7 @@ def replay(request, tmp_path, monkeypatch):
         assert getattr(provider, counter) == 1
         if action == "open_pr":
             provider.readback = opening._open_pr_result()
-        (grant,) = load_project_policy_state(manager, task_id="task-1").grants
-        issue_project_permission_grant(
-            manager,
-            task_id="task-1",
-            grant_id="spare",
-            tool_name=tool,
-            scope=grant.scope,
-            expires_at_ms=grant.expires_at_ms,
-            max_uses=1,
-            destructive_allowed=grant.destructive_allowed,
-        )
+        _spare_grant(manager, tool)
         cid, checkpoint = manager.get_latest_checkpoint("task-1")
         payload = checkpoint["payload"]
         (key,) = payload["project_effects"]
@@ -122,12 +179,11 @@ def replay(request, tmp_path, monkeypatch):
             with (
                 patch.object(provider_registry(), "default") as resolve,
                 patch.object(opening.ToolAdapter, "execute") as dispatch,
-                patch.object(db, "save_checkpoint") as save,
+                checkpoint_writes(db, 0),
             ):
                 report = build_project_report_from_task(db, task_id="task-1")
             resolve.assert_not_called()
             dispatch.assert_not_called()
-            save.assert_not_called()
             assert getattr(provider, counter) == 1
             grants = load_project_policy_state(db, task_id="task-1").grants
             assert [g.uses for g in grants] == [1, 0]
@@ -146,16 +202,27 @@ def replay(request, tmp_path, monkeypatch):
             with reopen() as db:
                 check_report(db, confirmed)
 
-        def repeat(*, saves: int = 0, policy=None, uncertain=False) -> dict[str, Any]:
+        def repeat(
+            *,
+            saves: int = 0,
+            policy=None,
+            uncertain=False,
+            denied=False,
+            exhausted=False,
+        ) -> dict[str, Any]:
+            if denied:
+                _deny(manager, tool)
+            if exhausted:
+                consume_project_permission_grant(
+                    manager, task_id="task-1", grant_id="spare"
+                )
             with reopen() as db:
                 if uncertain:
                     check_report(db, False)
                 telemetry = opening._Telemetry()
                 telemetry.emit_canonical_event = Mock()
                 with (
-                    patch.object(
-                        db, "save_checkpoint", wraps=db.save_checkpoint
-                    ) as save,
+                    checkpoint_writes(db, saves),
                     patch.object(
                         provider,
                         action,
@@ -170,15 +237,16 @@ def replay(request, tmp_path, monkeypatch):
                     result = current.execute(
                         command=command, session_id="session-1", trace_id="turn-2"
                     )
-                assert (
-                    write.call_count,
-                    getattr(provider, counter),
-                    save.call_count,
-                ) == (0, 1, saves)
+                write.assert_not_called()
+                assert getattr(provider, counter) == 1
                 _assert_execution_events(telemetry, dispatch=0)
+            with closing(
+                TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+            ) as db:
                 grants = load_project_policy_state(db, task_id="task-1").grants
-                assert [g.uses for g in grants] == [1, 0]
-                _, after = db.get_latest_checkpoint("task-1")
+                assert [g.uses for g in grants] == [1, int(exhausted)]
+                current_id, after = db.get_latest_checkpoint("task-1")
+                assert current_id == cid
                 if not saves:
                     assert after == checkpoint
                 else:
@@ -215,9 +283,111 @@ def replay(request, tmp_path, monkeypatch):
                     assert not completed
                 return result
 
+        if variant == "fresh":
+            checkpoint["project_run"]["effect_refs"] = []
+            del payload["project_effects"][key]
+            del payload["project_effect_receipts"][key]
+            if action == "merge_pr":
+                provider.merged = False
+                provider.merge_commit_sha = ""
+            if action == "create_release":
+                provider.release = None
+        elif variant == "started":
+            _unfinished(payload, key)
         yield payload, key, provider, repeat, inspect
-    finally:
-        provider_registry().reset()
+
+
+def _deny(manager, tool):
+    policy = load_project_policy_state(manager, task_id="task-1")
+    save_project_policy_state(
+        manager, policy.model_copy(update={"denied_tool_names": (tool.upper(),)})
+    )
+
+
+def _unfinished(payload, key, status="started"):
+    record = payload["project_effects"][key]
+    record.update(
+        status=status, result_ref=None, verification_refs=[], non_reversible_reason=None
+    )
+    del payload["project_effect_receipts"][key]
+    return record
+
+
+def _assert_project_denied(repeat):
+    with patch.object(
+        provider_registry(), "default", wraps=provider_registry().default
+    ) as resolve:
+        result = repeat(denied=True)
+    resolve.assert_not_called()
+    assert result["error"]["code"] == "POLICY_DENIED"
+    assert result["error"]["details"]["reason_code"] == "denied"
+    assert "private-" not in str(result)
+    assert "repository_action_scope" not in str(result)
+
+
+def test_project_denial_on_replay(replay):
+    _, _, _, repeat, _ = replay
+    _assert_project_denied(repeat)
+
+
+@pytest.mark.parametrize(
+    "replay", [(action, "fresh") for action in _ACTIONS], indirect=True
+)
+def test_project_denial_before_preflight(replay):
+    _, _, _, repeat, _ = replay
+    _assert_project_denied(repeat)
+
+
+@pytest.mark.parametrize(
+    "replay", [(action, "fresh") for action in _ACTIONS], indirect=True
+)
+def test_exhausted_grants_block_fresh_write(replay):
+    _, _, _, repeat, _ = replay
+    error = repeat(exhausted=True)["error"]
+    assert error["code"] == "POLICY_DENIED"
+    assert error["details"]["reason_code"] == "expired"
+
+
+def test_project_denial_before_readback(replay):
+    payload, key, _, repeat, _ = replay
+    _unfinished(payload, key)
+    _assert_project_denied(repeat)
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_exhausted_grants_allow_read_only_replay(replay, started):
+    payload, key, _, repeat, _ = replay
+    if started:
+        _unfinished(payload, key)
+    assert repeat(exhausted=True, saves=int(started))["status"] == "success"
+
+
+@pytest.mark.parametrize(
+    "replay,method",
+    [
+        ("open_pr", "find_open_pr"),
+        ("update_pr", "read_update_pr"),
+        ("merge_pr", "read_merge_pr"),
+        ("dispatch_workflow", "read_dispatch_workflow"),
+        ("create_release", "read_release"),
+    ],
+    indirect=["replay"],
+)
+def test_project_denial_during_readback(replay, method, tmp_path):
+    payload, key, provider, repeat, _ = replay
+    record = _unfinished(payload, key)
+    read = getattr(provider, method)
+
+    def revoke(**kwargs):
+        result = read(**kwargs)
+        with closing(TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")) as db:
+            _deny(db, record["capability_ref"])
+        return result
+
+    with patch.object(provider, method, side_effect=revoke) as lookup:
+        result = repeat()
+    lookup.assert_called_once()
+    assert result["error"]["code"] == "POLICY_DENIED"
 
 
 @pytest.mark.parametrize(
@@ -300,13 +470,7 @@ def test_inspection_binds_checks_and_inputs(replay):
 def test_replay_never_enters_the_provider_write(replay, state):
     payload, key, provider, repeat, _ = replay
     if state != "completed":
-        payload["project_effects"][key].update(
-            status="started",
-            result_ref=None,
-            verification_refs=[],
-            non_reversible_reason=None,
-        )
-        del payload["project_effect_receipts"][key]
+        _unfinished(payload, key)
     if state == "unresolved":
         if isinstance(provider, opening._ProjectGithubProvider):
             provider.readback = None
@@ -383,6 +547,88 @@ def test_contradictory_or_unsupported_status_is_not_replayed(replay, status):
     )
 
 
+def test_missing_status_cannot_default_to_readback(replay):
+    payload, key, _, repeat, _ = replay
+    del _unfinished(payload, key)["status"]
+    assert (
+        repeat()["error"]["details"]["reason_code"]
+        == "project_effect_identity_mismatch"
+    )
+
+
+@pytest.mark.parametrize("status", ["started", "failed"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("result_ref", "fixture:result"),
+        ("rollback_ref", "fixture:rollback"),
+        ("non_reversible_reason", "already published"),
+        ("verification_refs", ["fixture:verified"]),
+    ],
+)
+def test_unfinished_slot_rejects_terminal_evidence(replay, status, field, value):
+    payload, key, _, repeat, _ = replay
+    _unfinished(payload, key, status)[field] = value
+    assert (
+        repeat()["error"]["details"]["reason_code"]
+        == "project_effect_status_unsupported"
+    )
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [{"rollback_ref": "fixture:rollback"}, {"verification_refs": ["foreign:readback"]}],
+)
+def test_completed_slot_rejects_conflicting_proof(replay, changes):
+    payload, key, _, repeat, _ = replay
+    payload["project_effects"][key].update(changes)
+    assert (
+        repeat(uncertain=True)["error"]["details"]["reason_code"]
+        == "project_effect_status_unsupported"
+    )
+
+
+def test_completed_readback_is_reusable(replay):
+    payload, key, _, repeat, _ = replay
+    record = payload["project_effects"][key]
+    record["verification_refs"] = [f"{record['capability_ref']}:readback"]
+    assert repeat()["status"] == "success"
+
+
+@pytest.mark.parametrize("replay", ["dispatch_workflow"], indirect=True)
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({}, id="valid-ambiguous"),
+        {"provider_id": "foreign"},
+        {"owner": "other"},
+        {"repo": "other"},
+        {"workflow": "other.yml"},
+        {"ref": "other"},
+        {"target": "pypi"},
+        {"request_id": "other"},
+        {"match": "exact"},
+        {"run": {"run_id": 10}},
+        {"run": []},
+        {"run_id": 10},
+    ],
+)
+def test_pending_workflow_requires_bound_request(replay, changes):
+    payload, key, _, repeat, _ = replay
+    receipt = payload["project_effect_receipts"][key]
+    _unfinished(payload, key)
+    receipt.update(match="ambiguous", run={}, run_id=None)
+    receipt.update(changes)
+    payload["project_effect_receipts"][key] = receipt
+    if not changes:
+        assert repeat(saves=1)["status"] == "success"
+        return
+    assert (
+        repeat()["error"]["details"]["reason_code"]
+        == "project_effect_status_unsupported"
+    )
+
+
 def test_invalid_receipt_is_not_an_absent_receipt(replay):
     payload, key, _, repeat, _ = replay
     payload["project_effects"][key].update(
@@ -404,6 +650,17 @@ def test_replay_enforces_current_profile_even_with_a_custom_provider(replay):
 
 
 @pytest.mark.parametrize(
+    "replay",
+    [(action, state) for action in _ACTIONS for state in ("fresh", "started")],
+    indirect=True,
+)
+def test_profile_denial_before_write_or_recovery(replay):
+    _, _, _, repeat, _ = replay
+    policy = {"allowed_repositories": ["other/repo"]}
+    assert repeat(policy=policy)["error"]["code"] == "POLICY_DENIED"
+
+
+@pytest.mark.parametrize(
     ("replay", "method", "args"),
     [
         ("update_pr", "read_update_pr", update._ARGS),
@@ -415,10 +672,7 @@ def test_replay_enforces_current_profile_even_with_a_custom_provider(replay):
 )
 def test_failed_readback_cannot_confirm_a_write(replay, method, args):
     payload, key, provider, repeat, _ = replay
-    payload["project_effects"][key].update(
-        status="started", result_ref=None, non_reversible_reason=None
-    )
-    del payload["project_effect_receipts"][key]
+    _unfinished(payload, key)
     evidence = getattr(provider, method)(args=args, ctx=None)
     with patch.object(provider, method, return_value={**evidence, "ok": False}):
         assert repeat()["error"]["code"] == "INVALID_RESPONSE"
