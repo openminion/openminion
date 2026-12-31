@@ -3,6 +3,7 @@ from __future__ import annotations
 import socket
 import threading
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -134,48 +135,59 @@ def test_public_https_post_preserves_fixed_internal_headers() -> None:
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("url", "options", "code"),
     [
-        "http://example.com",
-        "file:///tmp/example",
-        "https://user:password@example.com",
-        "https://example.com/path#fragment",
-        "https://example.com:99999",
+        ("http://example.com", {}, "INVALID_URL"),
+        ("file:///tmp/example", {}, "INVALID_URL"),
+        ("https://user:password@example.com", {}, "INVALID_URL"),
+        ("https://example.com/path#fragment", {}, "INVALID_URL"),
+        ("https://example.com:99999", {}, "INVALID_URL"),
+        ("https://example.com", {"method": "PUT"}, "METHOD_NOT_ALLOWED"),
+        ("https://example.com", {"timeout": 0}, "INVALID_BOUND"),
+        ("https://example.com", {"max_body_bytes": 0}, "INVALID_BOUND"),
     ],
 )
-def test_public_https_rejects_invalid_endpoint_shape(url: str) -> None:
+def test_public_https_rejects_invalid_inputs_before_dns(
+    url: str, options: dict, code: str
+) -> None:
+    resolver = Mock(return_value=[])
+    factory = Mock(return_value=_Connection())
     with pytest.raises(PublicHttpsError) as excinfo:
-        request_public_https(url)
+        request_public_https(
+            url, resolver=resolver, connection_factory=factory, **options
+        )
 
-    assert excinfo.value.code == "INVALID_URL"
+    assert excinfo.value.code == code
+    resolver.assert_not_called()
+    factory.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "address",
+    "addresses",
     [
-        "127.0.0.1",
-        "10.0.0.1",
-        "169.254.1.1",
-        "224.0.0.1",
-        "240.0.0.1",
-        "0.0.0.0",
-        "::1",
-        "::ffff:127.0.0.1",
-        "::ffff:93.184.216.34",
+        ["127.0.0.1"],
+        ["10.0.0.1"],
+        ["169.254.1.1"],
+        ["224.0.0.1"],
+        ["240.0.0.1"],
+        ["0.0.0.0"],
+        ["::1"],
+        ["::ffff:127.0.0.1"],
+        ["::ffff:93.184.216.34"],
+        ["93.184.216.34", "127.0.0.1"],
     ],
 )
-def test_public_https_rejects_forbidden_and_mapped_destinations(address: str) -> None:
+def test_public_https_rejects_forbidden_dns_answers(addresses: list[str]) -> None:
+    resolver = Mock(return_value=[_answer(address) for address in addresses])
+    factory = Mock(return_value=_Connection())
     with pytest.raises(PublicHttpsError) as excinfo:
-        _request(answers=[_answer(address)])
+        request_public_https(
+            "https://example.com", resolver=resolver, connection_factory=factory
+        )
 
     assert excinfo.value.code == "FORBIDDEN_DESTINATION"
-
-
-def test_public_https_rejects_public_private_dns_mix() -> None:
-    with pytest.raises(PublicHttpsError) as excinfo:
-        _request(answers=[_answer("93.184.216.34"), _answer("127.0.0.1")])
-
-    assert excinfo.value.code == "FORBIDDEN_DESTINATION"
+    resolver.assert_called_once()
+    factory.assert_not_called()
 
 
 def test_public_https_accepts_public_dual_stack_and_pins_first_address() -> None:
@@ -187,72 +199,51 @@ def test_public_https_accepts_public_dual_stack_and_pins_first_address() -> None
     assert selected == [answers[0]]
 
 
-def test_public_https_fails_closed_on_resolution_error() -> None:
-    def resolver(*args, **kwargs):
-        del args, kwargs
-        raise socket.gaierror("synthetic")
-
+@pytest.mark.parametrize(
+    "error", [socket.gaierror("synthetic"), UnicodeError("synthetic")]
+)
+def test_public_https_fails_closed_on_resolution_error(error: Exception) -> None:
+    resolver = Mock(side_effect=error)
+    factory = Mock(return_value=_Connection())
     with pytest.raises(PublicHttpsError) as excinfo:
-        request_public_https("https://example.com", resolver=resolver)
+        request_public_https(
+            "https://example.com", resolver=resolver, connection_factory=factory
+        )
 
     assert excinfo.value.code == "RESOLUTION_FAILED"
+    resolver.assert_called_once()
+    factory.assert_not_called()
 
 
-def test_public_https_normalizes_resolver_encoding_failure() -> None:
-    def resolver(*args, **kwargs):
-        del args, kwargs
-        raise UnicodeError("synthetic")
-
-    with pytest.raises(PublicHttpsError) as excinfo:
-        request_public_https("https://example.com", resolver=resolver)
-
-    assert excinfo.value.code == "RESOLUTION_FAILED"
-
-
-def test_public_https_total_timeout_includes_resolution() -> None:
+@pytest.mark.parametrize("attempts", [1, 2])
+def test_public_https_contains_timed_out_resolution_work(attempts: int) -> None:
     release = threading.Event()
+    factory = Mock(return_value=_Connection())
+    workers = []
 
     def resolver(*args, **kwargs):
         del args, kwargs
+        workers.append(threading.current_thread())
         release.wait(1)
         return [_answer("93.184.216.34")]
 
     try:
-        with pytest.raises(PublicHttpsError) as excinfo:
-            request_public_https(
-                "https://example.com",
-                timeout=0.01,
-                resolver=resolver,
-            )
-    finally:
-        release.set()
-
-    assert excinfo.value.code == "TIMEOUT"
-
-
-def test_public_https_contains_timed_out_resolution_work() -> None:
-    release = threading.Event()
-    calls = 0
-
-    def resolver(*args, **kwargs):
-        nonlocal calls
-        del args, kwargs
-        calls += 1
-        release.wait(1)
-        return [_answer("93.184.216.34")]
-
-    try:
-        for _ in range(2):
-            with pytest.raises(PublicHttpsError, match="TIMEOUT"):
+        for _ in range(attempts):
+            with pytest.raises(PublicHttpsError) as excinfo:
                 request_public_https(
                     "https://example.com",
                     timeout=0.01,
                     resolver=resolver,
+                    connection_factory=factory,
                 )
+            assert excinfo.value.code == "TIMEOUT"
     finally:
         release.set()
 
-    assert calls == 1
+    assert len(workers) == 1
+    workers[0].join(timeout=1)
+    assert not workers[0].is_alive()
+    factory.assert_not_called()
 
 
 def test_public_https_returns_redirect_without_following_it() -> None:
@@ -330,15 +321,6 @@ def test_public_https_enforces_one_deadline_across_response_reads(
 
     assert excinfo.value.code == "TIMEOUT"
     assert connection.closed is True
-
-
-def test_public_https_rejects_invalid_method_and_bounds_without_network() -> None:
-    with pytest.raises(PublicHttpsError, match="METHOD_NOT_ALLOWED"):
-        request_public_https("https://example.com", method="PUT")
-    with pytest.raises(PublicHttpsError, match="INVALID_BOUND"):
-        request_public_https("https://example.com", timeout=0)
-    with pytest.raises(PublicHttpsError, match="INVALID_BOUND"):
-        request_public_https("https://example.com", max_body_bytes=0)
 
 
 class _RawSocket:

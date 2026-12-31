@@ -78,13 +78,15 @@ def _fixture_config(path: Path, base_url: str, storage_path: Path) -> None:
     )
 
 
-def _seed_blockchain_preparation(data_root: Path, session_id: str) -> str:
+def _seed_blockchain_preparation(
+    data_root: Path, session_id: str, recipient: str
+) -> str:
     transaction = {
         "schema_version": "evm-transaction-v1",
         "transaction_type": "eip1559",
         "chain_id": 31337,
         "from_address": "0x" + "11" * 20,
-        "to_address": "0x" + "22" * 20,
+        "to_address": recipient,
         "value_wei": "1",
         "nonce": "0",
         "gas_limit": "21000",
@@ -171,10 +173,12 @@ def test_provider_free_focus_permission_journey(
     data_root = tmp_path / "data"
     floor_session_id = "oppc-permission-boundaries"
     exact_session_id = "oppc-full-exact"
+    session_key = f"{exact_session_id}::conv:focus-{exact_session_id}"
+    recipient = "0x" + "22" * 20
     preparation_digest_value = _seed_blockchain_preparation(
-        data_root,
-        f"{exact_session_id}::conv:focus-{exact_session_id}",
+        data_root, session_key, recipient
     )
+    _seed_blockchain_preparation(data_root, session_key, "0x" + "33" * 20)
     source_status = subprocess.run(
         ["git", "status", "--porcelain", "--untracked-files=all"],
         cwd=focus_probe.openminion_root,
@@ -554,9 +558,14 @@ def test_provider_free_focus_permission_journey(
                 exact_session,
                 FocusScenario(
                     scenario_id="oppc-full-exact",
-                    prompt=(
-                        "tool blockchain.send_transaction for the deterministic "
-                        "exact-approval floor check"
+                    prompt="tool blockchain.send_transaction "
+                    + json.dumps(
+                        {
+                            "name": "blockchain.send_transaction",
+                            "arguments": {
+                                "preparation_digest": preparation_digest_value
+                            },
+                        }
                     ),
                     expected_markers=("Confirmation denied. The action was not run.",),
                     requires_approval=True,
@@ -566,7 +575,7 @@ def test_provider_free_focus_permission_journey(
             )
             for detail in (
                 "Chain ID: 31337",
-                "To: 0x" + "22" * 20,
+                "To: " + recipient,
                 "Value (wei): 1",
                 "Maximum total fee (wei): 42000",
                 "Preparation digest: " + preparation_digest_value,

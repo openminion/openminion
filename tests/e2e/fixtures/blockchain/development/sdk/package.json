@@ -1,0 +1,11 @@
+{
+  "name": "slot-account-decoder",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "25.9.0" },
+  "devDependencies": { "typescript": "5.8.3" },
+  "scripts": {
+    "build": "node ../typescript/bin/tsc --strict --target es2022 --outDir dist lib/account.ts",
+    "test": "node --test checks/account.test.js"
+  }
+}

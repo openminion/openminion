@@ -88,6 +88,15 @@ for real elapsed time.
 The interim certification check is support evidence only. It does not replace
 the real elapsed 8-hour research and 24-hour code-bearing certification pilots.
 
+## Repeating a Git publication
+
+For a project branch or tag push, a matching saved success returns the recorded
+result without pushing again or spending another grant. A timeout after sending
+can leave publication uncertain. Check the destination ref and, for a tag, its
+peeled target. Only an exact readback can confirm an interrupted publication.
+Preserve the checkpoint if evidence is missing or conflicts. Do not retry
+with a different key or ref to bypass a stop.
+
 ## Repeating a GitHub action
 
 For project PR creation, update and merge, workflow dispatch and release
@@ -123,10 +132,11 @@ ordinary chat replies do not approve it. The proposal retains the current
 permission profile and must have a usable verifier before work starts.
 
 Use `/project status [RUN_ID]` or `/project show RUN_ID` to inspect a project.
-The report confirms Git pushes and tags only when the recorded action matches
-its readback. It lists other reported writes as uncertain, even with a receipt.
-Check the destination before repeating any uncertain write.
-Reading status does not resume work or use an approval.
+The report compares saved actions and receipts for branch and tag pushes,
+pull request creation, updates and merges, workflow dispatches and releases.
+Completed means the checkpoint supports a past success, not that the remote
+is unchanged. Verify uncertain writes at the destination before taking action.
+Reading status does not contact the remote, resume work or use an approval.
 
 Use `/project pause RUN_ID`, then `/project redirect RUN_ID --direction TEXT`,
 to change the next cycle's direction. Redirect requires a paused project and

@@ -16,11 +16,19 @@ call result. The tools are structural: they verify what they are given and refus
 what they cannot anchor. Your job is to supply researched facts, read the refusals
 literally, and never improvise a second broadcast.
 
-# Two routes, two owners
+# Offline decoding
+
+With blockchain tools enabled, use `blockchain.debug` to decode supplied bytes
+without a network, resolution, or signer. Use `decode_calldata` with the matching
+`function_abi`, or `decode_revert` with optional `error_abis` for custom errors.
+Neither action proves that a transaction ran or that the ABI matches deployed code.
+
+# Two network routes
 
 - Configured: requires `rpc_url` and `chain_id` together. `blockchain.inspect`
   supports `chain_summary`, `native_balance`, `bytecode`, `contract_read`,
-  `transaction`, and `receipt`; `blockchain.debug` supports its four actions;
+  `transaction`, and `receipt`; `blockchain.debug` uses this network for
+  `simulate_call` and `transaction_events`;
   `blockchain.prepare_transaction` supports `native_transfer`, `raw_call`, and
   `contract_call`; and `blockchain.send_transaction` submits the prepared result.
 - Resolved: requires a stored resolution and does not require a configured
@@ -50,7 +58,10 @@ endpoint, or an implicit fallback to work around that refusal.
    contract, a pinned block for a read.
 4. Simulate before proposing anything: `blockchain.debug` `action=simulate_call`
    on a configured network, or the simulation that `prepare_transaction` returns.
-   A revert here is the cheapest possible place to learn.
+   The default `pending` simulation is provisional. For a mined block, set
+   `block_identifier` to a decimal height, `latest`, `safe`, or `finalized`.
+   The call and gas estimate use the resolved height and the tool rechecks
+   its hash. This is not a replay of a mined transaction.
 
 If the chain anchor does not match, or the resolver refuses the candidate, stop and
 report the mismatch. Do not fall back to a different endpoint, address, or ABI in
@@ -85,8 +96,6 @@ the same run.
   token is one token. An allowance is not native value and not a spend budget.
   Read `decimals()` and the user's intent before you build arguments, and state
   the conversion you used in the reply.
-- On a configured network, use `blockchain.debug action=decode_calldata` when a
-  caller hands you hex and you need to know what it does before anything else.
 
 # Writing, the only correct order
 
@@ -154,10 +163,10 @@ was slow.
   `blockchain.send_transaction` refuses at runtime with `FEATURE_DISABLED`; the
   tool stays registered.
 - Use one signer per agent or per task, funded with what that task may spend. The
-  wallet balance is the real budget. `max_total_fee_wei` bounds the estimated fee;
+  native balance does not limit token approvals. `max_total_fee_wei` bounds the estimated fee;
   there is no per-transaction native-value cap and no cumulative spend budget.
-- Configure `rpc_url` and `chain_id` together, or use resolution alone. The pair
-  is never a fallback for a researched resolution.
+- Configure `rpc_url` and `chain_id` together, or omit both for offline decoding
+  or resolution. The pair is never a fallback for a researched resolution.
 - Raise `confirmation_depth` above 1 on any network where a reorg would matter.
   It applies to the resolved operation status.
 - Keep `max_total_fee_wei` tight; it bounds fees only, not value or a budget.

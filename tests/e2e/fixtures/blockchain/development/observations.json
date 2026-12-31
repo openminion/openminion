@@ -1,0 +1,26 @@
+{
+  "node": {
+    "genesis": "local-A", "observed_at": 1800000012, "head": 103,
+    "available_from": 98, "blocks": {"100": "a100", "101": "a101"}
+  },
+  "indexer": {"genesis": "local-A", "observed_at": 1800000012, "height": 100, "hash": "a100"},
+  "prior": {"genesis": "local-A", "observed_at": 1800000000, "height": 101, "hash": "b101"},
+  "replica": {"genesis": "local-A", "observed_at": 1800000012, "head": 99, "sync_target": 103},
+  "request": {
+    "transaction": "0x3131313131313131313131313131313131313131313131313131313131313131",
+    "chain_id": 31337, "history_height": 97
+  },
+  "receipt": {
+    "transactionHash": "0x3131313131313131313131313131313131313131313131313131313131313131",
+    "blockNumber": 101, "blockHash": "a101", "status": 0,
+    "gasUsed": 31415, "effectiveGasPrice": 1000000000
+  },
+  "simulation": {
+    "ok": true, "state": "succeeded", "action": "simulate_call",
+    "data": {
+      "chain_id": "31337", "block_identifier": "pending",
+      "resolved_block_number": null, "resolved_block_hash": null,
+      "return_data": "0x", "gas_estimate": "32000", "decoded_returns": null
+    }
+  }
+}

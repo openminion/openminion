@@ -285,6 +285,9 @@ def run_storage_migrate(args) -> None:
     as_json = bool(getattr(args, "json", False))
 
     to_run, skipped = _get_validated_module_ids(backend_type, requested_module)
+    if backend_type == "sqlite" and not sqlite_path:
+        raise SystemExit("--sqlite is required for SQLite migrate")
+
     engine = _resolve_postgres_engine(backend_type, postgres_url)
     telemetry_hook = _build_storage_telemetry_hook()
 
@@ -323,6 +326,9 @@ def run_storage_verify(args) -> None:
     as_json = bool(getattr(args, "json", False))
 
     to_run, skipped = _get_validated_module_ids(backend_type, requested_module)
+
+    if backend_type == "sqlite" and not sqlite_path:
+        raise SystemExit("--sqlite is required for SQLite verify")
 
     engine = _resolve_postgres_engine(backend_type, postgres_url)
     results = _append_skipped_module_results(skipped, as_json=as_json)
@@ -546,7 +552,14 @@ def _register_storage_migrate_subcommand(storage_subcommands) -> None:
     parser = storage_subcommands.add_parser(
         "migrate", help="Run pending migrations for all modules"
     )
-    parser.add_argument("--sqlite", default="", help="Path to SQLite database")
+    parser.add_argument(
+        "--sqlite",
+        default="",
+        help=(
+            "Required for SQLite: each selected module uses this database file, "
+            "not all databases in the home"
+        ),
+    )
     _add_backend_selection_args(parser)
     parser.add_argument("--module", default=None, help="Migrate a single module by ID")
     parser.add_argument(
@@ -565,7 +578,14 @@ def _register_storage_verify_subcommand(storage_subcommands) -> None:
     parser = storage_subcommands.add_parser(
         "verify", help="Verify database integrity for all modules"
     )
-    parser.add_argument("--sqlite", default="", help="Path to SQLite database")
+    parser.add_argument(
+        "--sqlite",
+        default="",
+        help=(
+            "Required for SQLite: each selected module uses this database file, "
+            "not all databases in the home"
+        ),
+    )
     _add_backend_selection_args(parser)
     parser.add_argument("--module", default=None, help="Verify a single module by ID")
     parser.add_argument("--json", action="store_true", help="Output as JSON")

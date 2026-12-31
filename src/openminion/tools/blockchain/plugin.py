@@ -19,7 +19,8 @@ from .runtime import inspect_blockchain, prepare_transaction, send_transaction
 from .schemas import InspectArgs, PrepareArgs, SendPreparedTransactionArgs
 
 BLOCKCHAIN_INSPECT_DESCRIPTION = (
-    "Read blockchain state without signing or sending. For a contract candidate "
+    "Use action chain_summary for the configured network's chain ID and latest "
+    "block height. Read blockchain state without signing or sending. For a contract candidate "
     "discovered through research, first use blockchain.resolve_contract, then use "
     "action resolved_contract_call with its resolution digest. Contract ABI, balance, "
     "bytecode, transaction, and receipt actions use the configured network. When "
@@ -28,9 +29,10 @@ BLOCKCHAIN_INSPECT_DESCRIPTION = (
     "decoding."
 )
 BLOCKCHAIN_DEBUG_DESCRIPTION = (
-    "Simulate EVM calls and decode calldata, revert data, or events from one "
-    "transaction receipt on the configured blockchain. Read-only; never signs or "
-    "sends. Not for receipt status; use blockchain.inspect with action receipt."
+    "Decode EVM calldata or revert data offline. Simulating a call or decoding "
+    "events from one transaction receipt requires a configured network. Read-only; "
+    "never signs or sends. For receipt status, use blockchain.inspect with action "
+    "receipt."
 )
 BLOCKCHAIN_PREPARE_DESCRIPTION = (
     "Prepare but do not send an unsigned transaction or contract write. For a "

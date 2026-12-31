@@ -1,7 +1,7 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-29
+Last updated: 2026-12-30
 
 This file tracks package-facing release notes for `openminion`.
 
@@ -9,14 +9,53 @@ This file tracks package-facing release notes for `openminion`.
 
 - Send `brain.auto_fact_extraction.timeout_seconds` with the extraction request
   only when it is configured. When it is omitted, the provider's own timeout
-  applies, as in 0.1.28; unrelated `brain` overrides do not count as configuring
-  it. Refs #1293, #634.
+  applies, as in 0.1.28; 0.1.29 sent the 20-second default. Unrelated `brain`
+  overrides do not count as configuring it. Refs #1293, #634.
+
+- Send Ollama schema requests without a conflicting tool-call instruction.
+  For the minimal agent or capability profile, let Ollama choose its thinking
+  setting for structured output instead of forcing it off. Explicit off,
+  detailed and per-request settings are unchanged.
+
+- Reject malformed blockchain preparation references before selecting a
+  transaction for approval. Empty requests still select the latest preparation
+  in the current session.
+- Unwrap a repeated tool name and arguments object before policy review only
+  when the registered schema preserves the supplied inputs. Reject ambiguous
+  wrappers instead of applying defaults. Preserve the published GWS `json`
+  argument during dispatch with Pydantic 2.11 or later.
+
+## Current package line - 2026-12-30
+
+- Require an explicit `--sqlite <file>` for SQLite `storage verify` and
+  `storage migrate`, including `--plan` and `--verify`. Omitted or empty paths
+  now exit 1 before opening storage instead of selecting a file named
+  `:memory:`. PostgreSQL selection and explicit filenames are unchanged; these
+  commands operate on the supplied file, not the whole home.
+  Credit @bilal-feroz for the report, proposal and regression scenarios.
+  Refs #1322, #1098.
+
+- Explain unresolved coding plan steps and retained verification evidence at
+  budget closeout, keeping the plan resumable without claiming completion or
+  executing more tools. Credit @nooon41 for the report. Refs #1373.
+
+- Explain missing records, collection errors and remaining pages in offline
+  AWS assessments. Coverage reflects only the supplied request. Collection
+  origin and freshness remain unverified.
+
+- Add `--summary` to `export security-report` and `export security-review`
+  for local coverage and decision counts without private prose or identifiers.
+  Full exports remain the default.
 
 - Recheck missing SQLite session compatibility columns under the existing write
   transaction so competing stores do not add the same column twice. Preserve
   legacy rows, migration history and read-only access when repair is unnecessary.
   Credit @aimanmalib for the concurrent-startup report and migration work.
   Refs #1323, #1223, #1271.
+
+- Reuse verified project Git push and tag receipts without sending the write
+  again. Project reports now distinguish recorded GitHub successes from
+  uncertain writes and hide explicit pull request keys.
 
 - Allow manual exec-matrix verification of a published wheel, recording its
   artifact and installed imports while retaining the existing test list and
@@ -47,6 +86,14 @@ This file tracks package-facing release notes for `openminion`.
   an allowed absolute path. Permission and containment rules remain unchanged.
   Credit to @cipoklean for the report and proposal. Refs #1328, #1196.
 
+- Stop automatic retries of configured EVM submissions and reject mismatched
+  transaction and receipt evidence. Check simulation observations for drift
+  and allow local calldata and revert decoding without an RPC configuration.
+  Add offline blockchain development guidance without adding wallet authority.
+- Keep session commands and blockchain tool discovery usable without Web3.py.
+  Enabled tools report the missing dependency before execution. The inspection
+  tool now names the action for reading the chain ID and block height.
+
 - Include saved project verification references in a security review export
   with `--project-task-id`. The original finding assessment stays unchanged.
 
@@ -66,7 +113,7 @@ This file tracks package-facing release notes for `openminion`.
   provider attempts by ID. Hide policy prompt bodies and distinguish reported
   tool results from confirmed execution.
 
-## Current package line - 2026-12-28
+## 0.1.28 - 2026-12-28
 
 - Recheck pending SQLite session migrations after acquiring the existing write
   transaction, so another store's committed migration is not applied twice.

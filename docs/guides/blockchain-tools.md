@@ -28,11 +28,17 @@ signer remains the only write identity.
 
 ## Install
 
-Install the optional Web3.py dependency:
+With blockchain disabled, the tools are absent. If enabled without Web3.py,
+the tools are listed with a missing `python:web3` dependency. Install the
+extra in the environment running OpenMinion before calling them:
 
 ```bash
 python -m pip install 'openminion[blockchain]'
 ```
+
+For a configured network, call `blockchain.inspect` with
+`{"action":"chain_summary"}` to verify the chain ID and latest block height
+without a signer.
 
 ## Configure autonomous read-only access
 
@@ -87,7 +93,8 @@ requests, configure `rpc_url` and `chain_id` together:
 ```
 
 Neither value may be configured alone. This pair is never an automatic
-fallback for a researched resolution.
+fallback for a researched resolution. Set the final RPC URL: configured
+requests do not follow redirects. Transient read retries remain enabled.
 
 In Focus or chat, describe the outcome rather than using a command alias.
 Examples:
@@ -124,8 +131,9 @@ Prepare and simulate, but do not send, 1 wei to 0x... on the configured EVM bloc
 ```
 
 The result contains the complete normalized transaction, optional call context,
-and preparation digest. A later send uses the latest preparation in the current
-session by default; pass its digest only when selecting an earlier preparation.
+and preparation digest. Pass `preparation_digest` to select that exact
+preparation. An empty request selects the latest preparation in the current
+session. An invalid reference is rejected before the approval preview.
 OpenMinion resolves the exact prepared payload before requesting a one-time
 `yes` or `no` decision. Approval is consumed before current chain state is
 checked, so a stale preparation requires a new prepare-and-approve cycle.
@@ -145,6 +153,11 @@ equality-only postconditions. It states that current state, nonce, simulation,
 gas, receipt, and finality come from one researched RPC.
 
 ## Diagnose a call
+
+With the tool enabled, calldata and revert decoding work locally without an
+RPC or signer. Simulation and receipt events require the configured network.
+Treat pending simulation as provisional, not proof of inclusion. A failed
+historical query is not permission to silently substitute the current head.
 
 `blockchain.debug` has exactly four actions:
 
@@ -391,11 +404,59 @@ these settings, not change them:
 | Setting | Safe starting point | Why it matters |
 | --- | --- | --- |
 | `writes_enabled` | `false` until a write is needed | send refuses at runtime; the tool stays registered |
-| signer | one key per agent or task, funded with what that task may spend | the wallet balance is the real budget |
+| signer | use an isolated account with only the required assets and permissions | existing allowances and delegated roles can expose more than its native balance |
 | `rpc_url` / `chain_id` | set together, or omit both and use resolution | a lone value is rejected, and the pair never overrides a resolution |
 | `confirmation_depth` | `1` on a disposable chain, more where reorgs matter | controls when a resolved operation is reported final |
 | `max_total_fee_wei` | the smallest fee the task tolerates | bounds fee spend per transaction |
 
-OpenMinion does not yet have a per-transaction value cap or a cumulative spend
-budget; the approval preview and the funded wallet are the current limits. State
-that plainly to an operator rather than implying a monetary cap exists.
+The fee cap does not limit native value, token amounts, allowances or cumulative
+spending. A zero-value call can still move tokens or authorize a spender.
+Check recipient, units, spender, amount and expiry independently. Expiration
+of a preparation does not revoke an on-chain allowance. If the effect cannot
+be established, decline rather than infer it from a successful simulation.
+
+Configured sends submit once without following redirects. Use the locally
+computed transaction hash to investigate an uncertain response. A mismatched
+receipt is not confirmation. Even a matching status-1 receipt proves inclusion
+and execution, not finality or the intended balance change. Verify that change
+separately. Do not resend to resolve uncertainty.
+
+## Working with another network
+
+Start with the repository's instructions and an isolated, offline build.
+Before relying on a tool for a new operation:
+
+1. Identify the tool, version, permissions and network anchor. A name or
+   chain ID alone cannot distinguish forks.
+2. Verify units, observation height or slot, freshness and finality against a
+   known fixture, then repeat with a different network and a wrong anchor.
+3. Check unavailable history, missing amounts and denied access. Report
+   unknowns, not zero balances, successful delivery or a fallback network.
+4. Qualify reads, simulation, signing and submission separately. A working
+   SDK or external tool does not grant wallet access. A bridge source receipt
+   does not establish a destination transfer.
+
+The built-in tools here are EVM-specific. Local examples for other protocols
+are tests, not installed network connectors.
+
+### Reproduce the offline checks
+
+From a development checkout, the portable fixtures use no node or wallet:
+
+```bash
+PYTHONPATH=src .venv/bin/python3.11 -m pytest -q tests/e2e/test_blockchain_development.py tests/e2e/test_blockchain_families.py
+```
+
+The additional local suite requires macOS with `sandbox-exec`, the tested
+Homebrew layout, Python 3.11 with `embit==0.8.0` in the test environment,
+and Forge 1.7.1, solc 0.8.30, Node 25.9.0 and TypeScript 5.8.3 on PATH.
+Provide these tools before running. No installer runs in the project.
+
+```bash
+PYTHONPATH=src .venv/bin/python3.11 -m pytest -q tests/e2e/blockchain_local.py
+```
+
+The launcher checks that the child cannot read a file outside its allowed
+tree or reach the test listener before it runs the fixture. This is a test
+environment, not a guarantee about ordinary project commands or MCP servers.
+The tests drive tools with scripted inputs, not a live model.
