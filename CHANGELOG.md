@@ -20,8 +20,8 @@ This file tracks package-facing release notes for `openminion`.
 
 - Send `brain.auto_fact_extraction.timeout_seconds` with the extraction request
   only when it is configured. When it is omitted, the provider's own timeout
-  applies, as in 0.1.28; 0.1.29 sent the 20-second default. Unrelated `brain`
-  overrides do not count as configuring it. Refs #1293, #634.
+  applies, as in 0.1.28; the following release sent the 20-second default.
+  Unrelated `brain` overrides do not count as configuring it. Refs #1293, #634.
 
 - Reject malformed blockchain preparation references before selecting a
   transaction for approval. Empty requests still select the latest preparation
