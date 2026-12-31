@@ -252,6 +252,7 @@ This file tracks package-facing release notes for `openminion`.
   preserving unknowns and excluding matched status-only failure receipts.
 - Documented first-match project instruction loading and the distinction
   between conversation rewind and index-based file restore.
+- Keep a JSON-looking `ClosureJudgment.final_answer` string intact when normalizing `submit_output` arguments instead of decoding it into a dict, so the closure judge verdict validates; Decision-like payloads keep the existing decode and cleanup behaviour (Refs #1050).
 
 ## 0.1.27 - 2026-12-14
 
