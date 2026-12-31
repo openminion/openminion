@@ -6,6 +6,7 @@ from openminion.api.agent import (
     Agent,
     AgentOutputValidationError,
     AgentRunResult,
+    ToolExecutionRecord,
 )
 from openminion.api.handoff import Handoff, subagent
 from openminion.api.runtime import APIRuntime
@@ -34,6 +35,7 @@ __all__ = [
     "Agent",
     "AgentOutputValidationError",
     "AgentRunResult",
+    "ToolExecutionRecord",
     "Handoff",
     "ProviderError",
     "RuntimeTurnHandle",
