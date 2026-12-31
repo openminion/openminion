@@ -377,20 +377,22 @@ def test_decorator_ignores_unresolved_postponed_return_annotation(
     _assert_value_only_schema(module.lookup)
 
 
-def test_decorator_ignores_unresolved_postponed_variadic_annotations(
+def test_decorator_rejects_postponed_variadic_without_resolving_annotations(
     tmp_path, monkeypatch
 ) -> None:
-    module = _import_postponed_module(
-        tmp_path,
-        monkeypatch,
-        "postponed_variadic_module",
-        "@tool\n"
-        "def lookup(\n"
-        "    value: int = 2, *args: ArgsOnlyForTyping, **kwargs: ExtraOnlyForTyping\n"
-        ") -> int:\n"
-        "    return value\n",
-    )
-    _assert_value_only_schema(module.lookup)
+    # The variadic rejection names the parameters; the unresolved variadic
+    # annotation names are never evaluated, so no NameError about them.
+    with pytest.raises(TypeError, match=r"\['args', 'kwargs'\]"):
+        _import_postponed_module(
+            tmp_path,
+            monkeypatch,
+            "postponed_variadic_module",
+            "@tool\n"
+            "def lookup(\n"
+            "    value: int = 2, *args: ArgsOnlyForTyping, **kwargs: ExtraOnlyForTyping\n"
+            ") -> int:\n"
+            "    return value\n",
+        )
 
 
 def test_decorator_ignores_postponed_self_and_cls_annotations(
@@ -511,3 +513,77 @@ def test_decorator_handler_accepts_nested_alias_model_mappings() -> None:
     assert report.tool_decl.handler({"inner": {"external": 2}, "label": "x"}) == (
         "2:none:x"
     )
+
+
+def test_decorator_rejects_variadic_only_signature() -> None:
+    with pytest.raises(TypeError, match=r"\['terms'\]"):
+
+        @tool
+        def search_terms(*terms: str) -> str:
+            return f"searched {terms}"
+
+
+def test_decorator_rejects_mixed_variadic_signature() -> None:
+    with pytest.raises(TypeError, match=r"\['terms', 'opts'\]"):
+
+        @tool
+        def search(query: str, *terms: str, **opts: int) -> str:
+            return query
+
+
+def test_decorator_rejects_keyword_variadic_only_signature() -> None:
+    with pytest.raises(TypeError, match=r"\['opts'\]"):
+
+        @tool
+        def configure(name: str, **opts: int) -> str:
+            return name
+
+
+def test_decorator_rejects_unwrapped_variadic_wrapper() -> None:
+    def inner(query: str, limit: int = 5) -> str:
+        return f"{query}:{limit}"
+
+    def wrapper(*args, **kwargs):  # noqa: ANN002, ANN003 — variadic on purpose
+        return inner(*args, **kwargs)
+
+    with pytest.raises(TypeError, match=r"\['args', 'kwargs'\]"):
+        tool(wrapper)
+
+
+def test_decorator_wrapped_explicit_signature_still_dispatches() -> None:
+    import functools
+
+    def inner(query: str, limit: int = 5) -> str:
+        return f"{query}:{limit}"
+
+    @functools.wraps(inner)
+    def wrapper(*args, **kwargs):  # noqa: ANN002, ANN003 — wraps restores signature
+        return inner(*args, **kwargs)
+
+    decorated = tool(wrapper)
+    assert set(decorated.tool_args_model.model_fields) == {"query", "limit"}
+    assert decorated.tool_decl.handler({"query": "q"}) == "q:5"
+    assert decorated.tool_decl.handler({"query": "q", "limit": 2}) == "q:2"
+
+
+def test_explicit_tool_decl_args_model_is_unaffected_by_variadic_rejection() -> None:
+    class LookupArgs(BaseModel):
+        query: str
+        limit: int = 5
+
+    def handler(args: dict, context: object = None) -> str:
+        validated = LookupArgs.model_validate(args)
+        return f"{validated.query}:{validated.limit}"
+
+    decl = ToolDecl(
+        name="explicit_lookup",
+        args_model=LookupArgs,
+        handler=handler,
+        description="Explicit-model neighbor.",
+    )
+    spec = derive_tool_specs(ToolFamilySpec(module_id="test.explicit", tools=(decl,)))[
+        0
+    ]
+    assert spec.name == "explicit_lookup"
+    assert decl.handler({"query": "q"}, None) == "q:5"
+    assert decl.handler({"query": "q", "limit": 2}, None) == "q:2"
