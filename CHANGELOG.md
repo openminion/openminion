@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Keep SQLite schema changes, metadata and verification in one migration
+  transaction. Failed migrations roll back their own writes instead of restoring
+  an older snapshot over another writer's committed data. Preserve recovery files
+  for explicit offline recovery after out-of-transaction corruption or a hook
+  that ends the transaction. Credit @aimanmalib for the storage reports and
+  migration work. Refs #1323, #1223, #1271.
+
 - Preserve caller arguments and the comparison snapshot when validating a
   tool-call envelope. Reject validator-induced changes before policy review,
   including nested mutation and mutation followed by rejection. Refs #1392, #1383.

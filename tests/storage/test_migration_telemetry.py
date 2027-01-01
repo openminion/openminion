@@ -5,6 +5,8 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 
+from sqlalchemy.engine import Connection
+
 from openminion.modules.storage.migrations.models import Finding
 from openminion.modules.storage.migrations.runner import MigrationRunner
 from openminion.modules.telemetry.storage.hook import (
@@ -160,11 +162,9 @@ def test_migrate_emits_start_and_end(tmp_path: Path) -> None:
     hook = _RecordingMigrationHook()
     runner = _runner(tmp_path, hook)
 
-    def fake_upgrade(*, target: str) -> None:
+    def fake_upgrade(*, target: str, connection: Connection) -> None:
         del target
-        with sqlite3.connect(str(runner.db_path)) as conn:
-            conn.execute("INSERT INTO notes(body) VALUES ('migrated')")
-            conn.commit()
+        connection.exec_driver_sql("INSERT INTO notes(body) VALUES ('migrated')")
 
     runner._apply_alembic_upgrade = fake_upgrade  # type: ignore[method-assign]
     report = runner.migrate(target="head")
@@ -194,11 +194,11 @@ def test_migrate_with_verify_emits_failed_outcome_without_exception(
         ],
     )
 
-    def fake_upgrade(*, target: str) -> None:
+    def fake_upgrade(*, target: str, connection: Connection) -> None:
         del target
-        with closing(sqlite3.connect(str(runner.db_path))) as conn, conn:
-            conn.execute("INSERT INTO notes(body) VALUES ('changed-during-migration')")
-            conn.commit()
+        connection.exec_driver_sql(
+            "INSERT INTO notes(body) VALUES ('changed-during-migration')"
+        )
 
     runner._apply_alembic_upgrade = fake_upgrade  # type: ignore[method-assign]
     report = runner.migrate_with_verify(target="head")

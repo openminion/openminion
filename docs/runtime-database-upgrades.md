@@ -482,10 +482,18 @@ is an error even if the data copy completed; inspect the target before resuming.
 
 A target with an invalid SQLite header, or a missing target with orphan
 companions, is refused. Preserve the file set and snapshot and use the offline
-procedure above. Automatic migration rollback uses the same admission: ordinary
-failures and damaged pages that SQLite can open and exclusively lock can still
-be recovered; an unreadable header is no longer silently overwritten. A refused
-rollback reports the original migration error and retained snapshot location.
+procedure above.
+
+SQLite migrations acquire a write transaction after backup and keep schema,
+metadata and verification on that connection. A failed migration rolls back its
+own transaction, preserving commits made before it acquired the lock, including
+commits newer than its snapshot. Competing writers cannot commit during migration.
+Migration and verifier hooks must use the supplied connection and leave transaction
+completion to the runner. With `auto_rollback=False`, partial changes are retained
+on failure as before. If a hook ends the transaction or direct file corruption
+survives rollback, the runner raises `RecoveryError` and retains the database,
+sidecars and snapshot for the offline procedure above. It does not automatically
+restore an older snapshot. Explicit restore remains a separate operator action.
 
 A failed copy to a previously missing target can leave an empty file. That file
 is not evidence of success and is deliberately not removed by pathname. Verify
