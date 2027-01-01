@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Keep SQLite schema changes, metadata and verification in one migration
+  transaction. Failed migrations roll back their own writes instead of restoring
+  an older snapshot over another writer's committed data. Preserve recovery files
+  for explicit offline recovery after out-of-transaction corruption or a hook
+  that ends the transaction. Credit @aimanmalib for the storage reports and
+  migration work. Refs #1323, #1223, #1271.
+
 - Preserve a future one-shot schedule when an early poll selects its stored
   timestamp. The existing UTC write path retains the due instant and
   microseconds, so it can still run after restart. This does not change
