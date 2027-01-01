@@ -15,6 +15,19 @@ This file tracks package-facing release notes for `openminion`.
   without an extra validation pass.
   Credit to @Afar88. Refs #454, #1324.
 
+- Stop a coding attempt when `exec.run` preflight finds no configured sandbox
+  and host execution is disabled. Preserve `SANDBOX_UNAVAILABLE`, saved work
+  and the coding checkpoint while returning `waiting_user`; a later turn
+  checks availability again. Configured-runner failures and command test
+  failures retain their existing outcomes. Credit @nooon41. Refs #1372, #1379.
+
+- Keep SQLite schema changes, metadata and verification in one migration
+  transaction. Failed migrations roll back their own writes instead of restoring
+  an older snapshot over another writer's committed data. Preserve recovery files
+  for explicit offline recovery after out-of-transaction corruption or a hook
+  that ends the transaction. Credit @aimanmalib for the storage reports and
+  migration work. Refs #1323, #1223, #1271.
+
 - Preserve caller arguments and the comparison snapshot when validating a
   tool-call envelope. Reject validator-induced changes before policy review,
   including nested mutation and mutation followed by rejection. Refs #1392, #1383.

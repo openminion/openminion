@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -11,6 +12,7 @@ import pytest
 from openminion import Agent, APIRuntime, Handoff, TurnTimeoutError, tool
 from openminion.api.queries.runs import list_runs
 from openminion.base.config import OpenMinionConfig, save_config
+from openminion.modules.runtime import sync as sync_owner
 from tests._csc_fixtures import _csc_install_default_agent
 
 
@@ -184,12 +186,21 @@ def test_sdk_success_and_explicit_handoff_execute_through_real_schema(
     assert "transfer_to_child" not in runtime.tools.list()
 
 
-def test_sdk_timeout_discards_running_tool_result(local_sdk):
+def test_sdk_timeout_discards_running_tool_result(local_sdk, monkeypatch):
     runtime, requests, _state, _responded, root = local_sdk
-    entered, release, finished = Event(), Event(), Event()
+    entered, release, finished, expired = Event(), Event(), Event(), Event()
+    calls = []
+    real_monotonic = sync_owner.monotonic
+    # Expire only after entry; the provider-delay tests retain real one-second deadlines.
+    monkeypatch.setattr(
+        sync_owner,
+        "monotonic",
+        lambda: real_monotonic() + (20 if expired.is_set() else 0),
+    )
 
     @tool(min_scope="READ_ONLY")
     def lookup_order(order_id: str) -> str:
+        calls.append(order_id)
         entered.set()
         try:
             release.wait(5)
@@ -198,18 +209,29 @@ def test_sdk_timeout_discards_running_tool_result(local_sdk):
             finished.set()
 
     agent = Agent(runtime=runtime, tools=[lookup_order], forced_tools=["lookup_order"])
-    started = monotonic()
-    try:
-        with pytest.raises(TurnTimeoutError):
-            agent.run("Check A-104", timeout_seconds=1)
-        assert monotonic() - started < 1.8
-        assert entered.is_set()
-        request_count = len(requests)
-    finally:
-        release.set()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(agent.run, "Check A-104", timeout_seconds=10)
+        try:
+            assert entered.wait(5)
+            assert not result.done()
+            started = monotonic()
+            expired.set()
+            with pytest.raises(TurnTimeoutError):
+                result.result(timeout=1.8)
+            assert monotonic() - started < 1.8
+            assert entered.is_set()
+            assert not finished.is_set()
+            request_count = len(requests)
+        finally:
+            expired.set()
+            release.set()
     assert finished.wait(1)
     sleep(0.2)
+    assert calls == ["A-104"]
     assert len(requests) == request_count
+    assert not any("LATE_TOOL_MARKER" in json.dumps(req) for req in requests)
+    runs = list_runs(None, session_id=agent.session_id, runtime=runtime)["runs"]
+    assert len(runs) == 1 and runs[0]["state"] == "failed"
     for database in root.rglob("sessions.db"):
         with sqlite3.connect(database) as connection:
             assert (

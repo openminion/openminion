@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 from contextlib import closing, contextmanager
 
 from openminion.modules.storage.migrations.alembic import (
@@ -19,7 +20,6 @@ from openminion.modules.storage.migrations.backup import (
     restore_snapshot,
 )
 from openminion.modules.storage.migrations.errors import (
-    BackupError,
     DbIdentityError,
     MigrationApplyError,
     RecoveryError,
@@ -260,6 +260,8 @@ class MigrationRunner:
                 telemetry.error = report.error
                 return report
 
+            from sqlalchemy.exc import SQLAlchemyError
+
             started = time.monotonic()
             before = self.detect()
 
@@ -276,35 +278,48 @@ class MigrationRunner:
                 )
 
             backup_artifact = self.backup()
-
             verification = self.verify(level="quick")
+
             success = False
             rolled_back = False
+            started_migration = False
             error: str | None = None
             try:
-                self._apply_alembic_upgrade(target=target)
-                self._update_metadata_after_migration(target=target)
-                verification = self.verify(level="quick")
-                if not verification.ok:
-                    raise VerificationError(
-                        "Post-migration verification failed with fatal findings."
+                with self._sqlite_migration_connection(
+                    auto_rollback=auto_rollback,
+                    snapshot_path=backup_artifact.snapshot_path,
+                ) as connection:
+                    started_migration = True
+                    raw = cast(
+                        sqlite3.Connection, connection.connection.driver_connection
                     )
-                success = True
-            except Exception as exc:  # noqa: BLE001
-                error = str(exc)
-                if auto_rollback:
-                    try:
-                        restore_snapshot(
-                            snapshot_path=Path(backup_artifact.snapshot_path),
-                            target_db_path=self.db_path,
+                    if self._pragma_int(raw, "application_id") not in (
+                        0,
+                        self.module_application_id,
+                    ):
+                        raise DbIdentityError(
+                            "Database identity changed before migration."
                         )
-                    except (sqlite3.Error, OSError, BackupError) as recovery_exc:
-                        raise RecoveryError(
-                            f"Migration failed: {exc}; automatic rollback failed: {recovery_exc}. "
-                            f"Preserve {self.db_path} and its sidecars for offline recovery; "
-                            f"snapshot retained at {backup_artifact.snapshot_path}"
-                        ) from exc
-                    rolled_back = True
+                    self._apply_alembic_upgrade(target=target, connection=connection)
+                    if not raw.in_transaction:
+                        raise MigrationApplyError(
+                            "Migration ended the SQLite transaction."
+                        )
+                    self._update_metadata_after_migration(target=target, connection=raw)
+                    verification = self.verify(level="quick", connection=raw)
+                    if not verification.ok:
+                        raise VerificationError(
+                            "Post-migration verification failed with fatal findings."
+                        )
+                success = True
+            except (
+                MigrationApplyError,
+                SQLAlchemyError,
+                sqlite3.Error,
+                OSError,
+            ) as exc:
+                error = str(exc)
+                rolled_back = auto_rollback and started_migration
                 verification = self.verify(level="quick")
 
             after = self.detect()
@@ -326,7 +341,67 @@ class MigrationRunner:
             telemetry.error = report.error
             return report
 
-    def verify(self, *, level: str = "quick"):
+    @contextmanager
+    def _sqlite_migration_connection(
+        self, *, auto_rollback: bool, snapshot_path: str
+    ) -> Iterator[SAConnection]:
+        from sqlalchemy import URL, create_engine
+        from sqlalchemy.exc import SQLAlchemyError
+        from sqlalchemy.pool import NullPool
+
+        engine = create_engine(
+            URL.create("sqlite", database=str(self.db_path)), poolclass=NullPool
+        )
+        try:
+            with engine.connect() as connection:
+                connection.exec_driver_sql("PRAGMA foreign_keys=ON")
+                connection.commit()
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+                raw = cast(sqlite3.Connection, connection.connection.driver_connection)
+                try:
+                    yield connection
+                    if not raw.in_transaction:
+                        raise MigrationApplyError(
+                            "Verification ended the SQLite transaction."
+                        )
+                    connection.commit()
+                except Exception as exc:
+                    if not auto_rollback:
+                        connection.commit()
+                        raise MigrationApplyError(str(exc)) from exc
+                    try:
+                        if not raw.in_transaction:
+                            raise VerificationError(
+                                "The migration transaction is no longer active."
+                            )
+                        connection.rollback()
+                        verification = run_verification(
+                            module_id=self.module_id,
+                            db_path=self.db_path,
+                            level="quick",
+                        )
+                        if not verification.ok:
+                            raise VerificationError(
+                                "SQLite integrity failed after rollback."
+                            )
+                    except (
+                        sqlite3.Error,
+                        OSError,
+                        SQLAlchemyError,
+                        VerificationError,
+                    ) as recovery_exc:
+                        raise RecoveryError(
+                            f"Migration failed: {exc}; transaction recovery failed: {recovery_exc}. "
+                            f"Preserve {self.db_path} and its sidecars for offline recovery; "
+                            f"snapshot retained at {snapshot_path}"
+                        ) from exc
+                    raise MigrationApplyError(str(exc)) from exc
+        finally:
+            engine.dispose()
+
+    def verify(
+        self, *, level: str = "quick", connection: sqlite3.Connection | None = None
+    ):
         with self._instrument_operation("verify") as telemetry:
             report = run_verification(
                 module_id=self.module_id,
@@ -335,6 +410,7 @@ class MigrationRunner:
                 verifier_hook=self.verifier_hook,
                 raise_on_fatal=False,
                 engine=self.engine if self.backend_type == "postgres" else None,
+                connection=connection,
             )
             telemetry.success = bool(report.ok)
             if not report.ok:
@@ -437,6 +513,7 @@ class MigrationRunner:
         self._update_sqlite_metadata_after_migration(
             target=target,
             migrated_at=migrated_at,
+            connection=cast(sqlite3.Connection, connection),
         )
 
     def _update_postgres_metadata_after_migration(
@@ -526,32 +603,31 @@ class MigrationRunner:
         *,
         target: str,
         migrated_at: str,
+        connection: sqlite3.Connection,
     ) -> None:
-        with closing(sqlite3.connect(str(self.db_path))) as conn, conn:
-            conn.execute(f"PRAGMA application_id={self.module_application_id}")
-            if self.target_user_version is not None:
-                conn.execute(f"PRAGMA user_version={self.target_user_version}")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS om_meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                )
-                """
+        connection.execute(f"PRAGMA application_id={self.module_application_id}")
+        if self.target_user_version is not None:
+            connection.execute(f"PRAGMA user_version={self.target_user_version}")
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS om_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             )
-            current_revision = self._ensure_sqlite_alembic_revision(
-                target=target,
-                connection=conn,
-            )
-            self._upsert_sqlite_om_meta(
-                connection=conn,
-                values={
-                    "module_id": self.module_id,
-                    "schema_head": str(current_revision or target),
-                    "last_migrated_at": migrated_at,
-                },
-            )
-            conn.commit()
+            """
+        )
+        current_revision = self._ensure_sqlite_alembic_revision(
+            target=target,
+            connection=connection,
+        )
+        self._upsert_sqlite_om_meta(
+            connection=connection,
+            values={
+                "module_id": self.module_id,
+                "schema_head": str(current_revision or target),
+                "last_migrated_at": migrated_at,
+            },
+        )
 
     def _ensure_sqlite_alembic_revision(
         self,

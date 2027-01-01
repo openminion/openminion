@@ -108,6 +108,16 @@ continue to use their existing runtime error envelopes.
 
 ### Application turn contract
 
+Unreleased: when `exec.run` preflight finds no configured sandbox and host
+execution is disabled, the brain tool adapter returns `needs_user` with the
+existing `SANDBOX_UNAVAILABLE` error. Coding mode returns `waiting_user` and
+retains its checkpoint instead of attempting model-driven command recovery.
+Clients should display the operator guidance rather than retry automatically
+or treat the turn as complete. This is not an approval request; a later turn
+rechecks availability and still enforces the ordinary execution permissions.
+Errors after a configured runner starts and ordinary command failures retain
+their existing behavior.
+
 `APIRuntime.submit_turn()` accepts the documented application fields in
 `docs/building-agentic-applications.md`. The handle's stream schema is
 `openminion.turn-stream.v1`. Known kinds are `status`, `approval`, and
@@ -261,10 +271,14 @@ SQLite restore now uses in-place copying under exclusive SQLite access instead
 of replacing a database pathname. Existing direct, module and CLI callers keep
 their signatures. Stop database users first; contention and invalid snapshots
 fail before copying. Corrupt target headers and missing targets with orphan
-sidecars require explicit offline recovery. Automatic migration rollback retains
-ordinary and SQLite-admissible recovery, but raises `RecoveryError` with the
-original migration failure and snapshot location when safe restoration fails.
-No unquiesced file-replacement fallback is provided.
+sidecars require explicit offline recovery. SQLite migrations now hold one write
+transaction through schema changes, metadata and verification. Automatic rollback
+undoes only that transaction; it never restores a snapshot over commits made after
+the backup. Hooks must use the supplied connection without committing or rolling
+it back. A hook that ends the transaction, or corruption that survives rollback,
+raises `RecoveryError` with the original failure and retained snapshot location
+for explicit offline recovery. `auto_rollback=False` continues to retain partial
+migration changes on failure. No file-replacement fallback is provided.
 
 Failure can leave a newly created empty target. A cleanup failure can also be
 reported after the data copy has completed. Check the result and database contents,

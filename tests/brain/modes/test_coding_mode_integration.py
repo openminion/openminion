@@ -3453,6 +3453,115 @@ def test_coding_loop_stops_on_needs_user() -> None:
     assert "confirm" in (result.message or "").lower()
 
 
+def test_coding_missing_sandbox_preserves_checkpoint_and_rechecks_next_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from copy import deepcopy
+
+    from openminion.modules.brain.adapters.tool.runtime import ToolAdapter
+    from openminion.modules.brain.execution.validation import normalize_execution_result
+
+    saved_file = tmp_path / "parser.py"
+    saved_file.write_text("value = 1\n", encoding="utf-8")
+    state = _state(tool_calls=10)
+    payload = _coding_resume_payload()
+    payload["coding_plan"]["requires_file_change"] = False
+    expected_plan = deepcopy(payload["coding_plan"])
+    payload["scratchpad"]["coding.verifier_candidates"] = {}
+    payload["scratchpad"].pop("coding.last_verifier_candidate", None)
+    state.module_state["coding"] = payload
+    with closing(SQLiteSessionStore(tmp_path / "sessions.db")) as store:
+        store.create_session(
+            session_id=state.session_id, initial_agent_id=state.agent_id
+        )
+    adapter = ToolAdapter(workspace_root=tmp_path)
+    executor = _FakeCommandExecutor()
+    execute_command = executor.execute_command
+
+    def execute(**kwargs):
+        command = kwargs["command"]
+        if command.tool_name != "exec.run":
+            return execute_command(**kwargs)
+        executor.calls.append(command)
+        raw = adapter.execute(
+            command={"tool_name": command.tool_name, "args": command.args},
+            session_id=state.session_id,
+            trace_id=state.trace_id,
+        )
+        action_result, job = normalize_execution_result(
+            command_id=command.command_id,
+            raw=raw,
+            provider="tool",
+            tool_name=command.tool_name,
+        )
+        return CommandExecutionOutcome(
+            approved_command=command, action_result=action_result, job=job
+        )
+
+    monkeypatch.setattr(executor, "execute_command", execute)
+    try:
+        for turn in range(2):
+            client = _FakeLLMClient(
+                responses=[
+                    LLMResponse(
+                        ok=True,
+                        provider="fake",
+                        model="fake-model",
+                        tool_calls=[
+                            ToolCall(
+                                id=f"verify-{turn}-{index}",
+                                name="exec.run",
+                                arguments={"command": command},
+                            )
+                        ],
+                        finish_reason="tool_calls",
+                    )
+                    for index, command in enumerate(
+                        ["python -m unittest -v", "python -m unittest -q"]
+                    )
+                ]
+            )
+            services = _FakeServices(closure_disposition="continue")
+            result = CodingMode().execute(
+                _ctx(
+                    client,
+                    executor,
+                    state=state,
+                    services=services,
+                    user_input="continue",
+                )
+            )
+            assert result.status == "waiting_user"
+            assert result.action_result.error.code == "SANDBOX_UNAVAILABLE"
+            assert "configure a sandbox" in result.message
+            assert len(client.calls) == 1
+            assert len(executor.calls) == turn + 1
+            assert state.pending_confirmation_command is None
+            assert state.pending_policy_approval_id is None
+            assert state.module_state["coding"]["coding_plan"] == expected_plan
+            assert state.task_backed_resume_state["coding_plan"] == expected_plan
+            assert saved_file.read_text(encoding="utf-8") == "value = 1\n"
+            assert any(
+                "waiting for user input" in status.get("detail_text", "")
+                for status in services.statuses
+            )
+            assert not any(
+                "waiting for approval" in status.get("detail_text", "")
+                for status in services.statuses
+            )
+            with closing(SQLiteSessionStore(tmp_path / "sessions.db")) as store:
+                store.put_working_state(
+                    state.session_id, state_inline=state.model_dump(mode="json")
+                )
+            with closing(SQLiteSessionStore(tmp_path / "sessions.db")) as store:
+                state = WorkingState.model_validate(
+                    store.get_latest_working_state(state.session_id)["state_inline"]
+                )
+                assert state.status == "waiting_user"
+    finally:
+        adapter.close()
+
+
 def test_coding_loop_preserves_confirmation_replay_state() -> None:
     class _ConfirmRequiredExecutor(_FakeCommandExecutor):
         def execute_command(
