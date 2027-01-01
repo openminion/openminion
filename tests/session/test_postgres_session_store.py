@@ -8,6 +8,7 @@ import uuid
 
 import pytest
 
+from openminion.modules.task.scheduling.schedule import parse_iso_datetime, to_iso_utc
 from openminion.modules.session.retention import SessionRetentionService
 from openminion.modules.session.runtime.factory import build_module_session_store
 from openminion.modules.session.storage.base import SessionStore
@@ -79,11 +80,7 @@ def test_postgres_future_one_shot_survives_early_poll_and_reopen(
             )
             after = store.get_cron_job(job_id)
             assert after is not None
-            assert after == {
-                **before,
-                "next_due_at": due_utc,
-                "updated_at": after["updated_at"],
-            }
+            assert after == before
             assert store.list_cron_runs(job_id=job_id) == []
         finally:
             store.close()
@@ -102,6 +99,104 @@ def test_postgres_future_one_shot_survives_early_poll_and_reopen(
             assert len(reopened.list_cron_runs(job_id=job_id)) == 1
         finally:
             reopened.close()
+
+
+@pytest.mark.parametrize("equal_instants", [False, True])
+def test_postgres_due_jobs_use_chronological_order_before_limit(
+    tmp_path: Path, equal_instants: bool
+) -> None:
+    with open_postgres_record_store("due_order") as (record_store, _schema):
+        store = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        try:
+            timestamps = {
+                "future": "2029-12-31T23:30:00-02:00",
+                "later": "2030-01-01T00:40:00+00:00",
+                "second": "2030-01-01T01:10:00.000001+01:00",
+                "first": "2030-01-01T02:10:00+02:00",
+            }
+            if equal_instants:
+                timestamps["second"] = "2030-01-01T01:10:00+01:00"
+            for job_id, due_at in timestamps.items():
+                store.add_cron_job(
+                    job_id=job_id,
+                    name=job_id,
+                    schedule={"kind": "at", "at": due_at},
+                    payload={"kind": "systemEvent", "event_text": job_id},
+                    misfire_policy="run_once",
+                    max_lateness_s=3600,
+                    delete_after_run=False,
+                )
+                store.set_cron_job_enabled(job_id, True, next_due_at_override=due_at)
+            future = store.get_cron_job("future")
+
+            for job_id in ("first", "second", "later"):
+                queued = store.enqueue_due_cron_runs(
+                    "daemon", now_iso="2030-01-01T01:00:00+00:00", max_jobs=1
+                )
+                assert [run["job_id"] for run in queued] == [job_id]
+                assert queued[0]["due_at"] == to_iso_utc(
+                    parse_iso_datetime(timestamps[job_id])
+                )
+                job = store.get_cron_job(job_id)
+                assert job is not None
+                assert job["payload"] == {"kind": "systemEvent", "event_text": job_id}
+                assert job["next_due_at"] is None
+                assert store.get_cron_job("future") == future
+            assert (
+                store.enqueue_due_cron_runs(
+                    "daemon", now_iso="2030-01-01T01:00:00+00:00", max_jobs=1
+                )
+                == []
+            )
+            assert len(store.list_cron_runs()) == 3
+            queued = store.enqueue_due_cron_runs(
+                "daemon", now_iso="2030-01-01T01:30:00+00:00", max_jobs=1
+            )
+            assert [run["job_id"] for run in queued] == ["future"]
+            assert len(store.list_cron_runs()) == 4
+        finally:
+            store.close()
+
+
+@pytest.mark.parametrize("invalid_due", ["!", "not-a-date", "2030-02-30T00:00:00Z"])
+def test_postgres_invalid_due_timestamp_refuses_poll_without_partial_writes(
+    tmp_path: Path, invalid_due: str
+) -> None:
+    with open_postgres_record_store("due_order") as (record_store, _schema):
+        store = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        try:
+            for job_id in ("valid", "invalid"):
+                store.add_cron_job(
+                    job_id=job_id,
+                    name=job_id,
+                    schedule={"kind": "at", "at": "2030-01-01T00:00:00Z"},
+                    payload={"kind": "systemEvent", "event_text": job_id},
+                    misfire_policy="run_once",
+                )
+            store.set_cron_job_enabled(
+                "invalid", True, next_due_at_override=invalid_due
+            )
+            before = [store.get_cron_job(job_id) for job_id in ("valid", "invalid")]
+
+            with pytest.raises(ValueError):
+                store.enqueue_due_cron_runs(
+                    "daemon", now_iso="2030-01-01T01:00:00Z", max_jobs=1
+                )
+            assert [
+                store.get_cron_job(job_id) for job_id in ("valid", "invalid")
+            ] == before
+            assert store.list_cron_runs() == []
+            store.set_cron_job_enabled("invalid", False)
+            queued = store.enqueue_due_cron_runs(
+                "daemon", now_iso="2030-01-01T01:00:00Z", max_jobs=1
+            )
+            assert [run["job_id"] for run in queued] == ["valid"]
+        finally:
+            store.close()
 
 
 @pytest.mark.postgres

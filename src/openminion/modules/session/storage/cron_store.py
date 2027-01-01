@@ -1,6 +1,9 @@
+"""Cron job selection and durable run persistence."""
+
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from heapq import nsmallest
 from threading import RLock
 from typing import Any, Mapping, cast
 from uuid import uuid4
@@ -37,34 +40,18 @@ from .rows import row_to_cron_job, row_to_cron_run
 
 
 def _due_job_rows(
-    record_store: RecordStore, *, now_iso: str, now: datetime, limit: int
+    record_store: RecordStore, *, now: datetime, limit: int
 ) -> list[dict[str, Any]]:
     rows = record_store.query_dicts(
         """
         SELECT * FROM cron_jobs
-        WHERE enabled = 1 AND next_due_at IS NOT NULL AND next_due_at <= ?
-        ORDER BY next_due_at ASC LIMIT ?
-        """,
-        (now_iso, limit),
-    )
-    if rows:
-        return rows
-    fallback_rows = record_store.query_dicts(
-        """
-        SELECT * FROM cron_jobs
         WHERE enabled = 1 AND next_due_at IS NOT NULL
-        ORDER BY next_due_at ASC
         """
     )
-    due_fallback: list[dict[str, Any]] = []
-    for row in fallback_rows:
-        try:
-            due_at = parse_iso_datetime(str(row["next_due_at"]))
-        except Exception:
-            continue
-        if due_at <= now:
-            due_fallback.append(row)
-    return due_fallback[:limit]
+    due_rows = (
+        (parse_iso_datetime(row["next_due_at"]), row["job_id"], row) for row in rows
+    )
+    return [row for due_at, _, row in nsmallest(limit, due_rows) if due_at <= now]
 
 
 class CronStore(CronCoordinationStore):
@@ -486,9 +473,7 @@ class CronStore(CronCoordinationStore):
             )
             if self._scheduler_is_paused_locked():
                 return []
-            rows = _due_job_rows(
-                self._record_store, now_iso=now, now=now_dt, limit=safe_limit
-            )
+            rows = _due_job_rows(self._record_store, now=now_dt, limit=safe_limit)
 
             for row in rows:
                 job = row_to_cron_job(row)
