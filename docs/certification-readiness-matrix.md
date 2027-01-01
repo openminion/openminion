@@ -1,7 +1,7 @@
 # OpenMinion Certification Readiness Matrix
 
 Status: active
-Last updated: 2026-10-05
+Last updated: 2027-01-01
 
 Purpose: summarize the current proof posture for the public `openminion`
 package surface.
@@ -22,6 +22,7 @@ package surface.
 | deep technical work | Focus, typed plans, exact tools, checkpoints, delegation, and verifier-backed project reports | deterministic mechanics pass; live model/provider readiness remains bounded to the exact campaign and evidence corpus tested | bounded supervised, claim-gated |
 | memory/context usefulness | memory records, session/context surfaces, scorecard references | deterministic persistence, retrieval, attribution, and session-continuity proof exists; live provider-backed usefulness remains separately claim-gated | alpha substrate, claim-gated |
 | `0.1` source/CLI milestone | documented Python and CLI compatibility contract plus release acceptance | the golden release candidate passed the bounded live MiniMax gate, independent TestPyPI wheel install, and all six hosted wheel/sdist OS lanes | source/CLI milestone accepted |
+| `0.2` source/CLI candidate | compatibility, migration, scheduling and cancellation corrections in the changelog | exact candidate package checks, official TestPyPI installs, six hosted wheel/sdist OS lanes and bounded live confidence are required; previous release evidence is historical | release verification pending |
 
 ## Remaining preview caveats
 

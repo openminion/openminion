@@ -1,11 +1,16 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-30
+Last updated: 2027-01-01
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
+
+## Current release candidate - 2027-01-01
+
+The version is defined by `openminion.base.version.OPENMINION_VERSION`.
+Official index and platform-artifact verification remains pending.
 
 - Bind confirmation-required foreground commands to prepared execution facts.
   Refuse changed directories, environment, command settings or providers before
@@ -62,7 +67,7 @@ This file tracks package-facing release notes for `openminion`.
 
 - Preserve a future one-shot schedule when an early poll selects its stored
   timestamp. The existing UTC write path retains the due instant and
-  microseconds, so it can still run after restart. This does not change
+  microseconds, so it can still run after restart. That earlier slice did not change
   mixed-timestamp ordering or migrate stored schedules. Credit @faust-dark
   for the report and scheduling work. Refs #1329, #655, #701.
 
@@ -79,7 +84,7 @@ This file tracks package-facing release notes for `openminion`.
   wrappers instead of applying defaults. Preserve the published GWS `json`
   argument during dispatch with Pydantic 2.11 or later.
 
-## Current package line - 2026-12-30
+## 0.1.29 - 2026-12-30
 
 - Require an explicit `--sqlite <file>` for SQLite `storage verify` and
   `storage migrate`, including `--plan` and `--verify`. Omitted or empty paths

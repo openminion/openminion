@@ -55,7 +55,7 @@ and should be treated as a scam.
 | | |
 | --- | --- |
 | Package | `openminion` |
-| Current line | `0.1.x` public preview for the broadly usable source/CLI milestone |
+| Current line | `0.2.x` source/CLI public preview; release candidate under verification |
 | Python | 3.11+ |
 | Best fit | Bounded local workflows, tool use, integrations, and operator-driven agents |
 | Main surfaces | CLI, Python API, local HTTP API, and daemon-backed execution |
@@ -68,8 +68,10 @@ improving. Current 2-hour autonomy certification support is validation-only;
 full 8-hour and 24-hour real elapsed certification pilots still require an
 approved run window, provider/model access, workspace, and budgets.
 
-The [0.1.x compatibility contract](API_COMPATIBILITY.md#01x-compatibility-contract)
-covers the documented Python and CLI surface. It does not claim signed Desktop
+The [0.2.x compatibility contract](API_COMPATIBILITY.md#02x-compatibility-contract)
+continues the patch-release rules from the
+[0.1.x compatibility contract](API_COMPATIBILITY.md#01x-compatibility-contract)
+for the documented Python and CLI surface. It does not claim signed Desktop
 binaries, managed cloud service, or completed long-duration autonomy certification.
 
 ## Common Commands

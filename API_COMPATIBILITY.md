@@ -1,7 +1,7 @@
 # OpenMinion API Compatibility
 
 Status: active
-Last updated: 2026-11-21
+Last updated: 2027-01-01
 
 Purpose: record the supported public import roots and entrypoint compatibility
 posture for `openminion`.
@@ -55,7 +55,7 @@ These are defined in `src/openminion/api/__init__.py`.
 
 ### Plugin author package
 
-Unreleased: `openminion.tools` is the narrow public authoring surface for local manifest
+`openminion.tools` is the narrow public authoring surface for local manifest
 plugins. It exports the existing `Plugin`, `PluginContext`, tool-family
 declarations, dependency declarations, `build_registrar`, and
 `PLUGIN_MANIFEST_CONTRACT_VERSION`. It does not make
@@ -83,10 +83,10 @@ second SDK runtime.
 `Agent.run()` and `Agent.run_stream()` accept optional runtime-owned timeout,
 approval-callback, and cancellation inputs. `AgentRunResult` includes the
 canonical result ID plus copied metadata and stats. Structured Pydantic output
-should be exact JSON; during `0.1.x`, one schema-valid JSON object wrapped in
+should be exact JSON; one schema-valid JSON object wrapped in
 provider prose remains accepted for compatibility.
 
-Unreleased: `Agent.run()` and `Agent.run_stream()` also accept an optional
+`Agent.run()` and `Agent.run_stream()` also accept an optional
 keyword-only `thread_id`. A non-blank value is sent as the turn's
 `inbound_metadata["thread_id"]`, so the runtime resumes that thread, for
 example to answer a waiting confirmation; omitted or blank, the request is
@@ -108,7 +108,7 @@ continue to use their existing runtime error envelopes.
 
 ### Application turn contract
 
-Unreleased: when `exec.run` preflight finds no configured sandbox and host
+From `0.2`, when `exec.run` preflight finds no configured sandbox and host
 execution is disabled, the brain tool adapter returns `needs_user` with the
 existing `SANDBOX_UNAVAILABLE` error. Coding mode returns `waiting_user` and
 retains its checkpoint instead of attempting model-driven command recovery.
@@ -153,7 +153,7 @@ assistant answer. Provider connect/read timeouts use the remaining turn budget.
 A synchronous tool already executing cannot be forcibly stopped or its external
 side effects undone; its late result cannot continue the cancelled turn.
 
-For new executions after the #1330 correction, a genuine tool result returned
+For new executions from `0.2`, a genuine tool result returned
 while cancellation settles is appended to its original canonical request.
 Later turns that resume that conversation can read the result; the timed-out
 turn remains failed and does not resume model work or repeat the effect.
@@ -274,7 +274,7 @@ runtime-backed catalogs. `build_contract_fixture_published_tools()` is only for
 wire-shape tests, and `build_default_published_tools()` is a deprecated
 compatibility alias for that fixture catalog.
 
-## SQLite restore safety (Unreleased)
+## SQLite restore and migration safety
 
 SQLite restore now uses in-place copying under exclusive SQLite access instead
 of replacing a database pathname. Existing direct, module and CLI callers keep
@@ -308,8 +308,8 @@ surface instead of assumed from importability.
 
 ## Compatibility posture
 
-Current project stage: `0.1.x` public preview. The `0.1.x` compatibility
-contract is active.
+Current project stage: `0.2.x` public preview. The release candidate is under
+verification; a versioned source tree is not evidence of index publication.
 
 Current public package line: the value of
 `openminion.base.version.OPENMINION_VERSION`.
@@ -323,7 +323,32 @@ Compatibility expectations for the documented public surface:
 4. internal tree moves do not by themselves create a public breaking change
    unless they affect a documented public symbol or command.
 
+## 0.2.x compatibility contract
+
+The `0.2.x` line retains the five patch-release compatibility rules below for
+documented Python exports and CLI entrypoints. It does not remove public import
+roots, rename console scripts, or claim `1.0` stability.
+
+The release includes the documented SQLite transaction/recovery correction,
+accepted SDK argument aliases, detached tool-envelope validation, retained late
+tool results and execution-prerequisite outcomes. Cron selection compares stored
+timestamps as UTC instants before limiting candidates; malformed active timestamps
+refuse a poll without partial writes. It reads all enabled schedules with a due
+timestamp and does not migrate them. See the changelog and
+[database upgrade guidance](docs/runtime-database-upgrades.md) before upgrading.
+
+Foreground command consent now binds prepared execution facts and refuses
+changed facts before dispatch. Interactive execution and explicit broad grants
+keep their existing contracts. Broader command-permission redesign, target
+selection and PostgreSQL startup-concurrency expansion are not included. Long-duration autonomy,
+provider-specific quality, signed native packaging and Desktop update acceptance
+remain separately certified claims. Existing issue-specific release checks still
+apply; a merged fix alone does not establish containing-package acceptance.
+
 ## 0.1.x compatibility contract
+
+This records the preceding minor line; its patch-release rules continue in
+`0.2.x` as stated above.
 
 `0.1.0` is the first broadly usable source and CLI milestone. It is not a
 `1.0` stability promise and does not certify Desktop binary distribution.
