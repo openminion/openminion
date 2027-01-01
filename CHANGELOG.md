@@ -13,6 +13,17 @@ This file tracks package-facing release notes for `openminion`.
   checks availability again. Configured-runner failures and command test
   failures retain their existing outcomes. Credit @nooon41. Refs #1372, #1379.
 
+- Keep SQLite schema changes, metadata and verification in one migration
+  transaction. Failed migrations roll back their own writes instead of restoring
+  an older snapshot over another writer's committed data. Preserve recovery files
+  for explicit offline recovery after out-of-transaction corruption or a hook
+  that ends the transaction. Credit @aimanmalib for the storage reports and
+  migration work. Refs #1323, #1223, #1271.
+
+- Preserve caller arguments and the comparison snapshot when validating a
+  tool-call envelope. Reject validator-induced changes before policy review,
+  including nested mutation and mutation followed by rejection. Refs #1392, #1383.
+
 - Preserve a future one-shot schedule when an early poll selects its stored
   timestamp. The existing UTC write path retains the due instant and
   microseconds, so it can still run after restart. This does not change

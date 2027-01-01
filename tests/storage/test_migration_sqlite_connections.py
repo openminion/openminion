@@ -3,9 +3,11 @@ from __future__ import annotations
 import gc
 import os
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
+from sqlalchemy.engine import Connection
 
 from openminion import Agent, APIRuntime
 from openminion.base.config import OpenMinionConfig, save_config
@@ -114,17 +116,24 @@ def test_detect_and_verify_close_their_connections(
     assert [_is_open(conn) for conn in opened] == [False, False]
 
 
-def test_metadata_update_commits_and_closes(
+def test_metadata_update_uses_callers_transaction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     runner, db_path = _module_runner(tmp_path)
     opened = _track_connections(monkeypatch)
 
-    runner._update_sqlite_metadata_after_migration(
-        target="head", migrated_at="2026-10-24T00:00:00+00:00"
-    )
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        runner._update_sqlite_metadata_after_migration(
+            target="head",
+            migrated_at="2026-10-24T00:00:00+00:00",
+            connection=connection,
+        )
+        assert connection.in_transaction
+        assert _is_open(connection)
+        assert "last_migrated_at" not in _om_meta(db_path)
 
-    assert len(opened) == 1
+    assert len(opened) == 2
     assert _is_open(opened[0]) is False
     meta = _om_meta(db_path)
     assert meta["schema_head"] == "0001_init"
@@ -149,9 +158,13 @@ def test_metadata_update_rolls_back_and_closes_on_error(
     monkeypatch.setattr(runner, "_upsert_sqlite_om_meta", failing_upsert)
 
     with pytest.raises(RuntimeError, match="forced metadata failure"):
-        runner._update_sqlite_metadata_after_migration(
-            target="head", migrated_at="2026-10-24T00:00:00+00:00"
-        )
+        with closing(sqlite3.connect(db_path)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            runner._update_sqlite_metadata_after_migration(
+                target="head",
+                migrated_at="2026-10-24T00:00:00+00:00",
+                connection=connection,
+            )
 
     assert len(opened) == 1
     assert _is_open(opened[0]) is False
@@ -226,15 +239,13 @@ def test_failed_migration_recovers_or_preserves_offline_recovery_files(
     failure = RuntimeError("injected migration failure")
     opened = _track_connections(monkeypatch)
 
-    def fail_upgrade(*, target: str) -> None:
+    def fail_upgrade(*, target: str, connection: Connection) -> None:
         if corrupt:
             db_path.write_bytes(b"invalid sqlite header")
         else:
-            with sqlite3.connect(db_path) as connection:
-                connection.execute(
-                    "INSERT INTO om_meta VALUES ('probe', 'migration write')"
-                )
-            connection.close()
+            connection.exec_driver_sql(
+                "INSERT INTO om_meta VALUES ('probe', 'migration write')"
+            )
         raise failure
 
     monkeypatch.setattr(runner, "_apply_alembic_upgrade", fail_upgrade)
@@ -259,9 +270,11 @@ def test_failed_migration_recovers_or_preserves_offline_recovery_files(
     assert not any(_is_open(connection) for connection in opened)
 
 
-def test_migration_recovers_damaged_pages_after_sqlite_exclusive_admission(
+def test_migration_preserves_damaged_pages_for_offline_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from openminion.modules.storage.migrations import RecoveryError
+
     runner, db_path = _module_runner(tmp_path)
     failure = RuntimeError("migration damaged a data page")
     with sqlite3.connect(db_path) as connection:
@@ -272,7 +285,7 @@ def test_migration_recovers_damaged_pages_after_sqlite_exclusive_admission(
     connection.close()
     observed = []
 
-    def fail_upgrade(*, target: str) -> None:
+    def fail_upgrade(*, target: str, connection: Connection) -> None:
         with db_path.open("r+b") as database:
             database.seek((root_page - 1) * page_size)
             database.write(b"\xff")
@@ -284,10 +297,13 @@ def test_migration_recovers_damaged_pages_after_sqlite_exclusive_admission(
         raise failure
 
     monkeypatch.setattr(runner, "_apply_alembic_upgrade", fail_upgrade)
-    report = runner.migrate_with_verify()
+    with pytest.raises(RecoveryError, match="offline recovery") as caught:
+        runner.migrate_with_verify()
     assert observed == ["corruption confirmed"]
-    assert report.success is False
-    assert report.rolled_back is True
-    assert report.error == str(failure)
-    assert report.verification.ok is True
-    assert _om_meta(db_path) == {"module_id": "sessctl"}
+    assert caught.value.__cause__ is failure
+    assert str(failure) in str(caught.value)
+    assert db_path.read_bytes()[(root_page - 1) * page_size] == 255
+    snapshots = list(runner.snapshot_root.glob("module.db.bak/*.sqlite"))
+    assert len(snapshots) == 1
+    assert str(snapshots[0]) in str(caught.value)
+    assert _om_meta(snapshots[0]) == {"module_id": "sessctl"}

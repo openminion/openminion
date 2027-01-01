@@ -7,6 +7,7 @@ from contextlib import closing
 from pathlib import Path
 
 import pytest
+from sqlalchemy.engine import Connection
 
 from openminion.modules.storage.migrations import (
     BACKUP_MODE_ONLINE,
@@ -151,11 +152,11 @@ def test_runner_rolls_back_on_failed_verify(tmp_path):
         ],
     )
 
-    def fake_upgrade(*, target: str) -> None:
+    def fake_upgrade(*, target: str, connection: Connection) -> None:
         del target
-        with closing(sqlite3.connect(str(db_path))) as conn, conn:
-            conn.execute("INSERT INTO notes(body) VALUES ('changed-during-migration')")
-            conn.commit()
+        connection.exec_driver_sql(
+            "INSERT INTO notes(body) VALUES ('changed-during-migration')"
+        )
 
     runner._apply_alembic_upgrade = fake_upgrade  # type: ignore[method-assign]
 
@@ -168,7 +169,6 @@ def test_runner_rolls_back_on_failed_verify(tmp_path):
     with closing(sqlite3.connect(str(db_path))) as conn:
         rows = conn.execute("SELECT body FROM notes ORDER BY id").fetchall()
 
-    # rollback should restore snapshot, removing the migration-time row.
     assert [row[0] for row in rows] == ["baseline"]
 
 
@@ -183,11 +183,11 @@ def test_runner_migrate_with_verify_success(tmp_path):
         snapshot_root=tmp_path / "snapshots",
     )
 
-    def fake_upgrade(*, target: str) -> None:
+    def fake_upgrade(*, target: str, connection: Connection) -> None:
         del target
-        with sqlite3.connect(str(db_path)) as conn:
-            conn.execute("INSERT INTO notes(body) VALUES ('verified-migration')")
-            conn.commit()
+        connection.exec_driver_sql(
+            "INSERT INTO notes(body) VALUES ('verified-migration')"
+        )
 
     runner._apply_alembic_upgrade = fake_upgrade  # type: ignore[method-assign]
 
@@ -462,3 +462,278 @@ def test_postgres_migrate_session_bootstraps_schema() -> None:
                     sqlalchemy.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE')
                 )
             admin_engine.dispose()
+
+
+@pytest.mark.parametrize("journal_mode", ["delete", "wal"])
+@pytest.mark.parametrize("reject", [False, True])
+def test_migration_preserves_commits_after_snapshot(
+    tmp_path, monkeypatch, journal_mode, reject
+):
+    db_path = tmp_path / "secret.db"
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        assert (
+            connection.execute(f"PRAGMA journal_mode={journal_mode}").fetchone()[0]
+            == journal_mode
+        )
+        connection.execute("CREATE TABLE markers (value TEXT PRIMARY KEY)")
+        connection.execute("INSERT INTO markers VALUES ('original')")
+    first = MigrationRunner(
+        module_id="secret",
+        db_path=db_path,
+        module_application_id=SECRET_APP_ID,
+        snapshot_root=tmp_path / "first",
+    )
+    second = MigrationRunner(
+        module_id="secret",
+        db_path=db_path,
+        module_application_id=SECRET_APP_ID,
+        snapshot_root=tmp_path / "second",
+    )
+    backup = first.backup
+    upgrade = first._apply_alembic_upgrade
+    upgraded = False
+
+    def checkpoint():
+        artifact = backup()
+        assert second.migrate().success
+        with closing(sqlite3.connect(db_path)) as connection, connection:
+            connection.execute("INSERT INTO markers VALUES ('second-committed')")
+        return artifact
+
+    def observe_upgrade(**options):
+        nonlocal upgraded
+        upgrade(**options)
+        upgraded = True
+
+    def verifier(connection):
+        if upgraded and reject:
+            return [
+                Finding(
+                    severity="fatal",
+                    code="controlled_rejection",
+                    message="Reject migration",
+                )
+            ]
+        return []
+
+    monkeypatch.setattr(first, "backup", checkpoint)
+    monkeypatch.setattr(first, "_apply_alembic_upgrade", observe_upgrade)
+    first.verifier_hook = verifier
+    report = first.migrate_with_verify()
+    assert report.success is not reject
+    assert report.rolled_back is reject
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        assert connection.execute(
+            "SELECT value FROM markers ORDER BY value"
+        ).fetchall() == [("original",), ("second-committed",)]
+        assert connection.execute(
+            "SELECT version_num FROM alembic_version"
+        ).fetchone() == ("0001_baseline",)
+        assert connection.execute(
+            "SELECT name FROM sqlite_master WHERE name='secrets'"
+        ).fetchone() == ("secrets",)
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        assert connection.execute("PRAGMA journal_mode").fetchone()[0] == journal_mode
+        connection.execute("INSERT INTO markers VALUES ('after-migration')")
+    with closing(sqlite3.connect(report.backup.snapshot_path)) as connection:
+        assert connection.execute("SELECT value FROM markers").fetchall() == [
+            ("original",)
+        ]
+
+
+@pytest.mark.parametrize("journal_mode", ["delete", "wal"])
+@pytest.mark.parametrize("auto_rollback", [False, True])
+def test_failed_verification_owns_schema_and_metadata_transaction(
+    tmp_path, journal_mode, auto_rollback
+):
+    db_path = tmp_path / "secret.db"
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        connection.execute(f"PRAGMA journal_mode={journal_mode}")
+        connection.execute("CREATE TABLE markers (value TEXT)")
+        connection.execute("INSERT INTO markers VALUES ('before')")
+    observed = []
+
+    def verifier(connection):
+        if observed:
+            return []
+        if (
+            connection.execute(
+                "SELECT name FROM sqlite_master WHERE name='secrets'"
+            ).fetchone()
+            is None
+        ):
+            return []
+        assert connection.in_transaction
+        assert (
+            connection.execute("PRAGMA application_id").fetchone()[0] == SECRET_APP_ID
+        )
+        assert connection.execute(
+            "SELECT value FROM om_meta WHERE key='schema_head'"
+        ).fetchone() == ("0001_baseline",)
+        with closing(sqlite3.connect(db_path, timeout=0)) as other:
+            assert (
+                other.execute(
+                    "SELECT name FROM sqlite_master WHERE name='secrets'"
+                ).fetchone()
+                is None
+            )
+            with pytest.raises(sqlite3.OperationalError, match="locked"):
+                other.execute("INSERT INTO markers VALUES ('competing')")
+        observed.append("verified inside transaction")
+        return [
+            Finding(
+                severity="fatal",
+                code="controlled_rejection",
+                message="Reject migration",
+            )
+        ]
+
+    runner = MigrationRunner(
+        module_id="secret",
+        db_path=db_path,
+        module_application_id=SECRET_APP_ID,
+        verifier_hook=verifier,
+    )
+
+    report = runner.migrate_with_verify(auto_rollback=auto_rollback)
+    assert not report.success
+    assert report.rolled_back is auto_rollback
+    assert observed == ["verified inside transaction"]
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        assert connection.execute("SELECT value FROM markers").fetchall() == [
+            ("before",)
+        ]
+        tables = {
+            row[0] for row in connection.execute("SELECT name FROM sqlite_master")
+        }
+        assert ("secrets" in tables) is not auto_rollback
+        assert ("om_meta" in tables) is not auto_rollback
+        assert ("alembic_version" in tables) is not auto_rollback
+        assert connection.execute("PRAGMA application_id").fetchone()[0] == (
+            0 if auto_rollback else SECRET_APP_ID
+        )
+        assert connection.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        connection.execute("INSERT INTO markers VALUES ('after')")
+
+
+def test_migration_refuses_identity_changed_after_snapshot(tmp_path, monkeypatch):
+    db_path = tmp_path / "secret.db"
+    db_path.touch()
+    runner = MigrationRunner(
+        module_id="secret", db_path=db_path, module_application_id=SECRET_APP_ID
+    )
+    backup = runner.backup
+
+    def checkpoint():
+        artifact = backup()
+        with closing(sqlite3.connect(db_path)) as connection:
+            connection.execute(f"PRAGMA application_id={SESSION_APP_ID}")
+        return artifact
+
+    monkeypatch.setattr(runner, "backup", checkpoint)
+    report = runner.migrate()
+    assert not report.success
+    assert report.error == "Database identity changed before migration."
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert (
+            connection.execute("PRAGMA application_id").fetchone()[0] == SESSION_APP_ID
+        )
+        assert connection.execute("SELECT name FROM sqlite_master").fetchall() == []
+
+
+@pytest.mark.parametrize("boundary", ["migration", "verification"])
+def test_migration_preserves_committed_hook_changes_for_offline_recovery(
+    tmp_path, monkeypatch, boundary
+):
+    from openminion.modules.storage.migrations import RecoveryError
+
+    db_path = tmp_path / "module.db"
+    _init_db(db_path)
+    runner = MigrationRunner(
+        module_id="sessctl", db_path=db_path, module_application_id=MODULE_APP_ID
+    )
+
+    def upgrade(*, target, connection):
+        connection.exec_driver_sql("INSERT INTO notes(body) VALUES ('hook-write')")
+        if boundary == "migration":
+            connection.commit()
+
+    def verifier(connection):
+        if connection.execute(
+            "SELECT body FROM notes WHERE body='hook-write'"
+        ).fetchone():
+            connection.commit()
+        return []
+
+    monkeypatch.setattr(runner, "_apply_alembic_upgrade", upgrade)
+    runner.verifier_hook = verifier
+    with pytest.raises(RecoveryError, match="offline recovery") as caught:
+        runner.migrate()
+    assert f"{boundary.capitalize()} ended the SQLite transaction" in str(caught.value)
+    with closing(sqlite3.connect(db_path)) as connection, connection:
+        assert connection.execute("SELECT body FROM notes ORDER BY id").fetchall() == [
+            ("baseline",),
+            ("hook-write",),
+        ]
+        connection.execute("INSERT INTO notes(body) VALUES ('after')")
+    assert list(runner.snapshot_root.glob("module.db.bak/*.sqlite"))
+
+
+def test_pre_migration_verifier_error_propagates_without_changes(tmp_path):
+    db_path = tmp_path / "secret.db"
+    db_path.touch()
+    failure = RuntimeError("pre-migration verifier failed")
+
+    def verifier(connection):
+        assert not connection.in_transaction
+        raise failure
+
+    runner = MigrationRunner(
+        module_id="secret",
+        db_path=db_path,
+        module_application_id=SECRET_APP_ID,
+        verifier_hook=verifier,
+    )
+    with pytest.raises(RuntimeError, match="pre-migration verifier failed") as caught:
+        runner.migrate()
+    assert caught.value is failure
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("SELECT name FROM sqlite_master").fetchall() == []
+        assert connection.execute("PRAGMA application_id").fetchone()[0] == 0
+    assert list(runner.snapshot_root.glob("secret.db.bak/*.sqlite"))
+
+
+def test_migration_lock_refusal_does_not_claim_rollback(tmp_path, monkeypatch):
+    db_path = tmp_path / "module.db"
+    _init_db(db_path)
+    runner = MigrationRunner(
+        module_id="sessctl", db_path=db_path, module_application_id=MODULE_APP_ID
+    )
+    backup = runner.backup
+    with closing(sqlite3.connect(db_path)) as writer:
+
+        def checkpoint():
+            artifact = backup()
+            writer.execute("BEGIN IMMEDIATE")
+            return artifact
+
+        monkeypatch.setattr(runner, "backup", checkpoint)
+        try:
+            report = runner.migrate()
+            assert not report.success
+            assert not report.rolled_back
+            assert "database is locked" in report.error
+            assert report.verification.ok
+            assert report.after.alembic_revision == "0001_init"
+            assert writer.execute("SELECT body FROM notes").fetchall() == [
+                ("baseline",)
+            ]
+        finally:
+            writer.rollback()
+        writer.execute("INSERT INTO notes(body) VALUES ('after-refusal')")
+        writer.commit()
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("SELECT body FROM notes ORDER BY id").fetchall() == [
+            ("baseline",),
+            ("after-refusal",),
+        ]

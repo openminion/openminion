@@ -2,7 +2,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from openminion.modules.brain.runner.delegates import _approve_delegate
 from openminion.modules.brain.schemas import PolicyDecision, ToolCommand, WorkingState
@@ -141,6 +141,55 @@ def test_wrapped_unpublished_field_name_cannot_be_filtered_out(runner):
     command = ToolCommand(title="search", tool_name="search", args=args)
     assert _approve(runner, command, args).disposition == "policy_denied"
     assert command.args == args
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("reject", [False, True])
+def test_mutating_envelope_validator_cannot_rewrite_policy_inputs(
+    runner, nested, reject
+):
+    calls = []
+
+    class Search(BaseModel):
+        limit: int
+        query: dict[str, int]
+
+        @model_validator(mode="before")
+        @classmethod
+        def increment_limit(cls, data):
+            values = data["query"] if nested else data
+            calls.append(values["limit"])
+            values["limit"] += 1
+            if reject:
+                raise ValueError("Rejected after mutation")
+            return data
+
+    runner.tool_api.registry = {"search": SimpleNamespace(args_model=Search)}
+    runner.policy_api = SimpleNamespace(
+        evaluate=Mock(
+            return_value=PolicyDecision(outcome="ALLOW", explanation="fixture")
+        )
+    )
+    args = {"name": "search", "arguments": {"limit": 1, "query": {"limit": 1}}}
+    command = ToolCommand(title="search", tool_name="search", args=args)
+    state = WorkingState(
+        session_id="s",
+        agent_id="a",
+        budgets_remaining=dict(
+            ticks=1, tool_calls=1, a2a_calls=0, tokens=1000, time_ms=1000
+        ),
+    )
+
+    denied = _approve_delegate(runner, state=state, command=command, logger=Mock())
+
+    assert denied.disposition == "policy_denied"
+    runner.policy_api.evaluate.assert_not_called()
+    assert (
+        command.args
+        == args
+        == {"name": "search", "arguments": {"limit": 1, "query": {"limit": 1}}}
+    )
+    assert calls == [1]
 
 
 def test_preapproved_invalid_send_cannot_be_filtered_into_latest(runner):
