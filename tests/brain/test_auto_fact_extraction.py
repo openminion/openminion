@@ -9,10 +9,12 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from openminion.base.config import OpenMinionConfig
 from openminion.modules.brain.adapters.context import LocalContextAdapter
 from openminion.modules.brain.adapters.memory import LocalMemoryAdapter
 from openminion.modules.brain.adapters.session import LocalSessionStore
-from openminion.modules.brain.config import RunnerOptions
+from openminion.modules.brain.config import RunnerOptions, from_base_config
+from openminion.modules.brain.constants import DEFAULT_CONFIG_FILENAME
 from openminion.modules.brain.execution.memory import extract_user_message_candidates
 from openminion.modules.brain.runner.tick.context import TickRunContext
 from openminion.modules.brain.runner.tick.input_processing import process_user_input
@@ -20,6 +22,7 @@ from openminion.modules.brain.schemas import (
     AgentBudgets,
     AgentDefaults,
     AgentProfile,
+    AutoFactExtractionConfig,
     BudgetCounters,
     LLMProfiles,
     WorkingState,
@@ -373,17 +376,13 @@ def test_afe_caps_items_per_turn() -> None:
 
     report["items"][0]["title"] = " "
 
-    class _CapConfig:
-        enabled = True
-        model_tier = "reflect"
-        max_items_per_turn = 3
-        min_user_message_chars = 1
-
     with TemporaryDirectory() as tmp:
         runner = _runner(
             Path(tmp),
             llm_api=_MockLLM(report=report),
-            afe_config=_CapConfig(),
+            afe_config=AutoFactExtractionConfig(
+                max_items_per_turn=3, min_user_message_chars=1
+            ),
         )
         logger = _Logger()
 
@@ -613,3 +612,76 @@ def test_afe_charges_returned_usage_before_report_validation(
     assert state.budgets_remaining.tokens == 5000 - charged
     assert state.llm_calls_used == calls_used
     assert _candidate_payloads(str(tmp_path)) == []
+
+
+def _reflect_request_metadata(afe_config: Any) -> dict[str, Any]:
+    """Hints AFE sends, through the reflect phase filter, into request metadata."""
+    from openminion.modules.brain.adapters.llm.request import _request_metadata
+    from openminion.modules.brain.runtime.context import _is_phase_hint_allowed
+
+    with TemporaryDirectory() as tmp:
+        runner = _runner(Path(tmp), llm_api=_MockLLM(), afe_config=afe_config)
+        build = runner._build_context
+        seen: list[dict[str, Any]] = []
+
+        def _capture(*, hints, **kwargs):
+            seen.append(dict(hints))
+            return build(hints=hints, **kwargs)
+
+        runner._build_context = _capture
+        extract_user_message_candidates(
+            runner,
+            state=_state(),
+            user_message="my name is Jay and I prefer TypeScript",
+            logger=_Logger(),
+        )
+
+    assert len(seen) == 1
+    kept = {
+        key: value
+        for key, value in seen[0].items()
+        if _is_phase_hint_allowed(purpose="reflect", key=key)
+    }
+    return _request_metadata(purpose="reflect", context={}, hints=kept, mode_name=None)
+
+
+@pytest.mark.parametrize("source", ["base_config", "brain_file"])
+@pytest.mark.parametrize(
+    ("brain", "expected"),
+    [
+        ({}, None),
+        ({"thinking": "low"}, None),
+        ({"auto_fact_extraction": {"max_items_per_turn": 3}}, None),
+        (
+            {"thinking": "low", "auto_fact_extraction": {"max_items_per_turn": 3}},
+            None,
+        ),
+        ({"auto_fact_extraction": {"timeout_seconds": 5}}, 5),
+        ({"auto_fact_extraction": {"timeout_seconds": 20}}, 20),
+    ],
+)
+def test_afe_sends_only_a_configured_timeout(
+    tmp_path: Path, source: str, brain: dict[str, Any], expected: int | None
+) -> None:
+    payload: dict[str, Any] = {
+        "agents": {"openminion": {"name": "openminion", "provider": "echo"}},
+        "default_agent": "openminion",
+    }
+    if source == "base_config":
+        payload["brain"] = brain
+    else:
+        budgets = _profile().budgets.model_dump(mode="json")
+        (tmp_path / DEFAULT_CONFIG_FILENAME).write_text(
+            json.dumps({"brain": {"budgets": budgets, **brain}}), encoding="utf-8"
+        )
+
+    runtime = from_base_config(
+        base_config=OpenMinionConfig.from_dict(payload),
+        home_root=tmp_path,
+        data_root=tmp_path / "data",
+    )
+    metadata = _reflect_request_metadata(
+        runtime.brain.to_agent_profile().auto_fact_extraction
+    )
+
+    assert metadata.get("timeout_seconds") == expected

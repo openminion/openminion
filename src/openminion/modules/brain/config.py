@@ -681,7 +681,7 @@ def from_base_config(
         dict(getattr(base_config, "module_configs", {}) or {}).get("brain") or {}
     )
     if brain_overrides:
-        payload = brain_config.model_dump(mode="python")
+        payload = brain_config.model_dump(mode="python", exclude_unset=True)
         payload.update(brain_overrides)
         brain_config = BrainConfig.model_validate(payload)
 

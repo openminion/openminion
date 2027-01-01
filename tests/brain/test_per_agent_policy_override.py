@@ -343,6 +343,7 @@ def test_bridge_profile_preserves_brain_config_profile_fields() -> None:
         if hasattr(actual, "model_dump"):
             actual = actual.model_dump(mode="python")
         assert actual == expected, field_name
+    assert "timeout_seconds" not in profile.auto_fact_extraction.model_fields_set
 
 
 def test_adapter_bypass_still_calls_policyctl() -> None:

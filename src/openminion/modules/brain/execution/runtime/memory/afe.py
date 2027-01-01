@@ -107,10 +107,10 @@ def _build_afe_config_data(
     initial_confidence = _resolve_initial_confidence(
         config=config, default_confidence=AFE_INITIAL_CONFIDENCE
     )
-    extraction_timeout_seconds = _resolve_timeout_seconds(
-        config=config, default_timeout=20
-    )
     llm_call_id = new_uuid()
+    hints = _afe_hints(text=text, max_items=max_items, llm_call_id=llm_call_id)
+    if "timeout_seconds" in config.model_fields_set:
+        hints["structured_timeout_seconds"] = config.timeout_seconds
     logger.emit(
         "brain.auto_fact_extraction.started",
         {
@@ -126,12 +126,7 @@ def _build_afe_config_data(
         model=model,
         memory_service=runner.memory_api,
         llm_call_id=llm_call_id,
-        hints=_afe_hints(
-            text=text,
-            max_items=max_items,
-            llm_call_id=llm_call_id,
-            extraction_timeout_seconds=extraction_timeout_seconds,
-        ),
+        hints=hints,
     )
 
 
@@ -146,22 +141,11 @@ def _resolve_initial_confidence(*, config: Any, default_confidence: float) -> fl
     return parsed_confidence
 
 
-def _resolve_timeout_seconds(*, config: Any, default_timeout: int) -> int:
-    raw_timeout = getattr(config, "timeout_seconds", default_timeout)
-    try:
-        return max(1, int(raw_timeout or default_timeout))
-    except (TypeError, ValueError):
-        return default_timeout
-
-
-def _afe_hints(
-    *, text: str, max_items: int, llm_call_id: str, extraction_timeout_seconds: int
-) -> dict[str, Any]:
+def _afe_hints(*, text: str, max_items: int, llm_call_id: str) -> dict[str, Any]:
     return {
         "_llm_call_id": llm_call_id,
         "user_input": text,
         "user_message_only": True,
-        "structured_timeout_seconds": extraction_timeout_seconds,
         "style_overrides": {
             "auto_fact_extraction_contract": (
                 "Extract at most "
