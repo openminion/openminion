@@ -1,6 +1,6 @@
 """Local and bubblewrap sandbox runners."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import os
 import platform
 import shutil
@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 from .interfaces import RUNTIME_INTERFACE_VERSION
 from .sandbox import (
     ExecResult,
+    ExecPreparation,
     ExecSpec,
     ExecutionSandboxSpec,
     FsDeleteSpec,
@@ -65,7 +66,7 @@ def _check_net(url: str, sandbox: ExecutionSandboxSpec) -> None:
 
 def _filter_env(spec: ExecSpec, sandbox: ExecutionSandboxSpec) -> dict[str, str] | None:
     if not sandbox.env_allowlist:
-        return dict(spec.env) or None
+        return (dict(spec.env) or None) if spec.inherit_env else dict(spec.env)
     return {k: v for k, v in spec.env.items() if k in sandbox.env_allowlist}
 
 
@@ -114,6 +115,19 @@ def _run_subprocess(
 class LocalRunner:
     name = "local"
     contract_version = RUNTIME_INTERFACE_VERSION
+
+    def prepare_exec(
+        self, spec: ExecSpec, sandbox: ExecutionSandboxSpec
+    ) -> ExecPreparation:
+        environment = _filter_env(spec, sandbox)
+        return ExecPreparation(
+            replace(
+                spec,
+                cmd=list(spec.cmd),
+                env=dict(os.environ) if environment is None else environment,
+                inherit_env=False,
+            )
+        )
 
     def run_exec(self, spec: ExecSpec, sandbox: ExecutionSandboxSpec) -> ExecResult:
         _check_cmd(spec.cmd, sandbox.cmd_allowlist)
@@ -175,6 +189,12 @@ class LocalRunner:
 class BwrapRunner:
     name = "bwrap"
     contract_version = RUNTIME_INTERFACE_VERSION
+
+    def prepare_exec(
+        self, spec: ExecSpec, sandbox: ExecutionSandboxSpec
+    ) -> ExecPreparation:
+        prepared = self._local.prepare_exec(spec, sandbox)
+        return replace(prepared, configuration=self._bwrap)
 
     def __init__(self, bwrap_path: str = "bwrap") -> None:
         if platform.system() != "Linux":

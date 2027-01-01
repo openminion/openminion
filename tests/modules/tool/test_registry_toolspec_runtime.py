@@ -603,7 +603,10 @@ def test_tool_result_from_payload_serializes_basemodel_values(
 
 
 @pytest.mark.parametrize("confirm", [False, True])
-def test_registered_exec_dispatch_preserves_validated_arguments(tmp_path, confirm):
+@pytest.mark.parametrize("replayed", [False, True])
+def test_registered_exec_dispatch_preserves_validated_arguments(
+    tmp_path, confirm, replayed
+):
     registry = ToolRegistry()
     register_exec(registry)
     runner = MagicMock(spec=["run_exec"])
@@ -627,6 +630,11 @@ def test_registered_exec_dispatch_preserves_validated_arguments(tmp_path, confir
         sandbox_runner=runner,
         metadata={"workspace_root": str(workspace)},
     )
+
+    if replayed:
+        context.metadata.update(
+            confirmation_grant_id="old-grant", confirmation_source="policy_replay"
+        )
 
     result = execute_tool_spec_call(
         tool=registry.get("exec.run"),

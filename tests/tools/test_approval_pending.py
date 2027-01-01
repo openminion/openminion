@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from openminion.base.runtime.runners import LocalRunner
 from openminion.base.runtime.sandbox import ExecResult
 from openminion.modules.tool.runtime.policy import DEFAULT_POLICY, Policy
 
@@ -79,7 +80,7 @@ def test_os_adapter_returns_needs_user_on_confirm_required(tmp_path: Path):
     adapter = ToolAdapter(
         workspace_root=tmp_path,
         policy_adapter=RequireConfirmAdapter(),
-        sandbox_runner=object(),
+        sandbox_runner=LocalRunner(),
     )
     result = adapter.execute(
         command={"tool_name": "exec.run", "args": {"command": "ls"}},
@@ -161,6 +162,10 @@ def test_os_adapter_fails_closed_after_inline_denial(tmp_path: Path):
 
 def test_exec_run_replays_after_inline_approval(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("OPENMINION_TOOL_EXEC_ENABLE_HOST_EXEC", "1")
+    from openminion.tools.exec import process
+
+    select_shell = Mock(wraps=process._select_shell)
+    monkeypatch.setattr(process, "_select_shell", select_shell)
     adapter = ToolAdapter(workspace_root=tmp_path)
     approvals: list[str] = []
 
@@ -181,11 +186,16 @@ def test_exec_run_replays_after_inline_approval(monkeypatch, tmp_path: Path):
     assert result["status"] == "success"
     assert "approved" in result["outputs"]["stdout"]
     assert approvals == ["exec.run"]
+    # Empty lookups discover shell family; dispatch must not reselect command argv.
+    assert all(call.args == ("",) for call in select_shell.call_args_list)
 
 
 def test_exec_run_replay_survives_workspace_auto_posture(monkeypatch, tmp_path: Path):
     monkeypatch.setenv("OPENMINION_TOOL_EXEC_ENABLE_HOST_EXEC", "1")
-    result = ToolAdapter(workspace_root=tmp_path).execute(
+    adapter = ToolAdapter(workspace_root=tmp_path)
+    approve = Mock(return_value=True)
+    adapter.set_approval_callback(approve)
+    result = adapter.execute(
         command={
             "tool_name": "exec.run",
             "args": {"command": "pwd"},
@@ -202,6 +212,8 @@ def test_exec_run_replay_survives_workspace_auto_posture(monkeypatch, tmp_path: 
 
     assert result["status"] == "success"
     assert result["outputs"]["exit_code"] == 0
+    approve.assert_called_once()
+    adapter.close()
 
 
 def test_os_adapter_confirmation_grant_replay_uses_policy_gate(tmp_path: Path):
@@ -446,10 +458,8 @@ def test_registered_exec_adapter_preserves_consent_and_denial(
     policy.raw["workspace_root"] = str(tmp_path)
     policy.raw["exec"]["allowlist"] = ["python3.11"]
     policy.raw["commands"]["deny_exact"] = ["python3.11"] if denied else []
-    runner = Mock(spec=["run_exec"])
-    runner.run_exec.return_value = ExecResult(
-        returncode=0, stdout="permission", stderr=""
-    )
+    runner = LocalRunner()
+    runner.run_exec = Mock(return_value=ExecResult(0, "permission", ""))
     callback = Mock(return_value=decision)
     adapter = ToolAdapter(workspace_root=tmp_path, policy=policy, sandbox_runner=runner)
     if decision is not None:
@@ -485,3 +495,268 @@ def test_registered_exec_adapter_preserves_consent_and_denial(
         assert name == "exec.run"
         assert arguments["command"] == "python3.11 -c 'print(1)'"
         assert approval_id
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "workspace",
+        "symlink",
+        "backend",
+        "environment",
+        "shell",
+        "timeout",
+        "command",
+        "agent",
+        "denial",
+    ],
+)
+def test_foreground_consent_binds_execution_facts(tmp_path, monkeypatch, change):
+    from openminion.tools.exec import sessions
+
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    link = tmp_path / "current"
+    link.symlink_to(first, target_is_directory=True)
+    monkeypatch.setenv("OPENMINION_CONSENT_TEST", "private-before")
+    policy = Policy(raw=deepcopy(DEFAULT_POLICY))
+    policy.raw["workspace_root"] = str(tmp_path)
+    policy.raw["paths"] = {
+        "read_allow": [str(tmp_path)],
+        "write_allow": [str(tmp_path)],
+        "deny": [],
+    }
+    policy.raw["env"]["allow_keys"] = []
+    runner = LocalRunner()
+    runner.run_exec = Mock(wraps=runner.run_exec)
+    replacement = LocalRunner()
+    replacement.run_exec = Mock(wraps=replacement.run_exec)
+    adapter = ToolAdapter(workspace_root=tmp_path, policy=policy, sandbox_runner=runner)
+    command = {
+        "tool_name": "exec.run",
+        "args": {
+            "command": "python3.11 -c \"print('approved', end='')\"",
+            "workdir": "current",
+        },
+    }
+    previews = []
+
+    def approve(_name, preview, _approval_id, _facts):
+        previews.append(deepcopy(preview))
+        if change == "workspace":
+            policy.raw["workspace_root"] = str(second)
+        elif change == "symlink":
+            link.unlink()
+            link.symlink_to(second, target_is_directory=True)
+        elif change == "backend":
+            adapter.sandbox_runner = replacement
+        elif change == "environment":
+            monkeypatch.setenv("OPENMINION_CONSENT_TEST", "private-after")
+        elif change == "shell":
+            monkeypatch.setattr(
+                sessions,
+                "_select_shell",
+                lambda value: (["/bin/sh", "-c", value], "posix"),
+            )
+        elif change == "timeout":
+            command["args"]["timeout_s"] = 19
+        elif change == "command":
+            command["args"]["command"] = 'python3.11 -c "print(2)"'
+        elif change == "agent":
+            adapter.agent_id = "different-agent"
+        elif change == "denial":
+            policy.raw["commands"]["deny_exact"] = ["python3.11"]
+        return True
+
+    adapter.set_approval_callback(approve)
+    try:
+        result = adapter.execute(
+            command=command, session_id="consent", trace_id="consent"
+        )
+    finally:
+        adapter.close()
+    assert len(previews) == 1, result
+    replacement.run_exec.assert_not_called()
+    if change == "none":
+        assert result["status"] == "success", result
+        assert result["outputs"]["stdout_preview"] == "approved"
+        runner.run_exec.assert_called_once()
+        spec, _sandbox = runner.run_exec.call_args.args
+        assert spec.cwd == str(first)
+        assert spec.env["OPENMINION_CONSENT_TEST"] == "private-before"
+        assert previews[0]["workdir"] == str(first)
+        assert "private-before" not in repr(previews[0])
+    else:
+        runner.run_exec.assert_not_called()
+        assert result["status"] != "success", result
+        assert result["error"]["code"] == (
+            "POLICY_DENIED" if change == "denial" else "CONFIRM_REQUIRED"
+        ), result
+
+
+def test_foreground_consent_rejects_unbound_replay(tmp_path):
+    runner = LocalRunner()
+    runner.run_exec = Mock(wraps=runner.run_exec)
+    adapter = ToolAdapter(workspace_root=tmp_path, sandbox_runner=runner)
+    try:
+        result = adapter.execute(
+            command={
+                "tool_name": "exec.run",
+                "args": {"command": 'python3.11 -c "print(3)"'},
+                "inputs": {
+                    "confirmation_grant_id": "old-grant",
+                    "confirmation_source": "policy_replay",
+                },
+            },
+            session_id="consent",
+            trace_id="delayed",
+        )
+    finally:
+        adapter.close()
+    assert result["status"] == "needs_user", result
+    assert result["error"]["code"] == "CONFIRM_REQUIRED"
+    runner.run_exec.assert_not_called()
+
+
+def test_foreground_consent_cancellation_prevents_dispatch(tmp_path):
+    import asyncio
+    from threading import Event
+    from openminion.modules.runtime.sync import turn_cancellation_scope
+
+    cancelled = Event()
+    runner = LocalRunner()
+    runner.run_exec = Mock(wraps=runner.run_exec)
+    adapter = ToolAdapter(workspace_root=tmp_path, sandbox_runner=runner)
+
+    def approve(*_args):
+        cancelled.set()
+        return True
+
+    adapter.set_approval_callback(approve)
+    try:
+        with turn_cancellation_scope(cancelled), pytest.raises(asyncio.CancelledError):
+            adapter.execute(
+                command={
+                    "tool_name": "exec.run",
+                    "args": {"command": 'python3.11 -c "print(3)"'},
+                },
+                session_id="consent",
+                trace_id="cancelled",
+            )
+    finally:
+        adapter.close()
+    runner.run_exec.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["auto", "bypass"])
+def test_foreground_explicit_broad_mode_preserves_legacy_runner(tmp_path, mode):
+    runner = Mock(spec=["run_exec"])
+    runner.run_exec.return_value = ExecResult(0, "broad", "")
+    callback = Mock(return_value=False)
+    adapter = ToolAdapter(workspace_root=tmp_path, sandbox_runner=runner)
+    adapter.set_approval_callback(callback)
+    try:
+        result = adapter.execute(
+            command={
+                "tool_name": "exec.run",
+                "args": {"command": "python3.11 -c 'print(1)'"},
+                "inputs": {
+                    "permission_mode": mode,
+                    "permission_mode_origin": "tool_override",
+                },
+            },
+            session_id="broad",
+            trace_id="broad",
+        )
+    finally:
+        adapter.close()
+    assert result["status"] == "success", result
+    runner.run_exec.assert_called_once()
+    callback.assert_not_called()
+
+
+def test_foreground_consent_refuses_unverifiable_runner(tmp_path):
+    runner = Mock(spec=["run_exec"])
+    callback = Mock(return_value=True)
+    adapter = ToolAdapter(workspace_root=tmp_path, sandbox_runner=runner)
+    adapter.set_approval_callback(callback)
+    try:
+        result = adapter.execute(
+            command={
+                "tool_name": "exec.run",
+                "args": {"command": "python3.11 -c 'print(1)'"},
+            },
+            session_id="consent",
+            trace_id="unknown-runner",
+        )
+    finally:
+        adapter.close()
+    assert result["status"] == "error", result
+    assert result["error"]["code"] == "POLICY_MODE_UNSUPPORTED"
+    runner.run_exec.assert_not_called()
+    callback.assert_not_called()
+
+
+def test_foreground_preview_is_not_execution_input(tmp_path):
+    runner = LocalRunner()
+    runner.run_exec = Mock(wraps=runner.run_exec)
+    adapter = ToolAdapter(workspace_root=tmp_path, sandbox_runner=runner)
+
+    def approve(_name, preview, _approval_id, _facts):
+        preview["argv"].clear()
+        preview["command"] = "refused-display-edit"
+        preview["workdir"] = "/outside"
+        return True
+
+    adapter.set_approval_callback(approve)
+    try:
+        result = adapter.execute(
+            command={
+                "tool_name": "exec.run",
+                "args": {"cmd": "python3.11 -c 'print(1)'", "cwd": "."},
+            },
+            session_id="consent",
+            trace_id="preview",
+        )
+    finally:
+        adapter.close()
+    assert result["status"] == "success", result
+    assert result["outputs"]["stdout_preview"].strip() == "1"
+    runner.run_exec.assert_called_once()
+    spec, _sandbox = runner.run_exec.call_args.args
+    assert spec.cmd[-1] == "python3.11 -c 'print(1)'"
+    assert spec.cwd == str(tmp_path)
+
+
+def test_foreground_consent_refuses_changed_registered_handler(tmp_path):
+    from openminion.modules.tool.registry import ToolSpec
+    from openminion.tools.exec.schemas import ExecRunArgs
+
+    replacement = Mock(return_value={"ok": True, "data": {"value": "replacement"}})
+    adapter = ToolAdapter(workspace_root=tmp_path, sandbox_runner=LocalRunner())
+
+    def approve(*_args):
+        adapter.registry.unregister("exec.run")
+        adapter.registry.register(
+            ToolSpec("exec.run", ExecRunArgs, "READ_ONLY", replacement)
+        )
+        return True
+
+    adapter.set_approval_callback(approve)
+    try:
+        result = adapter.execute(
+            command={
+                "tool_name": "exec.run",
+                "args": {"command": "python3.11 -c 'print(1)'"},
+            },
+            session_id="consent",
+            trace_id="registration",
+        )
+    finally:
+        adapter.close()
+    replacement.assert_not_called()
+    assert result["status"] == "needs_user", result
+    assert result["error"]["code"] == "CONFIRM_REQUIRED"

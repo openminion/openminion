@@ -7,7 +7,7 @@ src/openminion/modules/brain/adapters/llm/local.py	LocalLLMAdapter.call_structur
 src/openminion/modules/brain/adapters/llm/normalize.py	_normalize_tool_command_payload	129	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/modules/brain/adapters/llm/request.py	_messages_from_context	128	Reviewed selected-image propagation, scoped admission or profile configuration in existing owner; no forwarding extraction
 src/openminion/modules/brain/adapters/llm/runtime.py	_extract_structured_output	150	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
-src/openminion/modules/brain/adapters/tool/runtime.py	ToolAdapter.execute	307	OPPC extracts tool-run policy preparation while preserving execution ownership
+src/openminion/modules/brain/adapters/tool/runtime.py	ToolAdapter.execute	288	OPPC extracts tool-run policy preparation while preserving execution ownership
 src/openminion/modules/brain/bootstrap/budget.py	trim_decide_context_to_budget	158	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/modules/brain/bootstrap/skill/pipeline.py	resolve_skill_pipeline	248	concurrent entry-selection growth; ratchet downward in its owning skill lane
 src/openminion/modules/brain/bootstrap/skill/selection.py	_select_skills_with_llm	138	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
@@ -105,7 +105,7 @@ src/openminion/tools/exec/command_parser.py	_parse_command_posix	123	current ove
 src/openminion/tools/exec/results.py	_build_completed_exec_run_result	130	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/tools/exec/results.py	_exec_run_result_from_sandbox	132	OCSC extracts sandbox outcome classification while exposing bounded-limit truth
 src/openminion/tools/exec/sessions.py	_prepare_exec_run	213	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
-src/openminion/tools/exec/sessions.py	_start_exec_run_session	178	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
+src/openminion/tools/exec/sessions.py	_start_exec_run_session	146	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/tools/fetch/plugin.py	_invoke_fetch	218	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/tools/fetch/plugin.py	_invoke_fetch._invoke	142	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
 src/openminion/tools/fetch/providers/core_http.py	CoreHttpFetchProvider.fetch	146	current over-threshold method baseline; ratchet downward via LCPA/HRDS precision lanes
