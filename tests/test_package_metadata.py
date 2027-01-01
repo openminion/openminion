@@ -191,6 +191,11 @@ assert callable(tool) and callable(dispatch_request)
 
 def test_built_archives_exclude_test_tree(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[1]
+    migration_configs = {
+        str(path.relative_to(root / "src")): path.read_bytes()
+        for path in (root / "src/openminion").rglob("alembic.ini")
+    }
+    assert migration_configs
     dist = tmp_path / "dist"
     subprocess.run(
         [sys.executable, "-m", "build", "--outdir", str(dist)],
@@ -204,10 +209,15 @@ def test_built_archives_exclude_test_tree(tmp_path: Path) -> None:
 
     with tarfile.open(source_archive, "r:gz") as archive:
         source_names = archive.getnames()
+        prefix = source_names[0].split("/")[0]
+        for path, content in migration_configs.items():
+            assert archive.extractfile(f"{prefix}/src/{path}").read() == content
         assert any(name.endswith("/src/openminion/py.typed") for name in source_names)
         assert not any("/tests/" in name for name in source_names)
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
+        for path, content in migration_configs.items():
+            assert archive.read(path) == content
         assert "openminion/py.typed" in names
         assert not any(name.startswith("tests/") for name in names)
         assert not any(name.endswith(".tcss") for name in names)
