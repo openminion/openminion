@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
+from ..diagnostics.events import emit_call_started
 from ..tools.parser import normalize_tool_name_for_brain
 from ..retry import call_structured_with_retry
 from ..schemas import (
@@ -11,6 +12,7 @@ from ..schemas import (
     FreshnessObligations,
     iso_now,
 )
+from ..schemas.base import new_uuid
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..diagnostics.events import CanonicalEventLogger
@@ -84,7 +86,6 @@ def classify_request_freshness(
     user_input: str | None,
     logger: "CanonicalEventLogger",
 ) -> tuple[FreshnessContract, FreshnessObligations, FreshnessDiagnostics]:
-    del logger
     request_text = str(user_input or "").strip()
     model = (
         str(getattr(runner.profile.llm_profiles, "decide_model", "") or "").strip()
@@ -118,12 +119,16 @@ def classify_request_freshness(
         contract = FreshnessContract()
         return contract, map_freshness_obligations(contract), diagnostics
 
+    context = _build_freshness_context(user_input=request_text)
+    call_id = new_uuid()
+    context["llm_call_id"] = call_id
+    emit_call_started(logger, state, call_id, "freshness_classify", model)
     try:
         raw = call_structured_with_retry(
             runner.llm_api,
             model=model,
             purpose="freshness_classify",
-            context=_build_freshness_context(user_input=request_text),
+            context=context,
             schema=FreshnessContract,
         )
         contract = FreshnessContract.model_validate(raw)

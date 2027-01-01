@@ -145,7 +145,22 @@ class CanonicalEventLogger:
         )
 
 
+def emit_call_started(
+    logger: CanonicalEventLogger,
+    state: Any,
+    call_id: str,
+    purpose: str,
+    model: str | None,
+) -> None:
+    logger.emit(
+        "llm.call.started",
+        {"llm_call_id": call_id, "purpose": purpose, "model": model},
+        trace_id=state.trace_id,
+    )
+
+
 __all__ = [
+    "emit_call_started",
     "CanonicalEventLogger",
     "PLAN_REVIEW_REQUESTED_EVENT",
     "PLAN_REVIEW_RESOLVED_EVENT",

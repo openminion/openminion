@@ -2,11 +2,16 @@ from __future__ import annotations
 
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import openminion.modules.brain.bootstrap.freshness_classify as freshness_classify_module
 import openminion.modules.brain.execution.closure as closure_module
 import openminion.modules.brain.runtime.verification.policy as policy_verify_module
+from openminion.modules.brain.adapters.llm import LlmctlAdapter
+from openminion.modules.brain.adapters.session import LocalSessionStore
+from openminion.modules.brain.diagnostics.events import CanonicalEventLogger
+from openminion.modules.brain.diagnostics.usage import llm_usage_scope
+from openminion.modules.llm.schemas import LLMResponse
 from openminion.modules.brain.bootstrap.freshness_classify import (
     build_freshness_hints,
     classify_request_freshness,
@@ -50,6 +55,37 @@ def _state() -> WorkingState:
     )
 
 
+def test_classifier_start_matches_provider_usage(tmp_path: Path) -> None:
+    state = _state()
+    session = LocalSessionStore(tmp_path)
+    client = Mock()
+    client.call.return_value = LLMResponse(
+        ok=True,
+        provider="test",
+        model="test-model",
+        output_text=FreshnessContract().model_dump_json(),
+    )
+    runner = _runner()
+    runner.llm_api = LlmctlAdapter(client)
+    logger = CanonicalEventLogger(
+        session_api=session, session_id=state.session_id, agent_id=state.agent_id
+    )
+    with llm_usage_scope(session, state.session_id, state.trace_id, "run"):
+        _, _, diagnostics = classify_request_freshness(
+            runner, state=state, user_input="Explain lists", logger=logger
+        )
+
+    assert diagnostics.classifier_mode == "llm"
+    call_id = client.call.call_args.args[0].metadata["llm_call_id"]
+    assert [
+        (event["type"], event["payload"]["llm_call_id"], event["payload"]["purpose"])
+        for event in session.list_events(state.session_id)
+    ] == [
+        ("llm.call.started", call_id, "freshness_classify"),
+        ("llm.call.completed", call_id, "freshness_classify"),
+    ]
+
+
 def test_semantic_freshness_request_can_require_live_data_without_keyword_gate() -> (
     None
 ):
@@ -72,7 +108,7 @@ def test_semantic_freshness_request_can_require_live_data_without_keyword_gate()
             _runner(),
             state=_state(),
             user_input="what's hot in the market right now?",
-            logger=SimpleNamespace(),
+            logger=Mock(),
         )
 
     assert contract.time_sensitive is True
@@ -102,7 +138,7 @@ def test_lexical_false_positive_can_stay_local_only_when_classifier_says_no() ->
             _runner(),
             state=_state(),
             user_input="today I learned about Python lists",
-            logger=SimpleNamespace(),
+            logger=Mock(),
         )
 
     assert contract.time_sensitive is False
@@ -122,7 +158,7 @@ def test_verb_form_with_a_structured_id_is_classified() -> None:
                 f"use file.read on {_SAMPLE_README_PATH} "
                 "and reply with the first sentence only"
             ),
-            logger=SimpleNamespace(),
+            logger=Mock(),
         )
 
     assert classifier.call_count == 1
@@ -142,7 +178,7 @@ def test_verb_form_tool_phrase_is_classified() -> None:
             user_input=(
                 "Use the task.pause tool with task_id=bd77453dd55d4c2b876f8f53b499d54b."
             ),
-            logger=SimpleNamespace(),
+            logger=Mock(),
         )
 
     assert classifier.call_count == 1
@@ -151,6 +187,7 @@ def test_verb_form_tool_phrase_is_classified() -> None:
 
 
 def test_explicit_tool_command_skips_freshness_classifier_call() -> None:
+    logger = Mock()
     with patch(
         "openminion.modules.brain.bootstrap.freshness_classify.call_structured_with_retry",
         side_effect=AssertionError(
@@ -161,9 +198,10 @@ def test_explicit_tool_command_skips_freshness_classifier_call() -> None:
             _runner(),
             state=_state(),
             user_input='tool web.search {"query":"latest news on iran"}',
-            logger=SimpleNamespace(),
+            logger=logger,
         )
 
+    logger.emit.assert_not_called()
     assert contract.intent == "web.search"
     assert contract.time_sensitive is False
     assert obligations.require_live_data is False
@@ -573,7 +611,7 @@ def test_prose_after_a_verb_is_still_classified() -> None:
                 _runner(),
                 state=_state(),
                 user_input=text,
-                logger=SimpleNamespace(),
+                logger=Mock(),
             )
 
         assert classifier.call_count == 1, text
@@ -591,7 +629,7 @@ def test_bare_tool_word_verb_form_no_longer_skips_classification() -> None:
             _runner(),
             state=_state(),
             user_input="use the time tool to get now",
-            logger=SimpleNamespace(),
+            logger=Mock(),
         )
 
     assert classifier.call_count == 1

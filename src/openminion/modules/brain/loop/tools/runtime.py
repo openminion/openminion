@@ -639,40 +639,26 @@ class DefaultAdaptiveToolLoopLLMRuntime:
                 metadata=metadata,
             )
             response = self._client.call(request)
-            record_llm_response(
-                purpose=str((metadata or {}).get("purpose", "adaptive")),
-                response=response,
+        else:
+            overrides: dict[str, Any] = {
+                "model": model,
+                "tool_choice": tool_choice,
+            }
+            if max_output_tokens is not None:
+                overrides["max_output_tokens"] = max_output_tokens
+            if metadata is not None:
+                overrides["metadata"] = metadata
+            response = self._client.complete(
+                messages, tools if tools else None, **overrides
             )
-            record_active_chat_provider_call(
-                purpose=str((metadata or {}).get("purpose", "adaptive")),
-                messages=list(messages),
-                tools=list(tools),
-                response=response,
-            )
-            response = _normalize_goal_declaration_response(response)
-            return _normalize_runtime_response(
-                response,
-                workflow_learning_enabled=bool(
-                    (metadata or {}).get(WORKFLOW_OBSERVATION_ENABLED_KEY, False)
-                ),
-            )
-
-        overrides: dict[str, Any] = {
-            "model": model,
-            "tool_choice": tool_choice,
-        }
-        if max_output_tokens is not None:
-            overrides["max_output_tokens"] = max_output_tokens
-        if metadata is not None:
-            overrides["metadata"] = metadata
-        response = self._client.complete(
-            messages, tools if tools else None, **overrides
-        )
+        purpose = str((metadata or {}).get("purpose", "adaptive"))
         record_llm_response(
-            purpose=str((metadata or {}).get("purpose", "adaptive")), response=response
+            purpose=purpose,
+            response=response,
+            call_id=(metadata or {}).get("llm_call_id", ""),
         )
         record_active_chat_provider_call(
-            purpose=str((metadata or {}).get("purpose", "adaptive")),
+            purpose=purpose,
             messages=list(messages),
             tools=list(tools),
             response=response,

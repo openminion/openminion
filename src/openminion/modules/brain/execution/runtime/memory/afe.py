@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 from openminion.modules.llm.client_call import usage_payload_from_response_usage
 from openminion.modules.llm.schemas import LLMResponse
 
-from ....diagnostics.events import CanonicalEventLogger
+from ....diagnostics.events import CanonicalEventLogger, emit_call_started
 from ....schemas import UserMessageCandidateReport, WorkingState, new_uuid
 from ...memory.records import _afe_config, _afe_model
 from ...delegation import _runner_delegate
@@ -190,6 +190,9 @@ def _run_afe_reflection(
     logger: CanonicalEventLogger,
     config_data: _AfeConfigData,
 ) -> UserMessageCandidateReport | dict[str, Any]:
+    emit_call_started(
+        logger, state, config_data.llm_call_id, "reflect", config_data.model
+    )
     _runner_delegate(
         "_track_call_started",
         runner,

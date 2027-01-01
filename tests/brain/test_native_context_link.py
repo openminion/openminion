@@ -5,6 +5,8 @@ from unittest.mock import Mock
 
 import pytest
 
+from openminion.modules.brain.adapters.session import LocalSessionStore
+from openminion.modules.brain.diagnostics.usage import llm_usage_scope
 from openminion.modules.brain.execution.loop_contracts import ExecutionContext
 from openminion.modules.brain.execution.task_context import execution_messages
 from openminion.modules.brain.loop.adaptive.context import _adaptive_loop_metadata
@@ -96,7 +98,9 @@ def test_shortlisting_does_not_claim_the_full_context():
 
 
 @pytest.mark.parametrize("call_path", [True, False])
-def test_adaptive_continuations_and_failed_attempts_keep_context_link(call_path):
+def test_adaptive_continuations_and_failed_attempts_keep_context_link(
+    tmp_path, call_path
+):
     context = {
         "context_manifest": {"llm_call_id": "built-act-context"},
         "messages": [
@@ -121,17 +125,24 @@ def test_adaptive_continuations_and_failed_attempts_keep_context_link(call_path)
 
     client = SimpleNamespace(**{"call" if call_path else "complete": dispatch})
     runtime = DefaultAdaptiveToolLoopLLMRuntime(client)
-    for attempt in range(3):
-        if attempt == 1:
-            messages.append(Message(role="assistant", content="Continue working."))
-            with pytest.raises(TimeoutError):
+    session = LocalSessionStore(tmp_path)
+    with llm_usage_scope(session, "s", "trace", "run"):
+        for attempt in range(3):
+            if attempt == 1:
+                messages.append(Message(role="assistant", content="Continue working."))
+                with pytest.raises(TimeoutError):
+                    runtime.complete(
+                        messages=messages, tools=[], model="test", metadata=metadata
+                    )
+            else:
                 runtime.complete(
                     messages=messages, tools=[], model="test", metadata=metadata
                 )
-        else:
-            runtime.complete(
-                messages=messages, tools=[], model="test", metadata=metadata
-            )
+
+    assert [e["payload"]["llm_call_id"] for e in session.list_events("s")] == [
+        recorded[0]["llm_call_id"],
+        recorded[2]["llm_call_id"],
+    ]
 
     assert recorded[0]["llm_call_id"] == "built-act-context"
     assert len({item["llm_call_id"] for item in recorded}) == 3

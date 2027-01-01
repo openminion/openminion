@@ -18,6 +18,8 @@ from openminion.modules.brain.adapters.policy import LocalPolicyAdapter
 from openminion.modules.brain.adapters.session import LocalSessionStore
 from openminion.modules.brain.adapters.tool import LocalToolAdapter
 from openminion.modules.brain.adapters.a2a import LocalA2AAdapter
+from openminion.modules.brain.diagnostics.events import CanonicalEventLogger
+from openminion.modules.brain.diagnostics.usage import llm_usage_scope
 from openminion.modules.brain.loop.tools.iteration.helpers import (
     _tool_result_payload_from_action,
 )
@@ -278,6 +280,45 @@ def test_context_build_adds_runtime_time_and_freshness_to_act_context() -> None:
         assert hints["freshness_contract"]["needs_exact_date"] is True
         assert hints["freshness_obligations"]["require_exact_date"] is True
         assert "freshness_exact_date_contract" in hints["style_overrides"]
+
+
+def test_native_act_context_start_does_not_record_provider_usage(tmp_path):
+    runner, session = _build_runner(tmp_path)
+    state = runner._load_or_init_state("act-context")
+    runner.context_api = SimpleNamespace(
+        build=lambda **kwargs: {"context_manifest": {"llm_call_id": "act-1"}}
+    )
+    runner._build_context(
+        state=state,
+        purpose="act",
+        budget={"max_tokens": 100},
+        hints={"canonical_tool_replay": True},
+        logger=CanonicalEventLogger(
+            session_api=session, session_id=state.session_id, agent_id=state.agent_id
+        ),
+    )
+    assert [
+        (event["type"], event["payload"]["llm_call_id"])
+        for event in session.list_events(state.session_id)
+        if event["type"].startswith(("llm.call.", "context.manifest."))
+    ] == [("llm.call.started", "act-1"), ("context.manifest.created", "act-1")]
+
+
+def test_context_without_a_registered_call_still_warns(tmp_path):
+    runner, _ = _build_runner(tmp_path)
+    logger = MagicMock()
+    runner._build_context(
+        state=runner._load_or_init_state("missing-start"),
+        purpose="judge",
+        budget={"max_tokens": 100},
+        hints={"_llm_call_id": "unknown"},
+        logger=logger,
+    )
+    assert [
+        call.args[1]["reason"]
+        for call in logger.emit.call_args_list
+        if call.args[0] == "context.manifest.validation_failed"
+    ] == ["llm.call.started not found for unknown"]
 
 
 def test_context_build_enforces_phase_hint_boundaries() -> None:
@@ -669,18 +710,23 @@ def test_closure_judge_request_renders_custom_tool_result_payload(
             ),
         )
 
+        state.trace_id = "judge-trace"
+        logger = CanonicalEventLogger(
+            session_api=session, session_id=state.session_id, agent_id=state.agent_id
+        )
         try:
-            judgment = runner._evaluate_turn_closure(
-                state=state,
-                action_result=ActionResult(
-                    command_id="cmd-act-loop",
-                    status="success",
-                    summary="Looked up order A-104.",
-                    outputs={"tool_results": [lookup_result]},
-                ),
-                logger=MagicMock(),
-                completion_reason="act_adaptive_final_text",
-            )
+            with llm_usage_scope(session, state.session_id, state.trace_id, "run"):
+                judgment = runner._evaluate_turn_closure(
+                    state=state,
+                    action_result=ActionResult(
+                        command_id="cmd-act-loop",
+                        status="success",
+                        summary="Looked up order A-104.",
+                        outputs={"tool_results": [lookup_result]},
+                    ),
+                    logger=logger,
+                    completion_reason="act_adaptive_final_text",
+                )
         finally:
             context_api.close()
 
@@ -698,6 +744,18 @@ def test_closure_judge_request_renders_custom_tool_result_payload(
         ]
         assert "action_summary: Looked up order A-104." in rendered_lines
         call_id = judge_requests[0].metadata["llm_call_id"]
+        assert not runner._call_order_tracker
+        events = session.list_events(state.session_id)
+        assert not any(
+            e["type"] == "context.manifest.validation_failed" for e in events
+        )
+        assert [
+            e["type"]
+            for e in events
+            if e["trace_id"] == state.trace_id
+            and e["payload"].get("llm_call_id") == call_id
+            and e["type"].startswith(("llm.call.", "context.manifest."))
+        ] == ["llm.call.started", "context.manifest.created", "llm.call.completed"]
         assert f"_llm_call_id: {call_id}" in rendered_lines
         assert f"available_memory_refs: {json.dumps(memory_refs)}" in rendered_lines
         evidence = [

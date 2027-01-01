@@ -33,7 +33,10 @@ from openminion.modules.brain.tools.parser import normalize_tool_name_for_brain
 from openminion.modules.brain.constants import (
     BRAIN_DECISION_ROUTE_ACT,
 )
-from openminion.modules.brain.diagnostics.events import CanonicalEventLogger
+from openminion.modules.brain.diagnostics.events import (
+    CanonicalEventLogger,
+    emit_call_started,
+)
 from openminion.modules.brain.trailers import TrailerPostprocessService
 from openminion.modules.brain.bootstrap.route_catalog import decision_route_descriptions
 from openminion.modules.brain.schemas import (
@@ -82,7 +85,6 @@ from .context.task_entry import (
     task_budget_entry_decision,
     emit_entry_identity_audit,
     debit_entry_response,
-    emit_entry_call_started,
 )
 from .failures import _internal_failure_answer, _provider_failure_error
 from .providers.retry import (
@@ -572,7 +574,7 @@ def decide(
     if task_error is not None:
         return task_error
 
-    emit_entry_call_started(logger, state, llm_call_id, model)
+    emit_call_started(logger, state, llm_call_id, "entry", model)
     _runner_delegate("_track_call_started", runner, llm_call_id, "entry", model)
 
     budget_max_tokens = min(2000, state.budgets_remaining.tokens)

@@ -14,6 +14,7 @@ from openminion.modules.brain.interfaces import (
     LLMAPI,
 )
 from openminion.modules.brain.retry import (
+    _retry_message_from_context,
     STRUCTURED_FAILURE_KIND_KEY,
     STRUCTURED_HAS_TOOL_CALLS_KEY,
     STRUCTURED_RETRYABLE_KEY,
@@ -377,7 +378,13 @@ class LlmctlAdapter(LLMAPI):
         response = self.client.call(request)
         if on_response is not None:
             on_response(response)
-        record_llm_response(purpose=purpose, response=response)
+        record_llm_response(
+            purpose=purpose,
+            response=response,
+            call_id=""
+            if _retry_message_from_context(context)
+            else request.metadata.get("llm_call_id", ""),
+        )
         record_active_chat_provider_call(
             purpose=purpose,
             messages=list(request.messages),
