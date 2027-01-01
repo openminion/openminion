@@ -43,6 +43,7 @@ from .results import (
     _status_for_entry,
 )
 from .sessions import (
+    _ExecRunPreparation,
     _host_execution_enabled,
     _prepare_exec_run,
     _prepare_security_lab_exec,
@@ -126,6 +127,80 @@ def _encode_keys(keys: Iterable[str]) -> bytes:
     return bytes(output)
 
 
+def _exec_run_target(params: ExecRunArgs, ctx: RuntimeContext) -> ExecRunArgs:
+    if (
+        not _security_lab_required(ctx)
+        and params.host == "sandbox"
+        and _sandbox_runner_for_ctx(ctx) is None
+        and _sandbox_session_manager_for_ctx(ctx) is None
+        and _host_execution_enabled(ctx)
+    ):
+        params = params.model_copy(update=_gateway_fallback_policy(params.command, ctx))
+    return params
+
+
+def _prepare_exec_run_request(
+    params: ExecRunArgs,
+    ctx: RuntimeContext,
+    started: float,
+    *,
+    emit_requested: bool = True,
+) -> tuple[_ExecRunPreparation | None, dict[str, Any] | None, dict[str, Any]]:
+    tool_name = MODEL_EXEC_RUN
+    request_payload = {
+        "tool": tool_name,
+        "command": _sanitize_command(params.command),
+        "workdir": params.workdir,
+        "host": params.host,
+        "security": params.security,
+        "ask": params.ask,
+        "ask_fallback": params.ask_fallback,
+        "background": params.background,
+        "pty": params.pty,
+        "timeout_s": params.timeout_s,
+        "yield_ms": params.yield_ms,
+        "include_evidence_artifact": params.include_evidence_artifact,
+    }
+    if emit_requested:
+        emit_family_event(
+            ctx, event="tool.requested", payload={"request": request_payload}
+        )
+    if _exec_run_sandbox_unavailable(params, ctx):
+        return (
+            None,
+            _sandbox_error_result(
+                ctx=ctx,
+                request_payload=request_payload,
+                started=started,
+                tool_name=tool_name,
+                code="SANDBOX_UNAVAILABLE",
+                message=(
+                    "sandbox execution is not configured; use structured file tools, "
+                    "configure a sandbox, or restart with --allow-unsandboxed-exec"
+                ),
+                details={
+                    "host": params.host,
+                    "host_warning": (
+                        "Unsandboxed commands use the OpenMinion process's OS "
+                        "permissions and are not confined to workspace roots."
+                    ),
+                },
+            ),
+            request_payload,
+        )
+    prepare = (
+        _prepare_security_lab_exec if _security_lab_required(ctx) else _prepare_exec_run
+    )
+    prep, early_result = prepare(
+        params=params,
+        ctx=ctx,
+        started=started,
+        tool_name=tool_name,
+        request_payload=request_payload,
+    )
+    return prep, early_result, request_payload
+
+
 def _h_exec_run(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]:
     normalized_args = dict(args)
     security_lab_required = _security_lab_required(ctx)
@@ -143,67 +218,24 @@ def _h_exec_run(args: dict[str, Any], ctx: RuntimeContext) -> dict[str, Any]:
             )
         )
     params = ExecRunArgs.model_validate(normalized_args)
-    if (
-        not security_lab_required
-        and params.host == "sandbox"
-        and _sandbox_runner_for_ctx(ctx) is None
-        and _sandbox_session_manager_for_ctx(ctx) is None
-        and _host_execution_enabled(ctx)
-    ):
-        params = params.model_copy(update=_gateway_fallback_policy(params.command, ctx))
+    params = _exec_run_target(params, ctx)
     started = time.monotonic()
-    tool_name = MODEL_EXEC_RUN
-    request_payload = {
-        "tool": tool_name,
-        "command": _sanitize_command(params.command),
-        "workdir": params.workdir,
-        "host": params.host,
-        "security": params.security,
-        "ask": params.ask,
-        "ask_fallback": params.ask_fallback,
-        "background": params.background,
-        "pty": params.pty,
-        "timeout_s": params.timeout_s,
-        "yield_ms": params.yield_ms,
-        "include_evidence_artifact": params.include_evidence_artifact,
-    }
-    emit_family_event(ctx, event="tool.requested", payload={"request": request_payload})
-    if _exec_run_sandbox_unavailable(params, ctx):
-        return _sandbox_error_result(
-            ctx=ctx,
-            request_payload=request_payload,
-            started=started,
-            tool_name=tool_name,
-            code="SANDBOX_UNAVAILABLE",
-            message=(
-                "sandbox execution is not configured; use structured file tools, "
-                "configure a sandbox, or restart with --allow-unsandboxed-exec"
-            ),
-            details={
-                "host": params.host,
-                "host_warning": (
-                    "Unsandboxed commands use the OpenMinion process's OS "
-                    "permissions and are not confined to workspace roots."
-                ),
-            },
-        )
-    prepare = _prepare_security_lab_exec if security_lab_required else _prepare_exec_run
-    prep, early_result = prepare(
-        params=params,
-        ctx=ctx,
-        started=started,
-        tool_name=tool_name,
-        request_payload=request_payload,
+    prep, early_result, request_payload = _prepare_exec_run_request(
+        params, ctx, started
     )
     if early_result is not None:
         return early_result
     assert prep is not None
+    if ctx.exec_preparation is not None:
+        from .consent import verify_exec_consent
+
+        prep = verify_exec_consent(prep, ctx)
     return _start_exec_run_session(
         params=params,
         prep=prep,
         ctx=ctx,
         started=started,
-        tool_name=tool_name,
+        tool_name=MODEL_EXEC_RUN,
         request_payload=request_payload,
     )
 

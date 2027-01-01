@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from copy import deepcopy
 from typing import Any, Mapping
 import os
 from pathlib import Path
@@ -22,11 +23,17 @@ from openminion.modules.runtime.sandboxes.daytona import (
     DaytonaWorkspace,
 )
 from openminion.modules.runtime.sandboxes.daytona import DaytonaRunner
+from openminion.modules.runtime.sandboxes.daytona.config import DaytonaConfig
+from openminion.modules.brain.adapters.tool import ToolAdapter
+from openminion.modules.tool.runtime.policy import DEFAULT_POLICY, Policy
 from openminion.modules.tool.authoring.runtime.tests import run_tool_tests
 
 
 @dataclass
 class _FakeDaytonaClient:
+    config: DaytonaConfig = field(
+        default_factory=lambda: DaytonaConfig(endpoint="https://provider.invalid")
+    )
     connected: bool = False
     open_calls: int = 0
     created: list[dict[str, Any]] = field(default_factory=list)
@@ -393,3 +400,61 @@ def test_daytona_runner_passes_resource_and_network_metadata(tmp_path) -> None:
     assert metadata["address_space_bytes"] == 1024
     assert metadata["cpu_seconds"] == 5.0
     assert metadata["session_mode"] == "foreground"
+
+
+@pytest.mark.parametrize("change", ["none", "image", "credential", "provider"])
+def test_foreground_consent_uses_provider_assigned_workspace(
+    tmp_path, monkeypatch, change
+):
+    monkeypatch.setenv("DAYTONA_API_KEY", "private-provider-key")
+    client = _FakeDaytonaClient(remote_root="/home/provider-assigned")
+    runner = DaytonaRunner(client=client)
+    policy = Policy(raw=deepcopy(DEFAULT_POLICY))
+    policy.raw["workspace_root"] = str(tmp_path)
+    adapter = ToolAdapter(workspace_root=tmp_path, policy=policy, sandbox_runner=runner)
+    approvals = []
+
+    def approve(_name, preview, _approval_id, _facts):
+        assert client.open_calls == 0
+        assert client.created == client.executed == []
+        assert preview["workdir"] == "provider-assigned"
+        assert preview["local_workdir"] == str(tmp_path)
+        assert preview["workspace_settings"] == {
+            "endpoint_host": "provider.invalid",
+            "image": client.config.default_workspace_image,
+        }
+        assert "private-provider-key" not in repr(preview)
+        approvals.append(deepcopy(preview))
+        if change == "image":
+            client.config = replace(
+                client.config, default_workspace_image="different-image"
+            )
+        elif change == "credential":
+            monkeypatch.setenv("DAYTONA_API_KEY", "different-private-key")
+        elif change == "provider":
+            adapter.sandbox_runner = DaytonaRunner(client=_FakeDaytonaClient())
+        return True
+
+    adapter.set_approval_callback(approve)
+    try:
+        result = adapter.execute(
+            command={
+                "tool_name": "exec.run",
+                "args": {"command": "python3.11 -c 'print(1)'"},
+            },
+            session_id="consent",
+            trace_id="remote-consent",
+        )
+    finally:
+        adapter.close()
+    assert len(approvals) == 1, result
+    if change == "none":
+        assert result["status"] == "success", result
+        assert len(client.created) == len(client.executed) == 1
+        assert client.executed[0]["cwd"] == "/home/provider-assigned"
+        assert client.destroyed == ["ws-1"]
+    else:
+        assert result["status"] == "needs_user", result
+        assert result["error"]["code"] == "CONFIRM_REQUIRED"
+        assert client.open_calls == 0
+        assert client.created == client.executed == client.destroyed == []

@@ -30,9 +30,15 @@ def requires_policy_service(tool: Any) -> bool:
     )
 
 
-def _context_confirm_requested(context: ToolExecutionContext) -> bool:
+def _context_confirm_requested(
+    context: ToolExecutionContext, tool: Any, args: dict[str, Any], policy: Any
+) -> bool:
+    from openminion.tools.exec.consent import uses_exec_consent
+
     if bool(getattr(context, "confirm", False)):
         return True
+    if uses_exec_consent(tool, args, policy):
+        return False
     metadata = context.metadata if isinstance(context.metadata, Mapping) else {}
     source = str(metadata.get(_CONFIRMATION_SOURCE_METADATA_KEY, "") or "").strip()
     grant_id = str(metadata.get(_CONFIRMATION_GRANT_ID_METADATA_KEY, "") or "").strip()
@@ -122,6 +128,7 @@ def _build_tool_runtime_context(
     tool_name: str,
     context: ToolExecutionContext,
     artifactctl: Any,
+    arguments: dict[str, Any],
 ) -> Any:
     from openminion.modules.tool.runtime import (
         RuntimeContext,
@@ -141,12 +148,13 @@ def _build_tool_runtime_context(
     agent_id = str(metadata.get("agent_id", "")).strip()
     if agent_id:
         policy_payload["agent_id"] = agent_id
+    policy = Policy(raw=policy_payload)
     runtime_ctx = RuntimeContext(
-        policy=Policy(raw=policy_payload),
+        policy=policy,
         workspace=workspace,
         run_root=resolve_run_root(workspace=workspace, context=context),
         scope=resolve_tool_scope(tool=tool),
-        confirm=_context_confirm_requested(context),
+        confirm=_context_confirm_requested(context, tool, arguments, policy),
         env=EnvironmentConfig.from_sources(
             runtime_env=resolve_runtime_env(context=context)
         ),
@@ -298,6 +306,7 @@ def execute_tool_spec_call(
             tool_name=tool_name,
             context=context,
             artifactctl=artifactctl,
+            arguments=validated_args,
         )
 
         handler = getattr(tool, "handler", None)

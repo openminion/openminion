@@ -7,6 +7,16 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Bind confirmation-required foreground commands to prepared execution facts.
+  Refuse changed directories, environment, command settings or providers before
+  dispatch. Local execution uses the approved shell and environment; Daytona
+  consent binds its provider and creation settings and describes its remote
+  directory as provider-assigned, without allocating before consent. Delayed
+  replies without private preparation require fresh consent. Trusted direct
+  confirmation, explicit broad grants and interactive execution retain their
+  existing contracts. Credit @0xNexuz for the report and permission evidence.
+  Refs #1352, #1086.
+
 - Select due cron jobs by their parsed UTC instant before applying the poll
   limit, including stored offsets and fractional seconds. Equal instants use
   job ID order. Early polling leaves future rows unchanged; malformed active

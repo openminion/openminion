@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol, runtime_checkable
+from typing import Any, Callable, Literal, Protocol, runtime_checkable
 
 from .constants import RUNTIME_NET_MODE_DENY
 
@@ -13,6 +13,15 @@ class ExecSpec:
     cwd: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     stdin: str | None = None
+    inherit_env: bool = True
+
+
+@dataclass(frozen=True)
+class ExecPreparation:
+    spec: ExecSpec = field(repr=False)
+    workspace: Literal["local", "provider-assigned"] = "local"
+    settings: dict[str, str] = field(default_factory=dict)
+    configuration: object = field(default=None, repr=False)
 
 
 @dataclass

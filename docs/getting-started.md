@@ -546,12 +546,24 @@ override explicit command denial or enable unsandboxed host execution.
 | Published MCP tools | Publication does not grant confirmation. The published call context is unconfirmed, so a command needing confirmation returns an error. |
 | Pre-turn routine | Including a tool in the routine's allowed list does not grant confirmation. |
 
-Inspect the command, working directory and effective execution backend before
-approving. Current command preparation can normalize arguments and apply the
-configured host fallback. A boolean confirmation is not proof of durable binding
-to every resolved execution detail. The exact-invocation work tracked in
-[#1352](https://github.com/openminion/openminion/issues/1352) remains separate;
-this guidance does not introduce that guarantee or change existing grants.
+For a confirmation-required foreground call, the inline approval shows the
+prepared command, backend and local working directory. Execution rechecks current
+denials and refuses changed command settings, provider, directory or environment.
+Private preparation, rather than the redacted display, supplies execution inputs.
+This does not freeze filesystem contents or establish that the command is safe.
+
+Daytona consent binds the provider and workspace-creation settings. Its remote
+directory is provider-assigned; the preview labels the local authorization path
+separately. No remote workspace is allocated before consent. This does not bind
+a particular remote allocation or the provider's inherited environment.
+
+A delayed or restarted reply without retained preparation cannot authorize a
+foreground command. Use a fresh inline confirmation callback or the existing
+trusted direct-call confirmation route; replay metadata alone is insufficient.
+Custom runners without preparation support refuse inline foreground consent.
+Explicit broad permissions, trusted direct confirmation, background/PTY sessions
+and security-lab authorization retain their existing contracts. See
+[#1352](https://github.com/openminion/openminion/issues/1352).
 
 Starting a process and sending later interactive input are different actions.
 Process-session ownership checks do not prove that a one-shot approval covers

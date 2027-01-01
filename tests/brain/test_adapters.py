@@ -925,7 +925,9 @@ class ToolAdapterTests(unittest.TestCase):
             )
 
             self.assertEqual(policy_adapter.calls, 0)
-            adapter.sandbox_runner = object()
+            from openminion.base.runtime.runners import LocalRunner
+
+            adapter.sandbox_runner = LocalRunner()
             configured = adapter.execute(
                 command={"tool_name": "exec.run", "args": {"command": "echo hi"}},
                 session_id="s1",

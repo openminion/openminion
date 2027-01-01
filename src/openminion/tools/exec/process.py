@@ -13,6 +13,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, cast
 
+from openminion.base.runtime.sandbox import ExecSpec
 from openminion.base.config.env import resolve_environment_config
 from openminion.base.config.env.subprocess import build_subprocess_env
 from openminion.tools.exec.constants import (
@@ -123,6 +124,18 @@ class SessionRecord:
     stderr_cursor: int = 0
 
 
+def _process_environment(env: dict[str, str]) -> dict[str, str]:
+    process_env: dict[str, str] = build_subprocess_env(overlay=env)
+    if _is_windows_platform():
+        environment_keys = {key.upper() for key in process_env}
+        for key, value in build_subprocess_env(
+            inherit_parent=("SystemRoot", "PATHEXT")
+        ).items():
+            if key.upper() not in environment_keys:
+                process_env[key] = value
+    return process_env
+
+
 class ProcessManager:
     def __init__(self) -> None:
         self._lock = threading.RLock()
@@ -138,19 +151,20 @@ class ProcessManager:
         use_pty: bool,
         timeout_s: int,
         host: str,
+        exec_spec: ExecSpec | None = None,
+        shell_family: ShellFamily | None = None,
     ) -> SessionRecord:
         if use_pty and _is_windows_platform():
             raise RuntimeError("PTY execution is not supported on Windows")
 
-        shell_argv, shell_family = _select_shell(command)
-        process_env = build_subprocess_env(overlay=env)
-        if _is_windows_platform():
-            environment_keys = {key.upper() for key in process_env}
-            for key, value in build_subprocess_env(
-                inherit_parent=("SystemRoot", "PATHEXT")
-            ).items():
-                if key.upper() not in environment_keys:
-                    process_env[key] = value
+        if exec_spec is None:
+            shell_argv, shell_family = _select_shell(command)
+        else:
+            shell_argv = list(exec_spec.cmd)
+        assert shell_family is not None
+        process_env = (
+            _process_environment(env) if exec_spec is None else dict(exec_spec.env)
+        )
 
         now = time.time()
         session_id = f"execproc_{uuid.uuid4().hex[:16]}"
