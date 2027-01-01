@@ -155,7 +155,7 @@ def assert_time_only_tools(
         and event.data.get("turn_scope_id") == turn_scope_id
     ]
     requests = {
-        event.data["call_id"]: event.data
+        event.data["call_id"]: event
         for event in current_events
         if event.event_type == "tool.call.requested" and event.data.get("call_id")
     }
@@ -167,33 +167,36 @@ def assert_time_only_tools(
             continue
         request = requests.get(event.data.get("call_id"))
         assert request is not None, "successful tool result has no current request"
-        name = request.get("canonical_name")
+        name = request.data.get("canonical_name")
         if name == "tool.request":
-            name = request.get("sanitized_normalized_arguments", {}).get("name")
+            name = request.data.get("sanitized_normalized_arguments", {}).get("name")
         elif name == "time":
-            started = {
-                event.data.get("tool_name")
+            executions = [
+                event
                 for event in events
                 if event.session_id == session_id
-                and event.turn_id == turn_scope_id
-                and event.event_type == "tool.execution.started"
-                and event.data.get("tool_call_id") == request["call_id"]
+                and event.turn_id == request.turn_id
+                and event.invocation_id == request.invocation_id
+                and event.execution_id == request.execution_id
+                and event.data.get("tool_call_id") == request.data["call_id"]
+            ]
+            started = {
+                event.data.get("tool_name")
+                for event in executions
+                if event.event_type == "tool.execution.started"
                 and event.data.get("status") == "running"
             }
             completed = {
                 event.data.get("tool_name")
-                for event in events
-                if event.session_id == session_id
-                and event.turn_id == turn_scope_id
-                and event.event_type == "tool.execution.completed"
-                and event.data.get("tool_call_id") == request["call_id"]
+                for event in executions
+                if event.event_type == "tool.execution.completed"
                 and event.data.get("status") == "succeeded"
             }
             assert started & completed & {"time.now", "time.in_zone"}, (
                 "time family call has no successful correlated current-time execution"
             )
             continue
-        if name == "time" and request.get("canonical_name") == "tool.request":
+        if name == "time" and request.data.get("canonical_name") == "tool.request":
             continue
         assert name in {"time.now", "time.in_zone"}, (
             f"unexpected successful tool: {name}"
