@@ -163,6 +163,7 @@ def _dispatch_tool_batches(
         if uncached_tool_calls:
             dispatch_result = execute_parallel_tool_batch(
                 loop_ctx=loop_ctx,
+                loop_state=loop_state,
                 tool_calls=uncached_tool_calls,
                 include_reflect=profile_include_reflect(profile),
                 provider_parallel_tool_capacity=int(

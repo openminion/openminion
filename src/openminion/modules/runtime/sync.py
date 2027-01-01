@@ -59,21 +59,29 @@ def raise_if_cancelled() -> None:
 
 
 async def _await_cancellable(
-    awaitable: Awaitable[_T], cancel_event: Any | None = None
+    awaitable: Awaitable[_T],
+    cancel_event: Any | None = None,
+    *,
+    preserve_result_on_cancel: bool = False,
 ) -> _T:
     task = asyncio.ensure_future(awaitable)
     try:
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                raise RuntimeError("Turn cancelled.")
-            raise_if_cancelled()
-            if task.done():
-                return task.result()
-            await asyncio.wait({task}, timeout=0.05)
-    finally:
-        if not task.done():
-            task.cancel()
-        await asyncio.gather(task, return_exceptions=True)
+        try:
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError("Turn cancelled.")
+                raise_if_cancelled()
+                if task.done():
+                    return task.result()
+                await asyncio.wait({task}, timeout=0.05)
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    except asyncio.CancelledError:
+        if preserve_result_on_cancel and not task.cancelled():
+            return task.result()
+        raise
 
 
 async def await_with_cancel(
@@ -100,10 +108,14 @@ async def await_with_cancel(
         _turn_deadline.reset(deadline_token)
 
 
-def run_async_compat(coro: Coroutine[Any, Any, _T]) -> _T:
+def run_async_compat(
+    coro: Coroutine[Any, Any, _T], *, preserve_result_on_cancel: bool = False
+) -> _T:
     """Run a coroutine from either a synchronous or already-async caller."""
     if _turn_cancellations.get():
-        coro = _await_cancellable(coro)
+        coro = _await_cancellable(
+            coro, preserve_result_on_cancel=preserve_result_on_cancel
+        )
     try:
         asyncio.get_running_loop()
     except RuntimeError:

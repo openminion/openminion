@@ -153,6 +153,15 @@ assistant answer. Provider connect/read timeouts use the remaining turn budget.
 A synchronous tool already executing cannot be forcibly stopped or its external
 side effects undone; its late result cannot continue the cancelled turn.
 
+For new executions after the #1330 correction, a genuine tool result returned
+while cancellation settles is appended to its original canonical request.
+Later turns that resume that conversation can read the result; the timed-out
+turn remains failed and does not resume model work or repeat the effect.
+Pending requests replay as `TOOL_RESULT_UNAVAILABLE` without a durable terminal
+claim. A worker that never returns or exits without a result does not imply
+success. Existing terminal events are immutable and are not repaired by this
+change. Normal error redaction and storage write fences still apply.
+
 `RuntimeTurnHandle.resolve_approval()` accepts `allow_once` and `deny`, with the
 existing case/whitespace normalization. Invalid decisions now raise `ValueError`
 listing those choices and leave the request pending for correction. A stale or

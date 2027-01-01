@@ -94,6 +94,25 @@ def _persisted_success_output(
     }
 
 
+def _replayed_tool_result(event_type: str, payload: dict[str, Any]) -> Message:
+    output = payload.get("output") if event_type == "tool.call.completed" else None
+    error = payload.get("error") if event_type == "tool.call.blocked" else None
+    return Message(
+        role="tool",
+        content=json.dumps(
+            output if output is not None else error,
+            ensure_ascii=True,
+            sort_keys=True,
+            separators=(",", ":"),
+        ),
+        tool_call_id=str(payload.get("call_id", "") or ""),
+        tool_status=str(payload.get("status", "") or ""),
+        tool_output=output,
+        tool_error=dict(error) if isinstance(error, dict) else None,
+        meta={"transcript_lane": "canonical_events"},
+    )
+
+
 def replay_tool_messages(
     session_api: Any,
     session_id: str,
@@ -108,37 +127,31 @@ def replay_tool_messages(
         return []
 
     groups: list[list[Message]] = []
-    calls: list[ToolCall] = []
-    results: list[Message] = []
-
-    def flush_group() -> None:
-        nonlocal calls, results
-        if not calls:
-            return
-        groups.append(
-            [
-                Message(
-                    role="assistant",
-                    tool_calls=calls,
-                    meta={"transcript_lane": "canonical_events"},
-                ),
-                *results,
-            ]
-        )
-        calls = []
-        results = []
-
+    group: list[Message] | None = None
+    group_scope = None
+    pending: dict[str, tuple[list[Message], str]] = {}
     for event in transcript.get("events", []):
         event_type = str(event.get("event_type", "") or "")
         payload = event.get("payload")
         if not isinstance(payload, dict):
             continue
         if event_type == "tool.call.requested":
-            if results:
-                flush_group()
-            calls.append(
+            scope = (
+                payload.get("turn_scope_id"),
+                payload.get("research_invocation_id"),
+            )
+            if group is None or scope != group_scope:
+                group = [
+                    Message(
+                        role="assistant", meta={"transcript_lane": "canonical_events"}
+                    )
+                ]
+                groups.append(group)
+                group_scope = scope
+            call_id = str(payload.get("call_id", "") or "")
+            group[0].tool_calls.append(
                 ToolCall(
-                    id=str(payload.get("call_id", "") or ""),
+                    id=call_id,
                     name=str(payload.get("canonical_name", "") or ""),
                     arguments=dict(
                         payload.get("sanitized_normalized_arguments", {}) or {}
@@ -147,30 +160,28 @@ def replay_tool_messages(
                     depends_on=list(payload.get("depends_on", []) or []),
                 )
             )
-            continue
-        if event_type not in {"tool.call.completed", "tool.call.blocked"}:
-            continue
-        status = str(payload.get("status", "") or "")
-        output = payload.get("output") if event_type == "tool.call.completed" else None
-        error = payload.get("error") if event_type == "tool.call.blocked" else None
-        result_payload = output if output is not None else error
-        results.append(
-            Message(
-                role="tool",
-                content=json.dumps(
-                    result_payload,
-                    ensure_ascii=True,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ),
-                tool_call_id=str(payload.get("call_id", "") or ""),
-                tool_status=status,
-                tool_output=output,
-                tool_error=dict(error) if isinstance(error, dict) else None,
-                meta={"transcript_lane": "canonical_events"},
+            pending[event["event_id"]] = (group, call_id)
+        elif event_type in {"tool.call.completed", "tool.call.blocked"}:
+            result_group, _ = pending.pop(event["parent_event_id"])
+            result_group.append(_replayed_tool_result(event_type, payload))
+            if group is result_group:
+                group = None
+    for result_group, call_id in pending.values():
+        # Replay pairs unresolved requests without writing a premature terminal event.
+        result_group.append(
+            _replayed_tool_result(
+                "tool.call.blocked",
+                {
+                    "call_id": call_id,
+                    "status": "blocked",
+                    "error": {
+                        "code": "TOOL_RESULT_UNAVAILABLE",
+                        "message": "No durable result is available; execution may still be running or its outcome may be unknown.",
+                        "details": {},
+                    },
+                },
             )
         )
-    flush_group()
 
     retained: list[list[Message]] = []
     retained_calls = 0

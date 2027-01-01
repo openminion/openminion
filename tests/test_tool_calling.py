@@ -1,6 +1,8 @@
 import unittest
 from typing import Any
 
+import pytest
+
 from openminion.modules.llm.providers.message_payloads import _messages_openai_like
 from openminion.modules.llm.errors import LLMCtlError
 from openminion.modules.llm.providers.base import ProviderToolCall, ProviderToolSpec
@@ -907,7 +909,13 @@ def _toolspec(*, name: str, fail_with: str | None = None):
     )
 
 
-def test_tool_result_metadata_contract_for_runtime_fallback_chain(monkeypatch) -> None:
+@pytest.mark.parametrize("cancelled", [False, True])
+@pytest.mark.parametrize("async_handler", [False, True])
+def test_tool_result_metadata_contract_for_runtime_fallback_chain(
+    monkeypatch, cancelled, async_handler
+) -> None:
+    from threading import Event
+    from openminion.modules.runtime.sync import turn_cancellation_scope
     from openminion.modules.tool.contracts import (
         ModelToolDef,
         RuntimeBindingDef,
@@ -950,6 +958,29 @@ def test_tool_result_metadata_contract_for_runtime_fallback_chain(monkeypatch) -
     )
     registry._tools["search.fallback"] = _toolspec(name="search.fallback")
 
+    cancel = Event()
+    executed = []
+    primary = registry._tools["search.tavily.search"].handler
+    fallback = registry._tools["search.fallback"].handler
+
+    def first(args, ctx):
+        executed.append("primary")
+        if cancelled:
+            cancel.set()
+        return primary(args, ctx)
+
+    async def async_first(args, ctx):
+        return first(args, ctx)
+
+    def second(args, ctx):
+        executed.append("fallback")
+        return fallback(args, ctx)
+
+    registry._tools["search.tavily.search"].handler = (
+        async_first if async_handler else first
+    )
+    registry._tools["search.fallback"].handler = second
+
     context = ToolExecutionContext(
         channel="console",
         target="cli-chat",
@@ -965,18 +996,27 @@ def test_tool_result_metadata_contract_for_runtime_fallback_chain(monkeypatch) -
         },
     )
 
-    result = registry.execute_calls(
-        [
-            ProviderToolCall(
-                name="web.search",
-                arguments={"query": "latest news"},
-                id="call-1",
-                source="test",
-            )
-        ],
-        context=context,
-    ).results[0]
+    with turn_cancellation_scope(cancel):
+        result = registry.execute_calls(
+            [
+                ProviderToolCall(
+                    name="web.search",
+                    arguments={"query": "latest news"},
+                    id="call-1",
+                    source="test",
+                )
+            ],
+            context=context,
+        ).results[0]
 
+    if cancelled:
+        assert executed == ["primary"]
+        assert not result.ok
+        assert result.error == "timeout from upstream"
+        assert result.data["runtime_tool_name"] == "search.tavily.search"
+        assert result.data["runtime_fallback_used"] is False
+        return
+    assert executed == ["primary", "fallback"]
     assert result.ok
     assert result.data.get("model_tool_name") == "web.search"
     assert result.data.get("runtime_binding_id") == "runtime.web.search"

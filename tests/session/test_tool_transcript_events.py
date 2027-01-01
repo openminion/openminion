@@ -311,3 +311,80 @@ def test_research_invocations_preserve_colliding_provider_ids_and_retry_identity
             parent_event_id=request_ids[1],
             payload=terminal,
         )
+
+
+def _assert_late_result_fence_and_history(store):
+    from openminion.modules.brain.loop.tools.transcript import replay_tool_messages
+    from openminion.modules.session.storage.turn_leases import SessionTurnFenceError
+
+    session_id = _session(store)
+    first = store.acquire_session_turn_lease(
+        session_id, owner="old", request_id="old", ttl_s=60
+    )
+    request_id = store.append_event(
+        session_id,
+        event_type="tool.call.requested",
+        payload=_requested_payload(),
+        session_turn_fence_token=first.fence_token,
+    )
+    assert store.release_session_turn_lease(
+        session_id, owner="old", fence_token=first.fence_token
+    )
+    second = store.acquire_session_turn_lease(
+        session_id, owner="new", request_id="new", ttl_s=60
+    )
+    original = store.get_tool_transcript(session_id)["events"]
+    payload = {
+        "schema_version": 1,
+        "turn_scope_id": "turn-1",
+        "call_id": "call-1",
+        "status": "success",
+        "output": {"content": "actual late result"},
+    }
+    with pytest.raises(SessionTurnFenceError):
+        store.append_event(
+            session_id,
+            event_type="tool.call.completed",
+            parent_event_id=request_id,
+            payload=payload,
+            session_turn_fence_token=first.fence_token,
+        )
+    assert store.get_tool_transcript(session_id)["events"] == original
+    assert (
+        replay_tool_messages(store, session_id)[1].tool_error["code"]
+        == "TOOL_RESULT_UNAVAILABLE"
+    )
+    result_id = store.append_event(
+        session_id,
+        event_type="tool.call.completed",
+        parent_event_id=request_id,
+        payload=payload,
+        session_turn_fence_token=second.fence_token,
+    )
+    assert (
+        store.append_event(
+            session_id,
+            event_type="tool.call.completed",
+            parent_event_id=request_id,
+            payload=payload,
+            session_turn_fence_token=second.fence_token,
+        )
+        == result_id
+    )
+    with pytest.raises(ValueError, match="idempotency conflict"):
+        store.append_event(
+            session_id,
+            event_type="tool.call.completed",
+            parent_event_id=request_id,
+            payload={**payload, "output": {"content": "replacement"}},
+            session_turn_fence_token=second.fence_token,
+        )
+    events = store.get_tool_transcript(session_id)["events"]
+    assert events[:1] == original
+    assert len(events) == 2
+    assert replay_tool_messages(store, session_id)[1].tool_output == payload["output"]
+    return session_id, events
+
+
+def test_late_result_keeps_fences_and_history(store):
+    _assert_late_result_fence_and_history(store)

@@ -1,3 +1,5 @@
+"""Emit tool lifecycle events and bounded diagnostic facts."""
+
 import asyncio
 import re
 import json
@@ -379,7 +381,6 @@ def track_tool_cancellation(ctx: Any, tool_name: str, call_id: str) -> Iterator[
     try:
         raise_if_cancelled()
         yield
-        raise_if_cancelled()
     except asyncio.CancelledError:
         emit_tool_execution_event(
             ctx=ctx,

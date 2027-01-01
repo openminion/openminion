@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Preserve genuine tool results returned after caller cancellation for later
+  turns in the same conversation. Keep the timed-out turn failed, prevent late
+  model continuation or automatic fallback, and retain completed siblings of
+  an interrupted batch. Replay pending calls without claiming a terminal result;
+  preserve immutable history and write fences. Credit @SannyDermawan for the
+  cancellation/replay report. Refs #1330, #1164.
+
 - Preserve accepted Pydantic argument contracts through SDK tool
   sanitizing and execution. Alias-only inputs remain usable; recursive checks
   follow only fields and nested values present in the actual `model_dump()`

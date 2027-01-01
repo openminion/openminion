@@ -1,6 +1,10 @@
+"""Dispatch independent and dependent tool batches with bounded concurrency."""
+
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterator
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from contextvars import copy_context
 from dataclasses import dataclass
 from typing import Any
@@ -79,9 +83,44 @@ def _execute_single_call(
     )
 
 
+def _completed_futures(futures: dict[int, Future[Any]]) -> Iterator[tuple[int, Any]]:
+    failure = None
+    for index, future in futures.items():
+        try:
+            result = future.result()
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+        else:
+            yield index, result
+    if failure is not None:
+        raise failure
+
+
+@contextmanager
+def _persist_partial_results(
+    loop_ctx: Any, loop_state: Any, results: dict[int, tuple[Any, Any]]
+) -> Iterator[None]:
+    try:
+        yield
+    except BaseException:
+        for call, outcome in results.values():
+            if outcome.action_result is not None:
+                persist_terminal_tool_result(
+                    loop_ctx,
+                    loop_state=loop_state,
+                    turn_scope_id=str(loop_ctx.state.trace_id or ""),
+                    tool_call=call,
+                    action_result=outcome.action_result,
+                    finalized=True,
+                )
+        raise
+
+
 def _execute_parallel_tool_batch_without_prepared_dispatch(
     *,
     loop_ctx: Any,
+    loop_state: Any,
     tool_calls: list[Any],
     include_reflect: bool,
     provider_parallel_tool_capacity: int,
@@ -94,47 +133,48 @@ def _execute_parallel_tool_batch_without_prepared_dispatch(
 
     capacity = max(0, provider_parallel_tool_capacity)
 
-    for group in causal_batch.groups:
-        if len(group) <= 1 or capacity == 1:
-            tool_calls_sequential += len(group)
-            for index in group:
-                results_by_index[index] = _execute_single_call(
-                    loop_ctx,
-                    tool_call=tool_calls[index],
-                    include_reflect=include_reflect,
-                )
-            continue
+    with _persist_partial_results(loop_ctx, loop_state, results_by_index):
+        for group in causal_batch.groups:
+            if len(group) <= 1 or capacity == 1:
+                tool_calls_sequential += len(group)
+                for index in group:
+                    results_by_index[index] = _execute_single_call(
+                        loop_ctx,
+                        tool_call=tool_calls[index],
+                        include_reflect=include_reflect,
+                    )
+                continue
 
-        indices = sorted(group)
-        effective_cap = capacity if capacity > 0 else len(indices)
-        sub_batches = [
-            indices[start : start + effective_cap]
-            for start in range(0, len(indices), effective_cap)
-        ]
-        for sub_batch in sub_batches:
-            if len(sub_batch) == 1:
-                tool_calls_sequential += 1
-                results_by_index[sub_batch[0]] = _execute_single_call(
-                    loop_ctx,
-                    tool_call=tool_calls[sub_batch[0]],
-                    include_reflect=include_reflect,
-                )
-            else:
-                parallel_fan_out_count += 1
-                tool_calls_parallel += len(sub_batch)
-                with ThreadPoolExecutor(max_workers=len(sub_batch)) as executor:
-                    futures = {
-                        index: executor.submit(
-                            copy_context().run,
-                            _execute_single_call,
-                            loop_ctx,
-                            tool_call=tool_calls[index],
-                            include_reflect=include_reflect,
-                        )
-                        for index in sub_batch
-                    }
-                    for index in sub_batch:
-                        results_by_index[index] = futures[index].result()
+            indices = sorted(group)
+            effective_cap = capacity if capacity > 0 else len(indices)
+            sub_batches = [
+                indices[start : start + effective_cap]
+                for start in range(0, len(indices), effective_cap)
+            ]
+            for sub_batch in sub_batches:
+                if len(sub_batch) == 1:
+                    tool_calls_sequential += 1
+                    results_by_index[sub_batch[0]] = _execute_single_call(
+                        loop_ctx,
+                        tool_call=tool_calls[sub_batch[0]],
+                        include_reflect=include_reflect,
+                    )
+                else:
+                    parallel_fan_out_count += 1
+                    tool_calls_parallel += len(sub_batch)
+                    with ThreadPoolExecutor(max_workers=len(sub_batch)) as executor:
+                        futures = {
+                            index: executor.submit(
+                                copy_context().run,
+                                _execute_single_call,
+                                loop_ctx,
+                                tool_call=tool_calls[index],
+                                include_reflect=include_reflect,
+                            )
+                            for index in sub_batch
+                        }
+                        for index, result in _completed_futures(futures):
+                            results_by_index[index] = result
 
     return ParallelDispatchResult(
         ordered_results=tuple(
@@ -252,16 +292,16 @@ def _execute_prepared_sub_batch(
     tool_calls: list[Any],
     prepared_by_index: dict[int, PreparedToolDispatch],
     sub_batch: list[int],
-) -> dict[int, tuple[Any, Any]]:
+    results: dict[int, tuple[Any, Any]],
+) -> None:
     if len(sub_batch) == 1:
         index = sub_batch[0]
-        return {
-            index: _finalized_prepared_result(
-                loop_ctx=loop_ctx,
-                tool_call=tool_calls[index],
-                prepared_dispatch=prepared_by_index[index],
-            )
-        }
+        results[index] = _finalized_prepared_result(
+            loop_ctx=loop_ctx,
+            tool_call=tool_calls[index],
+            prepared_dispatch=prepared_by_index[index],
+        )
+        return
     with ThreadPoolExecutor(max_workers=len(sub_batch)) as executor:
         futures = {
             index: executor.submit(
@@ -272,9 +312,7 @@ def _execute_prepared_sub_batch(
             )
             for index in sub_batch
         }
-        results: dict[int, tuple[Any, Any]] = {}
-        for index in sub_batch:
-            prepared_dispatch, raw_result = futures[index].result()
+        for index, (prepared_dispatch, raw_result) in _completed_futures(futures):
             results[index] = (
                 tool_calls[index],
                 loop_ctx.finalize_tool_result(
@@ -282,7 +320,6 @@ def _execute_prepared_sub_batch(
                     raw_result=raw_result,
                 ),
             )
-        return results
 
 
 def _account_graph_result(
@@ -403,6 +440,7 @@ def execute_dependent_tool_batch(
 def execute_parallel_tool_batch(
     *,
     loop_ctx: Any,
+    loop_state: Any,
     tool_calls: list[Any],
     include_reflect: bool,
     provider_parallel_tool_capacity: int = 1,
@@ -410,6 +448,7 @@ def execute_parallel_tool_batch(
     if not _supports_prepared_parallel_dispatch(loop_ctx):
         return _execute_parallel_tool_batch_without_prepared_dispatch(
             loop_ctx=loop_ctx,
+            loop_state=loop_state,
             tool_calls=tool_calls,
             include_reflect=include_reflect,
             provider_parallel_tool_capacity=provider_parallel_tool_capacity,
@@ -434,40 +473,40 @@ def execute_parallel_tool_batch(
         results_by_index=results_by_index,
     )
 
-    for group in causal_batch.groups:
-        dispatch_indices = [index for index in group if index in prepared_by_index]
-        if not dispatch_indices:
-            continue
-        if len(dispatch_indices) <= 1 or capacity == 1:
-            tool_calls_sequential += len(dispatch_indices)
-            for index in dispatch_indices:
-                results_by_index[index] = _finalized_prepared_result(
-                    loop_ctx=loop_ctx,
-                    tool_call=tool_calls[index],
-                    prepared_dispatch=prepared_by_index[index],
-                )
-            continue
+    with _persist_partial_results(loop_ctx, loop_state, results_by_index):
+        for group in causal_batch.groups:
+            dispatch_indices = [index for index in group if index in prepared_by_index]
+            if not dispatch_indices:
+                continue
+            if len(dispatch_indices) <= 1 or capacity == 1:
+                tool_calls_sequential += len(dispatch_indices)
+                for index in dispatch_indices:
+                    results_by_index[index] = _finalized_prepared_result(
+                        loop_ctx=loop_ctx,
+                        tool_call=tool_calls[index],
+                        prepared_dispatch=prepared_by_index[index],
+                    )
+                continue
 
-        indices = sorted(dispatch_indices)
-        effective_cap = capacity if capacity > 0 else len(indices)
-        sub_batches = [
-            indices[start : start + effective_cap]
-            for start in range(0, len(indices), effective_cap)
-        ]
-        for sub_batch in sub_batches:
-            if len(sub_batch) == 1:
-                tool_calls_sequential += 1
-            else:
-                parallel_fan_out_count += 1
-                tool_calls_parallel += len(sub_batch)
-            results_by_index.update(
+            indices = sorted(dispatch_indices)
+            effective_cap = capacity if capacity > 0 else len(indices)
+            sub_batches = [
+                indices[start : start + effective_cap]
+                for start in range(0, len(indices), effective_cap)
+            ]
+            for sub_batch in sub_batches:
+                if len(sub_batch) == 1:
+                    tool_calls_sequential += 1
+                else:
+                    parallel_fan_out_count += 1
+                    tool_calls_parallel += len(sub_batch)
                 _execute_prepared_sub_batch(
                     loop_ctx=loop_ctx,
                     tool_calls=tool_calls,
                     prepared_by_index=prepared_by_index,
                     sub_batch=sub_batch,
+                    results=results_by_index,
                 )
-            )
 
     return ParallelDispatchResult(
         ordered_results=tuple(

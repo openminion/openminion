@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from contextvars import ContextVar
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -263,6 +264,7 @@ def test_capacity_1_serializes_all() -> None:
     tools = _independent_reads(3)
 
     result = execute_parallel_tool_batch(
+        loop_state=SimpleNamespace(scratchpad={}),
         loop_ctx=ctx,
         tool_calls=tools,
         include_reflect=False,
@@ -285,6 +287,7 @@ def test_capacity_2_sub_batches_group_of_4() -> None:
     tools = _independent_reads(4)
 
     result = execute_parallel_tool_batch(
+        loop_state=SimpleNamespace(scratchpad={}),
         loop_ctx=ctx,
         tool_calls=tools,
         include_reflect=False,
@@ -306,6 +309,7 @@ def test_default_capacity_unlimited_preserves_parallel() -> None:
     tools = _independent_reads(3)
 
     result = execute_parallel_tool_batch(
+        loop_state=SimpleNamespace(scratchpad={}),
         loop_ctx=ctx,
         tool_calls=tools,
         include_reflect=False,
@@ -344,6 +348,7 @@ def test_seeded_tool_command_preserves_confirmation_replay_inputs() -> None:
     )
 
     result = execute_parallel_tool_batch(
+        loop_state=SimpleNamespace(scratchpad={}),
         loop_ctx=ctx,
         tool_calls=[command],
         include_reflect=False,
@@ -380,6 +385,7 @@ def test_capacity_3_allows_full_parallel_for_group_of_3() -> None:
     tools = _independent_reads(3)
 
     result = execute_parallel_tool_batch(
+        loop_state=SimpleNamespace(scratchpad={}),
         loop_ctx=ctx,
         tool_calls=tools,
         include_reflect=False,
@@ -399,6 +405,7 @@ def test_ordered_results_preserve_index_order() -> None:
     tools = _independent_reads(4)
 
     result = execute_parallel_tool_batch(
+        loop_state=SimpleNamespace(scratchpad={}),
         loop_ctx=ctx,
         tool_calls=tools,
         include_reflect=False,
@@ -418,6 +425,7 @@ def test_prepare_outcome_bypasses_worker_pool_and_preserves_order() -> None:
     ]
 
     result = execute_parallel_tool_batch(
+        loop_state=SimpleNamespace(scratchpad={}),
         loop_ctx=ctx,
         tool_calls=tools,
         include_reflect=False,
@@ -451,6 +459,7 @@ def test_parallel_workers_receive_distinct_copied_contexts() -> None:
     token = marker.set("turn-a")
     try:
         execute_parallel_tool_batch(
+            loop_state=SimpleNamespace(scratchpad={}),
             loop_ctx=ctx,
             tool_calls=_independent_reads(2),
             include_reflect=False,
@@ -460,3 +469,92 @@ def test_parallel_workers_receive_distinct_copied_contexts() -> None:
         marker.reset(token)
 
     assert ctx.seen == ["turn-a", "turn-a"]
+
+
+@pytest.mark.parametrize("prepared", [False, True])
+@pytest.mark.parametrize("capacity", [1, 2])
+@pytest.mark.parametrize("failed_index", [0, 1])
+def test_cancelled_batch_persists_completed_siblings(
+    tmp_path, prepared, capacity, failed_index
+):
+    import asyncio
+    from threading import Barrier
+
+    from openminion.modules.brain.adapters.session.runtime import SessctlAdapter
+    from openminion.modules.brain.loop.tools.transcript import (
+        persist_requested_tool_calls,
+        replay_tool_messages,
+    )
+    from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
+
+    store = SQLiteSessionStore(tmp_path / "parallel.db")
+    try:
+        session_id = store.create_session(initial_agent_id="main", profile_version="1")
+        ctx = _PreparedCtx() if prepared else _FakeCtx()
+        ctx.session_api = SessctlAdapter(store)
+        ctx.state = SimpleNamespace(session_id=session_id, trace_id="turn")
+        loop_state = SimpleNamespace(scratchpad={})
+        calls = [
+            ToolCall(id=f"call-{i}", name="file.read", arguments={"path": f"/{i}"})
+            for i in range(2)
+        ]
+        persist_requested_tool_calls(
+            ctx, loop_state=loop_state, turn_scope_id="turn", tool_calls=calls
+        )
+        entered = []
+        barrier = Barrier(2)
+
+        def execute(command):
+            index = int(command.args["path"].removeprefix("/"))
+            entered.append(index)
+            if capacity == 2:
+                barrier.wait(timeout=2)
+            if index == failed_index:
+                raise asyncio.CancelledError("handler cancelled")
+            return RawToolResult(
+                command_id=command.command_id,
+                tool_name=command.tool_name,
+                raw_output={"summary": f"completed {index}"},
+            )
+
+        def execute_command(*, command, include_reflect):
+            raw = execute(command)
+            return CommandExecutionOutcome(
+                approved_command=command,
+                action_result=ActionResult(
+                    command_id=command.command_id,
+                    status="success",
+                    summary=raw.raw_output["summary"],
+                ),
+            )
+
+        if prepared:
+            ctx.execute_prepared_tool_dispatch = lambda *, prepared_dispatch: execute(
+                prepared_dispatch.approved_command
+            )
+        else:
+            ctx.execute_command = execute_command
+        with pytest.raises(asyncio.CancelledError, match="handler cancelled"):
+            execute_parallel_tool_batch(
+                loop_ctx=ctx,
+                loop_state=loop_state,
+                tool_calls=calls,
+                include_reflect=False,
+                provider_parallel_tool_capacity=capacity,
+            )
+        expected = [1 - failed_index] if capacity == 2 or failed_index == 1 else []
+        assert sorted(entered) == (
+            [0, 1] if capacity == 2 or failed_index == 1 else [0]
+        )
+        transcript = store.get_tool_transcript(session_id)
+        terminals = [
+            e for e in transcript["events"] if e["event_type"] == "tool.call.completed"
+        ]
+        assert [e["payload"]["call_id"] for e in terminals] == [
+            f"call-{i}" for i in expected
+        ]
+        messages = replay_tool_messages(ctx.session_api, session_id)
+        assert len(messages) == 3
+        assert sum(m.tool_error is None for m in messages[1:]) == len(expected)
+    finally:
+        store.close()

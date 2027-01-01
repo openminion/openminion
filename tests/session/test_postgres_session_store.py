@@ -338,3 +338,25 @@ def test_postgres_retention_hold_lifecycle(
             assert events[-1]["timestamp"] == "2026-01-03T00:00:00+00:00"
         finally:
             reopened.close()
+
+
+def test_postgres_late_result_keeps_fences_history_and_reopen(tmp_path):
+    from tests.session.test_tool_transcript_events import (
+        _assert_late_result_fence_and_history,
+    )
+
+    with open_postgres_record_store("late_tool") as (record_store, _schema):
+        store = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        try:
+            session_id, events = _assert_late_result_fence_and_history(store)
+        finally:
+            store.close()
+        reopened = PostgresSessionStore(
+            tmp_path / "sessions.db", record_store=record_store
+        )
+        try:
+            assert reopened.get_tool_transcript(session_id)["events"] == events
+        finally:
+            reopened.close()

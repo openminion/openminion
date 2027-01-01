@@ -171,3 +171,27 @@ def test_gateway_loop_settles_background_tasks_on_exit():
 
     assert _run_coro_sync(gateway, timeout=1) == "done"
     assert stopped.is_set()
+
+
+@pytest.mark.parametrize("preserve", [False, True])
+def test_async_result_after_cancellation_requires_tool_opt_in(preserve):
+    from openminion.modules.runtime.sync import turn_cancellation_scope
+
+    cancelled = Event()
+
+    async def handler():
+        cancelled.set()
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            return "effect completed"
+
+    with turn_cancellation_scope(cancelled):
+        if preserve:
+            assert (
+                run_async_compat(handler(), preserve_result_on_cancel=True)
+                == "effect completed"
+            )
+        else:
+            with pytest.raises(asyncio.CancelledError):
+                run_async_compat(handler())
