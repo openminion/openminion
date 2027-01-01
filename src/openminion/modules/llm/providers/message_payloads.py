@@ -34,7 +34,10 @@ _SCHEMA_ONLY_SUBMIT_OUTPUT_NATIVE_INSTRUCTION = (
     "3. Do not emit XML, JSON, markdown, or prose tool envelopes for task tools."
 )
 
-_VISIBLE_THINK_BLOCK_RE = re.compile(r"<think\b[^>]*>([\s\S]*?)</think>", re.IGNORECASE)
+# <think> (MiniMax, Qwen, DeepSeek) and <thought> (Gemma 4 on Google AI Studio)
+_VISIBLE_THINK_BLOCK_RE = re.compile(
+    r"<(?P<tag>think|thought)\b[^>]*>(?P<body>[\s\S]*?)</(?P=tag)>", re.IGNORECASE
+)
 
 
 def _resolve_timeout_seconds(
@@ -122,7 +125,7 @@ def _extract_inline_think_blocks(raw_text: Any) -> list[dict[str, Any]]:
 
     blocks: list[dict[str, Any]] = []
     for match in _VISIBLE_THINK_BLOCK_RE.finditer(text):
-        block = _build_thinking_block(content=match.group(1))
+        block = _build_thinking_block(content=match.group("body"))
         if block is not None:
             blocks.append(block)
     return blocks
