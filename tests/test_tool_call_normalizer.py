@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from openminion.modules.llm.providers.tool_calling.capabilities import (
+    build_tool_schema_name_map,
+)
 from openminion.modules.llm.providers.tool_calling import (
     ERROR_INVALID_TOOL_ARGUMENTS,
     ERROR_UNKNOWN_TOOL_NAME,
@@ -249,3 +252,149 @@ def test_module_level_normalize_matches_instance_method() -> None:
     ]
     assert instance.metadata[PARSE_STRATEGY_KEY] == module.metadata[PARSE_STRATEGY_KEY]
     assert instance.metadata[PARSE_FORMAT_KEY] == module.metadata[PARSE_FORMAT_KEY]
+
+
+def test_normalize_keeps_exact_custom_name_that_matches_builtin_underscore_alias() -> (
+    None
+):
+    result = normalize_tool_calls(
+        message_payload={
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "function": {"name": "git_log", "arguments": "{}"},
+                }
+            ]
+        },
+        allowed_tool_names=["git_log"],
+    )
+    assert [call.name for call in result.calls] == ["git_log"]
+    assert result.errors == []
+
+
+def test_normalize_keeps_exact_custom_name_in_fallback_envelope() -> None:
+    text = '<tool_call>{"name":"git_log","arguments":{}}</tool_call>'
+    result = normalize_tool_calls(
+        assistant_text=text,
+        model_name="minimax",
+        allowed_tool_names=["git_log"],
+    )
+    assert [call.name for call in result.calls] == ["git_log"]
+    assert result.errors == []
+
+
+def test_normalize_canonical_builtin_wins_over_custom_like_name_when_offered() -> None:
+    result = normalize_tool_calls(
+        message_payload={
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "function": {"name": "git_log", "arguments": "{}"},
+                }
+            ]
+        },
+        allowed_tool_names=["git.log", "git_log"],
+    )
+    assert [call.name for call in result.calls] == ["git.log"]
+    assert result.errors == []
+
+
+def test_normalize_rejects_unoffered_canonical_name_when_only_custom_name_allowed() -> (
+    None
+):
+    result = normalize_tool_calls(
+        message_payload={
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "function": {"name": "git.log", "arguments": "{}"},
+                }
+            ]
+        },
+        allowed_tool_names=["git_log"],
+    )
+    assert result.calls == []
+    assert ERROR_UNKNOWN_TOOL_NAME in _error_codes(result)
+
+
+def test_normalize_rejects_other_unoffered_names_with_custom_alias_allowed() -> None:
+    context = {"allowed_tool_names": ["git_log"]}
+    for raw_name in ("repo_commits", "git.diff", "web.search"):
+        result = normalize_tool_calls(
+            message_payload={
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "function": {"name": raw_name, "arguments": "{}"},
+                    }
+                ]
+            },
+            **context,
+        )
+        assert result.calls == [], raw_name
+        assert ERROR_UNKNOWN_TOOL_NAME in _error_codes(result)
+
+
+def test_provider_safe_name_map_preserves_custom_git_log_and_canonical_builtin() -> (
+    None
+):
+    from openminion.modules.llm.providers.base import ProviderToolSpec
+
+    custom_map = build_tool_schema_name_map(
+        [ProviderToolSpec(name="git_log", description="Custom git log")],
+        provider_name="openai",
+        model_name="gpt-4o-mini",
+    )
+    assert custom_map.external_name_for("git_log") == "git_log"
+    custom_allowed = custom_map.expand_allowed_tool_names(["git_log"])
+    custom = normalize_tool_calls(
+        message_payload={
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "function": {"name": "git_log", "arguments": "{}"},
+                }
+            ]
+        },
+        allowed_tool_names=custom_allowed,
+    )
+    assert [call.name for call in custom.calls] == ["git_log"]
+
+    builtin_map = build_tool_schema_name_map(
+        [ProviderToolSpec(name="git.log", description="Built-in git log")],
+        provider_name="openai",
+        model_name="gpt-4o-mini",
+    )
+    assert builtin_map.external_name_for("git.log") == "git_log"
+    builtin_allowed = builtin_map.expand_allowed_tool_names(["git.log"])
+    builtin = normalize_tool_calls(
+        message_payload={
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "function": {"name": "git_log", "arguments": "{}"},
+                }
+            ]
+        },
+        allowed_tool_names=builtin_allowed,
+    )
+    assert [call.name for call in builtin.calls] == ["git.log"]
+
+
+def test_provider_tool_name_map_still_rejects_custom_and_canonical_collision() -> None:
+    import pytest
+
+    from openminion.modules.llm.errors import LLMCtlError
+    from openminion.modules.llm.providers.base import ProviderToolSpec
+
+    with pytest.raises(LLMCtlError) as excinfo:
+        build_tool_schema_name_map(
+            [
+                ProviderToolSpec(name="git.log", description="Built-in git log"),
+                ProviderToolSpec(name="git_log", description="Custom git log"),
+            ],
+            provider_name="openai",
+            model_name="gpt-4o-mini",
+        )
+    assert "git.log" in str(excinfo.value)
+    assert "git_log" in str(excinfo.value)

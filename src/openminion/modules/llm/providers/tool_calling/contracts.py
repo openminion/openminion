@@ -778,36 +778,34 @@ def _resolve_allowed_tool_name(
 
     def _resolve_candidate(name: str) -> str | None:
         canonical_name = _canonical_model_tool_id(name)
-        if canonical_name:
-            if allowed_tool_names is None:
-                return canonical_name
-            allowed_canonical = {
-                candidate
-                for candidate in (
-                    _canonical_model_tool_id(item) for item in allowed_tool_names
-                )
-                if candidate
-            }
-            if canonical_name in allowed_canonical:
-                return canonical_name
+        if allowed_tool_names is None:
+            return canonical_name
+        allowed = {
+            candidate.strip() for candidate in allowed_tool_names if candidate.strip()
+        }
+        if not allowed:
             return None
-
-        if allowed_tool_names is not None:
-            lowered = name.lower()
-            for candidate in allowed_tool_names:
-                normalized_candidate = candidate.strip()
-                if normalized_candidate and normalized_candidate.lower() == lowered:
-                    return normalized_candidate
-            normalized = _normalize_tool_name(name)
-            normalized_matches = [
-                candidate.strip()
-                for candidate in allowed_tool_names
-                if candidate.strip()
-                and _normalize_tool_name(candidate.strip()) == normalized
-            ]
-            if len(normalized_matches) == 1:
-                only_match = normalized_matches[0]
-                return _canonical_model_tool_id(only_match) or only_match
+        # Explicit canonical allowed names win, then exact custom allowed names.
+        if canonical_name and canonical_name in allowed:
+            return canonical_name
+        lowered = name.lower()
+        case_matches = [
+            candidate for candidate in allowed if candidate.lower() == lowered
+        ]
+        if name in allowed:
+            return name
+        if len(case_matches) == 1:
+            return case_matches[0]
+        if canonical_name:
+            return None
+        normalized = _normalize_tool_name(name)
+        normalized_matches = [
+            candidate
+            for candidate in allowed
+            if _normalize_tool_name(candidate) == normalized
+        ]
+        if len(normalized_matches) == 1:
+            return normalized_matches[0]
         return None
 
     resolved = _resolve_candidate(raw)
