@@ -701,3 +701,39 @@ def test_pre_migration_verifier_error_propagates_without_changes(tmp_path):
         assert connection.execute("SELECT name FROM sqlite_master").fetchall() == []
         assert connection.execute("PRAGMA application_id").fetchone()[0] == 0
     assert list(runner.snapshot_root.glob("secret.db.bak/*.sqlite"))
+
+
+def test_migration_lock_refusal_does_not_claim_rollback(tmp_path, monkeypatch):
+    db_path = tmp_path / "module.db"
+    _init_db(db_path)
+    runner = MigrationRunner(
+        module_id="sessctl", db_path=db_path, module_application_id=MODULE_APP_ID
+    )
+    backup = runner.backup
+    with closing(sqlite3.connect(db_path)) as writer:
+
+        def checkpoint():
+            artifact = backup()
+            writer.execute("BEGIN IMMEDIATE")
+            return artifact
+
+        monkeypatch.setattr(runner, "backup", checkpoint)
+        try:
+            report = runner.migrate()
+            assert not report.success
+            assert not report.rolled_back
+            assert "database is locked" in report.error
+            assert report.verification.ok
+            assert report.after.alembic_revision == "0001_init"
+            assert writer.execute("SELECT body FROM notes").fetchall() == [
+                ("baseline",)
+            ]
+        finally:
+            writer.rollback()
+        writer.execute("INSERT INTO notes(body) VALUES ('after-refusal')")
+        writer.commit()
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("SELECT body FROM notes ORDER BY id").fetchall() == [
+            ("baseline",),
+            ("after-refusal",),
+        ]
