@@ -244,11 +244,14 @@ def test_tool_preserves_published_json_alias(runner):
         tool_name="gws.call",
         args={"name": "gws.call", "arguments": args},
     )
+    direct = ToolCommand(title="list", tool_name="gws.call", args=args)
+    sanitized, removed = sanitize_tool_command_args(runner, command=direct)
+    assert sanitized["json"] == args["json"]
+    assert "json_payload" not in sanitized
+    assert removed == []
     if "serialize_by_alias" not in ConfigDict.__annotations__:
         assert _approve(runner, command, command.args).disposition == "policy_denied"
         return
-    direct = ToolCommand(title="list", tool_name="gws.call", args=args)
-    assert sanitize_tool_command_args(runner, command=direct)[0]["json"] == args["json"]
     approved = _approve(runner, command, args)
     sanitized, removed = sanitize_tool_command_args(runner, command=approved)
     assert sanitized["json"] == args["json"]
