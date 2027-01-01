@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from eth_abi.exceptions import DecodingError
+import pytest
 from web3 import Web3
 from web3.exceptions import TransactionNotFound
 
@@ -72,6 +73,7 @@ class _Eth:
         self.code = bytes.fromhex("6000")
         self.contract_result: Any = 7
         self.receipt: dict[str, Any] | None = {
+            "transactionHash": TX_HASH,
             "status": 1,
             "blockNumber": 41,
             "gasUsed": 21000,
@@ -91,6 +93,7 @@ class _Eth:
 
     def get_transaction(self, _transaction_hash: str) -> dict[str, Any]:
         return {
+            "hash": TX_HASH,
             "from": ADDRESS,
             "to": OTHER_ADDRESS,
             "value": 5,
@@ -277,6 +280,26 @@ def test_transaction_and_receipt_return_chain_facts() -> None:
         "gas_used": "21000",
         "effective_gas_price_wei": "2",
     }
+
+
+def test_inspection_rejects_unrelated_transactions_and_receipts() -> None:
+    for action in ("transaction", "receipt"):
+        result = inspect_blockchain(
+            {"action": action, "transaction_hash": "0x" + "cd" * 32},
+            _context(),
+            web3=_Web3(),
+        )
+        assert result["error"]["code"] == "RPC_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("field", ["blockNumber", "gasUsed", "effectiveGasPrice"])
+def test_incomplete_receipt_is_not_confirmation(field) -> None:
+    client = _Web3()
+    del client.eth.receipt[field]
+    result = inspect_blockchain(
+        {"action": "receipt", "transaction_hash": TX_HASH}, _context(), web3=client
+    )
+    assert result["error"]["code"] == "RPC_UNAVAILABLE"
 
 
 def test_missing_receipt_is_grounded_pending_success() -> None:

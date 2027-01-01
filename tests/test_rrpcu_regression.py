@@ -227,16 +227,18 @@ class TestRetrieveConfigPathResolution:
         assert sqlite_path == home_root / ".openminion" / "retrieve" / "retrieve.db"
         assert blob_root == home_root / ".openminion" / "retrieve" / "blobs"
 
-    def test_retrieve_default_storage_paths_standalone(self) -> None:
+    def test_retrieve_default_storage_paths_standalone(self, tmp_path: Path) -> None:
         from openminion.modules.retrieve.config import get_default_storage_paths
 
         with patch.dict(
-            os.environ, {"OPENMINION_MODULE_STANDALONE": "true"}, clear=True
+            os.environ,
+            {"OPENMINION_MODULE_STANDALONE": "true", "HOME": str(tmp_path)},
+            clear=True,
         ):
             sqlite_path, blob_root = get_default_storage_paths()
 
-        assert sqlite_path == Path.home() / ".retrievectl" / "retrievectl.db"
-        assert blob_root == Path.home() / ".retrievectl"
+        assert sqlite_path == tmp_path / ".retrievectl" / "retrievectl.db"
+        assert blob_root == tmp_path / ".retrievectl"
 
     def test_retrieve_load_config_path_metadata(self) -> None:
         from openminion.modules.retrieve.config import load_config

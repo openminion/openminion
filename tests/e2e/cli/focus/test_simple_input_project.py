@@ -825,16 +825,19 @@ def test_project_controls_reject_foreign_owner(launched_project, boundary) -> No
     assert len(cron.jobs) == 1
 
 
-def test_project_status_unknown_effect(launched_project) -> None:
+@pytest.mark.parametrize("case", ["confirmed", "missing", "conflict", "mixed"])
+def test_project_status_private_effect(launched_project, case) -> None:
+    from tests.cli.test_autonomy_command import _save_private_pr
+
     runtime, cron, store, run = launched_project
     with closing(_manager(runtime)) as manager:
-        checkpoint_id, state = manager.get_latest_checkpoint(run.task_id)
-        state["project_run"]["effect_refs"] = ["effect:git.push:missing"]
-        manager.save_checkpoint(run.task_id, checkpoint_id, state)
+        display = _save_private_pr(manager, run.task_id, case)
+        checkpoint = manager.get_latest_checkpoint(run.task_id)
         output = runtime.execute_project_control("/project status")[1]
-        assert "next_action: continue" not in output
-        assert "uncertain_effect_refs: effect:git.push:missing" in output
-        assert "do not repeat" in output
+        assert display in output and "private-pr-key" not in output
+        assert ("do not repeat" in output) == (case != "confirmed")
+        if case == "mixed":
+            assert "uncertain_effect_refs: effect:git.push:missing" in output
         query = {
             "runtime": SimpleNamespace(task_manager=manager),
             "task_id": run.task_id,
@@ -842,9 +845,18 @@ def test_project_status_unknown_effect(launched_project) -> None:
         }
         assert show_task(**query, session_id="other") is None
         task = show_task(**query, session_id=runtime.session_id)
-        assert "do not repeat" in task["project_report"]["next_action"]
-        assert task["resume_action"] == "inspect-blocker"
-        assert manager.get_latest_checkpoint(run.task_id) == (checkpoint_id, state)
+        report = task["project_report"]
+        assert "private-pr-key" not in json.dumps(task)
+        assert report["project_run"]["effect_refs"][0] == display
+        field = (
+            "completed_effect_refs"
+            if case in ("confirmed", "mixed")
+            else "uncertain_effect_refs"
+        )
+        assert report[field] == [display]
+        assert ("do not repeat" in report["next_action"]) == (case != "confirmed")
+        assert (task["resume_action"] == "inspect-blocker") == (case != "confirmed")
+        assert manager.get_latest_checkpoint(run.task_id) == checkpoint
     assert store.require(run.run_id) == run
     assert len(cron.jobs) == 1
 

@@ -739,9 +739,9 @@ def _project_operator_inbox(
     record = manager.get_task(task_id)
     if record is None:
         raise KeyError(f"task not found: {task_id}")
-    completed, uncertain = inspect_project_checkpoint(checkpoint, record)
+    run, completed, uncertain = inspect_project_checkpoint(checkpoint, record)
     return build_project_operator_inbox_item(
-        checkpoint.project_run,
+        run,
         task_record=record,
         current_step_ref=str(record.metadata.get("current_step_ref") or "") or None,
         completed_effect_refs=completed,

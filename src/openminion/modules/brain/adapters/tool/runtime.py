@@ -831,6 +831,8 @@ class ToolAdapter:
                 },
             )
         return execute_git_remote_project_effect(
+            start_time=start_time,
+            background_write_authorized=background_write_authorized,
             task_manager=self.task_manager,
             task_id=project_task_id,
             tool_name=ctx.tool_name,

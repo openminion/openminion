@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -15,6 +13,12 @@ from openminion.modules.task.project.effects import (
     save_project_effect_record,
 )
 from openminion.modules.task.project.models import ProjectCheckpoint
+from openminion.modules.task.project.github import (
+    github_effect_id,
+    github_update_pr_action_scope,
+    pull_result_ref,
+    update_pr_preconditions,
+)
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
     evaluate_project_permission,
@@ -39,29 +43,6 @@ from .project_github import (
     github_replay_result,
 )
 from .results import run_tool_spec
-
-
-def github_update_pr_action_scope(
-    *,
-    owner: str,
-    repo: str,
-    number: int,
-    head_sha: str,
-    title: str | None,
-    body: str | None,
-) -> str:
-    update = {
-        key: value
-        for key, value in (("title", title), ("body", body))
-        if value is not None
-    }
-    update_sha = hashlib.sha256(
-        json.dumps(update, sort_keys=True, separators=(",", ":")).encode()
-    ).hexdigest()
-    return (
-        f"repository={owner}/{repo};pr={number};head_sha={head_sha};"
-        f"update_sha256={update_sha}"
-    )
 
 
 @dataclass(frozen=True)
@@ -117,12 +98,8 @@ def _update_pr_identity(
         preflight,
         scope,
         action_key,
-        f"effect:github.update_pr:{action_key}",
-        (
-            f"github:repository:{owner}/{repo}",
-            f"github:pull:{number}@{head_sha}",
-            f"github:update:{scope.rsplit('=', 1)[-1]}",
-        ),
+        github_effect_id(TOOL_GITHUB_UPDATE_PR, action_key),
+        update_pr_preconditions(owner, repo, number, head_sha, scope),
     )
 
 
@@ -403,7 +380,7 @@ def _resume_github_update_pr_project_effect(
         _validate_update_pr_receipt(
             receipt, args=args, head_sha=data["head_sha"], replay=True
         )
-        if existing.result_ref != _update_pr_result_ref(receipt):
+        if existing.result_ref != pull_result_ref(receipt):
             raise github_receipt_mismatch()
     ctx.github_update_pr_reconciled_result = _update_pr_result_from_receipt(receipt)
     return existing
@@ -475,10 +452,6 @@ def _update_pr_failure_is_uncertain(error: BaseException) -> bool:
     )
 
 
-def _update_pr_result_ref(receipt: Mapping[str, Any]) -> str:
-    return f"github:pull:{receipt['owner']}/{receipt['repo']}#{receipt['number']}"
-
-
 def _succeeded_update_effect(
     effect: ProjectEffectRecord,
     receipt: Mapping[str, Any],
@@ -488,7 +461,7 @@ def _succeeded_update_effect(
     return effect.model_copy(
         update={
             "status": ProjectEffectStatus.SUCCEEDED,
-            "result_ref": _update_pr_result_ref(receipt),
+            "result_ref": pull_result_ref(receipt),
             "verification_refs": (
                 ("github.update_pr:readback",) if readback else effect.verification_refs
             ),

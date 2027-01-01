@@ -45,6 +45,8 @@ _SENSITIVE_FIELDS = frozenset(
         "tool_definitions",
         "file_path",
         "path",
+        "project_effect_id",
+        "repository_action_scope",
         "command",
         "diff_body",
         "itinerary_details",

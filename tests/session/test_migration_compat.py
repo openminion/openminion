@@ -278,3 +278,158 @@ def test_pending_session_migration_preserves_lock_error(tmp_path, monkeypatch):
         writer.close()
         store.close()
     assert (_ledger(path), _schema(path)) == before
+
+
+@pytest.fixture(
+    params=[
+        ("sessions", "active_profile_version"),
+        ("session_events", "prompt_context_id"),
+        ("run_records", "invocation_id"),
+        ("run_records", "thread_id"),
+    ]
+)
+def missing_session_column(tmp_path, request):
+    path = tmp_path / "missing-column.db"
+    table, column = request.param
+    store = SQLiteSessionStore(path)
+    try:
+        session_id = store.create_session(title="preserved")
+        store.append_turn(session_id, role="user", content="retained message")
+        store._conn.execute(
+            "INSERT INTO run_records(run_id, session_id, meta_json) VALUES (?, ?, ?)",
+            ("retained-run", session_id, '{"retained":true}'),
+        )
+        store._conn.execute("DROP INDEX IF EXISTS idx_run_records_invocation")
+        store._conn.execute("DROP INDEX IF EXISTS idx_run_records_session_thread")
+        store._conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
+        store._conn.commit()
+    finally:
+        store.close()
+    return path, table, column, session_id
+
+
+def test_constructor_rechecks_column_repaired_by_another_store(
+    missing_session_column, monkeypatch
+):
+    path, table, column, session_id = missing_session_column
+    ledger = _ledger(path)
+    query_dicts = RecordStoreSQLite.query_dicts
+    intervened = []
+    reads = []
+
+    def read_columns(record_store, sql, params=None):
+        rows = query_dicts(record_store, sql, params)
+        if sql == f"PRAGMA table_info({table})":
+            reads.append(sql)
+        target_read = 2 if column == "thread_id" else 1
+        if sql == f"PRAGMA table_info({table})" and len(reads) == target_read:
+            assert column not in {row["name"] for row in rows}
+            intervened.append(True)
+            SQLiteSessionStore(path).close()
+        return rows
+
+    monkeypatch.setattr(RecordStoreSQLite, "query_dicts", read_columns)
+    store = SQLiteSessionStore(path)
+    try:
+        assert intervened == [True]
+        assert store.get_session(session_id)["title"] == "preserved"
+        assert (
+            store._conn.execute(
+                "SELECT content FROM turns WHERE session_id = ?", (session_id,)
+            ).fetchall()[0][0]
+            == "retained message"
+        )
+        assert (
+            store._conn.execute(
+                "SELECT meta_json FROM run_records WHERE run_id = 'retained-run'"
+            ).fetchone()[0]
+            == '{"retained":true}'
+        )
+        assert [
+            row["name"] for row in store._conn.execute(f"PRAGMA table_info({table})")
+        ].count(column) == 1
+        assert not store._conn.in_transaction
+    finally:
+        store.close()
+    assert _ledger(path) == ledger
+    reopened = SQLiteSessionStore(path)
+    try:
+        assert reopened.get_session(session_id)["title"] == "preserved"
+    finally:
+        reopened.close()
+
+
+def test_separate_connections_recheck_missing_column(tmp_path, monkeypatch):
+    path = tmp_path / "column-race.db"
+    stores = [SQLiteSessionStore(path), SQLiteSessionStore(path)]
+    stores[0]._conn.execute("ALTER TABLE sessions DROP COLUMN active_profile_version")
+    stores[0]._conn.commit()
+    ledger = _ledger(path)
+    barrier = threading.Barrier(2, timeout=5)
+    query_dicts = RecordStoreSQLite.query_dicts
+
+    def read_columns(record_store, sql, params=None):
+        rows = query_dicts(record_store, sql, params)
+        if (
+            sql == "PRAGMA table_info(sessions)"
+            and not record_store._conn.in_transaction
+        ):
+            barrier.wait()
+        return rows
+
+    monkeypatch.setattr(RecordStoreSQLite, "query_dicts", read_columns)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            futures = [
+                executor.submit(
+                    store._ensure_column, "sessions", "active_profile_version", "TEXT"
+                )
+                for store in stores
+            ]
+            for future in futures:
+                assert future.result(timeout=10) is None
+        assert [
+            row["name"]
+            for row in stores[0]._conn.execute("PRAGMA table_info(sessions)")
+        ].count("active_profile_version") == 1
+    finally:
+        for store in stores:
+            store.close()
+    assert _ledger(path) == ledger
+
+
+def test_column_repair_rolls_back_ddl_error(tmp_path):
+    path = tmp_path / "column-error.db"
+    store = SQLiteSessionStore(path)
+    before = _schema(path), _ledger(path)
+    statements = []
+    store._conn.set_trace_callback(statements.append)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            store._ensure_column("sessions", "broken", "TEXT NOT VALID SQL")
+        assert "ROLLBACK" in statements
+        assert not store._conn.in_transaction
+        store._ensure_column("absent_table", "unused", "TEXT")
+    finally:
+        store.close()
+    assert (_schema(path), _ledger(path)) == before
+
+
+def test_column_repair_preserves_lock_error(tmp_path):
+    path = tmp_path / "locked-column.db"
+    store = SQLiteSessionStore(path)
+    store._conn.execute("ALTER TABLE sessions DROP COLUMN active_profile_version")
+    store._conn.commit()
+    store._conn.execute("PRAGMA busy_timeout=50")
+    before = _schema(path), _ledger(path)
+    writer = sqlite3.connect(path)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            store._ensure_column("sessions", "active_profile_version", "TEXT")
+        assert not store._conn.in_transaction
+    finally:
+        writer.rollback()
+        writer.close()
+        store.close()
+    assert (_schema(path), _ledger(path)) == before

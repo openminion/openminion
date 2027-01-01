@@ -867,6 +867,27 @@ def test_otel_04_module_stats_routes_to_metric_gauge() -> None:
     assert record.metric_kind == "gauge"
 
 
+@pytest.mark.parametrize("tool", ["git.push", "git.tag"])
+def test_project_publication_metric_excludes_workspace(tool):
+    exporter, sink = _make_exporter()
+    scope = "repository=/private-workspace;remote=origin"
+    event = _event(
+        "module.stats",
+        module="tool",
+        tool_name=tool,
+        operation="completed",
+        project_effect_status="succeeded",
+        project_effect_id=f"effect:{tool}:{scope}",
+        repository_action_scope=scope,
+    )
+    assert exporter.export(event)
+    (record,) = sink.records
+    assert record.kind == "metric"
+    assert record.attributes["openminion.payload.project_effect_status"] == "succeeded"
+    assert "private-workspace" not in str(record.attributes)
+    assert event.data["repository_action_scope"] == scope
+
+
 def test_otel_04_llm_cache_metrics_routes_to_metric_gauge() -> None:
     exporter, sink = _make_exporter()
 

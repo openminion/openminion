@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
-from hashlib import sha256
 from typing import Any
 
 from openminion.modules.brain.constants import BRAIN_ACTION_STATUS_SUCCESS
@@ -18,6 +16,13 @@ from openminion.modules.task.project.effects import (
     checkpoint_replay_record,
     evaluate_project_effect_replay,
     save_project_effect_record,
+)
+from openminion.modules.task.project.github import (
+    github_effect_id,
+    github_open_pr_action_scope,
+    open_pr_display_id,
+    open_pr_preconditions,
+    pull_result_ref,
 )
 from openminion.modules.task.project.policy import (
     consume_project_permission_grant,
@@ -62,36 +67,11 @@ class GithubOpenPrProjectEffect:
             "project_task_id": self.task_id,
             "project_run_id": self.project_run_id,
             "project_permission_grant_id": self.effect.approval_ref,
-            "project_effect_id": _open_pr_fact_id(self.effect, self.scope),
+            "project_effect_id": open_pr_display_id(self.effect.effect_id, self.scope),
             "project_effect_status": self.effect.status.value,
             "repository_action_scope": self.scope,
             "repository_head_sha": self.head_sha,
         }
-
-
-def _open_pr_fact_id(effect: ProjectEffectRecord, scope: str) -> str:
-    if effect.idempotency_key == scope:
-        return f"effect:github.open_pr:{scope}"
-    digest = sha256(effect.idempotency_key.encode()).hexdigest()
-    return f"effect:github.open_pr:sha256:{digest}"
-
-
-def github_open_pr_action_scope(
-    *,
-    owner: str,
-    repo: str,
-    head: str,
-    base: str,
-    head_sha: str,
-    draft: bool = False,
-    title: str = "",
-    body: str = "",
-) -> str:
-    scope = f"repository={owner}/{repo};head={head};base={base};head_sha={head_sha}"
-    if not draft:
-        return scope
-    digest = sha256(json.dumps([title, body]).encode()).hexdigest()
-    return f"{scope};draft_sha256={digest}"
 
 
 def _require_project_checkpoint(task_manager: Any, task_id: str) -> ProjectCheckpoint:
@@ -116,23 +96,18 @@ def github_replay_effect(
     precondition_refs: tuple[str, ...],
 ) -> ProjectEffectRecord | None:
     try:
-        effect = checkpoint_replay_record(checkpoint, effect_id)
+        effect = checkpoint_replay_record(
+            checkpoint,
+            effect_id,
+            task_id=task_id,
+            actor_ref=actor_ref,
+            tool_name=tool_name,
+            idempotency_key=idempotency_key,
+        )
     except ValueError:
         raise _identity_mismatch() from None
-    run = checkpoint.project_run
-    if run.task_id != task_id:
-        raise _identity_mismatch()
     if effect is None:
         return None
-    if (
-        effect_id not in run.effect_refs
-        or effect.effect_id != effect_id
-        or effect.task_id != task_id
-        or effect.actor_ref != actor_ref
-        or effect.capability_ref != tool_name
-        or effect.idempotency_key != idempotency_key
-    ):
-        raise _identity_mismatch()
 
     replay = evaluate_project_effect_replay(
         effect, idempotency_key=idempotency_key, precondition_refs=precondition_refs
@@ -285,13 +260,8 @@ def _open_pr_effect_identity(
         head_sha,
         scope,
         action_key,
-        f"effect:github.open_pr:{action_key}",
-        (
-            f"github:repository:{owner}/{repo}",
-            f"github:head:{head}@{head_sha}",
-            f"github:base:{base}",
-            *((scope,) if draft else ()),
-        ),
+        github_effect_id(TOOL_GITHUB_OPEN_PR, action_key),
+        open_pr_preconditions(args, head_sha, scope),
     )
 
 
@@ -570,7 +540,7 @@ def _reuse_or_reconcile_open_pr_effect(
                 {
                     "reason_code": "github_open_pr_readback_not_found",
                     "project_task_id": existing.task_id,
-                    "project_effect_id": _open_pr_fact_id(existing, scope),
+                    "project_effect_id": open_pr_display_id(existing.effect_id, scope),
                     "project_effect_status": existing.status.value,
                     "repository_action_scope": scope,
                 },
@@ -582,7 +552,7 @@ def _reuse_or_reconcile_open_pr_effect(
         receipt = completed_github_receipt(checkpoint, existing)
         if not open_pr_matches(
             receipt, args, head_sha
-        ) or existing.result_ref != _open_pr_result_ref(receipt):
+        ) or existing.result_ref != pull_result_ref(receipt):
             raise github_receipt_mismatch()
     ctx.github_open_pr_reconciled_result = {
         "ok": True,
@@ -590,10 +560,6 @@ def _reuse_or_reconcile_open_pr_effect(
         "source": {"provider_id": receipt["provider_id"]},
     }
     return existing
-
-
-def _open_pr_result_ref(receipt: Mapping[str, Any]) -> str:
-    return f"github:pull:{receipt['owner']}/{receipt['repo']}#{receipt['number']}"
 
 
 def _save_open_pr_success(
@@ -606,7 +572,7 @@ def _save_open_pr_success(
     terminal = effect.model_copy(
         update={
             "status": ProjectEffectStatus.SUCCEEDED,
-            "result_ref": _open_pr_result_ref(receipt),
+            "result_ref": pull_result_ref(receipt),
             "verification_refs": (
                 ("github.open_pr:readback",) if readback else effect.verification_refs
             ),

@@ -6,12 +6,17 @@ from threading import Lock
 from eth_account import Account
 from eth_abi.exceptions import DecodingError
 import pytest
+import requests
 from web3 import Web3
 from web3.exceptions import ContractLogicError, TimeExhausted
 from web3.providers.base import JSONBaseProvider
 
 from openminion.modules.tool.plugin_api import PolicyAuthorization
-from openminion.tools.blockchain.runtime import preparation_digest, send_transaction
+from openminion.tools.blockchain.runtime import (
+    _client,
+    preparation_digest,
+    send_transaction,
+)
 from openminion.tools.blockchain.runtime import inspect_blockchain
 from openminion.tools.blockchain.preparations import (
     MAX_OPERATION_RECORD_BYTES,
@@ -149,6 +154,8 @@ class _Eth:
         self.nonce = 9
         self.hash = "0x" + "ab" * 32
         self.broadcast_error: Exception | None = None
+        self.submission_hash: str | None = None
+        self.receipt_fields: dict[str, Any] = {}
         self.receipt_error: Exception | None = None
         self.call_error: Exception | None = None
         self.receipt_status = 1
@@ -168,20 +175,24 @@ class _Eth:
     def send_raw_transaction(self, raw: bytes) -> str:
         assert raw
         self.broadcasts += 1
+        self.hash = Web3.to_hex(Web3.keccak(raw))
         if self.broadcast_error is not None:
             raise self.broadcast_error
-        return self.hash
+        return self.submission_hash or self.hash
 
     def wait_for_transaction_receipt(self, tx_hash: str, *, timeout: int):
         assert tx_hash == self.hash
+        assert self.submission_hash is None
         assert timeout == 60
         if self.receipt_error is not None:
             raise self.receipt_error
         return {
+            "transactionHash": self.hash,
             "status": self.receipt_status,
             "blockNumber": 10,
             "gasUsed": 21000,
             "effectiveGasPrice": 23,
+            **self.receipt_fields,
         }
 
     def get_transaction_receipt(self, tx_hash: str):
@@ -324,6 +335,86 @@ def test_send_broadcasts_once_and_records_terminal_audit(tmp_path) -> None:
     assert context.events[0]["approval_id"] == "approval"
     assert context.events[0]["consumed_grant_id"] == "grant"
     assert context.events[0]["broadcast_attempts"] == 1
+
+
+@pytest.mark.parametrize("failure", [requests.Timeout, requests.HTTPError, 307, 308])
+def test_submission_transport_never_replays_post(monkeypatch, failure) -> None:
+    calls = []
+
+    def send(_adapter, request, **kwargs):
+        calls.append(request.url)
+        if failure in (307, 308):
+            response = requests.Response()
+            response.status_code = failure
+            response.request = request
+            response.url = request.url
+            response.headers["Location"] = "/other"
+            response._content = b""
+            return response
+        raise failure()
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    client = _client("http://localhost:8545/")
+    with pytest.raises((requests.RequestException, ValueError)):
+        client.eth.send_raw_transaction(b"fixture")
+    assert calls == ["http://localhost:8545/"]
+
+
+def test_configured_reads_still_retry_timeouts(monkeypatch) -> None:
+    calls = []
+
+    def send(_adapter, request, **kwargs):
+        calls.append(request.url)
+        if len(calls) == 1:
+            raise requests.Timeout()
+        response = requests.Response()
+        response.status_code = 200
+        response._content = b'{"jsonrpc":"2.0","id":0,"result":"0x2a"}'
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    assert _client("http://localhost:8545/").eth.chain_id == 42
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    "submitted, receipt",
+    [
+        ("0x" + "cc" * 32, {}),
+        (None, {"transactionHash": "0x" + "cc" * 32}),
+        (None, {"transactionHash": None}),
+        (None, {"status": 2}),
+        (None, {"blockNumber": None}),
+        (None, {"gasUsed": -1}),
+    ],
+)
+def test_send_never_confirms_unrelated_or_invalid_receipts(
+    tmp_path, submitted, receipt
+) -> None:
+    context = _context(tmp_path)
+    client = _Web3()
+    eth = client.eth
+    eth.submission_hash = submitted
+    eth.receipt_fields = receipt
+    result = send_transaction(
+        {
+            "transaction": context.transaction,
+            "call_context": None,
+            "preparation_digest": preparation_digest(context.transaction, None),
+        },
+        context,
+        web3=client,
+    )
+    assert not result["ok"]
+    assert result["state"] == ("broadcast_unknown" if submitted else "pending")
+    assert (
+        result["data"]["transaction_hash"]
+        == context.events[0]["transaction_hash"]
+        == eth.hash
+    )
+    assert eth.broadcasts == 1
 
 
 def test_send_rejects_stale_nonce_without_broadcast(tmp_path) -> None:
@@ -842,6 +933,9 @@ def test_resolved_send_claims_once_and_status_survives_restart(
     ]["blockchain"]
     restarted_blockchain.pop("rpc_url")
     restarted_blockchain.pop("chain_id")
+    restarted_blockchain["writes_enabled"] = False
+    disabled = send_transaction(prepared, restarted_context)
+    assert disabled["error"]["code"] == "FEATURE_DISABLED"
     head["number"] = 11
     succeeded = inspect_blockchain(
         {
@@ -853,6 +947,8 @@ def test_resolved_send_claims_once_and_status_survives_restart(
     assert succeeded["state"] == "succeeded"
     assert succeeded["data"]["state"] == "succeeded"
     assert succeeded["data"]["postcondition_results"][0]["matched"] is True
+    assert broadcast_count == 1
+    restarted_blockchain["writes_enabled"] = True
 
     original_decode = resolved_operations.decode_abi_values
 
