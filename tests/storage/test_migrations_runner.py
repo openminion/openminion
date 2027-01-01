@@ -677,3 +677,27 @@ def test_migration_preserves_committed_hook_changes_for_offline_recovery(
         ]
         connection.execute("INSERT INTO notes(body) VALUES ('after')")
     assert list(runner.snapshot_root.glob("module.db.bak/*.sqlite"))
+
+
+def test_pre_migration_verifier_error_propagates_without_changes(tmp_path):
+    db_path = tmp_path / "secret.db"
+    db_path.touch()
+    failure = RuntimeError("pre-migration verifier failed")
+
+    def verifier(connection):
+        assert not connection.in_transaction
+        raise failure
+
+    runner = MigrationRunner(
+        module_id="secret",
+        db_path=db_path,
+        module_application_id=SECRET_APP_ID,
+        verifier_hook=verifier,
+    )
+    with pytest.raises(RuntimeError, match="pre-migration verifier failed") as caught:
+        runner.migrate()
+    assert caught.value is failure
+    with closing(sqlite3.connect(db_path)) as connection:
+        assert connection.execute("SELECT name FROM sqlite_master").fetchall() == []
+        assert connection.execute("PRAGMA application_id").fetchone()[0] == 0
+    assert list(runner.snapshot_root.glob("secret.db.bak/*.sqlite"))

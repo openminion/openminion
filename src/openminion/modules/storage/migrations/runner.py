@@ -278,6 +278,7 @@ class MigrationRunner:
                 )
 
             backup_artifact = self.backup()
+            verification = self.verify(level="quick")
 
             success = False
             rolled_back = False
@@ -299,7 +300,6 @@ class MigrationRunner:
                         raise DbIdentityError(
                             "Database identity changed before migration."
                         )
-                    verification = self.verify(level="quick", connection=raw)
                     self._apply_alembic_upgrade(target=target, connection=connection)
                     if not raw.in_transaction:
                         raise MigrationApplyError(
