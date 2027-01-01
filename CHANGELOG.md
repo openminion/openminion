@@ -7,6 +7,13 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Select due cron jobs by their parsed UTC instant before applying the poll
+  limit, including stored offsets and fractional seconds. Equal instants use
+  job ID order. Early polling leaves future rows unchanged; malformed active
+  timestamps fail the poll without partial queue writes. Selection reads all
+  enabled schedules and does not migrate stored timestamps. Credit @faust-dark
+  for the report and scheduling work. Refs #1329, #655, #701.
+
 - Preserve genuine tool results returned after caller cancellation for later
   turns in the same conversation. Keep the timed-out turn failed, prevent late
   model continuation or automatic fallback, and retain completed siblings of
