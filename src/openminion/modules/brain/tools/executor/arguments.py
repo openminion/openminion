@@ -1,3 +1,5 @@
+"""Sanitize tool commands against their registered argument contract."""
+
 from __future__ import annotations
 
 import json
@@ -102,18 +104,28 @@ def sanitize_tool_command_args(
     tool_name = str(getattr(command, "tool_name", "") or "")
     catalog = RunnerToolCatalog(runner)
     args_model = catalog.get_tool_args_model(tool_name)
+    known_keys = _parameter_keys_from_spec_payload(
+        resolve_tool_spec_payload(runner, tool_name=tool_name)
+    )
     model_validate = getattr(args_model, "model_validate", None)
     if callable(model_validate):
+        # Lazy import: tool -> brain -> tool circular import.
         try:
-            existing_args = model_validate(existing_args).model_dump()
+            validated = model_validate(existing_args)
+            from openminion.modules.tool.runtime.argument_repair import (
+                accepted_tool_args,
+            )
+
+            existing_args = accepted_tool_args(
+                validated,
+                existing_args,
+                input_keys=known_keys or None,
+            )
             command.args = dict(existing_args)
         except ValidationError:
             # Never turn a rejected call envelope into a call with defaults.
             if "arguments" in existing_args or "tool_calls" in existing_args:
                 return dict(existing_args), []
-    known_keys = _parameter_keys_from_spec_payload(
-        resolve_tool_spec_payload(runner, tool_name=tool_name)
-    )
     if not known_keys:
         return dict(existing_args), []
     sanitized = {

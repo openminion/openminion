@@ -14,6 +14,18 @@ This file tracks package-facing release notes for `openminion`.
   preserve immutable history and write fences. Credit @SannyDermawan for the
   cancellation/replay report. Refs #1330, #1164.
 
+- Preserve accepted Pydantic argument contracts through SDK tool
+  sanitizing and execution. Alias-only inputs remain usable; recursive checks
+  follow only fields and nested values present in the actual `model_dump()`
+  output, so excluded fields do not discard unrelated transformed values.
+  When canonical dumps remain valid inputs, transformed values are retained
+  without an extra validation pass.
+  Credit to @Afar88. Refs #454, #1324.
+
+- Include existing module-local Alembic configuration files in source and wheel
+  packages, matching source-checkout discovery without changing migration
+  execution or defaults. Refs #1396.
+
 - Stop a coding attempt when `exec.run` preflight finds no configured sandbox
   and host execution is disabled. Preserve `SANDBOX_UNAVAILABLE`, saved work
   and the coding checkpoint while returning `waiting_user`; a later turn
