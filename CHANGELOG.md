@@ -7,6 +7,12 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Stop a coding attempt when `exec.run` preflight finds no configured sandbox
+  and host execution is disabled. Preserve `SANDBOX_UNAVAILABLE`, saved work
+  and the coding checkpoint while returning `waiting_user`; a later turn
+  checks availability again. Configured-runner failures and command test
+  failures retain their existing outcomes. Credit @nooon41. Refs #1372, #1379.
+
 - Keep SQLite schema changes, metadata and verification in one migration
   transaction. Failed migrations roll back their own writes instead of restoring
   an older snapshot over another writer's committed data. Preserve recovery files

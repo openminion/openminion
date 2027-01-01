@@ -1,3 +1,5 @@
+"""Adaptive tool-loop execution and neighboring contract controls."""
+
 from __future__ import annotations
 
 import json
@@ -9192,6 +9194,45 @@ def test_engine_finalizes_from_evidence_when_duplicate_closure_returns_tools() -
         "a.py",
         "b.py",
     ]
+
+
+def test_seeded_unavailable_exec_stops_before_model_recovery() -> None:
+    command = ToolCommand(
+        title="Run tests", tool_name="exec.run", args={"command": "pytest"}
+    )
+    action = ActionResult(
+        command_id=command.command_id,
+        status="needs_user",
+        summary="Configure a sandbox before retrying.",
+        error=ActionError(code="SANDBOX_UNAVAILABLE", message="No runner configured."),
+    )
+    runtime = _FakeRuntime(responses=[])
+    ctx = _LoopContext(
+        state=_state(),
+        outcomes=[
+            CommandExecutionOutcome(approved_command=command, action_result=action)
+        ],
+    )
+    outcome = run_adaptive_tool_loop(
+        ctx,
+        profile=_profile(
+            allowed_tools=frozenset({"exec.run"}),
+            allow_llm_recovery_after_tool_failure=True,
+        ),
+        runtime=runtime,
+        model="fake-model",
+        initial_messages=[Message(role="user", content="run tests")],
+        tool_specs=_tool_specs("exec.run"),
+        seeded_commands=[command],
+    )
+    assert outcome.termination_reason == ADAPTIVE_TERM_NEEDS_USER
+    assert outcome.action_result == action
+    assert runtime.calls == []
+    assert ctx.commands == [command]
+    assert ctx.state.pending_confirmation_command is None
+    assert any(
+        "waiting for user input" in item.get("detail_text", "") for item in ctx.statuses
+    )
 
 
 def test_engine_stops_on_needs_user_and_job_pending() -> None:

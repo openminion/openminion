@@ -1,3 +1,5 @@
+"""Runtime tool dispatch, availability and policy boundaries."""
+
 import asyncio
 import time
 from collections.abc import Callable
@@ -10,6 +12,7 @@ from openminion.base.config import resolve_data_root, resolve_home_root
 from openminion.base.config.env import resolve_environment_config
 from openminion.modules.artifact.refs import create_default_artifactctl
 from openminion.modules.runtime.sync import raise_if_cancelled
+from openminion.modules.runtime.constants import SANDBOX_UNAVAILABLE
 from openminion.modules.brain.constants import (
     BRAIN_ACTION_STATUS_NEEDS_USER,
     BRAIN_ACTION_STATUS_SUCCESS,
@@ -33,6 +36,7 @@ from openminion.modules.tool.adapters import AllowAllSafetyAdapter
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool.plugin_api import PolicyAdapter
 from openminion.modules.tool.contracts.schemas import TOOL_ERROR_CONFIRM_REQUIRED
+from openminion.modules.tool.contracts.model_ids import MODEL_EXEC_RUN
 from openminion.modules.tool.runtime.routing import build_runtime_tool_routing_metadata
 from .command_metadata import (
     _confirmation_replay_metadata,
@@ -120,8 +124,11 @@ def _availability_error(
     try:
         check(args, ctx)
     except ToolRuntimeError as exc:
+        status = BRAIN_STATE_ERROR
+        if spec.name == MODEL_EXEC_RUN and exc.code == SANDBOX_UNAVAILABLE:
+            status = BRAIN_ACTION_STATUS_NEEDS_USER
         return _error_envelope(
-            status=BRAIN_STATE_ERROR,
+            status=status,
             summary=exc.message or "Tool is unavailable",
             code=exc.code,
             message=exc.message or "Tool is unavailable",
