@@ -425,6 +425,8 @@ def _family_time_events() -> list[TelemetryEvent]:
     )
     for event in events:
         event.turn_id = "brain-local-turn"
+        event.invocation_id = "current-invocation"
+        event.execution_id = "current-execution"
     for event_type, status in (
         ("tool.execution.started", "running"),
         ("tool.execution.completed", "succeeded"),
@@ -432,7 +434,9 @@ def _family_time_events() -> list[TelemetryEvent]:
         events.append(
             TelemetryEvent(
                 session_id="runtime-session::conv:explicit-conversation",
-                turn_id="current-turn",
+                turn_id="brain-local-turn",
+                invocation_id="current-invocation",
+                execution_id="current-execution",
                 event_type=event_type,
                 data={
                     "tool_call_id": "time-call",
@@ -463,6 +467,9 @@ def test_time_reply_accepts_model_family_with_correlated_runtime_leaf() -> None:
         "foreign_call",
         "foreign_scope",
         "foreign_session",
+        "api_scope",
+        "foreign_invocation",
+        "foreign_execution",
     ),
 )
 def test_time_family_rejects_unproved_or_foreign_runtime_leaf(mismatch: str) -> None:
@@ -481,6 +488,13 @@ def test_time_family_rejects_unproved_or_foreign_runtime_leaf(mismatch: str) -> 
             completed.turn_id = "old-turn"
         elif mismatch == "foreign_session":
             completed.session_id = "foreign-session"
+        elif mismatch == "api_scope":
+            for event in events[-2:]:
+                event.turn_id = "current-turn"
+        elif mismatch == "foreign_invocation":
+            completed.invocation_id = "foreign-invocation"
+        elif mismatch == "foreign_execution":
+            completed.execution_id = "foreign-execution"
     with pytest.raises(AssertionError, match="time family call"):
         assert_current_time_reply(
             "◆ current time\n● 2026-09-18T12:34:56.1234Z\nDone in 1s",
