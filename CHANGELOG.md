@@ -14,6 +14,10 @@ This file tracks package-facing release notes for `openminion`.
   that ends the transaction. Credit @aimanmalib for the storage reports and
   migration work. Refs #1323, #1223, #1271.
 
+- Preserve caller arguments and the comparison snapshot when validating a
+  tool-call envelope. Reject validator-induced changes before policy review,
+  including nested mutation and mutation followed by rejection. Refs #1392, #1383.
+
 - Preserve a future one-shot schedule when an early poll selects its stored
   timestamp. The existing UTC write path retains the due instant and
   microseconds, so it can still run after restart. This does not change
