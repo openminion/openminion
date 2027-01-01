@@ -1,3 +1,5 @@
+"""Run brain turns with execution telemetry and response metadata."""
+
 from openminion.modules.artifact.models import ImageInputContext
 from openminion.modules.llm.client_call import turn_receipts
 from openminion.modules.llm.schemas import LLMRequest, LLMResponse

@@ -1,3 +1,5 @@
+"""Execute tool calls through registered providers and fallback policy."""
+
 from __future__ import annotations
 
 import json

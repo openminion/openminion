@@ -1,3 +1,5 @@
+"""Emit tool lifecycle events and bounded diagnostic facts."""
+
 import asyncio
 import re
 import json

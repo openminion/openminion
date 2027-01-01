@@ -1,3 +1,5 @@
+"""Dispatch independent and dependent tool batches with bounded concurrency."""
+
 from __future__ import annotations
 
 from collections.abc import Iterator

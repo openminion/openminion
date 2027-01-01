@@ -1,3 +1,5 @@
+"""Normalize tool handler results and execution failures."""
+
 import inspect
 import json
 import time
