@@ -56,6 +56,10 @@ def import_bundle(
     *,
     trust_mode: str = "direct",
 ) -> dict[str, Any]:
+    """Return a planning summary for ``bundle`` without writing any memory.
+
+    Apply bundle snapshots with ``MemoryService.import_bundle_snapshot``.
+    """
     normalised = trust_mode.lower().strip()
     if normalised not in {"direct", "candidate"}:
         raise InvalidArgumentError(
