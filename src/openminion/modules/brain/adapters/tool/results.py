@@ -179,7 +179,7 @@ def run_tool_spec(
         with track_tool_cancellation(context, tool_name, context.tool_call_id):
             data = spec.handler(validated_args, context)
             if inspect.iscoroutine(data):
-                data = run_async_compat(data)
+                data = run_async_compat(data, preserve_result_on_cancel=True)
     except Exception as exc:
         if is_structural_security_tool(tool_name):
             code = exc.code if isinstance(exc, ToolRuntimeError) else "EXEC_ERROR"

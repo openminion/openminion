@@ -331,7 +331,7 @@ def execute_tool_spec_call(
             if inspect.iscoroutine(payload):
                 from openminion.modules.runtime.sync import run_async_compat
 
-                payload = run_async_compat(payload)
+                payload = run_async_compat(payload, preserve_result_on_cancel=True)
         except ToolRuntimeError as exc:
             return ToolExecutionResult(
                 tool_name=tool_name,

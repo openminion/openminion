@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, NamedTuple
 
+from openminion.modules.runtime.sync import raise_if_cancelled
+
 from openminion.modules.tool.contracts.schemas import TOOL_ERROR_CONFIRM_REQUIRED
 
 from openminion.modules.brain.constants import (
@@ -212,6 +214,7 @@ def _record_iteration_results(
                 turn_scope_id=turn_scope_id,
                 tool_call=tool_call,
                 action_result=action_result,
+                finalized=True,
             )
             append_tool_result_payload(
                 loop_state,
@@ -230,6 +233,7 @@ def _record_iteration_results(
         if has_dependencies and command_outcome.dispatch_skipped:
             continue
         dispatched.append((tool_call, command_outcome, action_result))
+    raise_if_cancelled()
     return dispatched
 
 

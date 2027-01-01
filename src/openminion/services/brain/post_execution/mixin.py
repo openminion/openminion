@@ -24,9 +24,6 @@ from openminion.base.types import AgentResponse, Message
 from openminion.modules.brain.runner import BrainRunner
 from openminion.modules.runtime.project_instructions import resolve_repository_root
 from openminion.modules.brain.loop.services import turn_tool_scope
-from openminion.modules.brain.loop.tools.transcript import (
-    persist_interrupted_tool_calls,
-)
 from openminion.modules.brain.diagnostics.status import (
     PhaseStatus,
     StatusDetailCode,
@@ -612,18 +609,7 @@ class BrainBridgeTurnMixin:
                 turn_start_time=turn_start_time,
             )
         except BaseException as exc:  # noqa: BLE001 - preserve cancellation lifecycle
-            try:
-                await telemetry.fail(exc)
-            finally:
-                profile = getattr(runner, "profile", None)
-                structural = bool(getattr(profile, "structural_tool_results", False))
-                persist_interrupted_tool_calls(
-                    getattr(runner, "session_api", None),
-                    session_id,
-                    turn_scope_id=request_id,
-                    structural_only=structural,
-                    active_exception=exc,
-                )
+            await telemetry.fail(exc)
             raise
         for key in ("invocation_id", "execution_id", "invocation_scope"):
             response.metadata.setdefault(key, message.metadata[key])

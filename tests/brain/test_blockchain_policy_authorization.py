@@ -430,6 +430,7 @@ def test_two_blockchain_sends_bind_only_first_pending_approval(tmp_path) -> None
     first_address = "0x" + "22" * 20
 
     batch = execute_parallel_tool_batch(
+        loop_state=SimpleNamespace(scratchpad={}),
         loop_ctx=loop_ctx,
         tool_calls=[
             ToolCall(
