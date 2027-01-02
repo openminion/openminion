@@ -101,10 +101,11 @@ def evaluate_turn_closure(
             judgment=judgment,
             active_plan=active_plan,
         )
-        _validate_closure_memory_use_refs(
+        judgment = _validate_closure_memory_use_refs(
             state=state,
             judgment=judgment,
             llm_call_id=context.llm_call_id,
+            logger=logger,
         )
         _emit_closure_completed(
             state=state,
@@ -376,19 +377,53 @@ def _validate_closure_memory_use_refs(
     state: WorkingState,
     judgment: ClosureJudgment,
     llm_call_id: str,
-) -> None:
-    if judgment.memory_use_refs and not (
+    logger: CanonicalEventLogger | None = None,
+) -> ClosureJudgment:
+    """Keep only the memory_use_refs this closure call can prove.
+
+    The refs are attribution claims written by the judge model. A claim that
+    names memory outside ``decision_memory_refs``, names another producer, or
+    comes with a non-closing verdict must never reach memory feedback. It is
+    not, however, evidence that the turn failed, so the invalid claims are
+    dropped and reported instead of discarding the verdict.
+    """
+    refs = list(judgment.memory_use_refs)
+    if not refs:
+        return judgment
+    closing = bool(
         judgment.satisfied
         and judgment.next_action == BRAIN_DISPOSITION_CLOSE
         and judgment.final_answer
-    ):
-        raise ValueError("judge memory use requires a closing final answer")
+    )
     allowed = set(state.decision_memory_refs)
-    for ref in judgment.memory_use_refs:
-        if ref.record_id not in allowed:
-            raise ValueError("judge memory use references unavailable memory")
-        if ref.producer_kind != "model" or ref.producer_id != llm_call_id:
-            raise ValueError("judge memory use producer does not match closure call")
+    kept = []
+    dropped: dict[str, int] = {}
+    for ref in refs:
+        if not closing:
+            reason = "not_closing"
+        elif ref.record_id not in allowed:
+            reason = "unavailable_memory"
+        elif ref.producer_kind != "model" or ref.producer_id != llm_call_id:
+            reason = "producer_mismatch"
+        else:
+            kept.append(ref)
+            continue
+        dropped[reason] = dropped.get(reason, 0) + 1
+    if not dropped:
+        return judgment
+    if logger is not None:
+        logger.emit(
+            "brain.closure.memory_use_refs_dropped",
+            {
+                "llm_call_id": llm_call_id,
+                "kept": len(kept),
+                "dropped": sum(dropped.values()),
+                "reasons": dict(sorted(dropped.items())),
+            },
+            trace_id=state.trace_id,
+            status="warning",
+        )
+    return judgment.model_copy(update={"memory_use_refs": kept})
 
 
 def _normalize_closure_judgment(raw: Any) -> ClosureJudgment:
