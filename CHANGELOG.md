@@ -200,6 +200,9 @@ This file tracks package-facing release notes for `openminion`.
 - Session context now keeps the newest matching tool results when the
   event limit is reached and displays them in their original order.
 
+- The SDK session example passes `resume=True` on its second turn, continuing the
+  session's latest resolved thread (Refs #941).
+
 - SQLite CLI backups quote destination filenames so spaces, quotes and
   backslashes retain their literal meaning (Refs #1200, #1343).
 
