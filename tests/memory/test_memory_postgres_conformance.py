@@ -16,6 +16,7 @@ import sqlalchemy as sa
 from openminion.modules.memory.models import (
     CandidateReview,
     MemoryCandidate,
+    MemoryNamespace,
     MemoryRecord,
 )
 from openminion.modules.memory.runtime.capture_bundle import (
@@ -46,8 +47,14 @@ from openminion.modules.memory.storage.postgres import write as postgres_write
 from openminion.modules.memory.storage.sqlite import search as sqlite_search
 from openminion.modules.memory.storage.sqlite import store as sqlite_store
 from openminion.modules.memory.storage.sqlite.store import SQLiteMemoryStore
+from openminion.modules.storage.migrations.runner import MigrationRunner
+from openminion.modules.storage.migrations.module_ids import get_module_application_id
 from openminion.modules.memory.service import MemoryService
-from openminion.modules.memory.portability.models import MemoryBundleExportOptions
+from openminion.modules.memory.portability.models import (
+    MemoryBundleExportOptions,
+    MemoryBundleImportOptions,
+    MemoryBundleSnapshot,
+)
 from openminion.modules.memory.errors import InvalidArgumentError, PromotionDeniedError
 from openminion.modules.memory.storage.audit import (
     AuditedMemoryStore,
@@ -104,7 +111,16 @@ def store(request: pytest.FixtureRequest, tmp_path: Path):
         with tempfile.TemporaryDirectory() as tmp:
             yield SQLiteMemoryStore(Path(tmp) / "memory.db")
         return
+    engine = request.getfixturevalue("postgres_engine")
+    store = PostgresMemoryStore(engine, database_path=tmp_path / "memory.db")
+    try:
+        yield store
+    finally:
+        store.close()
 
+
+@pytest.fixture
+def postgres_engine():
     postgres_url = str(os.environ.get("OPENMINION_TEST_POSTGRES_URL", "")).strip()
     if not postgres_url:
         pytest.skip("OPENMINION_TEST_POSTGRES_URL is not set")
@@ -114,17 +130,64 @@ def store(request: pytest.FixtureRequest, tmp_path: Path):
         conn.execute(sa.text(f'CREATE SCHEMA IF NOT EXISTS "{schema_name}"'))
     engine = sa.create_engine(schema_url(postgres_url, schema_name), future=True)
     try:
-        yield PostgresMemoryStore(
-            engine,
-            database_path=(
-                tmp_path / ".openminion" / "memory" / "postgres-conformance.db"
-            ),
-        )
+        yield engine
     finally:
         engine.dispose()
         with admin_engine.begin() as conn:
             conn.execute(sa.text(f'DROP SCHEMA IF EXISTS "{schema_name}" CASCADE'))
         admin_engine.dispose()
+
+
+def test_candidate_namespace_upgrade_and_reopen(postgres_engine, tmp_path) -> None:
+    runner = MigrationRunner(
+        module_id="memory",
+        db_path=tmp_path / "memory.db",
+        module_application_id=get_module_application_id("memory"),
+        backend_type="postgres",
+        engine=postgres_engine,
+    )
+    report = runner.migrate(target="0004_namespace")
+    assert report.success, report.error
+    with postgres_engine.begin() as conn:
+        conn.exec_driver_sql(
+            """INSERT INTO memory_candidates (
+                candidate_id, session_id, proposed_scope, type, content_json,
+                tags_json, entities_json, source, confidence, evidence_json,
+                meta_json, status, created_at, updated_at
+            ) VALUES ('legacy', 's1', 'session:s1', 'fact', '{"text":"retained"}',
+                      '[]', '[]', 'imported', 0.8, '[]', '{"owner":"reporter"}',
+                      'proposed', 'before', 'before')"""
+        )
+        before = dict(
+            conn.exec_driver_sql("SELECT * FROM memory_candidates").mappings().one()
+        )
+    store = PostgresMemoryStore(postgres_engine, database_path=tmp_path / "memory.db")
+    legacy = store.candidate_get("legacy")
+    assert legacy is not None and legacy.namespace is None
+    with postgres_engine.connect() as conn:
+        after = dict(
+            conn.exec_driver_sql("SELECT * FROM memory_candidates").mappings().one()
+        )
+    assert after.pop("namespace_json") is None
+    assert after == before
+    scoped = replace(
+        legacy,
+        candidate_id="scoped",
+        namespace=MemoryNamespace(session_id="s1", tenant_id="tenant-a"),
+    )
+    store.candidate_put(scoped)
+    store.close()
+    reopened = PostgresMemoryStore(
+        postgres_engine, database_path=tmp_path / "memory.db"
+    )
+    try:
+        assert reopened.candidate_get("legacy") == legacy
+        assert reopened.candidate_get("scoped") == scoped
+        state = runner.detect()
+        assert state.alembic_revision == "0005_candidate_namespace"
+        assert state.om_meta["schema_head"] == "0005_candidate_namespace"
+    finally:
+        reopened.close()
 
 
 def test_export_candidates_without_record_scopes(store) -> None:
@@ -150,6 +213,123 @@ def test_export_candidates_without_record_scopes(store) -> None:
     assert snapshot.manifest["counts"]["candidates"] == 2
     assert [item.id for item in snapshot.records] == ["r1"]
     assert store.candidate_list(CandidateListOptions()) == before
+
+
+def test_candidate_namespace_survives_write_update_and_export(store) -> None:
+    namespace = MemoryNamespace(session_id="s1", tenant_id="tenant-a")
+    candidate = replace(_candidate("scoped", observed_at=_now()), namespace=namespace)
+    store.candidate_put(candidate)
+    assert store.candidate_get("scoped") == candidate
+    assert store.candidate_list(CandidateListOptions()) == [candidate]
+    changed = replace(candidate, content={"text": "replacement"})
+    store.candidate_put(changed)
+    assert store.candidate_get("scoped") == changed
+    updated = store.candidate_update("scoped", {"title": "reviewed"})
+    assert updated.namespace == namespace
+    assert updated.content == changed.content
+    snapshot = MemoryService(store=store).export_bundle_snapshot(
+        MemoryBundleExportOptions(scopes=[], include_candidates=True)
+    )
+    assert snapshot.candidates == [updated]
+
+
+def test_record_namespace_survives_storage(store) -> None:
+    record = replace(
+        _record("scoped", key="retained-namespace"),
+        namespace=MemoryNamespace(session_id="s1", tenant_id="tenant-a"),
+    )
+    store.put(record)
+    assert store.get(record.id).namespace == record.namespace
+    updated = store.upsert(
+        "session:s1", "fact", "retained-namespace", {"content": "updated"}
+    )
+    assert updated.namespace == record.namespace
+    assert updated.supersedes_id == record.id
+    assert store.get(record.id).namespace == record.namespace
+    assert store.get(record.id).superseded_by_id == updated.id
+
+
+@pytest.mark.parametrize("trust", ["direct", "candidate"])
+def test_import_checks_tenant_before_writing(store, trust) -> None:
+    service = MemoryService(store=store)
+    record = replace(
+        _record("new"), namespace=MemoryNamespace(session_id="s1", tenant_id="tenant-a")
+    )
+    snapshot = MemoryBundleSnapshot(manifest={}, records=[record])
+    with pytest.raises(InvalidArgumentError, match="destination"):
+        service.import_bundle_snapshot(
+            snapshot,
+            MemoryBundleImportOptions(
+                namespace_allowlist=[
+                    MemoryNamespace(session_id="s1", tenant_id="tenant-b")
+                ],
+                trust_mode=trust,
+            ),
+        )
+    assert store.list_all() == []
+    assert store.candidate_list(CandidateListOptions()) == []
+    result = service.import_bundle_snapshot(
+        snapshot,
+        MemoryBundleImportOptions(
+            namespace_allowlist=[
+                MemoryNamespace(session_id="s1", tenant_id="tenant-a")
+            ],
+            trust_mode=trust,
+        ),
+    )
+    assert result.applied
+    rows = (
+        store.list_all()
+        if trust == "direct"
+        else store.candidate_list(CandidateListOptions())
+    )
+    assert len(rows) == 1 and rows[0].namespace == record.namespace
+
+
+@pytest.mark.parametrize("has_namespace", [False, True])
+def test_candidate_namespace_downgrade_preserves_data(store, has_namespace) -> None:
+    from importlib import import_module
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+    from openminion.modules.memory.errors import MigrationRequiredError
+
+    migration = import_module(
+        "openminion.modules.memory.storage.migrations.versions.0005_candidate_namespace"
+    )
+    namespace = (
+        MemoryNamespace(session_id="s1", tenant_id="tenant-a")
+        if has_namespace
+        else None
+    )
+    candidate = replace(_candidate("retained", observed_at=_now()), namespace=namespace)
+    store.candidate_put(candidate)
+    engine = (
+        sa.create_engine(f"sqlite:///{store.db_path}")
+        if isinstance(store, SQLiteMemoryStore)
+        else store._engine
+    )
+    try:
+        with (
+            engine.begin() as conn,
+            Operations.context(MigrationContext.configure(conn)),
+        ):
+            if has_namespace:
+                with pytest.raises(
+                    MigrationRequiredError, match="Cannot discard candidate namespaces"
+                ):
+                    migration.downgrade()
+            else:
+                migration.downgrade()
+                assert "namespace_json" not in {
+                    column["name"]
+                    for column in sa.inspect(conn).get_columns("memory_candidates")
+                }
+                migration.upgrade()
+                migration.upgrade()
+        assert store.candidate_get("retained") == candidate
+    finally:
+        if isinstance(store, SQLiteMemoryStore):
+            engine.dispose()
 
 
 def test_non_search_conformance_round_trip(store) -> None:

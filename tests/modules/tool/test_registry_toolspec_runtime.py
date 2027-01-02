@@ -7,6 +7,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from openminion.base.runtime.sandbox import ExecResult
+from openminion.modules.tool.registry import ToolRegistry
+from openminion.tools.exec.plugin import register as register_exec
 from openminion.modules.tool.base import ToolExecutionContext
 from openminion.modules.tool.runtime import dependencies
 from openminion.modules.tool.runtime import registry_toolspec
@@ -597,3 +600,63 @@ def test_tool_result_from_payload_serializes_basemodel_values(
     assert serialized[2]["error"] == "refused"
     assert serialized[3]["data"] == {"true": "value"}
     assert serialized[4]["data"] == {"null": 1}
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+@pytest.mark.parametrize("replayed", [False, True])
+def test_registered_exec_dispatch_preserves_validated_arguments(
+    tmp_path, confirm, replayed
+):
+    registry = ToolRegistry()
+    register_exec(registry)
+    runner = MagicMock(spec=["run_exec"])
+    runner.run_exec.return_value = ExecResult(
+        returncode=0, stdout="permission", stderr=""
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    nested = workspace / "nested"
+    nested.mkdir()
+    arguments = {
+        "cmd": "python3.11 -c 'print(1)'",
+        "cwd": "nested",
+        "env": {"NODE_ENV": "test", "MODE": "review"},
+    }
+    context = ToolExecutionContext(
+        channel="console",
+        target="permission",
+        session_id="permission",
+        confirm=confirm,
+        sandbox_runner=runner,
+        metadata={"workspace_root": str(workspace)},
+    )
+
+    if replayed:
+        context.metadata.update(
+            confirmation_grant_id="old-grant", confirmation_source="policy_replay"
+        )
+
+    result = execute_tool_spec_call(
+        tool=registry.get("exec.run"),
+        arguments=arguments,
+        context=context,
+    )
+
+    assert result.ok is confirm, result.data
+    assert arguments == {
+        "cmd": "python3.11 -c 'print(1)'",
+        "cwd": "nested",
+        "env": {"NODE_ENV": "test", "MODE": "review"},
+    }
+    if confirm:
+        runner.run_exec.assert_called_once()
+        execution, sandbox = runner.run_exec.call_args.args
+        assert execution.cmd[-1] == "python3.11 -c 'print(1)'"
+        assert execution.cwd == str(nested)
+        assert execution.env["NODE_ENV"] == "test"
+        assert "MODE" not in execution.env
+        assert sandbox.workspace_root == str(workspace)
+        assert sandbox.session_mode == "foreground"
+    else:
+        assert result.data["error_code"] == "CONFIRM_REQUIRED"
+        runner.run_exec.assert_not_called()

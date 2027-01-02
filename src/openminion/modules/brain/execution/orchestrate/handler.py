@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 from types import SimpleNamespace
@@ -6,6 +7,7 @@ from typing import Any
 
 from pydantic import Field
 
+from openminion.modules.runtime.sync import is_turn_cancelled
 from openminion.modules.brain.constants import (
     BRAIN_ACTIVE_STATES,
     BRAIN_INTERNAL_MODE_ACT_ORCHESTRATE,
@@ -35,9 +37,12 @@ from openminion.modules.brain.execution.delegation_policy import (
 )
 from openminion.modules.brain.execution.worktree_children import (
     allocate_child_worktree,
+    bind_joined_worktrees,
     bind_runner_tool_workspace,
     child_verifier_evidence,
     finalize_child_worktree,
+    joined_worktrees,
+    worktree_records,
 )
 from openminion.modules.brain.execution.dispatch import invoke_decision_direct
 from openminion.modules.brain.execution.preflight import (
@@ -85,6 +90,7 @@ from .strategies import (
     SequentialStrategy,
     SummaryInheritancePolicy,
     SynthesisStopped,
+    TurnCancellationPolicy,
     validate_dependency_context_capacity,
 )
 from .parallel import (
@@ -107,25 +113,6 @@ _DELEGATE_ASSIGNMENT_MODES = {
     "delegate",
     "delegated",
 }
-
-
-class _TurnCancellationPolicy:
-    """Keep an observed parent stop across workers for this execution only."""
-
-    def __init__(self, policy: CancellationPolicy) -> None:
-        self._policy = policy
-        self._lock = Lock()
-        self._stopped = False
-
-    def should_cancel(
-        self, *, ctx: ExecutionContext, results: list[ChildTaskResult], attempts: int
-    ) -> bool:
-        with self._lock:
-            if not self._stopped:
-                self._stopped = self._policy.should_cancel(
-                    ctx=ctx, results=results, attempts=attempts
-                )
-            return self._stopped
 
 
 def _normalize_subtasks(raw: Any) -> list[SubtaskSpec]:
@@ -472,7 +459,9 @@ class OrchestrateMode:
         )
         if should_cancel():
             return result, None
-        lease = allocate_child_worktree(subtask=subtask, child_state=child_state)
+        lease = allocate_child_worktree(
+            subtask=subtask, child_state=child_state, task_manager=runner.task_manager
+        )
         result_status = "error"
         try:
             with bind_runner_tool_workspace(runner, lease=lease):
@@ -500,6 +489,15 @@ class OrchestrateMode:
                             message="Cancelled before child continuation.",
                         )
             result_status = result.status
+        except asyncio.CancelledError:
+            if not is_turn_cancelled():
+                raise
+            result_status = BRAIN_STATE_STOPPED
+            result = replace(
+                result,
+                status=result_status,
+                message="Cancelled during child execution.",
+            )
         finally:
             child_artifact = finalize_child_worktree(
                 ctx,
@@ -539,36 +537,49 @@ class OrchestrateMode:
             return ChildTaskResult.cancelled(
                 subtask, "Cancelled before child decision.", task_id=task_id
             )
-        decision = self._decide_subtask(
-            ctx,
-            child_state=child_state,
-            subtask=subtask,
-            prompt=prompt,
-            inherited_context=child_context.delegation_context,
-        )
-        mode_name = decision_mode_name(decision)
-        self._emit_status(
-            ctx,
-            mode_state="execute_subtask",
-            label=(
-                f"{_ORCHESTRATE_PUBLIC_TAG} subtask {index}/{total}: "
-                f'"{subtask.goal}" — {mode_name}' + (" (promoted)" if task_id else "")
-            ),
-            index=index,
-            total=total,
-        )
-        runner = runner_from_context(ctx)
-        if runner is None:
-            raise RuntimeError("OrchestrateMode requires runner-backed services")
-        result, child_artifact = self._invoke_child(
-            ctx,
-            runner=runner,
-            child_state=child_state,
-            subtask=subtask,
-            decision=decision,
-            prompt=prompt,
-            should_cancel=should_cancel,
-        )
+        try:
+            decision = self._decide_subtask(
+                ctx,
+                child_state=child_state,
+                subtask=subtask,
+                prompt=prompt,
+                inherited_context=child_context.delegation_context,
+            )
+        except asyncio.CancelledError:
+            if not is_turn_cancelled():
+                raise
+            mode_name = subtask.suggested_mode or "act"
+            result = ExecutionResult(
+                status=BRAIN_STATE_STOPPED,
+                working_state=child_state,
+                message="Cancelled during child decision.",
+            )
+            child_artifact = None
+        else:
+            mode_name = decision_mode_name(decision)
+            self._emit_status(
+                ctx,
+                mode_state="execute_subtask",
+                label=(
+                    f"{_ORCHESTRATE_PUBLIC_TAG} subtask {index}/{total}: "
+                    f'"{subtask.goal}" — {mode_name}'
+                    + (" (promoted)" if task_id else "")
+                ),
+                index=index,
+                total=total,
+            )
+            runner = runner_from_context(ctx)
+            if runner is None:
+                raise RuntimeError("OrchestrateMode requires runner-backed services")
+            result, child_artifact = self._invoke_child(
+                ctx,
+                runner=runner,
+                child_state=child_state,
+                subtask=subtask,
+                decision=decision,
+                prompt=prompt,
+                should_cancel=should_cancel,
+            )
         merge_child_policy_facts(ctx, child_state=child_state)
         child_result = child_result_from_execution(
             subtask=subtask,
@@ -632,6 +643,7 @@ class OrchestrateMode:
         *,
         should_cancel: Callable[[], bool],
         results: list[SubtaskResult],
+        issued: list[dict[str, Any]],
         total: int,
         recovery: dict[str, Any] | None = None,
     ) -> ExecutionResult:
@@ -649,15 +661,19 @@ class OrchestrateMode:
                 synthesized = synthesizer.synthesize(ctx=ctx, results=results)
             except SynthesisStopped:
                 cancelled = should_cancel()
+            except asyncio.CancelledError:
+                if not is_turn_cancelled():
+                    raise
+                cancelled = True
         completed = sum(1 for item in results if item.status == "completed")
+        tokens_used = sum(item.tokens_used for item in results)
         error = None
-        if synthesized is None:
-            if cancelled:
-                message = "Orchestration cancelled."
-                error = ActionError(code="orchestrate_cancelled", message=message)
-            else:
-                message = "Orchestration model budget exhausted."
-                error = ActionError(code="BUDGET_EXCEEDED", message=message)
+        if cancelled or (issued and should_cancel()):
+            message = "Orchestration cancelled."
+            error = ActionError(code="orchestrate_cancelled", message=message)
+        elif synthesized is None:
+            message = "Orchestration model budget exhausted."
+            error = ActionError(code="BUDGET_EXCEEDED", message=message)
         else:
             message = str(synthesized.message or "").strip()
             if completed != total:
@@ -665,6 +681,8 @@ class OrchestrateMode:
                     code="orchestrate_partial_failure",
                     message="One or more required subtasks did not complete.",
                 )
+            elif issued:
+                bind_joined_worktrees(ctx, issued)
         failed = error is not None
         action_result = ActionResult(
             command_id=new_uuid(),
@@ -682,9 +700,7 @@ class OrchestrateMode:
                 **({"child_recovery": recovery} if recovery else {}),
             },
             error=error,
-            metrics=ActionMetrics(
-                tokens_used=sum(item.tokens_used for item in results)
-            ),
+            metrics=ActionMetrics(tokens_used=tokens_used),
         )
         ctx.state.last_result = action_result
         ctx.state.active_mode_name = ORCHESTRATE_MODE
@@ -847,7 +863,7 @@ class OrchestrateMode:
             label=f"{_ORCHESTRATE_PUBLIC_TAG} starting: {len(subtasks)} subtasks",
             total=len(subtasks),
         )
-        cancellation = _TurnCancellationPolicy(self._cancellation)
+        cancellation = TurnCancellationPolicy(self._cancellation)
 
         def run_subtask(
             subtask: SubtaskSpec,
@@ -867,6 +883,7 @@ class OrchestrateMode:
                 cancellation_policy=cancellation,
             )
 
+        first_child = len(worktree_records(ctx))
         child_results = self._strategy.execute(
             ctx=ctx,
             subtasks=subtasks,
@@ -876,9 +893,8 @@ class OrchestrateMode:
             progress_monitor=self._monitor,
             cancellation_policy=cancellation,
         )
-        returned_ids = {item.subtask_id for item in child_results}
         if (
-            ctx.state.child_tasks.keys() - returned_ids
+            ctx.state.child_tasks.keys() - {item.subtask_id for item in child_results}
             or any(item.subtask_id != item.result.subtask_id for item in child_results)
             or not _valid_join(subtasks, [item.result for item in child_results])
         ):
@@ -897,7 +913,9 @@ class OrchestrateMode:
             ),
         )
         results = self._collector.collect(child_results)
-        if len(results) != len(child_results) or not _valid_join(subtasks, results):
+        issued = joined_worktrees(ctx, first_child, results)
+        valid = len(results) == len(child_results) and _valid_join(subtasks, results)
+        if issued is None or not valid:
             raise InvalidChildResult("Invalid orchestration result collection.")
         record_result_aggregation(
             ctx,
@@ -912,6 +930,7 @@ class OrchestrateMode:
                 ctx=ctx, results=child_results, attempts=len(child_results)
             ),
             results=results,
+            issued=issued,
             total=len(subtasks),
             recovery=recovery,
         )

@@ -221,6 +221,13 @@ openminion tasks resume TASK_ID --json
 openminion tasks cancel TASK_ID --json
 ```
 
+For a project's dependencies, use the text view:
+`openminion tasks show TASK_ID --session SESSION_ID` or
+`openminion tasks list --session SESSION_ID`. A waiting step lists its
+unfinished predecessors in `blocked_by`. An unknown blocker means there is
+not enough evidence to identify it. A ready step has no unmet dependencies;
+it does not grant permission to run.
+
 `tasks show` returns five recent runs by default. `--runs-limit` can request more
 and is capped at 20. The response also returns the opaque `schedule_revision`
 required by `tasks update`.

@@ -6,12 +6,15 @@ import re
 import shlex
 import subprocess
 import sys
-from contextlib import redirect_stdout
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 
 import pytest
 
 from openminion.cli.main import main
+from openminion.modules.brain.paths import resolve_brain_runtime_db_path
+from openminion.modules.brain.storage.goals import SQLiteGoalStore
+from tests.brain.runtime.test_goal_centered_autonomous_completion import _goal
 from openminion.modules.storage.runtime.sqlite import resolve_database_path
 from openminion.modules.task import TaskManager, load_latest_project_checkpoint
 from openminion.modules.task.constants import DEFAULT_INTEGRATED_SQLITE_SUBPATH
@@ -128,6 +131,14 @@ def test_coding_project_replans_repairs_and_resumes_from_committed_checkpoint(
         text=True,
     ).stdout.strip()
     turns = 0
+    config = tmp_path / "agents.json"
+    config.write_text(json.dumps({"storage": {"path": "custom/state.db"}}))
+    db = resolve_brain_runtime_db_path(storage_path=tmp_path / "data/custom/state.db")
+    with closing(SQLiteGoalStore(db)) as goals:
+        goal = _goal("goal-total")
+        goal.apd_plan_id = "repair-total"
+        goals.create(goal)
+        goals.bind_to_session(goal.goal_id, "autonomy")
 
     def run_turn(*, config_path, payload):  # noqa: ANN001, ARG001
         nonlocal turns
@@ -196,8 +207,12 @@ def test_coding_project_replans_repairs_and_resumes_from_committed_checkpoint(
     first = _run_cli(
         [
             *_root_args(tmp_path),
+            "--config",
+            str(config),
             "autonomy",
             "start",
+            "--goal-id",
+            goal.goal_id,
             "--goal",
             "Repair the total implementation and prove both cases",
             "--workspace",
@@ -212,6 +227,8 @@ def test_coding_project_replans_repairs_and_resumes_from_committed_checkpoint(
         ]
     )["run"]
     assert first["status"] == "blocked"
+    with closing(SQLiteGoalStore(db)) as goals:
+        assert goals.get(goal.goal_id).status == "active"
 
     completed = _run_cli(
         [
@@ -241,6 +258,8 @@ def test_coding_project_replans_repairs_and_resumes_from_committed_checkpoint(
     )
 
     assert completed["status"] == "completed"
+    with closing(SQLiteGoalStore(db)) as goals:
+        assert goals.get(goal.goal_id).status == "completed"
     assert (
         module.read_text(encoding="utf-8")
         == "def total(values):\n    return sum(values)\n"

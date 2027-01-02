@@ -273,16 +273,13 @@ class RuntimeProjectMixin:
                 if action == "redirect":
                     return "system", render_project_control_result(guidance_result)
             report = build_project_report_from_task(manager, task_id=run.task_id)
-            report = report.model_copy(
-                update={
-                    "project_run": report.project_run.model_copy(
-                        update={
-                            "status": run.status,
-                            "phase": run.phase,
-                        }
-                    )
-                }
-            )
+            if (
+                report.project_run.session_id != run.session_id
+                or report.project_run.autonomy_run_id != run.run_id
+            ):
+                raise ValueError("Checkpoint belongs to another session or run.")
+            report.project_run.status = run.status
+            report.project_run.phase = run.phase
             return "system", render_project_report(report)
         finally:
             manager.close()

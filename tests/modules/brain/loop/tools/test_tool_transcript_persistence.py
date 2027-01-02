@@ -118,6 +118,80 @@ def test_runtime_emitter_persists_batch_order_and_completion_order(
         store.close()
 
 
+def test_replay_pairs_pending_and_late_results_without_rewriting_history(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "late-results.db"
+    store = SQLiteSessionStore(path)
+    session_id = store.create_session(initial_agent_id="agent.main")
+    context = SimpleNamespace(
+        session_api=SessctlAdapter(store),
+        state=SimpleNamespace(session_id=session_id),
+    )
+    call = ToolCall(id="shared-call", name="fixture.lookup", arguments={})
+    states = [SimpleNamespace(scratchpad={}) for _ in range(2)]
+    try:
+        for index, state in enumerate(states):
+            persist_requested_tool_calls(
+                context,
+                loop_state=state,
+                turn_scope_id=f"turn-{index}",
+                tool_calls=[call],
+            )
+        persist_terminal_tool_result(
+            context,
+            loop_state=states[1],
+            turn_scope_id="turn-1",
+            tool_call=call,
+            action_result=ActionResult(
+                command_id=call.id, status="success", summary="newer result"
+            ),
+        )
+        original = store.get_tool_transcript(session_id)["events"]
+        pending = replay_tool_messages(context.session_api, session_id)
+        assert [message.role for message in pending] == [
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+        ]
+        assert pending[1].tool_call_id == "shared-call"
+        assert pending[1].tool_error["code"] == "TOOL_RESULT_UNAVAILABLE"
+        assert pending[3].tool_output["summary"] == "newer result"
+        assert store.get_tool_transcript(session_id)["events"] == original
+
+        persist_terminal_tool_result(
+            context,
+            loop_state=states[0],
+            turn_scope_id="turn-0",
+            tool_call=call,
+            action_result=ActionResult(
+                command_id=call.id, status="success", summary="late result"
+            ),
+            finalized=True,
+        )
+        settled = replay_tool_messages(context.session_api, session_id)
+        assert [message.role for message in settled] == [
+            "assistant",
+            "tool",
+            "assistant",
+            "tool",
+        ]
+        assert settled[1].tool_output["summary"] == "late result"
+        assert settled[3].tool_output["summary"] == "newer result"
+        events = store.get_tool_transcript(session_id)["events"]
+        assert events[:3] == original
+        assert len(events) == 4
+    finally:
+        store.close()
+    reopened = SQLiteSessionStore(path)
+    try:
+        assert replay_tool_messages(SessctlAdapter(reopened), session_id) == settled
+        assert reopened.get_tool_transcript(session_id)["events"] == events
+    finally:
+        reopened.close()
+
+
 def test_runtime_emitter_closes_rejected_batch_as_blocked(tmp_path: Path) -> None:
     store = SQLiteSessionStore(tmp_path / "blocked-transcript.db")
     try:

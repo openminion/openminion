@@ -1554,6 +1554,46 @@ class ClarifyDigestTests(unittest.TestCase):
 
 
 class CacheBehaviorTests(unittest.TestCase):
+    def test_closure_and_capture_use_the_current_call(self) -> None:
+        service = _make_service()
+        for purpose, hints in (
+            ("judge", {"available_memory_refs": ["ref-a"]}),
+            ("reflect", {"user_message_only": True}),
+        ):
+            request = _make_request(purpose=purpose)
+            request.phase_hints = hints
+            for call_id in ("first", "second"):
+                request.llm_call_id = call_id
+                pack = service.build_pack(request)
+                self.assertEqual(pack.context_manifest.llm_call_id, call_id)
+                if purpose == "judge":
+                    self.assertIn(
+                        f"_llm_call_id: {call_id}",
+                        "\n".join(m.content for m in pack.messages),
+                    )
+
+    def test_capture_does_not_replace_the_recall_baseline(self) -> None:
+        memory = _MemoryClient()
+        service = _make_service(memory=memory)
+        previous = service.build_pack(_make_request(purpose="decide"))
+        calls = len(memory.recall_calls)
+        capture = _make_request(purpose="reflect")
+        capture.phase_hints = {"user_message_only": True}
+        capture.gateway_system_context = "old fact"
+        pack = service.build_pack(capture)
+        self.assertNotIn("old fact", pack.model_dump_json())
+        self.assertNotIn("short summary", pack.model_dump_json())
+        self.assertEqual(len(memory.recall_calls), calls)
+        self.assertIs(
+            service._latest_manifest_by_session[capture.session_id],
+            previous.context_manifest,
+        )
+        current = service.build_pack(_make_request(purpose="decide", query="next"))
+        self.assertIs(
+            service._latest_manifest_by_session[capture.session_id],
+            current.context_manifest,
+        )
+
     def test_cache_hit_returns_same_pack(self) -> None:
         service = _make_service()
         req = _make_request()

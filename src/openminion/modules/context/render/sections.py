@@ -46,6 +46,7 @@ def _append_json_context_line(
 def render_compacted_session_context(
     *,
     rendered_pinned_context: str,
+    session_guidance: str = "",
     rolling_summary: str,
     archive_refs: Sequence[Mapping[str, object]],
 ) -> str:
@@ -54,10 +55,10 @@ def render_compacted_session_context(
     if not pinned and not summary and not archive_refs:
         return ""
     sections = ["Session context (compacted). Use this as continuity reference."]
+    if session_guidance:
+        sections.append(session_guidance)
     if pinned:
         sections.append("Pinned context:\n" + pinned)
-    if summary:
-        sections.append("Rolling summary:\n" + summary)
     ref_lines = [
         f"- {path} (rowid={ref.get('first_rowid') or 0}-"
         f"{ref.get('last_rowid') or 0}, messages={ref.get('message_count') or 0})"
@@ -68,6 +69,8 @@ def render_compacted_session_context(
         sections.append(
             "Compaction archive refs (full transcript chunks):\n" + "\n".join(ref_lines)
         )
+    if summary:
+        sections.append("Rolling summary:\n" + summary)
     return "\n\n".join(sections).strip()
 
 
@@ -194,6 +197,11 @@ def judge_context_section(request: BuildPackRequest) -> str:
         return ""
 
     lines: list[str] = []
+    if "available_memory_refs" in hints and request.llm_call_id:
+        lines.append(f"_llm_call_id: {request.llm_call_id}")
+        lines.append(
+            "available_memory_refs: " + json.dumps(hints["available_memory_refs"])
+        )
     applied_steering = hints.get("applied_turn_steering")
     if isinstance(applied_steering, list) and applied_steering:
         lines.append(
@@ -323,9 +331,22 @@ def _render_active_plan(plan: TaskPlan) -> str:
         f"plan_id: {plan.plan_id}",
         f"status: {plan.status}",
         f"objective: {plan.objective}",
-        "steps:",
     ]
-    for step in plan.steps:
+    if plan.criterion_ids:
+        lines.append("criterion_ids: " + json.dumps(plan.criterion_ids))
+    lines.append("steps:")
+    prerequisites = {
+        dependency
+        for step in plan.steps
+        if step.status != "completed"
+        for dependency in step.depends_on
+    }
+    for step in sorted(
+        plan.steps,
+        key=lambda step: (
+            step.status == "completed" and step.step_id not in prerequisites
+        ),
+    ):
         step_parts = [
             f"id={step.step_id}",
             f"status={step.status}",

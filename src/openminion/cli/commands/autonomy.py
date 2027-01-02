@@ -8,6 +8,9 @@ from typing import Any, cast
 
 from openminion.base.errors import error_info_from_exception
 from openminion.base.types import Message
+from openminion.base.config import resolve_config_path
+from openminion.cli.config import load_cli_manager
+from openminion.base.config.paths import resolve_config_storage_path
 from openminion.cli.commands.project_launch import build_terminal_project_request
 from openminion.cli.commands.autonomy_project import (
     apply_resume_overrides,
@@ -68,6 +71,7 @@ from openminion.modules.task.project import (
 )
 from openminion.modules.task.project import checkpoints as project_checkpoints
 from openminion.modules.task.project.budget import evaluate_continuation_budget
+from openminion.modules.task.project.operator import inspect_project_checkpoint
 from openminion.modules.task.project.reports import (
     build_project_report_from_task,
     render_project_report,
@@ -318,17 +322,6 @@ def _execute_project(
     *,
     workspace: Path,
 ) -> ProjectWorkerResult:
-    worker = ProjectWorker(
-        task_manager=manager,
-        autonomy_store=store,
-        turn=lambda request: _project_turn(args, run=run, request=request),
-        verify=lambda: run_project_verification_commands(
-            run.execution_selectors.verification_commands,
-            workspace=workspace,
-            timeout_seconds=run.execution_selectors.verification_timeout_seconds,
-        ),
-        claim_ttl_seconds=project_cycle_claim_ttl_seconds(run),
-    )
     checkpoint = load_latest_project_checkpoint(manager, task_id=str(run.task_id))
     task = manager.get_task(run.task_id or "")
     if checkpoint is None or task is None:
@@ -343,6 +336,31 @@ def _execute_project(
     )
     remaining = max(1, budget.remaining["iterations"])
     try:
+        storage_path = None
+        config_path = resolve_config_path(run.execution_selectors.config_ref)
+        if not args.replay_response and config_path.is_file():
+            config = load_cli_manager(
+                config_path, home_root=args.home_root, data_root=args.data_root
+            )
+            storage_path = Path(
+                resolve_config_storage_path(
+                    config.base_config.storage.path,
+                    data_root=config.data_root,
+                    label="storage.path",
+                )
+            )
+        worker = ProjectWorker(
+            storage_path=storage_path,
+            task_manager=manager,
+            autonomy_store=store,
+            turn=lambda request: _project_turn(args, run=run, request=request),
+            verify=lambda: run_project_verification_commands(
+                run.execution_selectors.verification_commands,
+                workspace=workspace,
+                timeout_seconds=run.execution_selectors.verification_timeout_seconds,
+            ),
+            claim_ttl_seconds=project_cycle_claim_ttl_seconds(run),
+        )
         result = worker.run(run.run_id, max_cycles=remaining)
     except ProjectCycleClaimUnavailable:
         return ProjectWorkerResult(
@@ -719,13 +737,15 @@ def _project_operator_inbox(
     if checkpoint is None:
         return None
     record = manager.get_task(task_id)
-    current_step_ref = None
-    if record is not None:
-        current_step_ref = str(record.metadata.get("current_step_ref") or "") or None
+    if record is None:
+        raise KeyError(f"task not found: {task_id}")
+    run, completed, uncertain = inspect_project_checkpoint(checkpoint, record)
     return build_project_operator_inbox_item(
-        checkpoint.project_run,
+        run,
         task_record=record,
-        current_step_ref=current_step_ref,
+        current_step_ref=str(record.metadata.get("current_step_ref") or "") or None,
+        completed_effect_refs=completed,
+        uncertain_effect_refs=uncertain,
         claim=manager.lifecycle_repository.get_project_cycle_claim(task_id),
     )
 

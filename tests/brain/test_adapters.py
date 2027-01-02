@@ -924,9 +924,57 @@ class ToolAdapterTests(unittest.TestCase):
                 trace_id="t1",
             )
 
+            self.assertEqual(policy_adapter.calls, 0)
+            from openminion.base.runtime.runners import LocalRunner
+
+            adapter.sandbox_runner = LocalRunner()
+            configured = adapter.execute(
+                command={"tool_name": "exec.run", "args": {"command": "echo hi"}},
+                session_id="s1",
+                trace_id="t1",
+            )
+            adapter.close()
+
+        self.assertEqual(result["status"], "needs_user")
+        self.assertEqual(result["error"]["code"], "SANDBOX_UNAVAILABLE")
+        self.assertIn("configure a sandbox", result["error"]["message"])
+        self.assertEqual(configured["error"]["code"], "CONFIRM_REQUIRED")
+        self.assertEqual(configured["status"], "needs_user")
+        self.assertEqual(policy_adapter.calls, 0)
+
+    def test_other_tool_availability_errors_keep_their_outcome(self) -> None:
+        from openminion.modules.brain.adapters.tool.runtime import ToolAdapter
+        from openminion.modules.tool import ToolRegistry, ToolSpec
+        from openminion.modules.tool.errors import ToolRuntimeError
+        from openminion.tools.file.plugin import FileReadArgs
+
+        def unavailable(_args, _ctx):
+            raise ToolRuntimeError("SANDBOX_UNAVAILABLE", "resource unavailable")
+
+        registry = ToolRegistry()
+        handler = MagicMock()
+        registry.add(
+            ToolSpec(
+                name="file.read",
+                args_model=FileReadArgs,
+                min_scope="READ_ONLY",
+                handler=handler,
+                availability_check=unavailable,
+            )
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            adapter = ToolAdapter(workspace_root=Path(tmp), runtime_registry=registry)
+            try:
+                result = adapter.execute(
+                    command={"tool_name": "file.read", "args": {"path": "parser.py"}},
+                    session_id="s1",
+                    trace_id="t1",
+                )
+            finally:
+                adapter.close()
         self.assertEqual(result["status"], "error")
         self.assertEqual(result["error"]["code"], "SANDBOX_UNAVAILABLE")
-        self.assertEqual(policy_adapter.calls, 0)
+        handler.assert_not_called()
 
     @unittest.skipIf(os.name == "nt", "host exec smoke uses POSIX printf")
     def test_exec_run_confirmation_replay_carries_through_command_allowlist(

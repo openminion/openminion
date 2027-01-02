@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
+from hashlib import sha256
 from pathlib import Path
 import subprocess
 import sys
@@ -1166,7 +1168,13 @@ def test_project_worker_reconciles_interruption_checkpoint_before_run_save(
     assert manager.get_task("task-1").state == TaskLifecycleState.PAUSED
 
 
-def test_project_cycle_preserves_effect_state_across_restart(tmp_path) -> None:
+@pytest.mark.parametrize(
+    ("interrupted", "receipt_number"),
+    [(False, 17), (True, 17), (True, 18)],
+)
+def test_project_cycle_preserves_effect_state_across_restart(
+    tmp_path, interrupted, receipt_number
+) -> None:
     store, manager, run = _project(tmp_path)
     effect = ProjectEffectRecord(
         effect_id="effect:github.open_pr:open-pr-1",
@@ -1182,39 +1190,48 @@ def test_project_cycle_preserves_effect_state_across_restart(tmp_path) -> None:
     receipt = {
         "owner": "openminion",
         "repo": "example",
-        "number": 17,
+        "number": receipt_number,
         "head_sha": "abc1234",
     }
 
     def turn(_request: ProjectTurnRequest) -> ProjectTurnResult:
         save_project_effect_record(manager, effect, receipt=receipt)
+        if interrupted:
+            raise RuntimeError("lost response after publication")
         return ProjectTurnResult(summary="opened pull request")
 
-    result = ProjectWorker(
+    worker = ProjectWorker(
         task_manager=manager,
         autonomy_store=store,
         turn=turn,
         verify=lambda: (_evidence(_TestEvidenceStatus.FAILED),),
         owner_id="worker-1",
-    ).run_cycle(run.run_id)
-
-    assert effect.effect_id in result.project_run.effect_refs
+    )
+    if interrupted:
+        with pytest.raises(RuntimeError, match="lost response after publication"):
+            worker.run_cycle(run.run_id)
+        assert store.require(run.run_id).status == AutonomyRunStatus.BLOCKED
+    else:
+        result = worker.run_cycle(run.run_id)
+        assert effect.effect_id in result.project_run.effect_refs
     manager.close()
-    restarted = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
-    loaded = load_project_effect_record(
-        restarted,
-        task_id="task-1",
-        effect_id=effect.effect_id,
-    )
-    assert loaded is not None and loaded.status == ProjectEffectStatus.SUCCEEDED
-    assert (
-        load_project_effect_receipt(
-            restarted,
-            task_id="task-1",
-            effect_id=effect.effect_id,
+    with closing(
+        TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    ) as restarted:
+        checkpoint = load_latest_project_checkpoint(restarted, task_id="task-1")
+        assert checkpoint is not None
+        assert effect.effect_id in checkpoint.project_run.effect_refs
+        key = {"task_id": effect.task_id, "effect_id": effect.effect_id}
+        assert load_project_effect_record(restarted, **key) == effect
+        assert load_project_effect_receipt(restarted, **key) == receipt
+        report = build_project_report_from_task(restarted, task_id=effect.task_id)
+        assert not report.completed_effect_refs
+        digest = sha256(effect.idempotency_key.encode()).hexdigest()
+        assert report.uncertain_effect_refs == (
+            f"effect:github.open_pr:sha256:{digest}",
         )
-        == receipt
-    )
+        assert report.project_run.effect_refs == report.uncertain_effect_refs
+        assert effect.idempotency_key not in report.model_dump_json()
 
 
 def test_project_checks_wait_fail_repair_and_pass_across_restart(tmp_path) -> None:
@@ -1894,7 +1911,10 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     tmp_path,
 ) -> None:
     store, manager, run = _project(
-        tmp_path, source_request="Search before inspecting project files."
+        tmp_path,
+        source_request="Search before inspecting project files.",
+        task_plan_required=True,
+        max_iterations=4,
     )
     prompts: list[str] = []
     requests: list[ProjectTurnRequest] = []
@@ -1903,11 +1923,26 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
         objective="Ship the fixture",
         criterion_ids=["criterion-tests"],
         steps=[
+            {"step_id": "source", "description": "Read", "status": "completed"},
             {
                 "step_id": "build",
                 "description": "Build it",
+                "depends_on": ["source"],
                 "status": "completed",
-            }
+            },
+            {
+                "step_id": "docs",
+                "description": "Document",
+                "depends_on": ["source"],
+                "status": "completed",
+                "output_summary": "docs-v1",
+            },
+            {
+                "step_id": "ship",
+                "description": "Ship",
+                "depends_on": ["build", "docs"],
+                "status": "completed",
+            },
         ],
         status="completed",
     )
@@ -1931,12 +1966,37 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     failed_verifier_ref = first.project_run.verifier_refs[-1]
     assert failed_verifier_ref.endswith(":failed")
 
+    source, build, docs, ship = plan.steps
+    reopened = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    failed = load_latest_project_checkpoint(reopened, task_id="task-1")
+    assert failed is not None
+    for changed_build, stale_ship in (
+        (build.model_copy(update={"output_summary": "build-v2"}), ship),
+        (build, ship.model_copy(update={"depends_on": ["docs"]})),
+    ):
+        stale = TaskPlanRevision(
+            plan_id=plan.plan_id,
+            revision_id="revision-1",
+            verifier_refs=[failed_verifier_ref],
+            revised_steps=[source, changed_build, docs, stale_ship],
+        )
+        with pytest.raises(ValueError, match="ship requires fresh completion"):
+            plan_checkpoint_payload(
+                failed,
+                ProjectTurnResult(summary="stale join", task_plan_revision=stale),
+            )
+
     revision = TaskPlanRevision(
         plan_id="plan-1",
         revision_id="revision-1",
         criterion_ids=["criterion-tests"],
         verifier_refs=(failed_verifier_ref,),
-        revised_steps=[{"step_id": "build", "description": "Repair it"}],
+        revised_steps=[
+            source,
+            build.model_copy(update={"description": "Repair it", "status": "pending"}),
+            docs,
+            ship.model_copy(update={"status": "pending"}),
+        ],
     )
     verification_calls = 0
 
@@ -1963,19 +2023,108 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     assert revision_result.decision == ProjectCycleDecision.CONTINUE
     assert verification_calls == 0
 
-    repaired_plan = TaskPlan(
-        plan_id="plan-1",
-        objective="Ship the fixture",
-        criterion_ids=["criterion-tests"],
-        steps=[
-            {
-                "step_id": "build",
-                "description": "Repair it",
-                "status": "completed",
-            }
-        ],
-        status="completed",
+    manager = TaskManager.for_lifecycle_db(db_path=tmp_path / "tasks.db")
+    saved = load_latest_project_checkpoint(manager, task_id="task-1")
+    assert saved is not None
+    assert (
+        TaskPlan.model_validate(saved.payload["task_plan"]).steps
+        == revision.revised_steps
     )
+    detached = revision.model_copy(
+        update={
+            "revised_steps": [
+                source,
+                build,
+                docs,
+                ship.model_copy(update={"status": "pending", "depends_on": []}),
+            ]
+        }
+    )
+    reset = plan_checkpoint_payload(
+        failed, ProjectTurnResult(summary="detach", task_plan_revision=detached)
+    )
+    restored = TaskPlan.model_validate(reset["task_plan"])
+    restored.steps[-1].status = "completed"
+    with pytest.raises(ValueError, match="ship requires fresh completion"):
+        plan_checkpoint_payload(
+            failed.model_copy(update={"payload": reset}),
+            ProjectTurnResult(summary="stale", task_plan=restored),
+        )
+
+    repaired = TaskPlan.model_validate(saved.payload["task_plan"])
+    for step in repaired.steps:
+        step.status = "completed"
+    repaired.steps[1].output_summary = "build-v2"
+    signals = [{"plan_id": plan.plan_id, "step_id": key} for key in ("build", "ship")]
+    signals[0]["output_summary"] = "build-v2"
+    batch = project_turn_result_from_response(
+        response={
+            "metadata": {
+                "task_plan": repaired.model_dump_json(),
+                "task_plan.steps_completed": json.dumps(signals),
+                "task_plan.step_completed": json.dumps(signals[-1]),
+            }
+        }
+    )
+    assert plan_checkpoint_payload(saved, batch)["task_plan"] == repaired.model_dump(
+        mode="json"
+    )
+    ordinary = failed.model_copy(
+        update={"payload": {**failed.payload, "plan_revision_required": False}}
+    )
+    same_turn = ProjectTurnResult(
+        summary="revised and repaired",
+        task_plan_revision=revision,
+        task_plan=repaired,
+        task_plan_steps_completed=batch.task_plan_steps_completed,
+        task_plan_step_completed=batch.task_plan_step_completed,
+    )
+    assert plan_checkpoint_payload(ordinary, same_turn) == plan_checkpoint_payload(
+        saved, batch
+    )
+    changed = TaskPlanStepCompleted(
+        plan_id=plan.plan_id, step_id="build", output_summary="build-v3"
+    )
+    with pytest.raises(ValueError, match="ship requires fresh completion"):
+        plan_checkpoint_payload(
+            saved,
+            ProjectTurnResult(
+                summary="build changed after ship",
+                task_plan=repaired,
+                task_plan_steps_completed=(*batch.task_plan_steps_completed, changed),
+                task_plan_step_completed=changed,
+            ),
+        )
+    built = ProjectWorker(
+        task_manager=manager,
+        autonomy_store=store,
+        turn=lambda _request: ProjectTurnResult(
+            summary="rebuilt",
+            task_plan_step_completed=TaskPlanStepCompleted(
+                plan_id=plan.plan_id, step_id="build", output_summary="build-v2"
+            ),
+        ),
+        verify=verify_revision,
+    ).run_cycle(run.run_id)
+    assert built.decision == ProjectCycleDecision.CONTINUE
+    assert verification_calls == 1
+    rebuilt = load_latest_project_checkpoint(manager, task_id="task-1")
+    assert rebuilt is not None
+    snapshot = TaskPlan.model_validate(rebuilt.payload["task_plan"])
+    snapshot.steps[-1] = ship
+    stale_revision = revision.model_copy(
+        update={
+            "revision_id": "revision-2",
+            "predecessor_revision_id": revision.revision_id,
+            "revised_steps": snapshot.steps,
+        }
+    )
+    for turn in (
+        ProjectTurnResult(summary="stale snapshot", task_plan=snapshot),
+        ProjectTurnResult(summary="stale revision", task_plan_revision=stale_revision),
+    ):
+        with pytest.raises(ValueError, match="ship requires fresh completion"):
+            plan_checkpoint_payload(rebuilt, turn)
     result = ProjectWorker(
         task_manager=manager,
         autonomy_store=store,
@@ -1985,7 +2134,9 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
             or ProjectTurnResult(
                 summary="repair executed",
                 evidence_refs=("artifact:repair",),
-                task_plan=repaired_plan,
+                task_plan_step_completed=TaskPlanStepCompleted(
+                    plan_id=plan.plan_id, step_id="ship", output_summary="ship-v2"
+                ),
                 task_plan_completed=TaskPlanTerminalSignal(plan_id="plan-1"),
             )
         ),
@@ -1995,11 +2146,14 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     checkpoint = load_latest_project_checkpoint(manager, task_id="task-1")
 
     assert result.decision == ProjectCycleDecision.STOP
-    assert verification_calls == 1
+    assert verification_calls == 2
     assert checkpoint is not None
     assert checkpoint.payload["replan_count"] == 0
     assert checkpoint.payload["plan_revision_count"] == 1
     assert checkpoint.payload["task_plan"]["criterion_ids"] == ["criterion-tests"]
+    assert [
+        step["output_summary"] for step in checkpoint.payload["task_plan"]["steps"]
+    ] == ["", "build-v2", "docs-v1", "ship-v2"]
     assert checkpoint.payload["task_plan_revision"]["revision_id"] == "revision-1"
     assert checkpoint.payload["plan_revision_required"] is False
     assert [item["summary"] for item in checkpoint.payload["verification"]] == [
@@ -2007,6 +2161,7 @@ def test_project_worker_persists_verifier_linked_plan_revision_across_restart(
     ]
     assert [item["summary"] for item in checkpoint.payload["verification_history"]] == [
         "verification failed",
+        "verification passed",
         "verification passed",
     ]
     assert "first action must use the existing plan loop-control tool" in prompts[0]

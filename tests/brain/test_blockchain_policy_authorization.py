@@ -1,4 +1,5 @@
 import json
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -7,6 +8,7 @@ from openminion.base.config import ToolRuntimeConfig
 from openminion.base.config.runtime.tools import BlockchainToolRuntimeConfig
 from openminion.modules.brain.adapters.tool.runtime import ToolAdapter
 from openminion.modules.brain.adapters.tool.blockchain_authorization import (
+    authorize_blockchain_send,
     consume_blockchain_send_authorization,
 )
 from openminion.modules.brain.loop.adaptive.context import _AdaptiveLoopContextAdapter
@@ -48,7 +50,10 @@ from openminion.tools.blockchain.confirmation import (
     build_blockchain_send_confirmation_preview,
 )
 from openminion.tools.blockchain.runtime import preparation_digest
-from openminion.tools.blockchain.preparations import save_prepared_transaction
+from openminion.tools.blockchain.preparations import (
+    resolve_prepared_transaction,
+    save_prepared_transaction,
+)
 from openminion.tools.blockchain.plugin import register as register_blockchain_tools
 from openminion.base.config.env import EnvironmentConfig
 
@@ -425,6 +430,7 @@ def test_two_blockchain_sends_bind_only_first_pending_approval(tmp_path) -> None
     first_address = "0x" + "22" * 20
 
     batch = execute_parallel_tool_batch(
+        loop_state=SimpleNamespace(scratchpad={}),
         loop_ctx=loop_ctx,
         tool_calls=[
             ToolCall(
@@ -572,6 +578,71 @@ def test_tool_adapter_consumes_grant_for_canonical_invocation(tmp_path) -> None:
         subject_id="local",
         session_id="session",
     )
+
+
+def test_wrapped_send_approves_only_the_selected_preparation_once(tmp_path) -> None:
+    state = WorkingState(
+        session_id="session",
+        agent_id="agent",
+        budgets_remaining=dict(
+            ticks=1, tool_calls=1, a2a_calls=0, tokens=1000, time_ms=1000
+        ),
+    )
+    context = SimpleNamespace(
+        session_id=state.session_id, env=None, permission_mode="default"
+    )
+    first = _command()
+    latest = _command(recipient_byte="33", nonce=1)
+    save_prepared_transaction(first.args, context)
+    save_prepared_transaction(latest.args, context)
+    assert resolve_prepared_transaction({}, session_id=state.session_id) == latest.args
+
+    reference = {"preparation_digest": first.args["preparation_digest"]}
+    store = SQLitePolicyStore(tmp_path / "policy.sqlite")
+    with closing(PolicyCtl(store=store, config=PolicyConfig(mode="enforce"))) as ctl:
+        ctl.register_risk(
+            first.tool_name,
+            RiskSpec(risk_class="financial", side_effects="external_account"),
+        )
+        adapter = _policy_adapter(ctl)
+        runner = SimpleNamespace(
+            policy_api=adapter,
+            tool_api=SimpleNamespace(registry=adapter._tool_registry),
+        )
+        logger = SimpleNamespace(emit=lambda *args, **kwargs: None)
+        for envelope in (
+            {"name": "blockchain.inspect", "arguments": reference},
+            {"name": first.tool_name, "arguments": {"preparation_digest": "bad"}},
+        ):
+            invalid = first.model_copy(update={"args": envelope})
+            denied = _approve_delegate(
+                runner, state=state, command=invalid, logger=logger
+            )
+            assert denied.disposition == "policy_denied"
+            assert state.pending_policy_confirmation_preview is None
+        assert not store._record_store.query_dicts(
+            "SELECT approval_id FROM policy_pending_confirmations"
+        )
+
+        command = first.model_copy(
+            update={"args": {"name": first.tool_name, "arguments": reference}}
+        )
+        _approve_delegate(runner, state=state, command=command, logger=logger)
+        assert command.args == reference
+        preview = build_blockchain_send_confirmation_preview(first.args)
+        assert (
+            state.pending_policy_confirmation_preview == preview.to_confirmation_dict()
+        )
+        approval_id = state.pending_policy_approval_id
+        assert approval_id
+        grant_id = ctl.resolve_confirmation(approval_id, "allow_once")
+        resolved, authorization = authorize_blockchain_send(command.args, context, ctl)
+        assert resolved == first.args
+        assert authorization.approval_id == approval_id
+        assert authorization.grant_id == grant_id
+        with pytest.raises(ToolRuntimeError) as replay:
+            authorize_blockchain_send(command.args, context, ctl)
+        assert replay.value.code == "POLICY_DENIED"
 
 
 def test_policy_resolves_digest_reference_to_canonical_send(

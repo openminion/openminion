@@ -334,9 +334,7 @@ def _select_due_points_for_job(
             selected = [now_dt]
 
     next_due = cursor
-    if str(schedule["kind"]) == "at":
-        next_due = None
-    elif next_due is None:
+    if next_due is None and str(schedule["kind"]) != "at":
         next_due = compute_next_due(
             schedule=schedule,
             after=now_dt,

@@ -213,6 +213,7 @@ scrapling = "openminion.tools.fetch.providers.scrapling.provider:provider"
 package-dir = { "" = "src" }
 
 [tool.setuptools.package-data]
+"*" = ["alembic.ini"]
 "openminion" = ["py.typed"]
 "openminion.cli.presentation.bundled_commands" = ["*.md"]
 "openminion.modules.storage.migrations" = ["postgres_histories.json"]

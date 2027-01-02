@@ -5,6 +5,8 @@ from typing import Any
 
 from openminion.modules.tool.errors import ToolRuntimeError
 
+from .constants import DEFAULT_GITHUB_PROVIDER_ID
+
 
 def normalize_pr_summary(raw: Mapping[str, Any]) -> dict[str, Any]:
     head = _pr_mapping(raw.get("head"))
@@ -52,20 +54,65 @@ def normalize_comments(raw: Any, *, kind: str) -> list[dict[str, Any]]:
     return comments
 
 
+def valid_pr_number(number: Any) -> bool:
+    return isinstance(number, int) and not isinstance(number, bool) and number > 0
+
+
+def open_pr_matches(
+    data: Mapping[str, Any], args: Mapping[str, Any], head_sha: str
+) -> bool:
+    draft = bool(args.get("draft"))
+    if draft and (
+        data.get("state") != "open"
+        or data.get("title") != args["title"]
+        or data.get("body") != args["body"]
+    ):
+        return False
+    return (
+        valid_pr_number(data.get("number"))
+        and data.get("draft", False) is draft
+        and data.get("head_sha") == head_sha
+        and all(data.get(key) == args[key] for key in ("owner", "repo", "head", "base"))
+    )
+
+
+def require_open_pr_result(
+    result: Mapping[str, Any], args: Mapping[str, Any], head_sha: str
+) -> None:
+    data = result.get("data")
+    source = result.get("source")
+    if (
+        result.get("ok") is not True
+        or not isinstance(data, Mapping)
+        or not open_pr_matches(data, args, head_sha)
+        or not isinstance(source, Mapping)
+        or source.get("provider_id") != DEFAULT_GITHUB_PROVIDER_ID
+    ):
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub did not confirm the requested pull request.",
+            {"reason_code": "github_open_pr_result_invalid"},
+        )
+
+
 def open_pr_result(
     row: Mapping[str, Any],
     *,
+    draft: bool,
     owner: str,
     repo: str,
     head: str,
     base: str,
     head_sha: str,
     provider_id: str,
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
+    number = row.get("number")
+    if head_sha and not valid_pr_number(number):
+        return None
     data = {
         "owner": owner,
         "repo": repo,
-        "number": int(row.get("number") or 0),
+        "number": number if head_sha else int(number or 0),
         "html_url": str(row.get("html_url") or ""),
         "head": head,
         "base": base,
@@ -73,6 +120,10 @@ def open_pr_result(
     }
     if head_sha:
         data["head_sha"] = head_sha
+    if row.get("draft", False) is not draft:
+        raise ToolRuntimeError("INVALID_RESPONSE", "Unexpected draft status.")
+    if draft:
+        data.update(draft=True, title=row.get("title"), body=row.get("body"))
     return {
         "ok": True,
         "data": data,
@@ -89,17 +140,27 @@ def update_pr_result(
 ) -> dict[str, Any]:
     raw_head = row.get("head")
     head = raw_head if isinstance(raw_head, Mapping) else {}
+    number = row.get("number")
+    head_sha = head.get("sha")
+    if not valid_pr_number(number) or (
+        head_sha is not None and not isinstance(head_sha, str)
+    ):
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub update returned an invalid pull-request identity.",
+            {"reason_code": "github_update_pr_result_invalid"},
+        )
     return {
         "ok": True,
         "data": {
             "owner": owner,
             "repo": repo,
-            "number": int(row.get("number") or 0),
+            "number": number,
             "html_url": str(row.get("html_url") or ""),
             "title": str(row.get("title") or ""),
             "body": str(row.get("body") or ""),
             "state": str(row.get("state") or ""),
-            "head_sha": str(head.get("sha") or ""),
+            "head_sha": head_sha or "",
         },
         "source": {"provider_id": provider_id},
     }
@@ -114,17 +175,34 @@ def merge_pr_readback_result(
 ) -> dict[str, Any]:
     head = row.get("head")
     head_data = head if isinstance(head, Mapping) else {}
+    number = row.get("number")
+    head_sha = head_data.get("sha")
+    if not valid_pr_number(number) or (
+        head_sha is not None and not isinstance(head_sha, str)
+    ):
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub merge readback returned an invalid pull-request identity.",
+            {"reason_code": "github_merge_pr_preflight_bad_result"},
+        )
+    merge_commit_sha = row.get("merge_commit_sha")
+    if merge_commit_sha is not None and not isinstance(merge_commit_sha, str):
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub merge readback returned an invalid merge commit SHA.",
+            {"reason_code": "github_merge_pr_result_incomplete"},
+        )
     return {
         "ok": True,
         "data": {
             "owner": owner,
             "repo": repo,
-            "number": int(row.get("number") or 0),
+            "number": number,
             "html_url": str(row.get("html_url") or ""),
             "state": str(row.get("state") or ""),
-            "head_sha": str(head_data.get("sha") or ""),
+            "head_sha": head_sha or "",
             "merged": row.get("merged"),
-            "merge_commit_sha": str(row.get("merge_commit_sha") or ""),
+            "merge_commit_sha": merge_commit_sha or "",
         },
         "source": {"provider_id": provider_id},
     }
@@ -140,6 +218,17 @@ def merge_pr_result(
     merge_method: str,
     provider_id: str,
 ) -> dict[str, Any]:
+    merge_commit_sha = row.get("sha")
+    if not isinstance(merge_commit_sha, str) or not merge_commit_sha.strip():
+        raise ToolRuntimeError(
+            "INVALID_RESPONSE",
+            "GitHub merge response returned an invalid merge commit SHA.",
+            {
+                "reason_code": "github_merge_pr_result_incomplete"
+                if merge_commit_sha
+                else "github_response_shape_invalid"
+            },
+        )
     return {
         "ok": True,
         "data": {
@@ -150,7 +239,7 @@ def merge_pr_result(
             "message": str(row.get("message") or ""),
             "head_sha": head_sha,
             "merge_method": merge_method,
-            "merge_commit_sha": str(row.get("sha") or ""),
+            "merge_commit_sha": merge_commit_sha,
         },
         "source": {"provider_id": provider_id},
     }
@@ -306,8 +395,11 @@ __all__ = [
     "merge_pr_result",
     "normalize_comments",
     "normalize_pr_summary",
+    "open_pr_matches",
     "open_pr_result",
     "require_merge_checks",
     "require_merge_pr_ready",
+    "require_open_pr_result",
     "update_pr_result",
+    "valid_pr_number",
 ]

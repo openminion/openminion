@@ -1,4 +1,6 @@
 from typing import Any
+from dataclasses import replace
+from urllib.parse import urlsplit
 import uuid
 from pathlib import Path
 
@@ -9,6 +11,7 @@ from openminion.base.runtime.runners import (
 )
 from openminion.base.runtime.sandbox import (
     ExecResult,
+    ExecPreparation,
     ExecSpec,
     ExecutionSandboxSpec,
     FsDeleteSpec,
@@ -111,6 +114,24 @@ class DaytonaRunner:
                     execution_error.message += (
                         f"; workspace cleanup failed: {cleanup_error}"
                     )
+
+    def prepare_exec(
+        self, spec: ExecSpec, sandbox: ExecutionSandboxSpec
+    ) -> ExecPreparation:
+        config = self._client.config
+        return ExecPreparation(
+            replace(
+                spec,
+                cmd=list(spec.cmd),
+                env=_filter_exec_env(spec.env, allowlist=sandbox.env_allowlist),
+            ),
+            workspace="provider-assigned",
+            settings={
+                "endpoint_host": str(urlsplit(config.endpoint).hostname or ""),
+                "image": config.default_workspace_image,
+            },
+            configuration=(self._client, config, config.resolve_api_key()),
+        )
 
     def fs_write(self, spec: FsWriteSpec, sandbox: ExecutionSandboxSpec) -> FsResult:
         raise DaytonaClientError(

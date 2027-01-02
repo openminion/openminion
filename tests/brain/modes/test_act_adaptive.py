@@ -2230,6 +2230,7 @@ def test_seeded_success_projects_only_accepted_plan_completion(
             sync.assert_called_once_with(
                 plan_id="p",
                 root_goal_id="goal-1",
+                tasks=None,
                 terminal_status="completed",
                 reason="task_plan_completed",
             )

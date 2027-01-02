@@ -580,10 +580,10 @@ class _ControlPlaneStoreMixin(PairTokenStoreMixin, ControlplaneStore):
         )
 
     def claim_inbox(
-        self, *, lock_owner: str, reclaim_ttl_s: int = 120
+        self, *, lock_owner: str, reclaim_ttl_s: int = 120, channel: str | None = None
     ) -> dict[str, Any] | None:
         return self._inbox_outbox.claim_inbox(
-            lock_owner=lock_owner, reclaim_ttl_s=reclaim_ttl_s
+            lock_owner=lock_owner, reclaim_ttl_s=reclaim_ttl_s, channel=channel
         )
 
     def ack_inbox(self, inbox_id: str) -> None:

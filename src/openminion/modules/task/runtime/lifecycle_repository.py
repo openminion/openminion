@@ -209,6 +209,19 @@ class TaskLifecycleRepository(
             ).fetchone()
         return self._row_to_record(row)
 
+    def has_project_goal(self, goal_id: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT 1 FROM scheduled_tasks
+                WHERE json_extract(metadata, '$.goal_id') = ?
+                  AND json_extract(metadata, '$.project_run_id') <> ''
+                LIMIT 1
+                """,
+                (goal_id,),
+            ).fetchone()
+        return row is not None
+
     def list(
         self,
         *,

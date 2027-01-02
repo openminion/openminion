@@ -1,3 +1,5 @@
+"""Apply versioned SQLite memory migrations."""
+
 import datetime
 import logging
 import sqlite3
@@ -158,6 +160,11 @@ def _capture_bundle_receipts_migration(conn: sqlite3.Connection) -> None:
     )
 
 
+def _candidate_namespace_migration(conn: sqlite3.Connection) -> None:
+    if "namespace_json" not in _table_columns(conn, "memory_candidates"):
+        conn.execute("ALTER TABLE memory_candidates ADD COLUMN namespace_json TEXT")
+
+
 MIGRATIONS = [
     (1, "v1_baseline", MIGRATION_V1),
     (2, "v2_candidate_meta", _candidate_meta_migration),
@@ -169,6 +176,7 @@ MIGRATIONS = [
     (8, "v8_record_goal_tag", _record_goal_tag_migration),
     (9, "v9_record_namespace", _record_namespace_migration),
     (10, "v10_capture_bundle_receipts", _capture_bundle_receipts_migration),
+    (11, "v11_candidate_namespace", _candidate_namespace_migration),
 ]
 
 

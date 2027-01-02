@@ -1,3 +1,5 @@
+"""Coding terminal responses and closure-gate handoff."""
+
 from collections.abc import Callable
 from typing import Any
 
@@ -17,6 +19,9 @@ from openminion.modules.brain.execution.loop_contracts import (
     ExecutionResult,
 )
 from openminion.modules.brain.schemas.base import new_uuid
+from openminion.modules.brain.loop.tools.plan_control import (
+    unresolved_active_plan_step_ids,
+)
 from openminion.modules.brain.schemas.state.action import ActionResult
 
 from .contracts import CODING_TERM_VERIFY_CAP_EXCEEDED
@@ -183,11 +188,19 @@ def _exit_budget_exhausted(
     *,
     build_blocked_result: BuildBlockedResult,
 ) -> ExecutionResult:
-    telemetry_payload = loop.telemetry_payload(allowed_tools)
     msg = (
         "[act:coding] budget exhausted before a final answer. "
         "Continue in a new turn to resume."
     )
+    if step_ids := unresolved_active_plan_step_ids(ctx):
+        verification = runner._incomplete_plan_verification_summary(ctx)
+        runner._sync_coding_module_state(ctx)
+        msg = (
+            f"[act:coding] incomplete: unresolved plan steps: {', '.join(step_ids)}. "
+            f"{verification} Completion is not confirmed. "
+            "Continue in a new turn to reconcile the plan."
+        )
+    telemetry_payload = loop.telemetry_payload(allowed_tools)
     return _exit_blocked_with_closure(
         runner,
         ctx,

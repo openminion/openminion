@@ -2,12 +2,13 @@ import re
 import shlex
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, cast
 
 from openminion.base.runtime.sandbox import (
     ExecSpec,
+    ExecPreparation,
     ExecutionSandboxSpec,
 )
 from openminion.modules.runtime.sandboxes.security_lab import (
@@ -77,6 +78,8 @@ class _ExecRunPreparation:
     use_sandbox_runner: bool
     use_sandbox_sessions: bool
     sandbox_runner: Any | None
+    consent: ExecPreparation | None = field(default=None, repr=False)
+    session_id: str | None = None
 
 
 def _sandbox_runner_for_ctx(ctx: RuntimeContext) -> Any | None:
@@ -497,6 +500,62 @@ def _prepare_exec_run(
     )
 
 
+def _run_exec_in_sandbox(
+    *,
+    params: ExecRunArgs,
+    prep: _ExecRunPreparation,
+    ctx: RuntimeContext,
+    started: float,
+    tool_name: str,
+    request_payload: dict[str, Any],
+) -> dict[str, Any]:
+    assert prep.sandbox_runner is not None
+    try:
+        exec_result = prep.sandbox_runner.run_exec(
+            prep.exec_spec,
+            prep.sandbox_spec,
+        )
+    except (DaytonaClientError, DockerSandboxError) as exc:
+        return _sandbox_error_result(
+            ctx=ctx,
+            request_payload=request_payload,
+            started=started,
+            tool_name=tool_name,
+            code=str(exc.code or "SANDBOX_UNAVAILABLE"),
+            message=str(exc.message or "sandbox execution failed"),
+            details=dict(exc.details or {}),
+        )
+    except Exception as exc:
+        message = f"failed to start command: {type(exc).__name__}: {exc}"
+        return _sandbox_error_result(
+            ctx=ctx,
+            request_payload=request_payload,
+            started=started,
+            tool_name=tool_name,
+            code="SANDBOX_UNAVAILABLE",
+            message=message,
+            details={"exception_type": type(exc).__name__},
+        )
+
+    emit_family_event(
+        ctx,
+        event="tool.started",
+        payload={
+            "request": request_payload,
+            "agent_id": prep.agent_id,
+            "sandbox_runner": True,
+        },
+    )
+    return _exec_run_result_from_sandbox(
+        ctx=ctx,
+        request_payload=request_payload,
+        started=started,
+        tool_name=tool_name,
+        timeout_s=params.timeout_s,
+        exec_result=exec_result,
+    )
+
+
 def _start_exec_run_session(
     *,
     params: ExecRunArgs,
@@ -507,50 +566,13 @@ def _start_exec_run_session(
     request_payload: dict[str, Any],
 ) -> dict[str, Any]:
     if prep.use_sandbox_runner:
-        assert prep.sandbox_runner is not None
-        try:
-            exec_result = prep.sandbox_runner.run_exec(
-                prep.exec_spec,
-                prep.sandbox_spec,
-            )
-        except (DaytonaClientError, DockerSandboxError) as exc:
-            return _sandbox_error_result(
-                ctx=ctx,
-                request_payload=request_payload,
-                started=started,
-                tool_name=tool_name,
-                code=str(exc.code or "SANDBOX_UNAVAILABLE"),
-                message=str(exc.message or "sandbox execution failed"),
-                details=dict(exc.details or {}),
-            )
-        except Exception as exc:
-            message = f"failed to start command: {type(exc).__name__}: {exc}"
-            return _sandbox_error_result(
-                ctx=ctx,
-                request_payload=request_payload,
-                started=started,
-                tool_name=tool_name,
-                code="SANDBOX_UNAVAILABLE",
-                message=message,
-                details={"exception_type": type(exc).__name__},
-            )
-
-        emit_family_event(
-            ctx,
-            event="tool.started",
-            payload={
-                "request": request_payload,
-                "agent_id": prep.agent_id,
-                "sandbox_runner": True,
-            },
-        )
-        return _exec_run_result_from_sandbox(
+        return _run_exec_in_sandbox(
+            params=params,
+            prep=prep,
             ctx=ctx,
-            request_payload=request_payload,
             started=started,
             tool_name=tool_name,
-            timeout_s=params.timeout_s,
-            exec_result=exec_result,
+            request_payload=request_payload,
         )
 
     try:
@@ -577,6 +599,11 @@ def _start_exec_run_session(
                 use_pty=prepared_params.pty,
                 timeout_s=prepared_params.timeout_s,
                 host=prepared_params.host,
+                **(
+                    {"exec_spec": prep.exec_spec, "shell_family": prep.shell_family}
+                    if prep.consent is not None
+                    else {}
+                ),
             )
     except Exception as exc:
         return _exec_run_error_result(

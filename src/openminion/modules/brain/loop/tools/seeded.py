@@ -1,3 +1,5 @@
+"""Execution of commands supplied before an adaptive model iteration."""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -268,7 +270,7 @@ def _run_seeded_command_step(
             loop_ctx,
             profile=profile,
             loop_state=loop_state,
-            detail_text=f"{public_mode_tag} waiting for approval",
+            detail_text=f"{public_mode_tag} waiting for user input",
             mode_state="needs_user",
             termination_reason=ADAPTIVE_TERM_NEEDS_USER,
         )

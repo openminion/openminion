@@ -5,9 +5,45 @@ from pathlib import Path
 
 from typer.main import get_command
 from typer.testing import CliRunner
+import pytest
 
 from openminion.modules.memory.cli import _build_app, _get_service
 from openminion.modules.memory.models import MemoryRecord
+
+
+@pytest.mark.parametrize(
+    "allow_scope",
+    [[], ["--allow-scope", "agent:other"], ["--allow-scope", "agent:source"]],
+)
+def test_import_cli_requires_operator_destination(tmp_path, monkeypatch, allow_scope):
+    from openminion.modules.memory.portability.codec import write_bundle_snapshot
+    from openminion.modules.memory.portability.models import MemoryBundleExportOptions
+
+    monkeypatch.setenv("OPENMINION_HOME", str(tmp_path))
+    source = tmp_path / "source.db"
+    target = tmp_path / "target.db"
+    _seed(source)
+    with closing(_get_service(str(source))) as service:
+        snapshot = service.export_bundle_snapshot(
+            MemoryBundleExportOptions(scopes=["agent:source"])
+        )
+    bundle = write_bundle_snapshot(snapshot, tmp_path / "memory.tar.gz")
+    result = CliRunner().invoke(
+        _build_app(),
+        ["import", "--bundle", str(bundle), "--db", str(target), *allow_scope],
+    )
+    allowed = allow_scope == ["--allow-scope", "agent:source"]
+    assert result.exit_code == (0 if allowed else 1), result.output
+    assert "private memory body" not in result.output
+    with closing(_get_service(str(target))) as service:
+        records = service._store.list_all()  # noqa: SLF001
+    if allowed:
+        assert len(records) == 1
+        assert records[0].id == "review-record"
+        assert records[0].content == "private memory body"
+    else:
+        assert records == []
+        assert "destination" in result.output
 
 
 def _seed(db: Path) -> None:
@@ -75,6 +111,8 @@ def test_review_cli_full_approve_flow(tmp_path, monkeypatch) -> None:
             str(plan),
             "--scope-rewrite",
             "agent:source=agent:target",
+            "--allow-scope",
+            "agent:target",
             "--conflict",
             "error",
             "--db",

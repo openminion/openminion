@@ -1,3 +1,5 @@
+"""Execute tool calls through registered providers and fallback policy."""
+
 from __future__ import annotations
 
 import json
@@ -8,6 +10,7 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Mapping, Sequence
 
+from openminion.modules.runtime.sync import is_turn_cancelled, raise_if_cancelled
 from openminion.modules.tool.base import ToolExecutionContext, ToolExecutionResult
 from openminion.modules.tool.contracts import ProviderToolCall
 from openminion.modules.tool.constants import OPENMINION_CONFIG_PATH_ENV
@@ -448,6 +451,7 @@ def _sidecar_start_failure(
     call: ProviderToolCall,
     env_owner: Any,
 ) -> ToolExecutionResult | None:
+    raise_if_cancelled()
     sidecar = str(getattr(tool, "sidecar", "") or "").strip()
     if not sidecar:
         return None
@@ -653,7 +657,7 @@ def execute_single_call(
             source=call.source or executed.source,
         )
         last_result.fallback_index = idx
-        if last_result.ok:
+        if last_result.ok or is_turn_cancelled():
             break
         if not is_retry_eligible_for_fallback(
             last_result,

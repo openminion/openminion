@@ -32,6 +32,7 @@ from .repositories import (
 
 if TYPE_CHECKING:
     from openminion.modules.context.knowledge import KnowledgeGraphService
+    from openminion.tools.exec.sessions import _ExecRunPreparation
 
 
 __all__ = [
@@ -265,6 +266,7 @@ class RuntimeContext:
     memory_service: MemoryToolRuntimeService | None = None
     knowledge_graph_service: KnowledgeGraphService | None = None
     sandbox_runner: Any | None = None
+    exec_preparation: _ExecRunPreparation | None = field(default=None, repr=False)
     security_lab_runner: Any | None = None
     security_lab_metadata: Callable[[], dict[str, Any]] | None = None
     authored_tools_api: Any | None = None

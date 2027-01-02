@@ -1,7 +1,9 @@
 """Real SDK deadlines and handoffs through a local HTTP provider."""
 
+import asyncio
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
 from time import monotonic, sleep
@@ -11,6 +13,7 @@ import pytest
 from openminion import Agent, APIRuntime, Handoff, TurnTimeoutError, tool
 from openminion.api.queries.runs import list_runs
 from openminion.base.config import OpenMinionConfig, save_config
+from openminion.modules.runtime import sync as sync_owner
 from tests._csc_fixtures import _csc_install_default_agent
 
 
@@ -184,12 +187,21 @@ def test_sdk_success_and_explicit_handoff_execute_through_real_schema(
     assert "transfer_to_child" not in runtime.tools.list()
 
 
-def test_sdk_timeout_discards_running_tool_result(local_sdk):
+def test_sdk_timeout_discards_running_tool_result(local_sdk, monkeypatch):
     runtime, requests, _state, _responded, root = local_sdk
-    entered, release, finished = Event(), Event(), Event()
+    entered, release, finished, expired = Event(), Event(), Event(), Event()
+    calls = []
+    real_monotonic = sync_owner.monotonic
+    # Expire only after entry; the provider-delay tests retain real one-second deadlines.
+    monkeypatch.setattr(
+        sync_owner,
+        "monotonic",
+        lambda: real_monotonic() + (20 if expired.is_set() else 0),
+    )
 
     @tool(min_scope="READ_ONLY")
     def lookup_order(order_id: str) -> str:
+        calls.append(order_id)
         entered.set()
         try:
             release.wait(5)
@@ -198,18 +210,29 @@ def test_sdk_timeout_discards_running_tool_result(local_sdk):
             finished.set()
 
     agent = Agent(runtime=runtime, tools=[lookup_order], forced_tools=["lookup_order"])
-    started = monotonic()
-    try:
-        with pytest.raises(TurnTimeoutError):
-            agent.run("Check A-104", timeout_seconds=1)
-        assert monotonic() - started < 1.8
-        assert entered.is_set()
-        request_count = len(requests)
-    finally:
-        release.set()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        result = executor.submit(agent.run, "Check A-104", timeout_seconds=10)
+        try:
+            assert entered.wait(5)
+            assert not result.done()
+            started = monotonic()
+            expired.set()
+            with pytest.raises(TurnTimeoutError):
+                result.result(timeout=1.8)
+            assert monotonic() - started < 1.8
+            assert entered.is_set()
+            assert not finished.is_set()
+            request_count = len(requests)
+        finally:
+            expired.set()
+            release.set()
     assert finished.wait(1)
     sleep(0.2)
+    assert calls == ["A-104"]
     assert len(requests) == request_count
+    assert not any("LATE_TOOL_MARKER" in json.dumps(req) for req in requests)
+    runs = list_runs(None, session_id=agent.session_id, runtime=runtime)["runs"]
+    assert len(runs) == 1 and runs[0]["state"] == "failed"
     for database in root.rglob("sessions.db"):
         with sqlite3.connect(database) as connection:
             assert (
@@ -244,50 +267,120 @@ def test_submitted_turn_timeout_has_failed_receipt(local_sdk):
     )
 
 
-def test_sdk_timeout_during_tool_call_keeps_session_usable(local_sdk):
-    runtime, requests, _state, _responded, _root = local_sdk
-    entered, release, finished = Event(), Event(), Event()
+@pytest.mark.parametrize("async_tool", [False, True])
+@pytest.mark.parametrize("tool_fails", [False, True])
+def test_sdk_timeout_during_tool_call_keeps_session_usable(
+    local_sdk, monkeypatch, async_tool, tool_fails
+):
+    from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 
-    @tool(min_scope="READ_ONLY", idempotent=True)
+    runtime, requests, _state, _responded, root = local_sdk
+    entered, release, finished, settled, expired = (Event() for _ in range(5))
+    effects = []
+    clock = sync_owner.monotonic
+    monkeypatch.setattr(
+        sync_owner, "monotonic", lambda: clock() + (20 if expired.is_set() else 0)
+    )
+    append_event = SQLiteSessionStore.append_event
+
+    def record_event(store, *args, **kwargs):
+        result = append_event(store, *args, **kwargs)
+        if (
+            kwargs.get("type") in {"tool.call.completed", "tool.call.blocked"}
+            and kwargs.get("payload", {}).get("call_id") == "local-call"
+        ):
+            settled.set()
+        return result
+
+    monkeypatch.setattr(SQLiteSessionStore, "append_event", record_event)
+
     def lookup_order(order_id: str) -> str:
+        effects.append(order_id)
+        (root / "effect.txt").write_text("effect completed")
         entered.set()
         try:
-            release.wait(15)
+            assert release.wait(15)
+            if tool_fails:
+                raise ValueError("LATE_TOOL_MARKER")
             return "LATE_TOOL_MARKER"
         finally:
             finished.set()
+
+    async def async_lookup_order(order_id: str) -> str:
+        effects.append(order_id)
+        (root / "effect.txt").write_text("effect completed")
+        entered.set()
+        try:
+            try:
+                await asyncio.sleep(15)
+            except asyncio.CancelledError:
+                assert await asyncio.to_thread(release.wait, 15)
+            if tool_fails:
+                raise ValueError("LATE_TOOL_MARKER")
+            return "LATE_TOOL_MARKER"
+        finally:
+            finished.set()
+
+    async_lookup_order.__name__ = "lookup_order"
+    handler = tool(min_scope="READ_ONLY", idempotent=True)(
+        async_lookup_order if async_tool else lookup_order
+    )
 
     session_id = "timeout-tool-session-resume"
     agent = Agent(
         runtime=runtime,
         session_id=session_id,
-        tools=[lookup_order],
+        tools=[handler],
         forced_tools=["lookup_order"],
     )
     follow_up = Agent(runtime=runtime, session_id=session_id)
-    try:
-        with pytest.raises(TurnTimeoutError):
-            agent.run("Check A-104", timeout_seconds=4)
-        assert entered.is_set()
-
-        while_blocked = follow_up.run("hello", timeout_seconds=10)
-        assert while_blocked.run_state == "completed"
-        assert "LOCAL_MARKER" in while_blocked.text
-    finally:
-        release.set()
-
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(agent.run, "Check A-104", timeout_seconds=10)
+        try:
+            assert entered.wait(5)
+            expired.set()
+            with pytest.raises(TurnTimeoutError):
+                future.result(timeout=2)
+            assert not finished.is_set()
+            first_follow_up_request = len(requests)
+            while_blocked = follow_up.run("hello", timeout_seconds=10)
+            assert while_blocked.run_state == "completed"
+            assert "LOCAL_MARKER" in while_blocked.text
+            request_count = len(requests)
+            assert "LATE_TOOL_MARKER" not in json.dumps(requests)
+            assert any(
+                msg.get("role") == "tool"
+                and msg.get("tool_call_id") == "local-call"
+                and "TOOL_RESULT_UNAVAILABLE" in msg.get("content", "")
+                for request in requests[first_follow_up_request:]
+                for msg in request.get("messages", [])
+            )
+        finally:
+            release.set()
     assert finished.wait(2)
-    after_finish = follow_up.run("hello again", timeout_seconds=10)
+    assert settled.wait(2)
+    assert len(requests) == request_count
+    after_finish = follow_up.run("hello again", timeout_seconds=10, resume=True)
     assert after_finish.run_state == "completed"
     assert "LOCAL_MARKER" in after_finish.text
-    assert not any("LATE_TOOL_MARKER" in json.dumps(req) for req in requests)
-    assert any(
-        msg.get("role") == "tool"
-        and msg.get("tool_call_id") == "local-call"
-        and "TURN_TIMEOUT" in msg.get("content", "")
-        for req in requests
-        for msg in req.get("messages", [])
-    )
+    late_messages = [
+        msg
+        for request in requests[request_count:]
+        for msg in request.get("messages", [])
+        if msg.get("role") == "tool" and msg.get("tool_call_id") == "local-call"
+    ]
+    assert late_messages
+    for message in late_messages:
+        if tool_fails:
+            assert json.loads(message["content"]) == {
+                "code": "EXEC_ERROR",
+                "message": "Tool execution failed",
+                "details": {"error_type": "ValueError"},
+            }
+        else:
+            assert "LATE_TOOL_MARKER" in message["content"]
+    assert effects == ["A-104"]
+    assert (root / "effect.txt").read_text() == "effect completed"
     states = [
         run["state"]
         for run in list_runs(None, session_id=session_id, runtime=runtime)["runs"]

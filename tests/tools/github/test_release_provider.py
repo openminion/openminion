@@ -108,6 +108,22 @@ def test_dispatch_workflow_rejects_unallowlisted_values(
     assert exc.value.details["reason_code"] == reason
 
 
+def test_dispatch_workflow_redacts_denied_input_value() -> None:
+    provider = _Provider([])
+    args = _workflow_args(
+        request_id="private-request",
+        inputs={"request_id": "private-request", "target": "testpypi"},
+    )
+    with pytest.raises(ToolRuntimeError) as exc:
+        provider.dispatch_workflow(args=args, ctx=_ctx())
+    assert exc.value.code == "POLICY_DENIED"
+    assert exc.value.details["reason_code"] == "POLICY_DENIED_WORKFLOW_INPUT"
+    assert exc.value.details["input_key"] == "request_id"
+    assert "input_value" not in exc.value.details
+    assert "private-request" not in str(exc.value)
+    assert provider.calls == []
+
+
 def test_dispatch_workflow_rejects_mismatched_target_before_post() -> None:
     provider = _Provider([])
     with pytest.raises(ToolRuntimeError) as exc:
@@ -117,6 +133,26 @@ def test_dispatch_workflow_rejects_mismatched_target_before_post() -> None:
         )
     assert exc.value.code == "INVALID_REQUEST"
     assert provider.calls == []
+
+
+@pytest.mark.parametrize("field", ["id", "workflow_id"])
+@pytest.mark.parametrize("value", [True, 0, -1, "7", None])
+def test_workflow_readback_rejects_invalid_ids(field: str, value: Any) -> None:
+    row = {**_run(), field: value}
+    provider = _Provider([{"workflow_runs": [row]}])
+    with pytest.raises(ToolRuntimeError) as exc:
+        provider.read_dispatch_workflow(args=_workflow_args(), ctx=_ctx())
+    assert exc.value.code == "INVALID_RESPONSE"
+    assert exc.value.details["reason_code"] == "github_workflow_response_invalid"
+
+
+def test_rest_workflow_readback_requires_workflow_id() -> None:
+    row = _run()
+    del row["workflow_id"]
+    provider = _Provider([{"workflow_runs": [row]}])
+    with pytest.raises(ToolRuntimeError) as exc:
+        provider.read_dispatch_workflow(args=_workflow_args(), ctx=_ctx())
+    assert exc.value.details["reason_code"] == "github_workflow_response_invalid"
 
 
 def test_list_workflow_runs_reports_ambiguous_bounded_matches() -> None:
@@ -164,8 +200,8 @@ def _release_args(**updates: Any) -> dict[str, Any]:
     }
 
 
-def test_create_release_uses_existing_dereferenced_tag() -> None:
-    release = {
+def _release() -> dict[str, Any]:
+    return {
         "id": 17,
         "tag_name": "v1.2.3-rc1",
         "name": "v1.2.3-rc1",
@@ -174,8 +210,11 @@ def test_create_release_uses_existing_dereferenced_tag() -> None:
         "prerelease": True,
         "html_url": "https://github.com/openminion/release-test/releases/tag/v1.2.3-rc1",
     }
+
+
+def test_create_release_uses_existing_dereferenced_tag() -> None:
     provider = _Provider(
-        [release],
+        [_release()],
         not_found=[{"object": {"type": "commit", "sha": "a" * 40}}, None],
     )
     result = provider.create_release(args=_release_args(), ctx=_ctx())
@@ -188,6 +227,18 @@ def test_create_release_uses_existing_dereferenced_tag() -> None:
         "draft": True,
         "prerelease": True,
     }
+
+
+@pytest.mark.parametrize("release_id", [True, 0, -1, "17", None])
+def test_create_release_rejects_invalid_id(release_id: Any) -> None:
+    provider = _Provider(
+        [{**_release(), "id": release_id}],
+        not_found=[{"object": {"type": "commit", "sha": "a" * 40}}, None],
+    )
+    with pytest.raises(ToolRuntimeError) as exc:
+        provider.create_release(args=_release_args(), ctx=_ctx())
+    assert exc.value.code == "INVALID_RESPONSE"
+    assert exc.value.details["reason_code"] == "github_release_response_invalid"
 
 
 def test_create_release_rejects_tag_sha_mismatch_before_post() -> None:

@@ -1,4 +1,5 @@
-import asyncio
+"""Runtime tool dispatch, availability and policy boundaries."""
+
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -9,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Iterator, Mapping
 from openminion.base.config import resolve_data_root, resolve_home_root
 from openminion.base.config.env import resolve_environment_config
 from openminion.modules.artifact.refs import create_default_artifactctl
-from openminion.modules.runtime.sync import raise_if_cancelled
+from openminion.modules.runtime.constants import SANDBOX_UNAVAILABLE
 from openminion.modules.brain.constants import (
     BRAIN_ACTION_STATUS_NEEDS_USER,
     BRAIN_ACTION_STATUS_SUCCESS,
@@ -33,6 +34,7 @@ from openminion.modules.tool.adapters import AllowAllSafetyAdapter
 from openminion.modules.tool.errors import ToolRuntimeError
 from openminion.modules.tool.plugin_api import PolicyAdapter
 from openminion.modules.tool.contracts.schemas import TOOL_ERROR_CONFIRM_REQUIRED
+from openminion.modules.tool.contracts.model_ids import MODEL_EXEC_RUN
 from openminion.modules.tool.runtime.routing import build_runtime_tool_routing_metadata
 from .command_metadata import (
     _confirmation_replay_metadata,
@@ -45,11 +47,10 @@ from .command_metadata import (
 )
 from .policy_authorization import (
     authorize_exact_tool_call,
-    deny_inline_canonical_confirmation,
-    invoke_inline_approval_callback,
+    replay_inline_approval,
+    evaluate_tool_policy,
+    handle_tool_policy_error,
     requires_canonical_policy,
-    requires_policy_confirmation,
-    settle_inline_canonical_confirmation,
 )
 from .github_merge import execute_github_merge_pr_project_effect
 from .github_release import execute_github_release_project_effect
@@ -82,6 +83,7 @@ from .results import (
 )
 
 if TYPE_CHECKING:
+    from openminion.tools.exec.sessions import _ExecRunPreparation
     from .execution_context import ToolExecutionContextBuilder
 
 _WORKSPACE_OVERRIDE: ContextVar[Path | None] = ContextVar(
@@ -120,8 +122,11 @@ def _availability_error(
     try:
         check(args, ctx)
     except ToolRuntimeError as exc:
+        status = BRAIN_STATE_ERROR
+        if spec.name == MODEL_EXEC_RUN and exc.code == SANDBOX_UNAVAILABLE:
+            status = BRAIN_ACTION_STATUS_NEEDS_USER
         return _error_envelope(
-            status=BRAIN_STATE_ERROR,
+            status=status,
             summary=exc.message or "Tool is unavailable",
             code=exc.code,
             message=exc.message or "Tool is unavailable",
@@ -185,6 +190,9 @@ class ToolAdapter:
         self.task_manager = task_manager
         self.scheduler_readiness = scheduler_readiness
         self.telemetryctl = telemetryctl
+        self._telemetry_turn: ContextVar[dict[str, str]] = ContextVar(
+            "tool_telemetry_turn"
+        )
         self.retrieve_ctl = retrieve_ctl
         self.sandbox_runner = sandbox_runner
         self.security_lab_runner = security_lab_runner
@@ -261,6 +269,9 @@ class ToolAdapter:
             self.artifactctl = None
             artifactctl.close()
 
+    def set_telemetry_context(self, *, session_id: str, turn_id: str) -> None:
+        self._telemetry_turn.set({session_id: turn_id})
+
     @contextmanager
     def restrict_tools(self, allowed_tools: tuple[str, ...]) -> Iterator[None]:
         allowlist = frozenset(
@@ -287,74 +298,6 @@ class ToolAdapter:
         if callable(delegate_setter):
             delegate_setter(self._approval_callback)
         return previous
-
-    def _replay_inline_approval(
-        self,
-        *,
-        command: dict[str, Any],
-        tool_name: str,
-        args: dict[str, Any],
-        approval_id: str,
-        session_id: str,
-        trace_id: str,
-        start_time: float,
-        details: Mapping[str, Any] | None = None,
-        reason_code: str = "",
-    ) -> dict[str, Any] | None:
-        if self._approval_callback is None:
-            return None
-        try:
-            approved = invoke_inline_approval_callback(
-                self._approval_callback,
-                policy_ctl=self.policy_ctl,
-                tool_name=tool_name,
-                args=args,
-                approval_id=approval_id,
-                details=details,
-                reason_code=reason_code,
-            )
-        except Exception as exc:
-            try:
-                raise_if_cancelled()
-            except asyncio.CancelledError:
-                deny_inline_canonical_confirmation(
-                    self.policy_ctl, tool_name, approval_id
-                )
-                raise
-            return _error_envelope(
-                status=BRAIN_STATE_ERROR,
-                summary="Tool approval failed",
-                code="POLICY_DENIED",
-                message=str(exc) or "Tool approval failed",
-                latency_ms=int((time.monotonic() - start_time) * 1000),
-                details={"reason": "approval_callback_failed"},
-            )
-        if policy_err := settle_inline_canonical_confirmation(
-            self.policy_ctl,
-            tool_name=tool_name,
-            approval_id=approval_id,
-            approved=approved,
-            start_time=start_time,
-        ):
-            return policy_err
-        if not approved:
-            return _error_envelope(
-                status=BRAIN_STATE_ERROR,
-                summary="Tool execution denied by operator",
-                code="POLICY_DENIED",
-                message="Tool execution denied by operator.",
-                latency_ms=int((time.monotonic() - start_time) * 1000),
-                details={"reason": "operator_denied"},
-            )
-        inputs = command.get("inputs")
-        replay_inputs = dict(inputs) if isinstance(inputs, Mapping) else {}
-        replay_inputs["confirmation_grant_id"] = approval_id
-        replay_inputs["confirmation_source"] = "policy_replay"
-        return self.execute(
-            command={**command, "inputs": replay_inputs},
-            session_id=session_id,
-            trace_id=trace_id,
-        )
 
     def _effective_workspace_root(self, policy: Policy | None = None) -> Path:
         override = _WORKSPACE_OVERRIDE.get()
@@ -391,8 +334,15 @@ class ToolAdapter:
             _WORKSPACE_OVERRIDE.reset(workspace_token)
 
     def execute(
-        self, *, command: dict[str, Any], session_id: str, trace_id: str
+        self,
+        *,
+        command: dict[str, Any],
+        session_id: str,
+        trace_id: str,
+        _exec_preparation: "_ExecRunPreparation | None" = None,
     ) -> dict[str, Any]:
+        from openminion.tools.exec.consent import uses_exec_consent
+
         tool_name = str(command.get("tool_name", ""))
         raw_args = command.get("args", {})
         args = dict(raw_args) if isinstance(raw_args, Mapping) else {}
@@ -419,6 +369,19 @@ class ToolAdapter:
         if isinstance(runtime_tool, ToolSpec):
             spec = runtime_tool
             runtime_tool = None
+        if _exec_preparation is not None and not uses_exec_consent(
+            spec, _exec_preparation.params.model_dump(), self.policy
+        ):
+            return _error_envelope(
+                status=BRAIN_ACTION_STATUS_NEEDS_USER,
+                summary="Execution owner changed; fresh consent is required.",
+                code=TOOL_ERROR_CONFIRM_REQUIRED,
+                message="Execution owner changed; fresh consent is required.",
+                details={
+                    "requires_confirm": True,
+                    "reason": "exec_preparation_changed",
+                },
+            )
         try:
             policy_for_run = _prepare_tool_policy(
                 self.policy,
@@ -493,6 +456,7 @@ class ToolAdapter:
                 message=str(exc),
                 latency_ms=int((time.monotonic() - start_time) * 1000),
             )
+        foreground_consent = uses_exec_consent(spec, validated_args, policy_for_run)
         run_id = new_run_id()
         try:
             home_root = resolve_home_root()
@@ -525,7 +489,8 @@ class ToolAdapter:
             and permission_mode != "bypass"
         ):
             approval_id = new_run_id()
-            replay = self._replay_inline_approval(
+            replay = replay_inline_approval(
+                self,
                 command=command,
                 tool_name=tool_name,
                 args=args,
@@ -554,6 +519,10 @@ class ToolAdapter:
                     "tool_name": tool_name,
                 },
             )
+        if foreground_consent and _exec_preparation is None:
+            for key in replay_confirmation_metadata:
+                policy_for_run.raw["context_metadata"].pop(key, None)
+            replay_confirmed = False
         background_write_authorized = _background_write_authorized(inputs)
         project_task_id = _first_non_empty(orchestration_metadata, ("project_task_id",))
         auto_confirm = _resolve_auto_confirm(
@@ -611,7 +580,7 @@ class ToolAdapter:
             a2a_delegate_api=self.a2a_delegate_api,
             agent_query=self.agent_query,
             telemetry_session_id=session_id,
-            telemetry_turn_id=trace_id,
+            telemetry_turn_id=self._telemetry_turn.get({}).get(session_id, trace_id),
             **_runtime_permissions_from_command(command, permission_mode),
             agent_profile=self.agent_profile,
             tool_registry=self.registry,
@@ -619,6 +588,7 @@ class ToolAdapter:
             project_task_id=project_task_id,
             scheduler_readiness=self.scheduler_readiness,
             sandbox_runner=self.sandbox_runner,
+            exec_preparation=_exec_preparation,
             security_lab_runner=self.security_lab_runner,
             security_lab_metadata=lambda: builder.security_lab_metadata(session_id),
         )
@@ -631,62 +601,16 @@ class ToolAdapter:
             ctx.message_ref = dict(runtime_message_ref)
         if error := _availability_error(spec, validated_args, ctx, start_time):
             return error
-        if ctx.policy_adapter is not None:
-            policy_decision = ctx.policy_adapter.evaluate(
-                tool_name=tool_name,
-                tool_spec=spec,
-                args=validated_args,
-            )
-            if not policy_decision.allowed:
-                details = dict(policy_decision.details or {})
-                details.setdefault(
-                    "requires_confirm",
-                    bool(policy_decision.requires_confirm),
-                )
-                requires_confirm = requires_policy_confirmation(policy_decision)
-                status = (
-                    BRAIN_ACTION_STATUS_NEEDS_USER
-                    if requires_confirm
-                    else BRAIN_STATE_ERROR
-                )
-                error_code = (
-                    TOOL_ERROR_CONFIRM_REQUIRED
-                    if requires_confirm
-                    else str(policy_decision.code or "POLICY_DENIED")
-                )
-                if requires_confirm:
-                    approval_id = str(details.get("approval_id", "") or new_run_id())
-                    details.setdefault("approval_id", approval_id)
-                    details.setdefault(
-                        "choices",
-                        ["allow_once", "allow_session", "deny"],
-                    )
-                    details.setdefault("reason", "policy_confirmation_required")
-                    replay = self._replay_inline_approval(
-                        command=command,
-                        tool_name=tool_name,
-                        args=validated_args,
-                        approval_id=approval_id,
-                        session_id=session_id,
-                        trace_id=trace_id,
-                        start_time=start_time,
-                        details=details,
-                        reason_code=str(policy_decision.code or ""),
-                    )
-                    if replay is not None:
-                        return replay
-                return _error_envelope(
-                    status=status,
-                    summary=str(
-                        policy_decision.reason or "Policy denied tool execution"
-                    ),
-                    code=error_code,
-                    message=str(policy_decision.reason or "Policy denied"),
-                    latency_ms=int((time.monotonic() - start_time) * 1000),
-                    details=details,
-                )
-            if policy_decision.modified_args:
-                validated_args = dict(policy_decision.modified_args)
+        validated_args, error = evaluate_tool_policy(
+            self,
+            command=command,
+            validated_args=validated_args,
+            ctx=ctx,
+            spec=spec,
+            start_time=start_time,
+        )
+        if error is not None:
+            return error
         return self._invoke_validated_tool(
             command=command,
             validated_args=validated_args,
@@ -763,32 +687,15 @@ class ToolAdapter:
                 tool_name=tool_name,
             )
         except ToolRuntimeError as exc:
-            requires_confirm = _is_confirm_required_code(exc.code)
-            if requires_confirm and not replay_confirmed:
-                details = dict(exc.details or {})
-                approval_id = str(details.get("approval_id", "") or new_run_id())
-                replay = self._replay_inline_approval(
-                    command=command,
-                    tool_name=tool_name,
-                    args=dict(details.get("preview") or validated_args),
-                    approval_id=approval_id,
-                    session_id=str(ctx.session_id or ""),
-                    trace_id=ctx.trace_id,
-                    start_time=start_time,
-                    details=details,
-                    reason_code=str(exc.code or ""),
-                )
-                if replay is not None:
-                    return replay
-            return _error_envelope(
-                status=BRAIN_ACTION_STATUS_NEEDS_USER
-                if requires_confirm
-                else BRAIN_STATE_ERROR,
-                summary=exc.message or "Tool execution failed",
-                code=TOOL_ERROR_CONFIRM_REQUIRED if requires_confirm else exc.code,
-                message=exc.message or "Tool execution failed",
-                latency_ms=int((time.monotonic() - start_time) * 1000),
-                details=dict(exc.details or {}),
+            return handle_tool_policy_error(
+                self,
+                exc=exc,
+                command=command,
+                validated_args=validated_args,
+                ctx=ctx,
+                spec=spec,
+                replay_confirmed=replay_confirmed,
+                start_time=start_time,
             )
         except Exception:
             return _error_envelope(
@@ -825,6 +732,8 @@ class ToolAdapter:
                 },
             )
         return execute_git_remote_project_effect(
+            start_time=start_time,
+            background_write_authorized=background_write_authorized,
             task_manager=self.task_manager,
             task_id=project_task_id,
             tool_name=ctx.tool_name,
@@ -933,7 +842,8 @@ class ToolAdapter:
             approval_id = str(error_details.get("approval_id", "") or new_run_id())
             replay_args = error_details.get("replay_args", args)
             replay_args = replay_args if isinstance(replay_args, Mapping) else args
-            replay = self._replay_inline_approval(
+            replay = replay_inline_approval(
+                self,
                 command={"tool_name": tool_name, "args": dict(replay_args)},
                 tool_name=tool_name,
                 args=dict(error_details.get("preview") or args),

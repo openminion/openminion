@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -96,8 +97,8 @@ def run_export(args) -> int:
 
 
 def run_export_security(args: argparse.Namespace) -> int:
-    from pydantic import ValidationError
-
+    from openminion.cli.commands.autonomy_project import project_task_manager
+    from openminion.modules.task.project import load_latest_project_checkpoint
     from openminion.cli.config import load_cli_manager_from_args
     from openminion.modules.artifact.config import from_base_config
     from openminion.modules.artifact.control import ArtifactCtl
@@ -105,6 +106,7 @@ def run_export_security(args: argparse.Namespace) -> int:
     from openminion.tools.security.review import (
         render_security_report,
         render_security_review,
+        render_security_review_summary,
     )
 
     config = load_cli_manager_from_args(args)
@@ -117,10 +119,27 @@ def run_export_security(args: argparse.Namespace) -> int:
     with ArtifactCtl(artifacts) as ctl:
         try:
             if is_report:
-                print(render_security_report(ctl, args.report_ref))
+                print(
+                    render_security_report(ctl, args.report_ref, summary=args.summary)
+                )
+            elif args.summary:
+                print(render_security_review_summary(ctl, args.review_ref))
             else:
-                print(render_security_review(ctl, args.review_ref))
-        except (ToolRuntimeError, ValidationError):
+                project = None
+                if args.project_task_id is not None:
+                    with closing(project_task_manager(args)) as manager:
+                        project = load_latest_project_checkpoint(
+                            manager, task_id=args.project_task_id
+                        )
+                    if (
+                        project is None
+                        or project.project_run.task_id != args.project_task_id
+                    ):
+                        raise ToolRuntimeError(
+                            "INVALID_ARGUMENT", "project unavailable"
+                        )
+                print(render_security_review(ctl, args.review_ref, project=project))
+        except (ToolRuntimeError, ValueError):
             name = "report" if is_report else "review"
             print(f"Security {name} unavailable or invalid.", file=sys.stderr)
             return 1
@@ -215,6 +234,8 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     report.add_argument(
         "--report-ref", required=True, help="Source report artifact reference"
     )
+    summary_help = "Show source coverage and counts without prose or identifiers"
+    report.add_argument("--summary", action="store_true", help=summary_help)
     report.set_defaults(handler=run_export_security, needs_app=False)
 
     review = export_subcommands.add_parser(
@@ -222,5 +243,11 @@ def register(subparsers: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     )
     review.add_argument(
         "--review-ref", required=True, help="Security review artifact reference"
+    )
+    view = review.add_mutually_exclusive_group()
+    view.add_argument("--summary", action="store_true", help=summary_help)
+    view.add_argument(
+        "--project-task-id",
+        help="Include verified checks from the project cycle that published the review",
     )
     review.set_defaults(handler=run_export_security, needs_app=False)

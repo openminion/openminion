@@ -367,6 +367,14 @@ in the export; credential values, including authentication headers, do not.
 See [turn budgets and token cost](turn-budgets.md) before changing limits to
 address an early stop or an expensive turn.
 
+File tools and Git path arguments resolve relative paths against the active
+working directory when it is inside the workspace, otherwise against the workspace
+root. Every path segment is retained: in workspace `/work/app`, `app/main.py`
+means `/work/app/app/main.py`. Earlier versions stripped a leading segment equal
+to the workspace directory name. To retain the old target, change that spelling
+to `main.py` or use its explicit absolute path. Absolute paths still require
+permission; relative paths cannot escape the workspace, including through symlinks.
+
 A `file.read` includes `content_sha256` for the full UTF-8 text before newline
 conversion or slicing. Local reads retain their existing universal-newline text
 view; the fingerprint distinguishes the original LF, CRLF and CR bytes. In-memory
@@ -516,6 +524,51 @@ sandbox, or restarting with `--allow-unsandboxed-exec`. The flag runs commands
 with the OpenMinion process's OS permissions; commands are not confined to the
 workspace or added directories. Full access does not enable host execution.
 A native local sandbox and approval-free command parity remain future work.
+
+### Command consent and its limits
+
+The registered command tool is `exec.run`. The retained legacy `cmd.run`
+handler is not registered by the built-in runtime. A custom tool specification
+does not establish the permissions of the registered tool.
+
+An executable allowlist admits a program under the configured policy; it does
+not establish that its arguments, scripts, imports or repository hooks are safe.
+`exec.run` is declared dangerous, so an allowlist entry alone does not remove its
+confirmation requirement. Dangerous-command patterns are an additional policy
+check, not a complete command-language safety classifier. Confirmation does not
+override explicit command denial or enable unsandboxed host execution.
+
+| Caller | Confirmation boundary |
+| --- | --- |
+| Tool CLI | Schema and policy checks precede dispatch. Policy explanation and dry-run do not execute the command; they do not prove backend readiness. |
+| Agent tool adapter in ask mode | For commands requiring consent, missing approval returns a confirmation request and refusal prevents dispatch. Bounded read-only commands and existing permission modes retain their separate contracts. |
+| Direct tools API | The registered tool requires explicit confirmation. Treat that input as trusted caller consent, not a transferable durable grant or an authentication mechanism. |
+| Published MCP tools | Publication does not grant confirmation. The published call context is unconfirmed, so a command needing confirmation returns an error. |
+| Pre-turn routine | Including a tool in the routine's allowed list does not grant confirmation. |
+
+For a confirmation-required foreground call, the inline approval shows the
+prepared command, backend and local working directory. Execution rechecks current
+denials and refuses changed command settings, provider, directory or environment.
+Private preparation, rather than the redacted display, supplies execution inputs.
+This does not freeze filesystem contents or establish that the command is safe.
+
+Daytona consent binds the provider and workspace-creation settings. Its remote
+directory is provider-assigned; the preview labels the local authorization path
+separately. No remote workspace is allocated before consent. This does not bind
+a particular remote allocation or the provider's inherited environment.
+
+A delayed or restarted reply without retained preparation cannot authorize a
+foreground command. Use a fresh inline confirmation callback or the existing
+trusted direct-call confirmation route; replay metadata alone is insufficient.
+Custom runners without preparation support refuse inline foreground consent.
+Explicit broad permissions, trusted direct confirmation, background/PTY sessions
+and security-lab authorization retain their existing contracts. See
+[#1352](https://github.com/openminion/openminion/issues/1352).
+
+Starting a process and sending later interactive input are different actions.
+Process-session ownership checks do not prove that a one-shot approval covers
+arbitrary future input. Managed `ops.command.run` uses its own reviewed-plan and
+approval contract; see [System operations](system-operations.md).
 
 ## Read first
 

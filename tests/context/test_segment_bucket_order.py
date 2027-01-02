@@ -824,8 +824,12 @@ def test_agent_run_accepts_memory_blocks_and_self_awareness_snapshot(
             for msg in req.get("messages", [])
         )
     ]
-    assert matching_requests
-    outbound = matching_requests[0]["messages"]
+    capture, *following = matching_requests
+    assert "auto_fact_extraction_contract" in json.dumps(capture)
+    assert "MEMORY_MARKER_483" not in json.dumps(capture)
+    assert "[SELF AWARENESS]" not in json.dumps(capture)
+    assert "first turn with blocks" not in json.dumps(capture)
+    outbound = following[0]["messages"]
     assert outbound[-1]["role"] == "user"
     assert "second turn with history" in str(outbound[-1]["content"])
 
@@ -837,4 +841,4 @@ def test_agent_run_accepts_memory_blocks_and_self_awareness_snapshot(
     assert system_text.index("[SELF AWARENESS]") < system_text.index(
         "MEMORY_MARKER_483: cite exact test receipts."
     )
-    assert "SECRET_SNAPSHOT_TOKEN_483" not in json.dumps(matching_requests[0])
+    assert "SECRET_SNAPSHOT_TOKEN_483" not in json.dumps(matching_requests)

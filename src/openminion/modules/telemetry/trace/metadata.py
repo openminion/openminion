@@ -45,6 +45,8 @@ _SENSITIVE_FIELDS = frozenset(
         "tool_definitions",
         "file_path",
         "path",
+        "project_effect_id",
+        "repository_action_scope",
         "command",
         "diff_body",
         "itinerary_details",
@@ -124,7 +126,6 @@ _STRUCTURAL_SECURITY_FIELDS = frozenset(
         "isolation_mode",
         "cleanup_completed",
         "truncated",
-        "artifact_refs",
         "assessment_id",
         "candidate_count",
         "check_count",
@@ -192,7 +193,6 @@ _STRUCTURAL_TOOL_DATA_FIELDS = frozenset(
         "isolation_mode",
         "cleanup_completed",
         "truncated",
-        "artifact_refs",
         "assessment_id",
         "candidate_count",
         "check_count",
@@ -230,11 +230,14 @@ def _canonical_artifact_refs(value: Any) -> list[str]:
     ]
 
 
-def source_report_fields(data: dict[str, Any]) -> dict[str, str]:
+def structural_artifact_fields(data: dict[str, Any]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    if "artifact_refs" in data:
+        fields["artifact_refs"] = _canonical_artifact_refs(data["artifact_refs"])
     ref = data.get("source_report_ref")
     if isinstance(ref, str) and _CANONICAL_ARTIFACT_REF.fullmatch(ref):
-        return {"source_report_ref": ref}
-    return {}
+        fields["source_report_ref"] = ref
+    return fields
 
 
 def _structural_tool_results(items: list[Any]) -> list[dict[str, Any]]:
@@ -250,9 +253,7 @@ def _structural_tool_results(items: list[Any]) -> list[dict[str, Any]]:
         data = item.get("data")
         result["data"] = (
             {
-                key: (
-                    _canonical_artifact_refs(value) if key == "artifact_refs" else value
-                )
+                key: value
                 for key, value in data.items()
                 if key in _STRUCTURAL_TOOL_DATA_FIELDS
             }
@@ -260,7 +261,7 @@ def _structural_tool_results(items: list[Any]) -> list[dict[str, Any]]:
             else {}
         )
         if isinstance(data, dict):
-            result["data"].update(source_report_fields(data))
+            result["data"].update(structural_artifact_fields(data))
         results.append(result)
     return results
 
@@ -309,11 +310,7 @@ def structural_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
             for item in attempts
             if isinstance(item, dict)
         ]
-    if "artifact_refs" in structural:
-        structural["artifact_refs"] = _canonical_artifact_refs(
-            structural["artifact_refs"]
-        )
-    structural.update(source_report_fields(payload))
+    structural.update(structural_artifact_fields(payload))
     tool_results = structural.get("tool_results")
     if not isinstance(tool_results, list):
         return structural

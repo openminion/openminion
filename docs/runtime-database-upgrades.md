@@ -12,6 +12,20 @@ Runtime migrations 13, 14 and 15 add data that every writer must maintain
 from then on. A process from before such a migration does not maintain it, so
 these upgrades need every writer to move together.
 
+## Explicit SQLite maintenance targets
+
+`openminion storage verify --sqlite <file>` and
+`openminion storage migrate --sqlite <file>` require a filename for SQLite,
+including `migrate --plan` and `migrate --verify`. An omitted or empty filename
+exits 1 with an error on stderr and no stdout, including with `--json`, before
+opening storage. Update scripts that previously omitted `--sqlite`.
+
+Every selected module operates on that one supplied file; these commands do
+not check or migrate every database in the runtime home. Use `--module <id>`
+to select one module. Explicit filenames, including whitespace, keep their
+existing meaning. PostgreSQL still uses its URL and module schema selection
+and does not require `--sqlite`.
+
 ## Coordinated upgrade
 
 1. Stop every process that writes the runtime database: gateways, API
@@ -468,10 +482,18 @@ is an error even if the data copy completed; inspect the target before resuming.
 
 A target with an invalid SQLite header, or a missing target with orphan
 companions, is refused. Preserve the file set and snapshot and use the offline
-procedure above. Automatic migration rollback uses the same admission: ordinary
-failures and damaged pages that SQLite can open and exclusively lock can still
-be recovered; an unreadable header is no longer silently overwritten. A refused
-rollback reports the original migration error and retained snapshot location.
+procedure above.
+
+SQLite migrations acquire a write transaction after backup and keep schema,
+metadata and verification on that connection. A failed migration rolls back its
+own transaction, preserving commits made before it acquired the lock, including
+commits newer than its snapshot. Competing writers cannot commit during migration.
+Migration and verifier hooks must use the supplied connection and leave transaction
+completion to the runner. With `auto_rollback=False`, partial changes are retained
+on failure as before. If a hook ends the transaction or direct file corruption
+survives rollback, the runner raises `RecoveryError` and retains the database,
+sidecars and snapshot for the offline procedure above. It does not automatically
+restore an older snapshot. Explicit restore remains a separate operator action.
 
 A failed copy to a previously missing target can leave an empty file. That file
 is not evidence of success and is deliberately not removed by pathname. Verify

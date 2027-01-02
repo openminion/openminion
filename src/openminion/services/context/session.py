@@ -17,14 +17,16 @@ from openminion.modules.context.budget import (
     assemble_budgeted_context,
 )
 from openminion.modules.context.render.sections import render_compacted_session_context
+from openminion.modules.context.slices import (
+    compacted_prefix_matches,
+    message_visible_to_context,
+    recent_context_messages,
+    session_guidance,
+)
 from openminion.modules.context.summary.engine import (
     DEFAULT_SESSION_SUMMARY_ENGINE,
     SessionSummaryEngine,
     SummaryTurn,
-)
-from openminion.modules.brain.constants import (
-    RESPOND_KIND_POLICY_CONFIRMATION_PROMPT,
-    SESSION_EVENT_POLICY_CONFIRMATION_PROMPT,
 )
 from openminion.modules.storage.runtime.pinned_context import (
     DEFAULT_PINNED_CONTEXT_POLICY,
@@ -72,26 +74,6 @@ class SessionArchiveRef:
     message_count: int
     first_created_at: str
     last_created_at: str
-
-
-def _message_visible_to_summary(item: MessageRecord) -> bool:
-    metadata = dict(getattr(item, "metadata", {}) or {})
-    respond_kind = str(metadata.get("respond_kind", "") or "").strip()
-    if respond_kind == RESPOND_KIND_POLICY_CONFIRMATION_PROMPT:
-        return False
-    role = str(getattr(item, "role", "") or "").strip()
-    if role == "event":
-        event_type = str(metadata.get("event_type", "") or "").strip()
-        return event_type != SESSION_EVENT_POLICY_CONFIRMATION_PROMPT
-    return True
-
-
-def _summary_turns_from_messages(messages: list[MessageRecord]) -> list[SummaryTurn]:
-    return [
-        SummaryTurn(role=item.role, text=item.body)
-        for item in messages
-        if _message_visible_to_summary(item)
-    ]
 
 
 def resolve_session_archive_root(
@@ -220,15 +202,7 @@ class SessionContextService:
             )
             return rolling_summary, logical_total
 
-        summary_turns = _summary_turns_from_messages(remaining)
-        summary_delta = self._summary_engine.summarize_compaction_chunk(
-            summary_turns
-        ).summary_text
-        merged_summary = self._summary_engine.merge_summary(
-            current=rolling_summary,
-            delta=summary_delta,
-            max_chars=self._summary_max_chars,
-        )
+        merged_summary = self._merged_compaction_summary(rolling_summary, remaining)
         logical_total = max(
             total_messages,
             int(getattr(context, "compacted_message_count", 0) or 0) + len(remaining),
@@ -249,7 +223,7 @@ class SessionContextService:
     def on_session_close(self, *, session_id: str) -> SessionCompactionResult:
         result = self.compact_session(session_id=session_id)
         context = self._sessions.ensure_session_context(session_id=session_id)
-        if not str(context.rolling_summary or "").strip():
+        if not context.compacted_message_count and not context.rolling_summary.strip():
             total_messages = self._sessions.count_messages(session_id=session_id)
             if total_messages > 0:
                 remaining = self._sessions.list_messages_after_rowid(
@@ -258,14 +232,7 @@ class SessionContextService:
                     limit=total_messages,
                 )
                 if remaining:
-                    summary_turns = _summary_turns_from_messages(remaining)
-                    merged_summary = self._summary_engine.merge_summary(
-                        current="",
-                        delta=self._summary_engine.summarize_compaction_chunk(
-                            summary_turns
-                        ).summary_text,
-                        max_chars=self._summary_max_chars,
-                    )
+                    merged_summary = self._merged_compaction_summary("", remaining)
                     last_message = remaining[-1]
                     updated_context = self._sessions.update_session_context(
                         session_id=session_id,
@@ -328,8 +295,7 @@ class SessionContextService:
                 budget_source=budget_source,
             )
         merged_summary = self._merged_compaction_summary(
-            context=context,
-            to_compact=to_compact,
+            context.rolling_summary, to_compact
         )
         last_message = to_compact[-1]
         updated_context = self._update_compacted_context(
@@ -447,19 +413,18 @@ class SessionContextService:
         return messages, reason
 
     def _merged_compaction_summary(
-        self,
-        *,
-        context: Any,
-        to_compact: list[MessageRecord],
+        self, current: str, messages: list[MessageRecord]
     ) -> str:
         summary_turns = [
-            SummaryTurn(role=item.role, text=item.body) for item in to_compact
+            SummaryTurn(role=item.role, text=item.body)
+            for item in messages
+            if message_visible_to_context(item)
         ]
         summary_delta = self._summary_engine.summarize_compaction_chunk(
             summary_turns
         ).summary_text
         return self._summary_engine.merge_summary(
-            current=context.rolling_summary,
+            current=current,
             delta=summary_delta,
             max_chars=self._summary_max_chars,
         )
@@ -563,17 +528,8 @@ class SessionContextService:
             session_id=session_id,
             session_turn_fence_token=session_turn_fence_token,
         )
-        if not conversation_id:
-            return context
-        count = int(context.compacted_message_count or 0)
-        compacted = self._sessions.list_messages_after_rowid(
-            session_id=session_id, limit=count
-        )
-        if (
-            count
-            and len(compacted) == count
-            and compacted[-1].rowid <= context.compacted_until_rowid
-            and all(item.conversation_id == conversation_id for item in compacted)
+        if not conversation_id or compacted_prefix_matches(
+            self._sessions, context, conversation_id
         ):
             return context
         return None
@@ -598,37 +554,36 @@ class SessionContextService:
             conversation_id=conversation_value,
             session_turn_fence_token=session_turn_fence_token,
         )
-        archive_refs = (
-            self._list_recent_archive_refs(session_id=session_id) if context else []
-        )
-        rendered_context = (
-            render_compacted_session_context(
+        context_message = None
+        if context is not None:
+            archive_refs = self._list_recent_archive_refs(session_id=session_id)
+            session = (
+                self._sessions.get_session(session_id)
+                if context.compacted_message_count
+                else None
+            )
+            rendered_context = render_compacted_session_context(
                 rendered_pinned_context=render_pinned_context(context.pinned_context),
+                session_guidance=session_guidance(session.metadata) if session else "",
                 rolling_summary=context.rolling_summary,
                 archive_refs=archive_refs,
             )
-            if context is not None
-            else None
-        )
-        context_message = (
-            Message(
-                channel=channel,
-                target=target,
-                body=rendered_context,
-                metadata={
-                    "role": "system",
-                    "session_id": session_id,
-                    "context_compacted": "true",
-                    "context_archive_ref_count": str(len(archive_refs)),
-                },
-            )
-            if rendered_context
-            else None
-        )
-        recent_limit = max(1, int(recent_limit))
-        recent_records = self._sessions.list_recent_messages(
+            if rendered_context:
+                context_message = Message(
+                    channel=channel,
+                    target=target,
+                    body=rendered_context,
+                    metadata={
+                        "role": "system",
+                        "session_id": session_id,
+                        "context_compacted": "true",
+                        "context_archive_ref_count": str(len(archive_refs)),
+                    },
+                )
+        recent_records = recent_context_messages(
+            self._sessions,
             session_id=session_id,
-            limit=recent_limit,
+            limit=max(1, int(recent_limit)),
             conversation_id=conversation_value or None,
             thread_id=thread_value or None,
             exclude_message_ids=exclude_history_message_ids,
@@ -834,12 +789,16 @@ def _ingest_compacted_messages(
     i = 0
     while i < len(messages):
         msg = messages[i]
+        if not message_visible_to_context(msg):
+            i += 1
+            continue
         role = _role_of(msg)
         # Try to form a user→assistant pair
         if (
             role == "user"
             and i + 1 < len(messages)
             and _role_of(messages[i + 1]) == "assistant"
+            and message_visible_to_context(messages[i + 1])
         ):
             pair = messages[i + 1]
             source_ref = f"session:{session_id}#rowid:{msg.rowid}-{pair.rowid}"

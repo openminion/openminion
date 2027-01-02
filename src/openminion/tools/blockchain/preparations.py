@@ -11,12 +11,15 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from pydantic import ValidationError
+
 from openminion.base.config import resolve_data_root, resolve_home_root
 from openminion.base.config.env import EnvironmentConfig, resolve_environment_config
 
 from .transaction_schemas import (
     RESOLVED_PREPARATION_ADAPTER,
     SEND_REQUEST_ADAPTER,
+    SendPreparedTransactionArgs,
     resolved_preparation_digest,
     validate_resolved_preparation_record,
 )
@@ -553,9 +556,12 @@ def resolve_prepared_transaction(
         )
     if "transaction" in args:
         return SEND_REQUEST_ADAPTER.validate_python(dict(args)).model_dump(mode="json")
+    try:
+        digest = SendPreparedTransactionArgs.model_validate(args).preparation_digest
+    except ValidationError:
+        raise PreparationReferenceError("invalid preparation reference") from None
     resolved_env = resolve_environment_config(env=env)
-    digest = str(args.get("preparation_digest", "") or "")
-    if not digest:
+    if digest is None:
         try:
             latest_path = _latest_preparation_path(
                 session_id=session_id, env=resolved_env

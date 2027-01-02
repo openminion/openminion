@@ -207,6 +207,34 @@ def test_select_due_points_for_job_at_schedule() -> None:
     assert next_due is None
 
 
+@pytest.mark.parametrize("misfire_policy", ["skip", "run_once", "catch_up(max=3)"])
+@pytest.mark.parametrize(
+    "due_at",
+    [
+        "2030-01-01T00:30:00.100001-02:00",
+        "2030-01-01T02:30:00.100001+00:00",
+        "2030-01-01T02:30:00.100001Z",
+        "2030-01-01T02:30:00.100001",
+    ],
+)
+def test_future_one_shot_preserves_due_instant(
+    misfire_policy: str, due_at: str
+) -> None:
+    due = parse_iso_datetime(due_at)
+    job = {
+        "job_id": "future-one-shot",
+        "schedule": {"kind": "at", "at": due_at},
+        "next_due_at": due_at,
+        "misfire_policy": misfire_policy,
+        "max_lateness_s": 0,
+    }
+
+    assert _select_due_points_for_job(
+        job=job, now_dt=due - timedelta(microseconds=1)
+    ) == ([], due)
+    assert _select_due_points_for_job(job=job, now_dt=due) == ([due], None)
+
+
 def test_select_due_points_for_job_stale_past_due_dates() -> None:
     now_dt = parse_iso_datetime("2026-03-25T12:00:00Z")
     selected, next_due = _select_due_points_for_job(

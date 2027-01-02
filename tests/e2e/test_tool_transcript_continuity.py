@@ -39,10 +39,7 @@ from openminion.modules.llm.schemas import (
     ToolCall,
     ToolSpec,
 )
-from openminion.modules.llm.transcript import (
-    ToolTranscriptError,
-    validate_tool_transcript,
-)
+from openminion.modules.llm.transcript import validate_tool_transcript
 from openminion.modules.runtime.sync import _turn_cancellations, _turn_deadline
 from openminion.modules.session.storage.sqlite_store import SQLiteSessionStore
 from openminion.modules.storage.backends.postgres import RecordStorePostgres
@@ -528,6 +525,7 @@ def _replay_interrupted_reads(db_path: Path, session_id: str, stop: str) -> None
     try:
         events = reopened.get_tool_transcript(session_id)["events"]
         messages = replay_tool_messages(reopened, session_id)
+        assert reopened.get_tool_transcript(session_id)["events"] == events
     finally:
         reopened.store.close()
     with db_path.with_suffix(".calls").open("a") as witness:
@@ -536,7 +534,6 @@ def _replay_interrupted_reads(db_path: Path, session_id: str, stop: str) -> None
     assert messages[0].tool_calls[0].depends_on == ["X"]
     if stop == "before_receipt":
         assert len(events) == 2
-        assert len(messages) == 1
     else:
         _, request, receipt = events
         assert receipt["parent_event_id"] == request["event_id"]
@@ -547,9 +544,16 @@ def _replay_interrupted_reads(db_path: Path, session_id: str, stop: str) -> None
         else:
             assert messages[1].tool_status == "error"
             assert messages[1].tool_error["code"] == "FIXTURE_FAILURE"
-    with pytest.raises(ToolTranscriptError) as exc:
-        validate_tool_transcript(LLMRequest(messages=messages))
-    assert exc.value.reason_code == "missing_result"
+    assert len(messages) == 3
+    pending = messages[1:] if stop == "before_receipt" else messages[2:]
+    assert [message.tool_call_id for message in pending] == (
+        ["Y", "X"] if stop == "before_receipt" else ["Y"]
+    )
+    assert all(message.tool_status == "blocked" for message in pending)
+    assert all(
+        message.tool_error["code"] == "TOOL_RESULT_UNAVAILABLE" for message in pending
+    )
+    assert validate_tool_transcript(LLMRequest(messages=messages)) == "canonical_events"
 
 
 def test_run_adaptive_tool_loop_preserves_failure_and_snapshot_on_recovery_errors(
@@ -813,7 +817,7 @@ class _BridgeHarness(BrainBridgeTurnMixin):
         raise self.turn_error
 
 
-def test_brain_bridge_run_turn_records_failure_telemetry_before_recovery_errors(
+def test_brain_bridge_records_failure_and_leaves_recovery_to_worker(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     store = SQLiteSessionStore(tmp_path / "bridge-recovery.db")
@@ -860,6 +864,18 @@ def test_brain_bridge_run_turn_records_failure_telemetry_before_recovery_errors(
         assert str(read_err.value) == "bridge read timeout"
         assert ("agent.turn.failed", "failed") in bridge_read.emitted
         assert ("agent.execution.failed", "failed") in bridge_read.emitted
+        assert not getattr(read_err.value, "__notes__", [])
+        with caplog.at_level(logging.WARNING):
+            assert (
+                persist_interrupted_tool_calls(
+                    read_proxy,
+                    session_id,
+                    turn_scope_id="req-bridge-read",
+                    structural_only=True,
+                    active_exception=read_err.value,
+                )
+                == 0
+            )
         bridge_read_notes = "\n".join(getattr(read_err.value, "__notes__", []))
         assert "(error_type=OSError; closed=0)" in bridge_read_notes
         assert "PRIVATE_BRIDGE_READ_SECRET_3" not in bridge_read_notes
@@ -895,6 +911,19 @@ def test_brain_bridge_run_turn_records_failure_telemetry_before_recovery_errors(
         assert str(write_err.value) == "bridge cancelled"
         assert ("agent.turn.failed", "failed") in bridge_write.emitted
         assert ("agent.execution.cancelled", "cancelled") in bridge_write.emitted
+        assert not getattr(write_err.value, "__notes__", [])
+        assert write_proxy.blocked_write_attempts == 0
+        with caplog.at_level(logging.WARNING):
+            assert (
+                persist_interrupted_tool_calls(
+                    write_proxy,
+                    session_id,
+                    turn_scope_id="req-bridge-write",
+                    structural_only=True,
+                    active_exception=write_err.value,
+                )
+                == 1
+            )
         bridge_write_notes = "\n".join(getattr(write_err.value, "__notes__", []))
         assert "(error_type=OSError; closed=1)" in bridge_write_notes
         assert "PRIVATE_BRIDGE_WRITE_SECRET_4" not in bridge_write_notes
@@ -1013,6 +1042,18 @@ def test_postgres_sqlalchemy_recovery_boundary_and_programming_error_passthrough
         assert str(pg_timeout_err.value) == "pg bridge timeout"
         assert ("agent.turn.failed", "failed") in bridge_pg.emitted
         assert ("agent.execution.failed", "failed") in bridge_pg.emitted
+        assert not getattr(pg_timeout_err.value, "__notes__", [])
+        with caplog.at_level(logging.WARNING):
+            assert (
+                persist_interrupted_tool_calls(
+                    pg_api,
+                    session_id,
+                    turn_scope_id="req-pg-timeout",
+                    structural_only=True,
+                    active_exception=pg_timeout_err.value,
+                )
+                == 0
+            )
         pg_read_notes = "\n".join(getattr(pg_timeout_err.value, "__notes__", []))
         assert "(error_type=OperationalError; closed=0)" in pg_read_notes
         for secret in (
@@ -1062,6 +1103,19 @@ def test_postgres_sqlalchemy_recovery_boundary_and_programming_error_passthrough
                     )
                 )
         assert str(pg_cancel_err.value) == "pg bridge cancelled"
+        assert not getattr(pg_cancel_err.value, "__notes__", [])
+        assert fault_state["blocked_inserts"] == 0
+        with caplog.at_level(logging.WARNING):
+            assert (
+                persist_interrupted_tool_calls(
+                    pg_api,
+                    session_id,
+                    turn_scope_id="req-pg-cancel",
+                    structural_only=True,
+                    active_exception=pg_cancel_err.value,
+                )
+                == 1
+            )
         pg_write_notes = "\n".join(getattr(pg_cancel_err.value, "__notes__", []))
         assert "(error_type=OperationalError; closed=1)" in pg_write_notes
         for secret in (

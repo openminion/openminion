@@ -7,15 +7,17 @@ import os
 import sqlite3
 import subprocess
 import sys
-import pytest
-
-
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from openminion.modules.artifact.control import ArtifactCtl
+from openminion.modules.brain.adapters.tool import ToolAdapter
 from openminion.modules.brain.bootstrap.skill.hints import resolve_skill_hints
+from openminion.modules.skill.errors import SkillError
 from openminion.modules.skill.learning import (
     ReplayEvaluationResult,
     ReplayProof,
@@ -32,7 +34,10 @@ from openminion.modules.skill.learning.replay import proposal_draft_hash
 from openminion.modules.skill.learning.proposer import stage_authored_skill_proposal
 from openminion.modules.skill.learning.runtime import observe_runtime_workflow
 from openminion.modules.skill.proposal.base import SkillProposalDraft, SkillProcedure
-from openminion.modules.skill.proposal.catalog import prepare_emergent_skill
+from openminion.modules.skill.proposal.catalog import (
+    SkillEmergenceReviewGateError,
+    prepare_emergent_skill,
+)
 from openminion.modules.skill.interfaces import SkillIngestAuthority
 from openminion.modules.skill.proposal.queue import (
     PROPOSAL_QUEUE_STATE_PENDING,
@@ -88,6 +93,68 @@ def _proof(run_id: str) -> dict[str, object]:
     }
 
 
+def _exercise_reviewed_repair(
+    skill: Skill,
+    skill_id: str,
+    version_hash: str,
+    target: Path,
+    session_id: str,
+    *,
+    approve: bool,
+) -> None:
+    source = f"def {target.stem}(value):\n    return None\n"
+    target.write_text(source, encoding="utf-8")
+    with closing(
+        ToolAdapter(workspace_root=target.parent, agent_id="agent-1", skill_api=skill)
+    ) as adapter:
+        selected = adapter.execute(
+            command={
+                "tool_name": "skill.get",
+                "args": {"skill_id": skill_id, "version_hash": version_hash},
+            },
+            session_id=session_id,
+            trace_id=f"{session_id}-get",
+        )
+        assert selected["status"] == "success", selected
+        outputs = selected["outputs"]
+        package = outputs["skill"]
+        assert package["skill_id"] == skill_id
+        assert package["version_hash"] == version_hash
+        assert package["tools"] == ["file.read", "file.write"]
+        assert "Replace 'return None' with 'return value'." in outputs["snippet"]
+        current = adapter.execute(
+            command={"tool_name": "file.read", "args": {"path": target.name}},
+            session_id=session_id,
+            trace_id=f"{session_id}-read",
+        )
+        assert current["status"] == "success"
+        content = current["outputs"]["content"]
+        approval = MagicMock(return_value=approve)
+        adapter.set_approval_callback(approval)
+        result = adapter.execute(
+            command={
+                "tool_name": "file.write",
+                "args": {
+                    "path": target.name,
+                    "content": content.replace("return None", "return value"),
+                },
+            },
+            session_id=session_id,
+            trace_id=f"{session_id}-write",
+        )
+        assert approval.call_count == 1, result
+        assert approval.call_args.args[0] == "file.write"
+        assert approval.call_args.args[1]["path"] == target.name
+        if approve:
+            assert result["status"] == "success"
+            assert target.read_text(encoding="utf-8") == (
+                f"def {target.stem}(value):\n    return value\n"
+            )
+        else:
+            assert result["error"]["code"] == "POLICY_DENIED"
+            assert target.read_text(encoding="utf-8") == source
+
+
 @pytest.mark.parametrize("authored", [False, True])
 def test_observe_to_apply_to_reuse_to_downgrade(tmp_path: Path, authored: bool) -> None:
     bundles = [
@@ -117,7 +184,7 @@ def test_observe_to_apply_to_reuse_to_downgrade(tmp_path: Path, authored: bool) 
                     source_run_ref=f"run-{index}",
                     intent_category="modify",
                     capability_category="code",
-                    tool_names=["exec.run"],
+                    tool_names=["file.read", "file.write"],
                 )
             result = stage_authored_skill_proposal(
                 store=store,
@@ -127,12 +194,12 @@ def test_observe_to_apply_to_reuse_to_downgrade(tmp_path: Path, authored: bool) 
                     name="local-repair-workflow",
                     short_description="Repair local defects and verify the regression.",
                     risk_class="medium",
-                    tools=["exec.run"],
+                    tools=["file.read", "file.write"],
                     procedure=SkillProcedure(
-                        when_to_use=["A reproducible local code defect."],
+                        when_to_use=["A local identity function returns None."],
                         do_not_use=["Do not apply to remote services."],
-                        steps=["Find and repair the owner of the defect."],
-                        validation=["Run the focused regression tests."],
+                        steps=["Replace 'return None' with 'return value'."],
+                        validation=["Check the function name is unchanged."],
                     ),
                 ),
             )
@@ -162,6 +229,13 @@ def test_observe_to_apply_to_reuse_to_downgrade(tmp_path: Path, authored: bool) 
             ],
         )
         if authored:
+            changed = result.proposal.proposed_skill_definition.model_copy(deep=True)
+            assert changed.procedure is not None
+            changed.procedure.steps = ["Replace 'return None' with 'return False'."]
+            with pytest.raises(SkillEmergenceReviewGateError, match="matching review"):
+                prepare_emergent_skill(
+                    review, skill_definition=changed, proposal=result.proposal
+                )
             _, evaluated_package = prepare_emergent_skill(
                 review,
                 skill_definition=result.proposal.proposed_skill_definition,
@@ -237,12 +311,14 @@ def test_observe_to_apply_to_reuse_to_downgrade(tmp_path: Path, authored: bool) 
             assert admitted["active_version_hash"] == addition.version_hash
             if authored:
                 assert skill.catalog_summaries("other-agent") == []
-                snippet, _ = skill.render_snippet(
-                    addition.added_skill_id, addition.version_hash, "act", 2000
+                _exercise_reviewed_repair(
+                    skill,
+                    addition.added_skill_id,
+                    addition.version_hash,
+                    tmp_path / "original.py",
+                    "session-1",
+                    approve=True,
                 )
-                assert "Find and repair the owner of the defect." in snippet
-                assert "Run the focused regression tests." in snippet
-                assert "Do not apply to remote services." in snippet
 
             package = skill.get_skill(addition.added_skill_id, addition.version_hash)
             updated_markdown = f"""---
@@ -279,6 +355,10 @@ Updated learned workflow candidate.
                 reason="exercise learned workflow replacement",
                 authority=authority,
             )
+            with pytest.raises(SkillError, match="Skill not found"):
+                skill.get_runtime_skill(
+                    updated_skill_id, addition.version_hash, agent_id="agent-1"
+                )
             rolled_back = skill.rollback_skill_version(
                 skill_id=updated_skill_id,
                 to_version_hash=addition.version_hash,
@@ -287,6 +367,10 @@ Updated learned workflow candidate.
                 authority=authority,
             )
             assert rolled_back["active_version_hash"] == addition.version_hash
+            with pytest.raises(SkillError, match="Skill not found"):
+                skill.get_runtime_skill(
+                    updated_skill_id, updated_version_hash, agent_id="agent-1"
+                )
         finally:
             skill.close()
 
@@ -311,11 +395,10 @@ Updated learned workflow candidate.
             assert child_result["skill_id"] == addition.added_skill_id
             assert child_result["version_hash"] == addition.version_hash
             if authored:
-                assert (
-                    "Find and repair the owner of the defect."
-                    in child_result["snippet"]
-                )
-                assert "Run the focused regression tests." in child_result["snippet"]
+                snippet = child_result["snippet"]
+                assert "Replace 'return None' with 'return value'." in snippet
+                assert "Check the function name is unchanged." in snippet
+                assert "Do not apply to remote services." in snippet
 
             runner = MagicMock()
             runner.skill_api = skill
@@ -346,7 +429,7 @@ Updated learned workflow candidate.
             )
             hints = resolve_skill_hints(
                 runner,
-                intent="run the learned workflow",
+                intent="Repair the identity function in fresh.py",
                 purpose="plan",
                 state=state,
                 logger=MagicMock(),
@@ -355,26 +438,49 @@ Updated learned workflow candidate.
             assert hints["skill_version_hash"] == addition.version_hash
             assert state.active_skill_version_hash == addition.version_hash
             runner.llm_api.call_structured.assert_not_called()
+            if authored:
+                _exercise_reviewed_repair(
+                    skill,
+                    hints["skill_id"],
+                    hints["skill_version_hash"],
+                    tmp_path / "denied.py",
+                    "session-denied",
+                    approve=False,
+                )
+                _exercise_reviewed_repair(
+                    skill,
+                    hints["skill_id"],
+                    hints["skill_version_hash"],
+                    tmp_path / "fresh.py",
+                    state.session_id,
+                    approve=True,
+                )
             run_id = record_learned_skill_reuse(
                 skill,
-                session_id="session-2",
-                agent_id="agent-1",
-                skill_id=addition.added_skill_id,
-                version_hash=addition.version_hash,
+                session_id=state.session_id,
+                agent_id=state.agent_id,
+                skill_id=hints["skill_id"],
+                version_hash=hints["skill_version_hash"],
                 evidence_refs=[proof.result_ref],
             )
             with sqlite3.connect(tmp_path / ".openminion" / "skill.db") as conn:
                 persisted = conn.execute(
-                    "SELECT run_id, version_hash, outcome FROM skill_runs WHERE run_id = ?",
+                    "SELECT session_id, skill_id, version_hash, outcome "
+                    "FROM skill_runs WHERE run_id = ?",
                     (run_id,),
                 ).fetchone()
-            assert persisted == (run_id, addition.version_hash, "success")
+            assert persisted == (
+                "session-2",
+                addition.added_skill_id,
+                addition.version_hash,
+                "success",
+            )
         finally:
             skill.close()
 
         trust = SkillExecutionTrustRecord(
             skill_id=addition.added_skill_id,
-            shape_id=shape.shape_id,
+            shape_id=result.shape_id,
             trust_state="catalog_applied",
         )
         trust = promote_execution_trust(trust, "suggest_only")
@@ -423,7 +529,9 @@ try:
         "run_id": run_id,
         "skill_id": match.skill_id,
         "version_hash": match.version_hash,
-        "snippet": skill.render_snippet(skill_id, version_hash, "act", 2000)[0],
+        "snippet": skill.render_snippet(
+            skill_id, version_hash, "act", 2000, agent_id="agent-1"
+        )[0],
     }, sort_keys=True))
 finally:
     skill.close()
