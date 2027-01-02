@@ -1,7 +1,7 @@
 # Skill maintenance
 
 Status: active
-Last updated: 2026-11-23
+Last updated: 2026-12-18
 
 This page summarizes the current maintenance contract for the skill subsystem.
 It is not a claim that every authored skill is useful or safe for every task.
@@ -46,6 +46,20 @@ openminion skill admit --config skill.yaml \
 Use the returned ID and exact version, not the bundle folder name. For an
 update, pass the current active hash instead of `none`. New versions remain
 pending while the previously approved version stays active.
+
+Ingest only stages a version: an `admission.pending` warning means it is not
+active or selectable yet. The default skill list can therefore be empty; the
+repository-qualified list above reports staged project versions under
+`pending_versions` in JSON. Versionless `show`, `validate`, and `debug`
+resolve only the active admitted version, so they return `NOT_FOUND` before
+the first admission and inspect the previous version during a pending update.
+Inspect the staged exact version with:
+
+```bash
+openminion skill show --config skill.yaml RETURNED_ID --version RETURNED_VERSION
+openminion skill validate --config skill.yaml RETURNED_ID --version RETURNED_VERSION --project-root /path/to/repository
+openminion skill debug --config skill.yaml RETURNED_ID --version RETURNED_VERSION
+```
 
 Admission requires verification. The example assumes the skill contains
 verification rules. For a low-risk skill without them, supply all three of
