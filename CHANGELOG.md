@@ -1,17 +1,21 @@
 # OpenMinion Changelog
 
 Status: active
-Last updated: 2026-12-09
+Last updated: 2026-12-30
 
 This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
-- Documented how `runtime.mcp_publish` selects tools: an omitted or empty
-  `include_tools` behaves like `["*"]` and publishes every eligible runtime
-  tool, `exclude_tools` wins over `include_tools`, and nothing is published
-  while `enabled` is false. Publication behavior and defaults are unchanged
-  (Refs #1005).
+- Bind confirmation-required foreground commands to prepared execution facts.
+  Refuse changed directories, environment, command settings or providers before
+  dispatch. Local execution uses the approved shell and environment; Daytona
+  consent binds its provider and creation settings and describes its remote
+  directory as provider-assigned, without allocating before consent. Delayed
+  replies without private preparation require fresh consent. Trusted direct
+  confirmation, explicit broad grants and interactive execution retain their
+  existing contracts. Credit @0xNexuz for the report and permission evidence.
+  Refs #1352, #1086.
 
 - The PostgreSQL memory store's `supersede_by_contradiction` now uses one
   stale-state check for the public path and the `expected_scope` path.
@@ -23,7 +27,314 @@ This file tracks package-facing release notes for `openminion`.
   the four supported-state neighbors and unchanged rows (Refs #954).
 
 ## Current package line - 2026-12-09
+- Select due cron jobs by their parsed UTC instant before applying the poll
+  limit, including stored offsets and fractional seconds. Equal instants use
+  job ID order. Early polling leaves future rows unchanged; malformed active
+  timestamps fail the poll without partial queue writes. Selection reads all
+  enabled schedules and does not migrate stored timestamps. Credit @faust-dark
+  for the report and scheduling work. Refs #1329, #655, #701.
 
+- Preserve genuine tool results returned after caller cancellation for later
+  turns in the same conversation. Keep the timed-out turn failed, prevent late
+  model continuation or automatic fallback, and retain completed siblings of
+  an interrupted batch. Replay pending calls without claiming a terminal result;
+  preserve immutable history and write fences. Credit @SannyDermawan for the
+  cancellation/replay report. Refs #1330, #1164.
+
+- Preserve accepted Pydantic argument contracts through SDK tool
+  sanitizing and execution. Alias-only inputs remain usable; recursive checks
+  follow only fields and nested values present in the actual `model_dump()`
+  output, so excluded fields do not discard unrelated transformed values.
+  When canonical dumps remain valid inputs, transformed values are retained
+  without an extra validation pass.
+  Credit to @Afar88. Refs #454, #1324.
+
+- Include existing module-local Alembic configuration files in source and wheel
+  packages, matching source-checkout discovery without changing migration
+  execution or defaults. Refs #1396.
+
+- Stop a coding attempt when `exec.run` preflight finds no configured sandbox
+  and host execution is disabled. Preserve `SANDBOX_UNAVAILABLE`, saved work
+  and the coding checkpoint while returning `waiting_user`; a later turn
+  checks availability again. Configured-runner failures and command test
+  failures retain their existing outcomes. Credit @nooon41. Refs #1372, #1379.
+
+- Keep SQLite schema changes, metadata and verification in one migration
+  transaction. Failed migrations roll back their own writes instead of restoring
+  an older snapshot over another writer's committed data. Preserve recovery files
+  for explicit offline recovery after out-of-transaction corruption or a hook
+  that ends the transaction. Credit @aimanmalib for the storage reports and
+  migration work. Refs #1323, #1223, #1271.
+
+- Preserve caller arguments and the comparison snapshot when validating a
+  tool-call envelope. Reject validator-induced changes before policy review,
+  including nested mutation and mutation followed by rejection. Refs #1392, #1383.
+
+- Preserve a future one-shot schedule when an early poll selects its stored
+  timestamp. The existing UTC write path retains the due instant and
+  microseconds, so it can still run after restart. This does not change
+  mixed-timestamp ordering or migrate stored schedules. Credit @faust-dark
+  for the report and scheduling work. Refs #1329, #655, #701.
+
+- Send Ollama schema requests without a conflicting tool-call instruction.
+  For the minimal agent or capability profile, let Ollama choose its thinking
+  setting for structured output instead of forcing it off. Explicit off,
+  detailed and per-request settings are unchanged.
+
+- Reject malformed blockchain preparation references before selecting a
+  transaction for approval. Empty requests still select the latest preparation
+  in the current session.
+- Unwrap a repeated tool name and arguments object before policy review only
+  when the registered schema preserves the supplied inputs. Reject ambiguous
+  wrappers instead of applying defaults. Preserve the published GWS `json`
+  argument during dispatch with Pydantic 2.11 or later.
+
+## Current package line - 2026-12-30
+
+- Require an explicit `--sqlite <file>` for SQLite `storage verify` and
+  `storage migrate`, including `--plan` and `--verify`. Omitted or empty paths
+  now exit 1 before opening storage instead of selecting a file named
+  `:memory:`. PostgreSQL selection and explicit filenames are unchanged; these
+  commands operate on the supplied file, not the whole home.
+  Credit @bilal-feroz for the report, proposal and regression scenarios.
+  Refs #1322, #1098.
+
+- Explain unresolved coding plan steps and retained verification evidence at
+  budget closeout, keeping the plan resumable without claiming completion or
+  executing more tools. Credit @nooon41 for the report. Refs #1373.
+
+- Explain missing records, collection errors and remaining pages in offline
+  AWS assessments. Coverage reflects only the supplied request. Collection
+  origin and freshness remain unverified.
+
+- Add `--summary` to `export security-report` and `export security-review`
+  for local coverage and decision counts without private prose or identifiers.
+  Full exports remain the default.
+
+- Recheck missing SQLite session compatibility columns under the existing write
+  transaction so competing stores do not add the same column twice. Preserve
+  legacy rows, migration history and read-only access when repair is unnecessary.
+  Credit @aimanmalib for the concurrent-startup report and migration work.
+  Refs #1323, #1223, #1271.
+
+- Reuse verified project Git push and tag receipts without sending the write
+  again. Project reports now distinguish recorded GitHub successes from
+  uncertain writes and hide explicit pull request keys.
+
+- Allow manual exec-matrix verification of a published wheel, recording its
+  artifact and installed imports while retaining the existing test list and
+  normal source checks. Refs #1334.
+
+- Invoke ambiguous tool handlers once with arguments first, preserving their
+  failure instead of retrying with swapped arguments and repeating effects.
+  Named context-first handlers retain their order; ambiguous external
+  context-first handlers must use arguments-first order or name their context
+  parameter `ctx`. Credit to @Tharun2075 for the report, proposal and controls.
+  Refs #1331, #1150.
+
+- Add registered command-route confirmation regression coverage and clarify
+  executable allowlists, caller consent and host-isolation limits. Runtime
+  permissions and target selection are unchanged. Credit @0xNexuz for the
+  original report and policy evidence. Refs #1352, #1086.
+
+- Leave malformed automatic memory extractions pending for authorized
+  recovery instead of recording them as successful empty captures. An
+  explicit empty list still completes without storing a candidate.
+
+- Stop offering memory search, write and forget tools when
+  `runtime.memory_enabled` is false. These tools require the disabled service.
+
+- Preserve every segment of relative file-tool and Git paths, preventing a
+  workspace-named child from being mistaken for its parent. Callers relying on
+  the old stripped workspace prefix must use the unprefixed relative path or
+  an allowed absolute path. Permission and containment rules remain unchanged.
+  Credit to @cipoklean for the report and proposal. Refs #1328, #1196.
+
+- Stop automatic retries of configured EVM submissions and reject mismatched
+  transaction and receipt evidence. Check simulation observations for drift
+  and allow local calldata and revert decoding without an RPC configuration.
+  Add offline blockchain development guidance without adding wallet authority.
+- Keep session commands and blockchain tool discovery usable without Web3.py.
+  Enabled tools report the missing dependency before execution. The inspection
+  tool now names the action for reading the chain ID and block height.
+
+- Include saved project verification references in a security review export
+  with `--project-task-id`. The original finding assessment stays unchanged.
+
+- Replaying a completed project pull request, workflow dispatch or release
+  now checks the saved receipt without re-entering the write handler. An
+  uncertain pull-request creation stays pending until a unique match is found.
+- Reject blank manual evidence and reviewer guidance. Keep the latest execution
+  status in inspection and exclude private artifact paths from debug exports.
+- Support separately approved draft pull requests with revision and content
+  checks on creation and replay.
+
+- Show unfinished prerequisites for project steps in session-scoped task
+  views. Project reports distinguish confirmed Git pushes and tags from
+  uncertain writes. Interrupted cycles retain effects
+  recorded before the interruption, even when the checkpoint ID is unchanged.
+- Connect session timeline entries to recorded decisions, approvals and
+  provider attempts by ID. Hide policy prompt bodies and distinguish reported
+  tool results from confirmed execution.
+
+## 0.1.28 - 2026-12-28
+
+- Recheck pending SQLite session migrations after acquiring the existing write
+  transaction, so another store's committed migration is not applied twice.
+  Preserve per-migration rollback and current-database behavior; broader concurrent
+  startup remains separate. Credit to @aimanmalib. Refs #1323, #1223, #1271.
+
+- Project repairs preserve unaffected work but require fresh completion of
+  reopened steps in dependency order. Linked goals wait for verified results.
+- Stopped or superseded parent runs cannot apply child changes. Previously
+  issued artifacts without a current assignment require a new delegation.
+- Compacted sessions separate current work from historical summaries and
+  omit old confirmation prompts from newly built context.
+
+- Memory imports require explicit trusted destination restrictions after scope
+  rewrites and refuse unauthorized record, candidate and reference owners before
+  writing. Reviewed imports require new v2 plans and approvals; direct unscoped
+  provenance import is refused. Additive SQLite and PostgreSQL migrations retain
+  candidate namespaces, and PostgreSQL record writes preserve namespaces already
+  supported by its schema. Existing rows acquire no inferred authority
+  (Refs #1326, #1138, #1208; related proposal #878).
+
+- SQLite memory imports commit database changes atomically, preserve superseded
+  record links through ID remapping, supersede exact-ID conflicts, and refuse
+  conflicting record identities, missing endpoints or repeated
+  source record IDs. Reviewed imports roll back their transaction without
+  restoring over unrelated writes. External publication failures after commit
+  report the committed database and incomplete stage; do not repeat the import
+  (Refs #1327, #1138, #1208).
+
+- Session context now keeps the newest matching tool results when the
+  event limit is reached and displays them in their original order.
+
+- SQLite CLI backups quote destination filenames so spaces, quotes and
+  backslashes retain their literal meaning (Refs #1200, #1343).
+
+- Memory bundle exports with `scopes=[]` and `include_candidates=True` now
+  include candidates from all scopes, including scopes with no regular
+  records. Explicit scope selection and candidate status handling are
+  unchanged (Refs #1138, #1325).
+
+- Session retention holds can be re-added after release, and adding an
+  already-active hold is idempotent instead of raising a raw database
+  integrity error. Reactivation preserves the original creation time and
+  records the new activation in the event history; repeated release returns
+  false without another event. PostgreSQL hold writes use the existing hold
+  key, and nested record-store transactions retain the outer caller's commit
+  or rollback boundary and exclude other callers until it ends
+  (Refs #1301, #1320).
+- File-backed session todo plans now persist LRU order across reopen,
+  including read touches; a failed read-touch save is retried on the next
+  read of that session instead of leaving the persisted order stale
+  (Refs #1299).
+
+- SQLite runtime migrations recheck a pending version after acquiring the
+  database write transaction, avoiding duplicate schema or ledger writes by
+  competing connections. Each migration keeps its own commit and failure
+  boundary. Session migrations, WAL setup and module Alembic startup are
+  unchanged (Refs #1223, #1271, #1323).
+
+- `openminion storage verify` now reads the verification report's `ok`
+  result: a SQLite file that opens but fails `PRAGMA quick_check` is reported
+  as `failed` and exits 1 instead of `passed` and 0. Healthy files and files
+  SQLite cannot read keep their results (Refs #1097, #1321).
+
+- The exec-validation CI runner now invokes its selected tests and propagates
+  their exit status instead of returning success without running them (Refs #1334).
+- Exec session termination on Windows uses native process termination without
+  looking up unavailable POSIX signals, including during timeout and cleanup.
+  POSIX process-group signaling is unchanged (Refs #1334).
+- Windows exec inherits native executable lookup settings and reads only
+  available pipe output, so input, polling and timeout handling can proceed
+  while a child is running. Windows command errors no longer receive POSIX
+  toolchain-not-found classification; parser and host trust restrictions
+  are unchanged (Refs #1334).
+
+- Module storage restore verifies and reports the requested target database,
+  including when it differs from the module's configured database. Later module
+  operations retain their original database binding (Refs #1317).
+
+- SQLite restore validates snapshots and restores in place under SQLite exclusive
+  access, preserving committed data on interrupted copies and refusing contention
+  without automatic retries. Invalid target headers and orphan sidecars require
+  explicit offline recovery; automatic migration rollback reports that refusal
+  with the retained snapshot. Failed creation may leave an empty target file;
+  file existence does not mean restore succeeded (Refs #1318, #1200, #1059).
+
+- The runtime client now preserves explicit tool dependencies when passing
+  calls to the adaptive loop, so a failed prerequisite prevents dispatch.
+  The legacy direct `AgentService` rejects a dependent batch in full instead
+  of executing its calls independently.
+- Parallel child calls now report usage to the parent turn. Orchestration
+  checks the turn's cancellation signal before starting more work.
+- Paired Telegram senders with `run.cancel` can send `/cancel current` to
+  interrupt their own active turn in the same chat or topic. This is local
+  to the running process. It does not stop a profile or undo completed work.
+- Interrupted Brain calls retain the last returned provider receipt, including
+  reported tokens and cost, without counting retries as additional logical calls.
+- In adaptive turns, a tool with explicit dependencies waits for successful
+  prerequisites. Do not mix control calls with dependency edges. Independent
+  calls can still run. Cancellation stops new child work, not effects already
+  in flight. Inspect completed results before resubmitting a write.
+- New plan progress must respect prerequisites. Finishing a step alone no
+  longer closes a linked goal. Saved histories remain readable.
+- `/goal run` starts at zero turns and rejects `--project`. Its replay and
+  scripted modes are simulations that can change saved state. Use
+  `/project start` for actual project execution.
+
+- Independent source reviewers can decide pending findings once more when
+  the author supplies new evidence at the same revision.
+- Invocation inspection shows usage by execution, keeps missing usage
+  distinct from zero and links review receipts to their source reports.
+  Cancelled tool calls now emit a terminal status.
+
+- Export unreviewed source reports with `openminion export security-report`.
+  Saved review exports include coverage and findings from each available revision.
+- Task details show repair and follow-up references. Project reports show
+  approved paths and the base revision. Invocation inspection preserves
+  filtered tool receipts for security reports and reviews.
+
+- `openminion export security-review --review-ref` prints a saved review as
+  Markdown with decisions, suggested fixes and verification criteria.
+
+- Invalid identity budget settings now report the configured path
+  `context.identity_budget` and its affected fields (Refs #875).
+- Tool CLI failures now preserve nonzero exit codes through `openminion-tool`
+  and `python -m openminion.modules.tool`, without changing policy decisions.
+- E2B command arguments retain shell quoting, and Modal commands forward the
+  requested timeout. These adapter corrections do not establish live provider
+  qualification or shared remote workspace support.
+- Usage summaries retain reported zero cost even when all token counts are zero,
+  without treating missing cost as free.
+- Token reports label recorded-event coverage separately from unique provider
+  calls, without changing usage totals or JSON fields.
+- Failed Daytona session clear operations retain the session record for an explicit
+  retry instead of losing its remote workspace identity.
+- Failed Daytona session starts attempt workspace cleanup once, preserving the
+  original error and reporting the workspace identity if cleanup also fails.
+- Daytona root-lookup failures after allocation attempt cleanup once and retain
+  ownership when deletion fails; no live-provider qualification is implied.
+- Turn-cost reports include failed-response usage and supported token aliases,
+  preserving unknowns and excluding matched status-only failure receipts.
+- Documented first-match project instruction loading and the distinction
+  between conversation rewind and index-based file restore.
+
+## 0.1.27 - 2026-12-14
+
+- Carry missing-plan outcomes through the Brain execution loop as typed results
+  instead of matching error prose, so recovery and termination use the actual
+  failure state.
+
+- Clarify Cortensor Router session-id resolution and the limits of the doctor
+  session check; session behavior is unchanged (Refs #1133).
+
+- Clarify MCP tool publication include/exclude selection and the disabled
+  boundary; publication behavior is unchanged (Refs #1005).
+
+## 0.1.26 - 2026-12-09
 - Task schedule, watch, and memory-consolidation confirmations distinguish
   ready, unavailable, and paused dispatch states before creating jobs.
 
