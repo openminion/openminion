@@ -7,7 +7,7 @@ import selectors
 import subprocess
 import threading
 import time
-from typing import Any
+from typing import IO, Any
 
 from openminion.base.config.base import ConfigError
 from openminion.base.config.env.subprocess import build_subprocess_env
@@ -38,6 +38,30 @@ from .transport_protocol import (
     MCPSubscriptionValidator,
     protocol_version_from_payload,
 )
+
+
+def _stdout_needs_polling() -> bool:
+    """Windows ``select()`` accepts sockets only, not pipes."""
+    return os.name == "nt"
+
+
+def _pipe_read_is_ready(fd: int) -> bool:
+    """Return whether a Windows pipe read would finish at once."""
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    available = wintypes.DWORD()
+    peeked = getattr(ctypes, "windll").kernel32.PeekNamedPipe(
+        wintypes.HANDLE(getattr(msvcrt, "get_osfhandle")(fd)),
+        None,
+        0,
+        None,
+        ctypes.byref(available),
+        None,
+    )
+    # A failed peek means a broken pipe: let os.read() report EOF or the error.
+    return not peeked or available.value > 0
 
 
 class StdioMCPTransport:
@@ -494,8 +518,7 @@ class StdioMCPTransport:
                 details=self._error_details(),
             )
 
-        events = self._selector.select(timeout=remaining)
-        if not events:
+        if not self._wait_for_stdout(process.stdout, timeout=remaining):
             raise MCPTimeoutError(
                 f"MCP server '{self.server_name}' did not reply before timeout.",
                 reason_code="mcp_timeout",
@@ -517,6 +540,19 @@ class StdioMCPTransport:
                 details=self._error_details(),
             )
         self._read_buffer.extend(chunk)
+
+    def _wait_for_stdout(self, stdout: IO[bytes], *, timeout: float) -> bool:
+        if not _stdout_needs_polling():
+            return bool(self._selector.select(timeout=timeout))
+        deadline = time.monotonic() + timeout
+        delay = 0.0005
+        while not _pipe_read_is_ready(stdout.fileno()):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 0.02)
+        return True
 
     def stderr_tail(self, *, limit: int = 4096, wait_seconds: float = 0.0) -> str:
         with self._stderr_condition:

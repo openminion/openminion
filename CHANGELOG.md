@@ -7,6 +7,11 @@ This file tracks package-facing release notes for `openminion`.
 
 ## Unreleased
 
+- Read stdio MCP server output on Windows by polling the stdout pipe. `select()`
+  rejects pipes there, so the first read failed with WinError 10038. POSIX keeps
+  the selector; deadlines and typed errors are unchanged. This corrects the pipe
+  read only: the server environment on Windows is tracked in #1292. Refs #1224.
+
 - Bind confirmation-required foreground commands to prepared execution facts.
   Refuse changed directories, environment, command settings or providers before
   dispatch. Local execution uses the approved shell and environment; Daytona
