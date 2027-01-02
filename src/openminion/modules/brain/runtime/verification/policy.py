@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -241,6 +242,17 @@ _DATED_EVIDENCE_KEYS = frozenset(
 
 
 def _contains_dated_evidence(raw: Any) -> bool:
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text or text[0] not in "{[":
+            return False
+        try:
+            parsed = json.loads(text)
+        except (TypeError, ValueError):
+            return False
+        if isinstance(parsed, str):
+            return False
+        return _contains_dated_evidence(parsed)
     if isinstance(raw, dict):
         for key, value in raw.items():
             if (

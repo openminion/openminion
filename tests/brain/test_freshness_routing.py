@@ -367,6 +367,89 @@ def test_final_answer_verifier_accepts_nested_tool_result_dates() -> None:
     )
 
 
+def test_final_answer_verifier_accepts_json_string_tool_result_dates() -> None:
+    contract = FreshnessContract(
+        intent="latest_market_news_and_stock_list",
+        domain="finance",
+        time_sensitive=True,
+        needs_live_data=True,
+        needs_sources=True,
+        needs_exact_date=True,
+        answer_mode="browse_then_answer",
+        reason="Current finance claims require exact dated evidence.",
+        confidence=0.92,
+    )
+    obligations = FreshnessObligations(
+        require_live_data=True,
+        require_sources=True,
+        require_exact_date=True,
+        require_explicit_failure_wording=True,
+        answer_mode="browse_then_answer",
+    )
+    action_result = ActionResult(
+        command_id="cmd-live",
+        status="success",
+        summary="Fetched current order data",
+        outputs={
+            "tool_results": [
+                {
+                    "tool_name": "lookup_order",
+                    "data": '{"order_id": "1042", "status": "delivered", '
+                    '"observed_at": "2026-12-10T00:00:00+00:00"}',
+                }
+            ]
+        },
+    )
+
+    assert (
+        verify_freshness_answer(
+            contract=contract,
+            obligations=obligations,
+            answer="Order 1042 was delivered on 2026-12-10.",
+            action_result=action_result,
+        )
+        == []
+    )
+
+
+def test_final_answer_verifier_ignores_non_json_or_malformed_string_evidence() -> None:
+    contract = FreshnessContract(
+        intent="latest_market_news_and_stock_list",
+        domain="finance",
+        time_sensitive=True,
+        needs_live_data=True,
+        needs_sources=True,
+        needs_exact_date=True,
+        answer_mode="browse_then_answer",
+        reason="Current finance claims require exact dated evidence.",
+        confidence=0.92,
+    )
+    obligations = FreshnessObligations(
+        require_live_data=True,
+        require_sources=True,
+        require_exact_date=True,
+        require_explicit_failure_wording=True,
+        answer_mode="browse_then_answer",
+    )
+    for bad_data in (
+        "not json observed_at=2026-12-10",
+        '{"observed_at": ',
+        '"just a string"',
+    ):
+        action_result = ActionResult(
+            command_id="cmd-live",
+            status="success",
+            summary="Unstructured output",
+            outputs={"tool_results": [{"tool_name": "lookup_order", "data": bad_data}]},
+        )
+        assert verify_freshness_answer(
+            contract=contract,
+            obligations=obligations,
+            answer="Order 1042 was delivered on 2026-12-10.",
+            action_result=action_result,
+        ) == ["Missing exact-date evidence for an exact-date freshness answer."]
+
+
 def test_final_answer_verifier_accepts_time_tool_utc_evidence() -> None:
     contract = FreshnessContract(
         intent="current_date_and_time",
