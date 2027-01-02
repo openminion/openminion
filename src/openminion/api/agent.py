@@ -34,7 +34,20 @@ _ApprovalCallback = Callable[[str, dict[str, Any], str], bool | Awaitable[bool]]
 
 
 class AgentOutputValidationError(ValueError):
-    """Raised when the agent reply cannot be coerced into ``output_type``."""
+    """Raised when the agent reply cannot be coerced into ``output_type``.
+
+    When ``Agent.run`` or ``Agent.run_stream`` raises it, the attributes below
+    hold the facts the runtime returned for that turn, under their
+    ``AgentRunResult`` names. They stay ``None`` on an error raised elsewhere.
+    """
+
+    run_id: str | None = None
+    run_state: str | None = None
+    session_id: str | None = None
+    id: str | None = None
+    metadata: dict[str, Any] | None = None
+    stats: dict[str, Any] | None = None
+    thread_id: str | None = None
 
     def __init__(
         self,
@@ -406,18 +419,35 @@ class Agent(Generic[InputT, OutputT]):
         stats_value = raw_payload.get("stats", {})
         if not isinstance(metadata_value, dict) or not isinstance(stats_value, dict):
             raise RuntimeError("APIRuntime.run_turn() returned invalid result facts")
-        output = self._coerce_output(reply_text)
+        result_id = str(raw_payload.get("id") or "").strip() or None
+        session_id = str(raw_payload.get("session_id") or "").strip() or None
+        run_id = str(raw_payload.get("run_id") or "").strip() or None
+        run_state = str(raw_payload.get("run_state") or "").strip() or None
+        metadata = dict(metadata_value)
+        stats = dict(stats_value)
+        thread_id = str(metadata_value.get("thread_id") or "").strip() or None
+        try:
+            output = self._coerce_output(reply_text)
+        except AgentOutputValidationError as exc:
+            exc.id = result_id
+            exc.session_id = session_id
+            exc.run_id = run_id
+            exc.run_state = run_state
+            exc.metadata = metadata
+            exc.stats = stats
+            exc.thread_id = thread_id
+            raise
         return AgentRunResult(
             output=output,
             text=reply_text,
             raw=raw_payload,
-            id=str(raw_payload.get("id") or "").strip() or None,
-            session_id=str(raw_payload.get("session_id") or "").strip() or None,
-            run_id=str(raw_payload.get("run_id") or "").strip() or None,
-            run_state=str(raw_payload.get("run_state") or "").strip() or None,
-            metadata=dict(metadata_value),
-            stats=dict(stats_value),
-            thread_id=str(metadata_value.get("thread_id") or "").strip() or None,
+            id=result_id,
+            session_id=session_id,
+            run_id=run_id,
+            run_state=run_state,
+            metadata=metadata,
+            stats=stats,
+            thread_id=thread_id,
         )
 
     def run(
